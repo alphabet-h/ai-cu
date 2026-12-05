@@ -3367,13 +3367,26 @@ fn fixture_real_wait_for_trace_records_button_name_changes() {
         serde_json::to_string(&exe_name).unwrap(),
         serde_json::to_string("ai-cu fixture wait-trace").unwrap()
     );
+    // UIA を温めてから合図を送る (冷えたまま始めると、1 回目の trace の読みが書き換えより遅れて、最初の件に
+    // 初めの名前が載らないことがある)
+    let warm = Win32Desktop::for_fixture(f.scope())
+        .ui_elements(
+            f.win.hwnd(),
+            &ElementQuery {
+                name_any: vec!["ai-cu fixture button".into()],
+                limit: 20,
+                ..Default::default()
+            },
+        )
+        .expect("UIA の温めの読み");
+    assert_eq!(warm.elements.len(), 1, "{warm:?}");
     let win = &f.win;
     let (tx, rx) = mpsc::channel::<()>();
     let (r, renamed) = std::thread::scope(|s| {
         // フィクスチャはスコープを抜けるまで Drop しない (書き換えのスレッドは借りるだけ)
         let renamer = s.spawn(move || {
             if rx.recv().is_err() {
-                return (false, false);
+                return Err("合図が来ない".to_string());
             }
             let start = Instant::now();
             let sleep_until = |ms: u64| {
@@ -3383,18 +3396,17 @@ fn fixture_real_wait_for_trace_records_button_name_changes() {
                     std::thread::sleep(at - now);
                 }
             };
-            sleep_until(1000);
-            let step2 = win.set_child_text(FIXTURE_BUTTON_ID, "ai-cu trace step2");
-            sleep_until(2500);
-            let done = win.set_child_text(FIXTURE_BUTTON_ID, "ai-cu trace done");
-            (step2, done)
+            sleep_until(2000);
+            win.set_child_text(FIXTURE_BUTTON_ID, "ai-cu trace step2")?;
+            sleep_until(4000);
+            win.set_child_text(FIXTURE_BUTTON_ID, "ai-cu trace done")
         });
         // 合図を送ってから実行器を始める (書き換えの時計は合図から数える)
         tx.send(()).expect("合図を送れない");
         let r = f.execute(&action);
         (r, renamer.join().expect("書き換えのスレッドが落ちた"))
     });
-    assert_eq!(renamed, (true, true), "ボタンの名前を書き換えられない");
+    renamed.expect("ボタンの名前を書き換えられない");
     let r = r.expect("wait_for (trace)");
     assert_eq!(r.executed, 1);
     assert_eq!(r.waited.len(), 1, "{:?}", r.waited);
@@ -3447,11 +3459,11 @@ fn fixture_real_wait_for_trace_records_button_name_changes() {
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_names_only_skips_root() {
     {
-        // 題名は "ai-cu fixture wait-trace <pid>" (子なし)
-        let f = Fixture::open("wait-trace");
+        // 題名は "ai-cu fixture names-only <pid>" (子なし。上のテストの窓と名前を分ける)
+        let f = Fixture::open("names-only");
         let desktop = Win32Desktop::for_fixture(f.scope());
         let title_word = ElementQuery {
-            name_any: vec!["wait-trace".into()],
+            name_any: vec!["names-only".into()],
             limit: 20,
             ..Default::default()
         };
