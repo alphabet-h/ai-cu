@@ -2294,6 +2294,28 @@ mod tests {
         assert!(!s.contains("`windows` の `foreground` で確かめて"), "{s}");
     }
 
+    /// 手引きの全文の操作列の節は、key の `repeat` と `interval_ms`、止まったときの `keys_sent`、操作と操作の
+    /// 間合いを保証しないことを 1 行に書く。要点版は上限 (21000 バイト) のほぼ上限なので、その行は要点版に入れない (D-168)
+    #[test]
+    fn guide_mentions_key_repeat() {
+        let lines: Vec<&str> = GUIDE
+            .lines()
+            .filter(|l| l.contains("`repeat`") && l.contains("`keys_sent`"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines[0];
+        assert!(line.contains("`interval_ms`"), "{line}");
+        assert!(line.contains("間合いは保証しない"), "{line}");
+        assert!(
+            !guide_summary().lines().any(|l| l == line),
+            "要点版に入っている: {line}"
+        );
+        assert!(
+            guide_summary().contains("`type` か repeat の `key` の途中で"),
+            "要点版の終了コード 7 の行"
+        );
+    }
+
     /// 手引きの全文の操作列の節に、修飾キーを押したままのクリック (`modifiers`) の 1 文がある。
     /// 要点版は上限 (21000 バイト) のほぼ上限なので、その行は要点版には入れない (D-137)
     #[test]

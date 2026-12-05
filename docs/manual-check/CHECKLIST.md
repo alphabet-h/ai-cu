@@ -1396,6 +1396,45 @@ target/release/ai-cu.exe wait-for notepad.exe --foreground --timeout-ms 3000
 
 結果が違ったときは、D-167 の実装を疑う: (a) で 6 なら foreground の待ちが人のマウスを見ている (`sleep_unwatched` を通っていない)、(a) で 15 の `unmet` が `foreground` のままなら前面の判定 (`front_is`) を疑う (クリックの後に `windows` の `foreground` がメモ帳かを確かめる)、(b) で 0 なら前面の読みが対象を前面と見誤っている。
 
+## 41. key の repeat (D-168)
+
+`key` の `repeat` と `interval_ms` で同じ組み合わせが回数分届くこと、途中で止めると 6 で `keys_sent` に送り終えた回数が出て、hint の頭に回数の一文が付くことを確かめる。
+基本の層は手順 0 の設定 (allow に notepad) のまま。基本の層の `allow.actions` を書いているなら `focus` と `key` が並んでいることを `target/release/ai-cu.exe config show` で確かめる (無ければ 4 になる。AI は設定を書き換えず、そのまま記録して止まる)。`AI_CU_MANUAL_CHECK=1` のセッションで、release のパスを文字どおり書き、GO を 1 回もらってから行う。撮影はしない。
+シェルから一手ずつの `key` を打つと前面が端末のままで 7 になるので、先頭に `focus` を置いた操作列のファイルを `run` で送る (手順 29 の操作列の書き方と同じ)。送る入力はメモ帳の中のカーソルの移動だけ。
+
+準備: 人が空の新しいメモ帳の窓を 1 つ開き、50 行ほどの文 (1 行に 1 語でよい) を入れてカーソルを先頭に置き、端末を前面に戻して手を離す。AI は `target/release/ai-cu.exe windows` で、メモ帳の窓が 1 つだけであることを確かめる。操作列は AI が書く:
+- `target/manual-check/s41-a.json` は `{"version": 1, "actions": [{"type": "focus", "process": "notepad.exe", "title": "メモ帳"}, {"type": "key", "keys": "down", "repeat": 5, "interval_ms": 60}]}`
+- `target/manual-check/s41-b.json` は `{"version": 1, "actions": [{"type": "focus", "process": "notepad.exe", "title": "メモ帳"}, {"type": "key", "keys": "down", "repeat": 40, "interval_ms": 500}]}` (待ちの合計は約 20 秒)
+
+(a) 回数分届く: AI が次を打ち、人は手を離したまま見ている。
+
+```
+target/release/ai-cu.exe validate target/manual-check/s41-a.json; echo "exit=$?"
+target/release/ai-cu.exe run target/manual-check/s41-a.json; echo "exit=$?"
+```
+- [ ] `validate` が終了コード `0`
+- [ ] `run` が終了コード `0`、`executed` が 2、`focused` にメモ帳
+- [ ] (人の目) メモ帳のカーソルが先頭から下へ 5 行動いた (6 行目にある)
+
+(b) 途中で止めると `keys_sent` が出る: AI は先に `validate` で、待ちの合計が既定の `limits.max_duration_ms` に収まることを確かめる (4 の `limits.max_duration_ms` なら、そのまま記録して止まる)。人がカーソルを先頭に戻して端末を前面に戻し、手を離す。AI は GO の後、Bash ツールの `run_in_background` で `run` を打ち (手順 20 と同じく、コマンド文字列そのものに release の起動を直接書く)、打ったことを人に伝える。人は予告の間 (枠が出てから約 3 秒) の後、カーソルが動き出してからマウスを大きく動かす (予告の間に動かすと、操作に入る前の停止で進み具合が付かず `keys_sent` は出ない)。
+
+```
+target/release/ai-cu.exe validate target/manual-check/s41-b.json; echo "exit=$?"
+```
+```
+target/release/ai-cu.exe run target/manual-check/s41-b.json > target/manual-check/s41-b.out; echo $? > target/manual-check/s41-b.code
+```
+- [ ] `validate` が終了コード `0`
+- [ ] `run` が終了コード `6`、`"code":"stopped"`。最上位に `executed` が 1、`partial` が true、`keys_sent` が 1 以上 40 未満
+- [ ] `hint` の頭に「actions[1] の key は keys_sent=<n> 回送った (打ち直すなら残りの回数だけ)。」の一文があり、`keys_sent` と同じ数
+- [ ] (人の目) カーソルが動いた行の数が `keys_sent` と合う (先頭から `keys_sent` 行下にある)
+
+後片付け: 人がメモ帳を保存せずに閉じる。
+
+記録する値: 使った release の版 (`target/release/ai-cu.exe --version`)、各コマンドの終了コードと出力の JSON、(b) の `keys_sent` と目で数えたカーソルの行。「実施の記録」の節のとおり、手元に日付つきで書く。
+
+結果が違ったときは、D-168 の実装を疑う: (a) でカーソルの動いた数が 5 でなければ展開 (`plan::plan` の `Action::Key`) か、束の間の待ちが短すぎてアプリが落としている (`interval_ms` を上げて比べる)、(b) で `keys_sent` が無ければ実行器の `batches_sent` と `with_progress` の `key_repeats` の引き当て、数が目で数えた行と食い違えば `batches_sent` の加算の位置を疑う。
+
 ## 結果が違ったとき
 
 - 手順 1 で `dev_mode: true`: この端末に `AI_CU_DEV_FORBID_REAL_INPUT` がある。`Remove-Item Env:AI_CU_DEV_FORBID_REAL_INPUT` で外す
