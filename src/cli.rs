@@ -2135,6 +2135,9 @@ pub(crate) fn config_cmd(action: ConfigCmd, paths: &ConfigPaths) -> Outcome {
 /// `type` の文字と IME の 1 句 (D-133)。`ai-cu schema` と MCP の `type` と `run` の `type` の説明が使う
 pub(crate) const TYPE_IME_NOTE: &str = "文字は Unicode で送る。IME がオンだと受け手によっては順が乱れたり変換の窓が出たりするので、先に key の imeoff で切り、打った後に text か shot で確かめる (改行とタブはキーとして送る)";
 
+/// `key` の記号のキーの 1 句 (D-171)。`ai-cu schema` と MCP の `key` と `run` の `key` の説明が使う
+pub(crate) const KEY_SYMBOL_NOTE: &str = "記号のキーは仮想キーの名前で書く: plus、minus、comma、period (どの配列でもその記号の刻印のあるキー)、oem1〜oem8、oem102 (配列で字が変わる)、テンキーの add、subtract、multiply、divide。plus は Shift なしでは US で =、JIS で ; を打つので、字の + は shift+plus か type で入れる (組み合わせの + のキーは ctrl+plus のように書き、ctrl++ とは書けない)";
+
 /// `click` / `double_click` の `modifiers` の但し書き (D-137)。`ai-cu schema` と MCP の `modifiers` の説明が使う (1 か所)
 pub(crate) const CLICK_MODIFIERS_NOTE: &str =
     "修飾キーは前面の窓に届くので、前面も許可された窓であること。ctrl と alt の組は断る";
@@ -2163,7 +2166,7 @@ pub fn schema() -> Value {
             "move": { "x": "整数", "y": "整数" },
             "scroll": { "clicks": "0 以外で絶対値 100 以下の整数。正で上 / 右 (1 = 1 ノッチ。1 ノッチずつ 20 ミリ秒空けて送る)", "horizontal": "真偽 (既定 false)", "x": "省略可 (y と組で、先にそこへ移動)", "y": "省略可" },
             "type": { "text": format!("文字列 (改行は Enter、タブは Tab、その他は KEYEVENTF_UNICODE)。{TYPE_IME_NOTE}"), "interval_ms": "文字と文字の間の待ち (既定 20、最大 1000。1 文字ずつ送る。0 は受け手が文字を落としうる)" },
-            "key": { "keys": "組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)", "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS) },
+            "key": { "keys": format!("組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)。{KEY_SYMBOL_NOTE}"), "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS) },
             "wait": { "ms": "待つミリ秒 (最大 600000)" },
             "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と排他)", "title": "省略可。題名に含む文字列", "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": format!("保存する画像の縮尺 (0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数。既定 1)。2 以上は最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)"), "max_edge": format!("長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る。拡大 (scale が 2 以上) は、長辺が max_edge (無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない"), "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下)。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
             "focus": { "process": "実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回す。権限で断られれば 7) を SetForegroundWindow で前面にする。既に前面なら何もしない。最小化は復元しない。人が操作中 (capture.min_idle_ms) なら 10。できなければ終了コード 11 (何も送らない)。成功の出力の focused に、前面にしたウィンドウが入る。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、focused の title は null" },
@@ -5299,7 +5302,7 @@ mod tests {
         assert!(!title.contains("general.capture_enabled"), "{title}");
     }
 
-    /// `schema()` の `key_names` はキーの表から組み立てる。`key` は IME のキーを、`type` は IME がオンのときの乱れと `imeoff` の手順を書く (D-131、D-133)
+    /// `schema()` の `key_names` はキーの表から組み立てる。`key` は IME のキーと記号のキーの名前を、`type` は IME がオンのときの乱れと `imeoff` の手順を書く (D-131、D-133、D-171)
     #[test]
     fn schema_key_names_come_from_key_table() {
         let s = schema();
@@ -5309,6 +5312,9 @@ mod tests {
         );
         let keys = s["actions"]["key"]["keys"].as_str().unwrap();
         assert!(keys.contains("kanji"), "{keys}");
+        for word in ["plus", "minus", "oem102", "divide", "配列で字が変わる"] {
+            assert!(keys.contains(word), "{word}: {keys}");
+        }
         let text = s["actions"]["type"]["text"].as_str().unwrap();
         assert!(text.contains("imeoff"), "{text}");
         assert!(text.contains("順が乱れ"), "{text}");

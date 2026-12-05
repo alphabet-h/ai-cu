@@ -22,10 +22,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    CLICK_MODIFIERS_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS, GUIDE, Outcome,
-    PIXEL_MAX_POINTS, SettleOpt, ShotSpec, TYPE_IME_NOTE, click_modifier_names, config_cmd,
-    find_cmd, guide_summary, pixel, run_script, shot, step_with_shot, text_cmd, tree_cmd,
-    window_allowed, windows_cmd, with_policy,
+    CLICK_MODIFIERS_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS, GUIDE, KEY_SYMBOL_NOTE,
+    Outcome, PIXEL_MAX_POINTS, SettleOpt, ShotSpec, TYPE_IME_NOTE, click_modifier_names,
+    config_cmd, find_cmd, guide_summary, pixel, run_script, shot, step_with_shot, text_cmd,
+    tree_cmd, window_allowed, windows_cmd, with_policy,
 };
 use crate::config::{ConfigPaths, DefaultLocator, EnvLookup};
 use crate::device::{BackendError, FrameState, HeldInputs, Image, InputDesktop, WindowInfo};
@@ -700,7 +700,7 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "properties": { "type": t("move"), "x": schema_int("X"), "y": schema_int("Y") }, "required": ["type", "x", "y"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("scroll"), "clicks": schema_scroll_clicks(), "x": schema_int("省略可 (y と組)"), "y": schema_int("省略可 (x と組)"), "horizontal": { "type": "boolean" } }, "required": ["type", "clicks"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("type"), "text": { "type": "string", "description": format!("改行は Enter、タブは Tab。{TYPE_IME_NOTE}") }, "interval_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "文字の間の待ち (既定 20)" } }, "required": ["type", "text"] },
-            { "type": "object", "additionalProperties": false, "properties": { "type": t("key"), "keys": { "type": "string", "description": "例 ctrl+s、alt+tab、enter、f5、kanji (半角/全角) (反応は IME とアプリに依る)。未知のキーの失敗の issues の message に使える名前が出る" }, "repeat": schema_key_repeat(), "interval_ms": schema_key_interval() }, "required": ["type", "keys"] },
+            { "type": "object", "additionalProperties": false, "properties": { "type": t("key"), "keys": { "type": "string", "description": format!("例 ctrl+s、alt+tab、enter、f5、kanji (半角/全角) (反応は IME とアプリに依る)。{KEY_SYMBOL_NOTE}。未知のキーの失敗の issues の message に使える名前が出る") }, "repeat": schema_key_repeat(), "interval_ms": schema_key_interval() }, "required": ["type", "keys"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("wait"), "ms": { "type": "integer", "minimum": 0, "maximum": 600000 } }, "required": ["type", "ms"] },
             { "type": "object", "additionalProperties": false, "properties": screenshot_props(Some(t("screenshot"))), "required": ["type", "path"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("focus"), "process": schema_window(), "title": schema_named_title() }, "required": ["type", "process"] },
@@ -905,7 +905,7 @@ pub fn tools() -> Vec<Value> {
             &format!(
                 "前面のウィンドウにキーの組み合わせを送る (例 ctrl+s、alt+tab、enter、f5、shift+left)。Win を含むもの、Alt+F4、Ctrl+Alt+ 系、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否。{STEP_NOTE}。{LEAD_NOTE}"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "keys": { "type": "string", "description": "組み合わせ (大文字小文字と修飾キーの順序は問わない)。IME のキーは kanji (半角/全角)、convert (変換)、nonconvert (無変換)、imeon、imeoff (反応は IME とアプリに依る)。未知のキーの失敗の issues の message に使える名前が出る" }, "repeat": schema_key_repeat(), "interval_ms": schema_key_interval() })), "required": ["keys"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "keys": { "type": "string", "description": format!("組み合わせ (大文字小文字と修飾キーの順序は問わない)。IME のキーは kanji (半角/全角)、convert (変換)、nonconvert (無変換)、imeon、imeoff (反応は IME とアプリに依る)。{KEY_SYMBOL_NOTE}。未知のキーの失敗の issues の message に使える名前が出る") }, "repeat": schema_key_repeat(), "interval_ms": schema_key_interval() })), "required": ["keys"] }),
             input_tool(false),
         ),
         tool(
@@ -3766,7 +3766,7 @@ mod tests {
         assert_eq!(text_json(&r)["error"]["code"], "usage");
     }
 
-    /// `key` の説明は IME のキーと失敗の文の名前を、`type` の説明は IME がオンのときの乱れと `imeoff` の手順を書く (D-131、D-133)
+    /// `key` の説明は IME のキーと記号のキーの名前と失敗の文の名前を、`type` の説明は IME がオンのときの乱れと `imeoff` の手順を書く (D-131、D-133、D-171)
     #[test]
     fn key_tool_schema_names_ime_keys() {
         let t = tools();
@@ -3776,6 +3776,10 @@ mod tests {
             .unwrap();
         for name in ["kanji", "nonconvert", "imeoff"] {
             assert!(keys.contains(name), "{name}: {keys}");
+        }
+        const SYMBOL_WORDS: [&str; 5] = ["plus", "minus", "oem102", "divide", "配列で字が変わる"];
+        for word in SYMBOL_WORDS {
+            assert!(keys.contains(word), "{word}: {keys}");
         }
         let type_tool = tool("type")["description"].as_str().unwrap();
         assert!(type_tool.contains("imeoff"), "{type_tool}");
@@ -3796,6 +3800,9 @@ mod tests {
             .unwrap();
         assert!(run_keys.contains("kanji"), "{run_keys}");
         assert!(run_keys.contains("反応は IME とアプリに依る"), "{run_keys}");
+        for word in SYMBOL_WORDS {
+            assert!(run_keys.contains(word), "{word}: {run_keys}");
+        }
         let run_type = run_action("type");
         let run_type = run_type["properties"]["text"]["description"]
             .as_str()
