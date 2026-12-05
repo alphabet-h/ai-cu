@@ -1367,6 +1367,35 @@ target/release/ai-cu.exe clipboard ai-cu-busy-check
 
 結果が違ったときは、D-166 の実装を疑う: (a) で `foreground_history` が null なら、MCP が開発シェルから立ったか (標準エラーと `--log` に「前面の見張りを立てられない」の行がある)、見張りの配線を疑う。(b) でメモ帳の件が無ければフックかタイマーが記録していない。(b) で `since_ms` が数え直されていなければ、重複を落とす判定 (同じルートの窓) を疑う。(d) でロックの間の件が無く `since_ms` がロックの前から続いていれば、500 ms のタイマーの読み直しが効いていない (ロックの間も前面が null にならない環境なら、その旨を記録する)。
 
+## 40. wait_for の foreground (D-167)
+
+`wait-for --foreground` が、人がマウスを動かして対象の窓をクリックしに行く間も 6 で止まらず、対象が前面になったところで満たされること、前面にならなければ 15 で `unmet` が `foreground` になり、hint が待ち直しの文になることを確かめる。ai-cu は何も送らない (読むだけ) が、人がマウスを動かす。
+基本の層は手順 0 の設定 (allow に notepad) のまま。基本の層の `allow.actions` を書いているなら `wait_for` と `screenshot` の両方が並んでいることを `target/release/ai-cu.exe config show` で確かめる (無ければ 4 になる。AI は設定を書き換えず、そのまま記録して止まる)。`AI_CU_MANUAL_CHECK=1` のセッションで、release のパスを文字どおり書き、GO を 1 回もらってから行う。撮影はしない。
+
+準備: 人が空の新しいメモ帳の窓を 1 つ開き、端末を前面に戻して手を離す。AI は `target/release/ai-cu.exe windows` で、メモ帳の窓が 1 つだけであることと、その `hwnd`、`foreground` (端末) を控える。
+
+(a) 人がクリックして前面にすると満たされる: AI は GO の後、Bash ツールの `run_in_background` で次を打ち (手順 20 と同じく、コマンド文字列そのものに release の起動を直接書く)、打ったことを人に伝える。人はマウスを大きく動かしてから、メモ帳の窓を 1 回クリックする。終わったら AI が出力と終了コードのファイルを読む。
+
+```
+target/release/ai-cu.exe wait-for notepad.exe --foreground --timeout-ms 20000 > target/manual-check/s40-a.out; echo $? > target/manual-check/s40-a.code
+```
+- [ ] 終了コード `0`。`waited[0].window` がメモ帳の窓 (`process` が `notepad.exe`、準備で控えた `hwnd`) で、`waited[0].element` が無い
+- [ ] 人がマウスを動かしていた間に 6 (`stopped`) にならなかった。`waited[0].elapsed_ms` が人のクリックまでの長さ (数秒) で、`checks` が 1 より大きい
+
+(b) 前面にならなければ 15: 人が端末を前面に戻して手を離す。AI が次を打ち、人は何もしない。
+
+```
+target/release/ai-cu.exe wait-for notepad.exe --foreground --timeout-ms 3000
+```
+- [ ] 終了コード `15`、`"code":"wait_timeout"`。`error.detail.unmet` が `foreground`、`error.detail.window` がメモ帳の窓
+- [ ] message が「前面でない」を含み、`hint` が待ち直しの文 (人に頼んだかと `windows` の `foreground` を確かめて同じ条件で待ち直してよい、前面にしようとして click や Alt+Tab を使わない)
+
+後片付け: 人がメモ帳を保存せずに閉じる。
+
+記録する値: 使った release の版 (`target/release/ai-cu.exe --version`)、各コマンドの終了コードと出力の JSON、(a) で人がマウスを動かしてからクリックするまでのおおよその長さ。「実施の記録」の節のとおり、手元に日付つきで書く。
+
+結果が違ったときは、D-167 の実装を疑う: (a) で 6 なら foreground の待ちが人のマウスを見ている (`sleep_unwatched` を通っていない)、(a) で 15 の `unmet` が `foreground` のままなら前面の判定 (`front_is`) を疑う (クリックの後に `windows` の `foreground` がメモ帳かを確かめる)、(b) で 0 なら前面の読みが対象を前面と見誤っている。
+
 ## 結果が違ったとき
 
 - 手順 1 で `dev_mode: true`: この端末に `AI_CU_DEV_FORBID_REAL_INPUT` がある。`Remove-Item Env:AI_CU_DEV_FORBID_REAL_INPUT` で外す

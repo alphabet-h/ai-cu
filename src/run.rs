@@ -225,8 +225,14 @@ fn moves_focus(events: &[InputEvent]) -> bool {
     })
 }
 
+/// 入力 (バッチ) を含むか。押されたままのキーとボタン (keys_held) を掛けるかの判定で、run の最初と、
+/// 前面の待ちの後の掛け直し (D-167) が共有する
+fn has_input<'a>(mut steps: impl Iterator<Item = &'a Step>) -> bool {
+    steps.any(|s| matches!(s, Step::Batch { .. }))
+}
+
 /// `absent` が最初の判定で満たされたときの `WaitInfo::note` の文 (D-070)。`unmet` は最初の判定で無かった段
-/// (`"window"` / `"element"` / それ以外は `"text"`)。UI Automation に要素を出さないアプリ (gpui など) では、
+/// (`"window"` / `"foreground"` / `"element"` / それ以外は `"text"`)。UI Automation に要素を出さないアプリ (gpui など) では、
 /// 見えている要素も無いと判定されて空振りする (D-070)。コマンドの書き方は CLI と MCP で違うので、道具の名前だけを書く。
 /// `textless` は文字列の条件で一致したが値を持たなかった要素の数 (`WaitObservation::textless`)。1 以上なら、
 /// 名前の変化は element.name で待つことを書いた専用の文 (text で確かめると 13 になり次の手が外れる。D-154)
@@ -237,6 +243,10 @@ fn absent_note(unmet: &str, textless: usize) -> &'static str {
     match unmet {
         "window" => {
             "最初の確認で既に無かった。待つ前から無かったか、実行ファイル名か題名が表示と合っていないか、最小化されている (最小化と、許可の外と ai-cu を起動した側の窓は無いと数える)。windows で対象のウィンドウを確かめる"
+        }
+        // 窓はあって前面でなかった (D-167)。所有のダイアログが前面なら前面と数えるので、windows の foreground と食い違いうる
+        "foreground" => {
+            "最初の確認で既に前面でなかった (対象が開いたダイアログが前面でも前面と数える)。windows で対象と今の前面 (foreground) を確かめる"
         }
         "element" => {
             "最初の確認で既に無かった。UI Automation に要素を出さないアプリ (gpui など) では、画面に見えていても無いと判定される。find で条件の要素 (text だけの条件なら文字列を持つ要素) が出るか確かめる"
@@ -1438,6 +1448,8 @@ struct WaitSpec<'a> {
     element: Option<&'a ElementFilter>,
     text: Option<&'a str>,
     absent: bool,
+    /// 対象の窓が前面になるまで (absent なら前面でなくなるまで) 待つ。待つ間は人のマウスで止めない (D-167)
+    foreground: bool,
     timeout_ms: u64,
 }
 
@@ -1460,6 +1472,9 @@ impl WaitSpec<'_> {
         }
         if let Some(t) = self.text {
             s.push_str(&format!(", text={t:?}"));
+        }
+        if self.foreground {
+            s.push_str(", foreground=true");
         }
         s.push_str(&format!(", absent={}", self.absent));
         s
@@ -1516,7 +1531,7 @@ fn round_ratio(x: f64) -> f64 {
 /// `wait_for` の 1 回の判定の結果 (D-068)。`unmet` は、満たされていなければ無かった (absent ならまだあった) 段
 struct WaitObservation {
     present: bool,
-    /// `"window"` | `"element"` | `"text"`
+    /// `"window"` | `"foreground"` | `"element"` | `"text"`
     unmet: &'static str,
     /// この判定で見たウィンドウ (無ければ None)
     window: Option<TopWindow>,
@@ -1682,11 +1697,10 @@ impl Executor<'_> {
                     | Step::WaitScreen { .. }
             )
         });
-        let has_input = steps().any(|s| matches!(s, Step::Batch { .. }));
         if needs_desktop {
             self.check_input_desktop()?;
         }
-        if has_input {
+        if has_input(steps()) {
             // 実行の最初に 1 回だけ (バッチごとに見ると、drag や key の組み合わせで自分の押下に引っかかる)
             self.check_keys_held(surface)?;
         }
@@ -1987,6 +2001,7 @@ impl Executor<'_> {
                         element,
                         text,
                         absent,
+                        foreground,
                         timeout_ms,
                     } => {
                         let spec = WaitSpec {
@@ -1995,9 +2010,16 @@ impl Executor<'_> {
                             element: element.as_ref(),
                             text: text.as_deref(),
                             absent: *absent,
+                            foreground: *foreground,
                             timeout_ms: *timeout_ms,
                         };
-                        self.wait_for(i, &spec, state, ctx).map_err(|e| e.at(i))?
+                        self.wait_for(i, &spec, state, ctx).map_err(|e| e.at(i))?;
+                        // 前面の待ちはマウスを見ずに待った (D-167)。Windows はボタンを押した瞬間に前面を移すので、
+                        // 人がまだ押している間に満たされうる。後ろに入力が残っていれば、押されたままを掛け直す
+                        // (run の最初の 1 回の判定を、マウスを見なかった待ちの後にもう 1 回)
+                        if *foreground && has_input(plans[i + 1..].iter().flatten()) {
+                            self.check_keys_held(ctx.surface).map_err(|e| e.at(i))?;
+                        }
                     }
                     // 撮るたびに grab が撮影と同じ判定 (入力デスクトップを含む) を通す (D-081)
                     Step::WaitScreen {
@@ -2058,6 +2080,13 @@ impl Executor<'_> {
     }
 
     fn check_stop(&mut self, state: &mut State, ctx: &Ctx<'_>) -> Result<(), AppError> {
+        self.check_stop_without_mouse(ctx)?;
+        self.check_user_mouse(state, ctx.surface)
+    }
+
+    /// 停止の要求 (目印のファイル、MCP の取り消しと EOF) と実行の期限。人のマウスは見ない。
+    /// `check_stop` の前半で、前面の待ち (D-167) の間はこれだけを見る
+    fn check_stop_without_mouse(&mut self, ctx: &Ctx<'_>) -> Result<(), AppError> {
         if let Some(r) = self.stops.poll() {
             return Err(Self::stopped(r));
         }
@@ -2065,7 +2094,7 @@ impl Executor<'_> {
         if self.clock.now_ms().saturating_sub(ctx.start_ms) > limit {
             return Err(Self::stopped(StopReason::Deadline { limit_ms: limit }));
         }
-        self.check_user_mouse(state, ctx.surface)
+        Ok(())
     }
 
     /// 利用者のマウスの移動 (6)。直前に自分が送った移動の線分から閾値より離れていれば止める。
@@ -2076,7 +2105,8 @@ impl Executor<'_> {
     /// 別の所へ動かしたなら人の操作)。範囲が読めないか絞られていなければ今どおり人の操作の 6。
     /// 閾値の内のずれと、移動を送る前 (予告の間、待ちだけの経路) は範囲を読まない
     fn check_user_mouse(&mut self, state: &mut State, surface: Surface) -> Result<(), AppError> {
-        // 監視なしで始めた (ロック中の close、resize、clipboard、wait、wait_for だけの操作列。D-066、D-068、D-150、D-157): 読めるようになった時点の点から監視を始める
+        // 監視なしで始めた (ロック中の close、resize、clipboard、wait、wait_for だけの操作列。D-066、D-068、D-150、D-157)
+        // か、前面の待ちの後の置き直し (D-167): 読めるようになった時点の点から監視を始める
         if state.prev.is_none() && state.expected.is_none() {
             match self.desktop.cursor_pos() {
                 Ok(p) => {
@@ -2139,6 +2169,19 @@ impl Executor<'_> {
             self.clock.sleep_ms(chunk);
             left -= chunk;
             self.check_stop(state, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// `sleep` と同じ刻みで待つが、人のマウスは見ない (停止の要求と期限だけ。D-167)。前面の待ちは人のクリックを
+    /// 待つので、その間のマウスの移動で 6 にしない。待ち終えたら呼び手がマウスの見張りの基準を置き直す
+    fn sleep_unwatched(&mut self, ms: u64, ctx: &Ctx<'_>) -> Result<(), AppError> {
+        let mut left = ms;
+        while left > 0 {
+            let chunk = left.min(STOP_POLL_MS);
+            self.clock.sleep_ms(chunk);
+            left -= chunk;
+            self.check_stop_without_mouse(ctx)?;
         }
         Ok(())
     }
@@ -2765,11 +2808,7 @@ impl Executor<'_> {
             .desktop
             .foreground_window()
             .map_err(backend_error)?
-            .is_some_and(|fg| {
-                fg.pid != 0
-                    && fg.pid == w.pid
-                    && (fg.hwnd == w.hwnd || self.desktop.owner_root(fg.hwnd) == w.hwnd)
-            });
+            .is_some_and(|fg| self.front_is(&fg, w));
         if in_front {
             let idle = self.desktop.idle_ms().map_err(backend_error)?;
             if user_active(idle, min_idle) {
@@ -2974,12 +3013,39 @@ impl Executor<'_> {
         Ok(())
     }
 
+    /// 前面の窓 `fg` が対象 `target` か、対象に所有された窓 (対象が開いたダイアログ) か (D-062、D-167)。
+    /// pid が 0 でなく対象と同じで、hwnd が同じか、所有者の根が対象。close / resize の無操作の判定と
+    /// wait_for の前面の段が共有する (focus の `reached` は副作用があるので寄せない)
+    fn front_is(&self, fg: &WindowInfo, target: &WindowInfo) -> bool {
+        fg.pid != 0
+            && fg.pid == target.pid
+            && (fg.hwnd == target.hwnd || self.desktop.owner_root(fg.hwnd) == target.hwnd)
+    }
+
     /// 条件がそろうまで待つ (D-068)。読むだけで何も送らない。最初の判定は待たずに行い、満たされなければ
     /// `WAIT_FOR_POLL_MS` (残りが短ければ残り) だけ `sleep` (50 ms ごとに停止要因と期限) して確かめ直す。
     /// 経過が `timeout_ms` 以上なら 15 (期限の時点で最後に 1 回確かめる)。窓の名指しは `windows` に出る窓 (TUI の
     /// 端末も除く) だけから探すので、許可の外と起動した側の窓は「無い」と数える (`present: true` なら時間切れまで
-    /// 待って 15、`absent` なら満たされる。D-139)。名前だけの判定 (4) は検証 (validate) が先に掛ける
+    /// 待って 15、`absent` なら満たされる。D-139)。名前だけの判定 (4) は検証 (validate) が先に掛ける。
+    /// `foreground` の待ちは人のマウスを見ずに待ち (`sleep_unwatched`)、どの出口 (満たされた、15、判定の失敗、停止) でも
+    /// 返る前にマウスの見張りの基準を外す。次の `check_user_mouse` (続く操作、失敗の撮影) が今のカーソルから見張りを
+    /// 始め直す (監視なしで始めた枝。D-167)
     fn wait_for(
+        &mut self,
+        i: usize,
+        spec: &WaitSpec<'_>,
+        state: &mut State,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), AppError> {
+        let r = self.wait_for_loop(i, spec, state, ctx);
+        if spec.foreground {
+            state.prev = None;
+            state.expected = None;
+        }
+        r
+    }
+
+    fn wait_for_loop(
         &mut self,
         i: usize,
         spec: &WaitSpec<'_>,
@@ -3015,16 +3081,25 @@ impl Executor<'_> {
             }
             let elapsed = now.saturating_sub(start);
             if elapsed >= spec.timeout_ms {
-                let state_word = if spec.absent {
-                    "まだある"
+                let last = if obs.unmet == "foreground" {
+                    // 窓はあって前面の段で満たされなかった (D-167)
+                    if spec.absent {
+                        "対象の窓がまだ前面".to_string()
+                    } else {
+                        "対象の窓が前面でない".to_string()
+                    }
                 } else {
-                    "無い"
+                    let state_word = if spec.absent {
+                        "まだある"
+                    } else {
+                        "無い"
+                    };
+                    format!("{} が{state_word}", obs.unmet)
                 };
                 let mut message = format!(
-                    "条件 ({}) が {} ms のうちに満たされなかった (確かめた回数 {checks}。最後の判定で {} が{state_word})",
+                    "条件 ({}) が {} ms のうちに満たされなかった (確かめた回数 {checks}。最後の判定で {last})",
                     spec.describe(),
                     spec.timeout_ms,
-                    obs.unmet
                 );
                 // 窓の段で満たされなかったときだけ、名指しの範囲を足す (15 の hint は画面の待ちと共有なので変えない。D-139)
                 if obs.unmet == "window" {
@@ -3037,16 +3112,26 @@ impl Executor<'_> {
                         textless_note(obs.textless)
                     ));
                 }
-                return Err(AppError::new(ErrorKind::WaitTimeout, message).with_detail(
-                    serde_json::json!({
+                let err =
+                    AppError::new(ErrorKind::WaitTimeout, message).with_detail(serde_json::json!({
                         "timeout_ms": spec.timeout_ms,
                         "checks": checks,
                         "unmet": obs.unmet,
                         "window": obs.window.as_ref().map(|w| window_detail(&w.info)),
-                    }),
-                ));
+                    }));
+                // 前面の段で切れたときだけ、待ち直しを許す専用の次の手 (窓の段は今までの既定の hint。D-167)
+                return Err(if obs.unmet == "foreground" {
+                    err.with_hint(hint(Hint::ForegroundWait, ctx.surface))
+                } else {
+                    err
+                });
             }
-            self.sleep(WAIT_FOR_POLL_MS.min(spec.timeout_ms - elapsed), state, ctx)?;
+            let ms = WAIT_FOR_POLL_MS.min(spec.timeout_ms - elapsed);
+            if spec.foreground {
+                self.sleep_unwatched(ms, ctx)?;
+            } else {
+                self.sleep(ms, state, ctx)?;
+            }
         }
     }
 
@@ -3057,6 +3142,7 @@ impl Executor<'_> {
     /// 条件が要素なら 1 つ以上あるか、文字列なら最初に文字列を持つ要素の文字列が含むか (要素の文字列と条件の
     /// 文字列の両方を LF にそろえてから比べる)。文字列を持つ要素が無く、一致したが値を持たない要素があれば
     /// unmet は text (その数を `textless` に写す)、それも無ければ element (D-154)。
+    /// `foreground` なら要素を読まず、前面の窓が対象か対象に所有された窓かで決める (unmet は foreground。D-167)。
     /// 要素の読み取りが失敗したら、ウィンドウを探し直して無ければその回は「無い」(閉じられた直後の競合)、
     /// まだあれば失敗 (多くは 8)
     fn observe_wait(
@@ -3083,6 +3169,22 @@ impl Executor<'_> {
             return Ok(no_window());
         };
         check_ui_window(self.policy, &w, ctx.host_pids, ctx.self_hwnd, &spec.shown())?;
+        // 前面の段 (D-167)。要素は読まない。所有のダイアログが前面でも前面と数える (ダイアログ自身の許可は掛けず、
+        // 結果に出すのは対象の窓だけ)
+        if spec.foreground {
+            let present = self
+                .desktop
+                .foreground_window()
+                .map_err(backend_error)?
+                .is_some_and(|fg| self.front_is(&fg, &w.info));
+            return Ok(WaitObservation {
+                present,
+                unmet: "foreground",
+                window: Some(w),
+                element: None,
+                textless: 0,
+            });
+        }
         let (name, control_type) = match spec.element {
             Some(f) => (
                 f.name.clone(),
@@ -5613,7 +5715,7 @@ mod tests {
             "前面のまま置かれている",
             "一番手前に見えていても",
             "click、他のツールで前面にしようとしない",
-            "foreground が true",
+            "foreground: true",
         ] {
             assert!(h.contains(part), "{part}: {h}");
         }
@@ -5659,7 +5761,7 @@ mod tests {
         for part in [
             "-NoNewWindow",
             "1 回クリック",
-            "foreground が true",
+            "foreground: true",
             "click、他のツールで前面にしようとしない",
             "一番手前に見えていても",
             "人が使っている",
@@ -11078,6 +11180,385 @@ mod tests {
         assert!(images.written.is_empty());
     }
 
+    // --- 対象の窓が前面になるまで待つ wait_for の foreground (D-167) ---
+
+    /// 前面の待ちの対象のメモ帳 (0x20) の窓の情報 (`wait_world` の一覧の窓と同じ)
+    fn notepad_front() -> WindowInfo {
+        wait_world().top[0].info.clone()
+    }
+
+    /// 対象のメモ帳が開いたダイアログ (同じ pid、0x30。所有者の根が 0x20) と、題名
+    const DIALOG_TITLE: &str = "保存の確認ダイアログ";
+    fn owned_dialog() -> WindowInfo {
+        let mut d = window("notepad.exe", "#32770");
+        d.hwnd = 0x30;
+        d.title = DIALOG_TITLE.into();
+        d
+    }
+
+    fn fg_wait(timeout_ms: u64) -> String {
+        wait_json(r#","foreground":true"#, timeout_ms)
+    }
+
+    /// 遠くの点 (閾値より大きく動かした人のカーソル)
+    const FAR: Point = Point { x: 1500, y: 900 };
+
+    /// 前面が対象なら最初の判定で満たされる。waited の窓は対象で、要素のキーは無く、何も送らない
+    #[test]
+    fn wait_for_foreground_met_when_target_is_foreground() {
+        let mut w = wait_world();
+        w.foreground = Some(notepad_front());
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&fg_wait(1000)),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        let wi = &report.waited[0];
+        assert_eq!(wi.checks, 1);
+        assert_eq!(wi.window.as_ref().map(|w| w.hwnd), Some(0x20));
+        let v = serde_json::to_value(&report).unwrap();
+        assert!(v["waited"][0].get("element").is_none(), "{v}");
+        assert!(v["waited"][0].get("note").is_none(), "{v}");
+        let w = world.borrow();
+        assert!(w.sent.is_empty());
+        assert_eq!(w.ui_element_calls, 0, "要素は読まない");
+        assert!(w.focus_calls.is_empty(), "前面は変えない");
+    }
+
+    /// 前面が対象の所有するダイアログなら満たされる。waited の窓は対象の窓で、ダイアログの題名は出力のどこにも無い
+    #[test]
+    fn wait_for_foreground_met_when_owned_dialog_is_foreground() {
+        let mut w = wait_world();
+        w.foreground = Some(owned_dialog());
+        w.owners = vec![(0x30, 0x20)];
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&fg_wait(0)),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.waited[0].window.as_ref().map(|w| w.hwnd), Some(0x20));
+        let v = serde_json::to_value(&report).unwrap().to_string();
+        assert!(!v.contains(DIALOG_TITLE), "{v}");
+        assert!(!v.contains("#32770"), "{v}");
+    }
+
+    /// 前面でない: (a) 同じ pid の所有関係の無い窓 (b) 別の pid の窓 (所有者の根が対象でも) (c) 前面なし
+    /// (d) 前面の pid が 0。どれも 15 で unmet は foreground、message に「前面でない」、hint は前面の待ちの文
+    #[test]
+    fn wait_for_foreground_not_met_for_unowned_other_pid_or_none() {
+        let mut unowned = owned_dialog();
+        unowned.hwnd = 0x31;
+        let mut pid0 = notepad_front();
+        pid0.pid = 0;
+        type Case = (&'static str, Option<WindowInfo>, Vec<(usize, usize)>);
+        let cases: [Case; 4] = [
+            ("同じ pid の別の窓", Some(unowned), Vec::new()),
+            ("別の pid", Some(chrome()), vec![(0x11, 0x20)]),
+            ("前面なし", None, Vec::new()),
+            ("pid 0", Some(pid0), Vec::new()),
+        ];
+        for (label, fg, owners) in cases {
+            for surface in [Surface::Cli, Surface::Mcp] {
+                let mut w = wait_world();
+                w.foreground = fg.clone();
+                w.owners = owners.clone();
+                let world = w.shared();
+                let e = exec_on(
+                    &world,
+                    &mut StopSet::new(),
+                    &script(&fg_wait(0)),
+                    &[],
+                    surface,
+                )
+                .unwrap_err();
+                let d = wait_timeout(&e).clone();
+                assert_eq!(d["unmet"], "foreground", "{label}: {d}");
+                assert_eq!(d["window"]["hwnd"], 0x20, "{label}: {d}");
+                assert!(e.message.contains("前面でない"), "{label}: {}", e.message);
+                assert!(
+                    e.message.contains("foreground=true"),
+                    "{label}: {}",
+                    e.message
+                );
+                assert_eq!(
+                    e.hint.as_deref(),
+                    Some(crate::hint::FOREGROUND_WAIT_HINT),
+                    "{label}"
+                );
+                assert!(!e.to_json().to_string().contains(DIALOG_TITLE), "{label}");
+            }
+        }
+    }
+
+    /// 2 回目の判定で前面が対象になる: checks 2、elapsed_ms は 1 回分の間隔
+    #[test]
+    fn wait_for_foreground_polls_until_target_becomes_foreground() {
+        let mut w = wait_world();
+        w.foreground_after_reads = Some((1, Some(notepad_front())));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&fg_wait(5000)),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.waited[0].checks, 2);
+        assert_eq!(report.waited[0].elapsed_ms, 250);
+        assert_eq!(world.borrow().foreground_calls, 2);
+    }
+
+    /// 窓が無いなら今までどおり unmet は window で、hint は 15 の既定の文。前面は読まない
+    #[test]
+    fn wait_for_foreground_missing_window_reports_unmet_window_with_default_hint() {
+        let mut w = World::new();
+        w.foreground = Some(terminal());
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&fg_wait(0)),
+        );
+        let e = r.unwrap_err();
+        let d = wait_timeout(&e).clone();
+        assert_eq!(d["unmet"], "window", "{d}");
+        // 専用の hint を付けない (出力では 15 の既定の文になる)
+        assert_eq!(e.hint, None);
+        assert_eq!(
+            e.to_json()["error"]["hint"],
+            ErrorKind::WaitTimeout.hint(),
+            "{e}"
+        );
+        assert!(e.message.contains(NAMED_WINDOW_SCOPE_NOTE), "{}", e.message);
+        assert_eq!(world.borrow().foreground_calls, 0);
+    }
+
+    /// absent: 前面が別の窓なら最初の判定で満たされ、note は前面の段の文。前面が対象のままなら 15 で「まだ前面」
+    #[test]
+    fn wait_for_foreground_absent_met_when_not_foreground_with_note() {
+        let world = wait_world().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json(r#","foreground":true,"absent":true"#, 1000)),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.waited[0].checks, 1);
+        assert_eq!(report.waited[0].note, Some(absent_note("foreground", 0)));
+        assert!(absent_note("foreground", 0).contains("前面でなかった"));
+        let mut w = wait_world();
+        w.foreground = Some(notepad_front());
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json(r#","foreground":true,"absent":true"#, 0)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(wait_timeout(&e)["unmet"], "foreground");
+        assert!(e.message.contains("まだ前面"), "{}", e.message);
+        assert_eq!(e.hint.as_deref(), Some(crate::hint::FOREGROUND_WAIT_HINT));
+    }
+
+    /// 待つ間に人がカーソルを動かしても、前面の待ちは 6 にならず、3 回目の判定で満たされる。
+    /// 同じ移動で foreground の無い wait_for (窓が出ないまま) は今どおり 6 (user_mouse)
+    #[test]
+    fn wait_for_foreground_is_not_stopped_by_user_mouse() {
+        let mut w = wait_world();
+        // 読み 0 は開始、1 は操作の前の停止の確認。2 番目の読みの前 (待ちの間) に人が動かす
+        w.cursor_moves_after_reads = vec![(2, FAR)];
+        w.foreground_after_reads = Some((2, Some(notepad_front())));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&fg_wait(5000)),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.waited[0].checks, 3);
+        assert_eq!(world.borrow().cursor_reads, 2, "待つ間はカーソルを読まない");
+
+        let mut w = World::new();
+        w.foreground = Some(terminal());
+        w.cursor_moves_after_reads = vec![(2, FAR)];
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json("", 5000)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+    }
+
+    /// 待ち終えたら見張りの基準を今のカーソルに置き直す: 待つ間の移動で後の操作が 6 にならず最後まで実行する。
+    /// 続く入力の間は今どおり見張る (move を送った後の wait の間の人の移動で 6)
+    #[test]
+    fn wait_for_foreground_rebaselines_mouse_watch_after_wait() {
+        let actions = format!(
+            r#"{},{{"type":"move","x":50,"y":60}},{{"type":"wait","ms":100}}"#,
+            fg_wait(5000)
+        );
+        let run = |moves: Vec<(usize, Point)>| {
+            let mut w = wait_world();
+            w.foreground_after_reads = Some((2, Some(notepad_front())));
+            w.cursor_moves_after_reads = moves;
+            let world = w.shared();
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&actions),
+            );
+            (r, world)
+        };
+        // 読み 0 は開始、1 は wait_for の前の停止の確認。2 は待ちの後 (move の前) の確認で、その前に人が動かした
+        let (r, world) = run(vec![(2, FAR)]);
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.executed, 3);
+        assert_eq!(world.borrow().sent.len(), 1, "move を送った");
+        let reads = world.borrow().cursor_reads;
+        // move を送った後の wait の間 (最後の読み) に人が動かすと 6
+        let (r, world) = run(vec![(2, FAR), (reads - 1, Point::new(10, 2000))]);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert_eq!(e.action_index, Some(2), "{e}");
+        assert_eq!(world.borrow().sent.len(), 1);
+    }
+
+    /// 待ちの後に入力が残っていれば、押されたままのボタンを掛け直して 10 (keys_held) で止め、move を送らない。
+    /// 後ろに入力が無ければ満たされて終わる
+    #[test]
+    fn wait_for_foreground_rechecks_keys_held_before_following_input() {
+        let held = || crate::device::HeldInputs {
+            keys: Vec::new(),
+            buttons: vec!["left"],
+        };
+        let mut w = wait_world();
+        w.foreground = Some(notepad_front());
+        // run の最初の判定 (読み 0) は通し、待ちの後の判定から押されたまま
+        w.held_after_calls = Some((1, held()));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(
+                r#"{},{{"type":"move","x":50,"y":60}}"#,
+                fg_wait(1000)
+            )),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.reason, Some(reason::KEYS_HELD), "{e}");
+        {
+            let w = world.borrow();
+            assert!(w.sent.is_empty(), "{:?}", w.sent);
+            assert_eq!(w.keys_held_calls, 2);
+        }
+
+        let mut w = wait_world();
+        w.foreground = Some(notepad_front());
+        w.held = held();
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&fg_wait(1000)),
+        );
+        r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(world.borrow().keys_held_calls, 0);
+    }
+
+    /// foreground を付けない wait_for は今どおり: 後ろに入力があっても待ちの後に keys_held を掛け直さず、
+    /// run の最初の 1 回だけで move を送る (D-167 の掛け直しは前面の待ちだけ)
+    #[test]
+    fn wait_for_without_foreground_does_not_recheck_keys_held() {
+        let mut w = wait_world();
+        w.foreground = Some(notepad_front());
+        // 掛け直せば押されたままで 10 になる world
+        w.held_after_calls = Some((
+            1,
+            crate::device::HeldInputs {
+                keys: Vec::new(),
+                buttons: vec!["left"],
+            },
+        ));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(
+                r#"{},{{"type":"move","x":50,"y":60}}"#,
+                wait_json("", 1000)
+            )),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.executed, 2);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 1, "move を送った");
+        assert_eq!(w.keys_held_calls, 1);
+    }
+
+    /// 時間切れ (15) でも基準を置き直すので、待つ間の人の移動で on_error の 1 枚が user_mouse で断られず、
+    /// 止められた扱いにならない
+    #[test]
+    fn wait_for_foreground_timeout_rebaselines_before_error_shot() {
+        let mut w = wait_world();
+        // 読み 0 は開始、1 は操作の前の確認。2 は失敗の撮影の前の確認で、その前 (待ちの間) に人が動かした
+        w.cursor_moves_after_reads = vec![(2, FAR)];
+        let world = w.shared();
+        let s = script_on_error(&fg_wait(500), ERR_REGION);
+        let (r, images) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WaitTimeout, "{e}");
+        let json = e.to_json();
+        assert_eq!(json["error_shot"]["ok"], true, "{json}");
+        assert_eq!(images.written.len(), 1);
+    }
+
+    /// 前面の待ちの間も、停止の要求と実行の期限は効く (6)
+    #[test]
+    fn wait_for_foreground_honors_stop_request_and_deadline() {
+        let world = wait_world().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterPolls(1)));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut stops,
+            &script(&fg_wait(5000)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(e.action_index, Some(0));
+        assert_eq!(world.borrow().now_ms, STOP_POLL_MS);
+
+        let world = wait_world().shared();
+        let p = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 2000\n"));
+        let mut stops = StopSet::new();
+        stops.push(Box::new(Jump(world.clone())));
+        let (r, _) = exec(&world, &p, &mut stops, &script(&fg_wait(900)));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert!(e.message.contains("最大実行時間"), "{}", e.message);
+    }
+
     // --- 画面の待ち (wait_stable / wait_change。D-081) ---
     // 矩形は 10x10 (100 点。長辺 256 以下なので縮小を素通りし、差は frames の k の差 / 100)
 
@@ -12612,7 +13093,14 @@ mod tests {
     #[test]
     fn input_lock_not_taken_for_capture_wait_or_read_only_scripts() {
         let wait_for = wait_json("", 0);
-        for actions in [SHOT, r#"{"type":"wait","ms":100}"#, wait_for.as_str()] {
+        // 前面の待ち (D-167) も読むだけ
+        let wait_fg = wait_json(r#","foreground":true"#, 0);
+        for actions in [
+            SHOT,
+            r#"{"type":"wait","ms":100}"#,
+            wait_for.as_str(),
+            wait_fg.as_str(),
+        ] {
             let world = World::new().shared();
             let (_r, _) = exec(
                 &world,

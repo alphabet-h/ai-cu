@@ -58,6 +58,11 @@ pub struct World {
     pub foreground_reads_after_focus: Option<usize>,
     /// `set_foreground` が呼ばれた後に前面のウィンドウを読んだ回数
     pub foreground_reads: usize,
+    /// `foreground_window` が呼ばれた回数 (focus の有無によらず、失敗した読みも数える。D-167)
+    pub foreground_calls: usize,
+    /// `(n, fg)`: n 回の `foreground_window` の後 (0 始まりで n 番目の呼び出しの前) に `foreground` を fg に置き換える
+    /// (待っている間に人が前面を移すのを模す。D-167)
+    pub foreground_after_reads: Option<(usize, Option<WindowInfo>)>,
     /// 所有関係 (ウィンドウ, 所有者の根)。無ければ自分自身が根
     pub owners: Vec<(usize, usize)>,
     /// 覆う窓の性質 (ウィンドウ, 性質)。無ければ `cover_traits` は None (D-142)。既定は空
@@ -107,6 +112,9 @@ pub struct World {
     pub held: HeldInputs,
     /// `keys_held` が呼ばれた回数
     pub keys_held_calls: usize,
+    /// `(n, held)`: n 回の `keys_held` の後 (0 始まりで n 番目の呼び出しの前) に `held` を置き換える
+    /// (run の最初の判定の後で人がボタンを押したままにするのを模す。D-167)
+    pub held_after_calls: Option<(usize, HeldInputs)>,
     /// `cursor_pos` が呼ばれた回数 (失敗した読みも数える)
     pub cursor_reads: usize,
     /// `(n, e)`: 最初の n 回の読みは成功し、それより後の読みは e を返す (`(0, e)` なら最初の読みから失敗)
@@ -327,6 +335,8 @@ impl World {
             focus_closes: false,
             foreground_reads_after_focus: None,
             foreground_reads: 0,
+            foreground_calls: 0,
+            foreground_after_reads: None,
             owners: Vec::new(),
             cover_traits: Vec::new(),
             threads: Vec::new(),
@@ -351,6 +361,7 @@ impl World {
             input_desktop_after_reads: None,
             held: HeldInputs::default(),
             keys_held_calls: 0,
+            held_after_calls: None,
             cursor_reads: 0,
             cursor_fail_after_reads: None,
             cursor_fail_until_reads: None,
@@ -577,6 +588,15 @@ impl Desktop for MockDesktop {
 
     fn foreground_window(&self) -> Result<Option<WindowInfo>, BackendError> {
         let mut w = self.0.borrow_mut();
+        let n = w.foreground_calls;
+        w.foreground_calls += 1;
+        if w.foreground_after_reads
+            .as_ref()
+            .is_some_and(|(after, _)| n >= *after)
+            && let Some((_, fg)) = w.foreground_after_reads.take()
+        {
+            w.foreground = fg;
+        }
         if let Some(e) = &w.foreground_err {
             return Err(e.clone());
         }
@@ -694,7 +714,15 @@ impl Desktop for MockDesktop {
 
     fn keys_held(&self) -> Result<HeldInputs, BackendError> {
         let mut w = self.0.borrow_mut();
+        let n = w.keys_held_calls;
         w.keys_held_calls += 1;
+        if w.held_after_calls
+            .as_ref()
+            .is_some_and(|(after, _)| n >= *after)
+            && let Some((_, held)) = w.held_after_calls.take()
+        {
+            w.held = held;
+        }
         match &w.keys_held_err {
             Some(e) => Err(e.clone()),
             None => Ok(w.held.clone()),

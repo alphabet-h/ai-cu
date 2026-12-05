@@ -3290,6 +3290,39 @@ fn fixture_real_wait_for_text_is_met_by_fixture_edit() {
     println!("FIXTURE wait_for text element={el}");
 }
 
+/// `wait_for` の前面の条件が満たされる側 (D-167): フィクスチャを前面にしてから `"foreground":true` を付けると、
+/// 満たされて `waited[0].window` がフィクスチャの窓になる。前面にできなければ `activate` の assert で落ちる
+/// (skip にしない)。待ちは読むだけ (入力も撮影もしない)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_wait_for_foreground_is_met_when_fixture_is_foreground() {
+    let f = Fixture::open("wait-front");
+    f.activate();
+    let exe = std::env::current_exe().unwrap();
+    let exe_name = exe.file_name().unwrap().to_string_lossy().into_owned();
+    // 題名は部分一致 (フィクスチャの題名は "ai-cu fixture wait-front <pid>")
+    let action = format!(
+        r#"{{"type":"wait_for","process":{},"title":{},"foreground":true,"timeout_ms":3000}}"#,
+        serde_json::to_string(&exe_name).unwrap(),
+        serde_json::to_string("ai-cu fixture wait-front").unwrap()
+    );
+    let r = f.execute(&action).expect("wait_for (foreground)");
+    assert_eq!(r.executed, 1);
+    assert_eq!(r.waited.len(), 1, "{:?}", r.waited);
+    assert_eq!(
+        r.waited[0].window.as_ref().map(|w| w.hwnd),
+        Some(f.win.hwnd()),
+        "{:?}",
+        r.waited
+    );
+    assert!(r.waited[0].element.is_none(), "{:?}", r.waited);
+    assert!(f.win.events().is_empty(), "{:?}", f.win.events());
+    println!(
+        "FIXTURE wait_for foreground checks={} elapsed_ms={}",
+        r.waited[0].checks, r.waited[0].elapsed_ms
+    );
+}
+
 /// 条件がそろうまで待つ `wait_for` (D-068)。読むだけで、入力も撮影もしない。フィクスチャのウィンドウと要素が
 /// 「ある」で `waited` に入り (要素の矩形はフィクスチャの矩形)、無い題名の `absent` は即時に満たされ、
 /// 無い題名の present と無い文字列は 15 になる。最後に 1 回の判定 (`find_window` + `ui_elements`) の所要を出す
