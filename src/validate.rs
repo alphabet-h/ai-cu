@@ -1190,7 +1190,7 @@ mod tests {
         );
         assert_eq!(v.on_error.as_ref().map(|_| ()), Some(()), "計画はできる");
 
-        let bad_scale = r#"{"path":"a.png","region":{"x":0,"y":0,"w":4,"h":4},"scale":2}"#;
+        let bad_scale = r#"{"path":"a.png","region":{"x":0,"y":0,"w":4,"h":4},"scale":17}"#;
         let v = validate(
             &script_on_error(r#"{"type":"wait","ms":1}"#, bad_scale),
             &policy(ENABLED),

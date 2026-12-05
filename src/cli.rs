@@ -20,7 +20,7 @@ use crate::error::{AppError, ErrorKind};
 use crate::estop::StopSource;
 use crate::geometry::{Point, Rect};
 use crate::hint::{Hint, Surface, hint};
-use crate::image::{downscale, effective_scale};
+use crate::image::{MAX_UPSCALE, UPSCALE_EDGE_LIMIT, effective_scale, rescale, scale_issue};
 use crate::keys::{usable_key_names, usable_modifier_names};
 use crate::plan::Step;
 use crate::policy::Policy;
@@ -145,10 +145,10 @@ pub enum Command {
         /// 対象の題名に含む文字列 (大文字小文字を無視)
         #[arg(long, value_name = "TEXT", requires = "window")]
         window_title: Option<String>,
-        /// 保存する画像の縮尺 (0 より大きく 1 以下)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)
+        /// 保存する画像の縮尺 (0 より大きく 1 以下、または 2〜16 の整数で最近傍の拡大)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)
         #[arg(long, value_name = "F", default_value_t = DEFAULT_SHOT_SCALE, value_parser = parse_scale)]
         scale: f64,
-        /// 保存する画像の長辺の上限 (ピクセル)。縮尺は --scale と N / 長辺 の小さい方
+        /// 保存する画像の長辺の上限 (ピクセル)。縮尺は --scale と N / 長辺 の小さい方。拡大 (--scale が 2 以上) は、長辺が N (無ければ 4096。大きい値も 4096 まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         max_edge: Option<u32>,
     },
@@ -467,10 +467,10 @@ pub struct StepOpts {
     /// 対象の題名に含む文字列 (大文字小文字を無視)
     #[arg(long, value_name = "TEXT", requires = "window")]
     pub window_title: Option<String>,
-    /// 保存する画像の縮尺 (0 より大きく 1 以下)
+    /// 保存する画像の縮尺 (0 より大きく 1 以下、または 2〜16 の整数で最近傍の拡大)
     #[arg(long, value_name = "F", default_value_t = DEFAULT_SHOT_SCALE, value_parser = parse_scale, requires = "shot")]
     pub scale: f64,
-    /// 保存する画像の長辺の上限 (ピクセル)。縮尺は --scale と N / 長辺 の小さい方
+    /// 保存する画像の長辺の上限 (ピクセル)。縮尺は --scale と N / 長辺 の小さい方。拡大 (--scale が 2 以上) は、長辺が N (無ければ 4096。大きい値も 4096 まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), requires = "shot")]
     pub max_edge: Option<u32>,
     /// 操作から撮影までの待ち (ミリ秒)。0 なら待たない。auto なら固定の待ちの代わりに、画面が落ち着くのを待ってから撮る (最大 3000 ミリ秒)
@@ -590,14 +590,10 @@ fn parse_settle(s: &str) -> Result<SettleOpt, String> {
 }
 
 fn parse_scale(s: &str) -> Result<f64, String> {
-    let f: f64 = s
-        .trim()
-        .parse()
-        .map_err(|_| format!("scale は数 (0 より大きく 1 以下): {s:?}"))?;
-    if f.is_finite() && f > 0.0 && f <= 1.0 {
-        Ok(f)
-    } else {
-        Err(format!("scale は 0 より大きく 1 以下: {s:?}"))
+    let f: f64 = s.trim().parse().map_err(|_| format!("scale は数: {s:?}"))?;
+    match scale_issue(f) {
+        None => Ok(f),
+        Some(m) => Err(format!("{m}: {s:?}")),
     }
 }
 
@@ -836,7 +832,8 @@ pub struct ShotSpec {
     pub region: Option<Region>,
     pub window: Option<WindowTarget>,
     pub scale: f64,
-    /// 長辺の上限 (D-072)。縮尺は scale と max_edge / 長辺 の小さい方
+    /// 長辺の上限 (D-072)。縮尺は scale と max_edge / 長辺 の小さい方。拡大 (scale が 2 以上) は、
+    /// 長辺が max_edge (無ければ 4096。大きい値も 4096 まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない (D-170)
     pub max_edge: Option<u32>,
     pub settle_ms: SettleOpt,
     /// 真なら操作列の `on_error` に同じ撮影を入れる (`--shot-on-error` と MCP の `shot.on_error`。D-158)
@@ -1783,10 +1780,10 @@ pub(crate) fn shot(
         None,
         ctx.surface,
     )?;
-    // 長辺の上限があれば、撮る矩形から実際の縮尺を決める (D-072)。出力の scale もこの値
+    // 実際の縮尺は撮る矩形から `effective_scale` で決める (縮小は D-072、拡大は D-170)。出力の scale もこの値
     let scale = effective_scale(scale, max_edge, rect.w, rect.h);
     let img = desktop.capture(rect).map_err(backend_error)?;
-    let img = downscale(&img, scale);
+    let img = rescale(&img, scale);
     let path = ctx
         .images
         .write_png(&out.to_string_lossy(), &img)
@@ -2168,7 +2165,7 @@ pub fn schema() -> Value {
             "type": { "text": format!("文字列 (改行は Enter、タブは Tab、その他は KEYEVENTF_UNICODE)。{TYPE_IME_NOTE}"), "interval_ms": "文字と文字の間の待ち (既定 20、最大 1000。1 文字ずつ送る。0 は受け手が文字を落としうる)" },
             "key": { "keys": "組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)", "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS) },
             "wait": { "ms": "待つミリ秒 (最大 600000)" },
-            "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と排他)", "title": "省略可。題名に含む文字列", "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": "保存する画像の縮尺 (0 より大きく 1 以下。既定 1)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)", "max_edge": "長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る", "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下)。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
+            "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と排他)", "title": "省略可。題名に含む文字列", "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": format!("保存する画像の縮尺 (0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数。既定 1)。2 以上は最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)"), "max_edge": format!("長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る。拡大 (scale が 2 以上) は、長辺が max_edge (無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない"), "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下)。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
             "focus": { "process": "実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回す。権限で断られれば 7) を SetForegroundWindow で前面にする。既に前面なら何もしない。最小化は復元しない。人が操作中 (capture.min_idle_ms) なら 10。できなければ終了コード 11 (何も送らない)。成功の出力の focused に、前面にしたウィンドウが入る。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、focused の title は null" },
             "close": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "必須。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回すので、title がポップアップと本体の両方に当たると本体に届く。権限で断られれば 7) に WM_CLOSE を 1 回置く。前面は変えず、前面でなくても届く。対象が前面で人が操作中 (capture.min_idle_ms) なら 10。見つからなければ 12 (何もしない)。閉じるか (保存の確認を出すか) はアプリが決める。成功の出力の closed に、閉じようとしたウィンドウと gone (1 秒のうちに見える窓から消えたか。破棄とは限らない) と hidden (破棄されず隠れただけ。トレイに入るアプリで、プロセスは動いている) が入る。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら撮って確かめる。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと close は 4" },
             "wait_for": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "element": { "name": "省略可。要素の名前に含む文字列", "type": "省略可。要素の種類 (find --help の一覧)" }, "text": "省略可。要素の文字列に含む文字列 (改行は LF にそろえる。大文字小文字を区別。パスワードの要素は読まずに飛ばす。値を持たない要素は読まない (名前の変化を待つなら text を外し、待つ字を element.name に入れる))", "absent": "真偽 (既定 false)。true なら無くなるまで待つ", "foreground": "真偽 (既定 false)。true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。対象が開いたダイアログが前面でも前面と数える。element / text と一緒に使えない。待つ間は人のマウスで止めない。満たされない段は unmet の foreground", "trace": format!("省略可。文字列の配列 (1 以上 {} 個以下、各 1 以上 {} 文字以下、空白だけは不可)。待つ間、名前がどれかを含む要素 (大文字小文字を無視) を確かめるたびに読み (1 回 {} 要素まで)、名前の並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す (window_missing は窓が無い回、truncated は読みが上限で切れた回)。満たされると waited[].trace、時間切れ (15) なら error.detail.trace に入る。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方から捨て、捨てた数を trace_dropped に出す。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件 (element / text) は途中の名前で満たされない完了の印にする", crate::script::MAX_TRACE_NAMES, crate::script::MAX_TRACE_NAME_CHARS, crate::run::TRACE_READ_LIMIT, crate::run::MAX_TRACE_ENTRIES, crate::run::MAX_TRACE_ENTRIES_PER_RUN, crate::run::MAX_TRACE_CHARS), "timeout_ms": "上限 (既定 10000、最大 600000)。超えたら終了コード 15 (何も送らない)", "備考": "条件は一番細かい指定 (text > element > window)。foreground は窓の段の条件で element / text と使えない。250 ms ごとに確かめる。満たされると結果の waited[] に窓と要素 (center) が入る。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note に注意が付く" },
@@ -2588,7 +2585,7 @@ mod tests {
                 "--window",
                 "notepad.exe",
                 "--scale",
-                "2",
+                "17",
             ],
         ];
         for args in cases {
@@ -6415,6 +6412,79 @@ mod tests {
                 assert_eq!(value["x"], 0);
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// shot --scale の拡大 (D-170): 2 以上の整数は画像を最近傍で拡げて保存し、出力の scale と大きさに反映する。
+    /// 1 より大きい非整数と 16 を超える値は誤りで、文に受け取った値が残る
+    #[test]
+    fn shot_cli_integer_scale_upscales_and_reports_scale() {
+        let dir = unique_temp_dir("cli-shot-upscale");
+        let env = MapEnv::new(&[
+            (ENV_DEV_FORBID, "1"),
+            (ENV_DEV_FLOOR, &floor_file(&dir, ENABLED)),
+        ]);
+        let world = World::new().shared();
+        match go(
+            &[
+                "shot",
+                "--out",
+                "a.png",
+                "--region",
+                "0,0,40,20",
+                "--scale",
+                "4",
+            ],
+            &env,
+            "",
+            &mut MockDevices(world),
+            (false, false),
+        ) {
+            Outcome::Json { code: 0, value, .. } => {
+                assert_eq!(value["width"], 160);
+                assert_eq!(value["height"], 80);
+                assert_eq!(value["scale"], 4.0);
+                assert_eq!(value["x"], 0);
+            }
+            other => panic!("{other:?}"),
+        }
+        for bad in ["1.5", "17"] {
+            let e = parse_scale(bad).expect_err(bad);
+            assert!(e.contains(&format!("{bad:?}")), "{e}");
+            assert!(e.contains("2 以上 16 以下の整数"), "{e}");
+        }
+        assert_eq!(parse_scale("2"), Ok(2.0));
+    }
+
+    /// --scale と --max-edge の説明 (clap の doc。字で書く) は、拡大の上限の定数と食い違わない (D-170)
+    #[test]
+    fn scale_help_mentions_upscale_limit() {
+        let cmd = Cli::command();
+        let help = |sub: &str, id: &str| -> String {
+            cmd.find_subcommand(sub)
+                .unwrap_or_else(|| panic!("{sub}"))
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .unwrap_or_else(|| panic!("{sub} {id}"))
+                .get_help()
+                .unwrap_or_else(|| panic!("{sub} {id} の help"))
+                .to_string()
+        };
+        for sub in ["shot", "click"] {
+            let scale = help(sub, "scale");
+            // 数だけを部分文字列で探すと、定数を 6 や 1 に替えても「2〜16」や「1 以下」に当たって通る。
+            // 字の文脈ごと照合する
+            assert!(
+                scale.contains(&format!("2〜{MAX_UPSCALE} の整数")),
+                "{sub}: {scale}"
+            );
+            let edge = help(sub, "max_edge");
+            assert!(
+                edge.contains(&format!(
+                    "(無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで)"
+                )),
+                "{sub}: {edge}"
+            );
         }
     }
 
