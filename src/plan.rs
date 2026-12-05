@@ -105,6 +105,9 @@ pub enum Step {
         /// 対象の窓が前面になるまで (absent なら前面でなくなるまで) 待つ (D-167)。false は出力に出さない
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         foreground: bool,
+        /// 待つ間に名前の移り変わりを記録する語 (D-169)。無ければ出力に出さない
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace: Option<Vec<String>>,
         timeout_ms: u64,
     },
     /// 画面が落ち着く / 変わるまで待つ (D-081)。撮る対象は `Capture` と同じ (`window` は撮るたびに矩形を解く)。
@@ -454,6 +457,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             text,
             absent,
             foreground,
+            trace,
             timeout_ms,
         } => vec![Step::WaitFor {
             process: process.clone(),
@@ -462,6 +466,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             text: text.clone(),
             absent: *absent,
             foreground: *foreground,
+            trace: trace.clone(),
             timeout_ms: *timeout_ms,
         }],
         Action::WaitStable {
@@ -1140,6 +1145,7 @@ mod tests {
             text: Some("保存しました".into()),
             absent: true,
             foreground: false,
+            trace: None,
             timeout_ms: 1234,
         })
         .unwrap();
@@ -1152,6 +1158,7 @@ mod tests {
                 text: Some("保存しました".into()),
                 absent: true,
                 foreground: false,
+                trace: None,
                 timeout_ms: 1234,
             }]
         );
@@ -1174,6 +1181,7 @@ mod tests {
             text: None,
             absent: false,
             foreground: false,
+            trace: None,
             timeout_ms: 0,
         })
         .unwrap();
@@ -1195,6 +1203,7 @@ mod tests {
             text: None,
             absent: false,
             foreground,
+            trace: None,
             timeout_ms: 0,
         };
         let on = plan(&action(true)).unwrap();
@@ -1210,6 +1219,33 @@ mod tests {
         let off = plan(&action(false)).unwrap();
         let v = serde_json::to_value(&off[0]).unwrap();
         assert!(v.get("foreground").is_none(), "{v}");
+    }
+
+    /// wait_for の trace (D-169) はステップにそのまま写り、ドライランの出力にはあるときだけ出る
+    #[test]
+    fn plan_wait_for_trace_in_dry_run_only_when_present() {
+        let action = |trace: Option<Vec<String>>| Action::WaitFor {
+            process: "notepad.exe".into(),
+            title: None,
+            element: None,
+            text: None,
+            absent: false,
+            foreground: false,
+            trace,
+            timeout_ms: 0,
+        };
+        let names = vec!["生成中".to_string(), "エンジン".to_string()];
+        let on = plan(&action(Some(names.clone()))).unwrap();
+        assert!(matches!(&on[0], Step::WaitFor { trace: Some(t), .. } if *t == names));
+        let v = serde_json::to_value(&on[0]).unwrap();
+        assert_eq!(v["trace"], serde_json::json!(["生成中", "エンジン"]), "{v}");
+        let off = plan(&action(None)).unwrap();
+        let v = serde_json::to_value(&off[0]).unwrap();
+        assert!(v.get("trace").is_none(), "{v}");
+        assert_eq!(
+            v,
+            serde_json::json!({"step":"wait_for","process":"notepad.exe","absent":false,"timeout_ms":0})
+        );
     }
 
     /// screenshot の window と scale (D-053) と max_edge (D-072) は、そのまま Capture の手順に乗る (矩形は実行時に解く)

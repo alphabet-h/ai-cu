@@ -2421,6 +2421,7 @@ pub fn action_summary(a: &Action) -> String {
             text,
             absent,
             foreground,
+            trace,
             ..
         } => {
             let mut s = format!("{kind} {process}");
@@ -2442,6 +2443,10 @@ pub fn action_summary(a: &Action) -> String {
             }
             if *absent {
                 s.push_str(" absent");
+            }
+            // trace は語の個数だけ (D-169)
+            if let Some(names) = trace {
+                s.push_str(&format!(" trace×{}", names.len()));
             }
             s
         }
@@ -6662,6 +6667,15 @@ mod tests {
         assert_eq!(
             action_summary(&fg.actions[0]),
             "wait_for notepad.exe foreground absent"
+        );
+        // 名前の記録 (D-169) は末尾に語の個数だけ
+        let tr = crate::script::Script::from_json(
+            r#"{"version":1,"actions":[{"type":"wait_for","process":"notepad.exe","element":{"name":"完了"},"absent":true,"trace":["生成中","エンジン"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            action_summary(&tr.actions[0]),
+            "wait_for notepad.exe element=完了 absent trace×2"
         );
         // 画面の待ち (D-081) の要約: 撮る対象 (window、region、全画面) と主な値
         let screen = crate::script::Script::from_json(

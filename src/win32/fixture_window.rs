@@ -6,7 +6,7 @@
 //! (`WM_IME_STARTCOMPOSITION` など) も記録する (IME がオンのときの `type` の測定用。D-133)。
 //!
 //! `open_with_controls` は BUTTON と読み取り専用の EDIT を子に持つ (UIA の実機テスト用。子のメッセージは
-//! 記録しない。D-088)。`open_with_password` は `ES_PASSWORD` の EDIT を 1 つ子に持つ (D-090)。`open` は子を持たない。
+//! 記録しない。D-088。子の題名は `set_child_text` で書き換えられる。D-169)。`open_with_password` は `ES_PASSWORD` の EDIT を 1 つ子に持つ (D-090)。`open` は子を持たない。
 //!
 //! `open_dpi_unaware` は窓を DPI 非対応で作る (DPI 非対応の窓の大きさの読みと `resize` の実機テスト用。D-150)。
 //!
@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateEllipticRgn, CreateRectRgn, CreateSolidBrush, DeleteObject,
@@ -61,7 +61,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETTEXT,
     WM_GETTEXTLENGTH, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT, WM_SYSCOMMAND,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -892,6 +892,79 @@ impl FixtureWindow {
         let copied = unsafe { SendMessageW(child, WM_GETTEXT, cap, buf.as_mut_ptr() as LPARAM) };
         let n = usize::try_from(copied).unwrap_or(0).min(cap - 1);
         Ok(String::from_utf16_lossy(&buf[..n]))
+    }
+
+    /// 子つきのフィクスチャの子 (`id` は `FIXTURE_BUTTON_ID` など) の題名を `text` に書き換える (wait_for の trace の
+    /// 実機テスト用。ボタンなら UIA の名前が変わる。D-169)。`GetDlgItem` で子を引き、`WM_SETTEXT` を送る (BUTTON と EDIT 用。0 を失敗と見る)。
+    /// 子が無い・フィクスチャが閉じ始めた・子の持ち主が自プロセスでない・書き換えが失敗した (2 秒で処理されない
+    /// ときも) なら、理由の文を `Err` で返す。入力は送らない。
+    /// 窓は別のスレッド (フィクスチャのスレッド) が持つ。`WM_SETTEXT` を `SendMessageTimeoutW` で送り (同じプロセスの
+    /// 窓では `SetWindowTextW` も `WM_SETTEXT` を送るだけ。Microsoft Learn の SetWindowTextW の Remarks「If the target
+    /// window is owned by the current process, SetWindowText causes a WM_SETTEXT message to be sent」)、別スレッドの
+    /// 窓ではそのスレッドが処理するまで待つ (SendMessage の Remarks)。`stall` で眠らせている間や窓のスレッドが
+    /// 固まっているときに無期限に待たないよう、2 秒 (`SMTO_ABORTIFHUNG`) で諦める。`&self` が保証するのは Rust の値が
+    /// 生きていることまでなので、生存の印と子の持ち主の pid を確かめてから送る (`FixtureStaller::stall` と同じ守り。
+    /// 利用者が窓を閉じて hwnd の値が他の窓に使い回されても、他人の子には送らない)。
+    pub fn set_child_text(&self, id: i32, text: &str) -> Result<(), String> {
+        // 印を確かめてから送り終えるまでロックを握る。Drop は同じロックを取って印を偽にしてから閉じるので、
+        // 閉じ始めた後には送らない (送りは最長 2 秒で戻る)
+        let alive = lock_alive(&self.alive);
+        if !*alive {
+            return Err("フィクスチャは閉じ始めている".into());
+        }
+        // SAFETY: このフィクスチャのウィンドウのハンドルと整数の ID を渡すだけ。無ければ null が返り、メモリは参照しない。
+        let child = unsafe { GetDlgItem(self.handle(), id) };
+        if child.is_null() {
+            return Err(format!(
+                "ID {id} の子が無い (GetDlgItem が失敗。GetLastError={})",
+                super::last_error()
+            ));
+        }
+        let mut owner = 0u32;
+        // SAFETY: owner は書き込み可能な u32。ハンドルの値を渡して持ち主を読むだけで、窓へメッセージを送らない。
+        //         無効なハンドルなら 0 が返り、owner は 0 のまま。
+        unsafe { GetWindowThreadProcessId(child, &mut owner) };
+        // SAFETY: 引数を取らず、このプロセスの id を返すだけ。
+        let me = unsafe { GetCurrentProcessId() };
+        if !may_post(*alive, owner, me) {
+            return Err(format!(
+                "ID {id} の子の持ち主が自プロセスでない (pid {owner})"
+            ));
+        }
+        let text_w = super::wide(text);
+        let mut result: usize = 0;
+        // SendMessageTimeoutW は失敗時に SetLastError を呼ばないことがあるので、前の API の値を消しておく
+        // SAFETY: 引数の整数を、このスレッドの最後のエラーに置くだけ。
+        unsafe { SetLastError(0) };
+        // SAFETY: child は生存の印が真の間に引いた、持ち主が自プロセスと確かめた子の窓のハンドル。text_w は NUL 終端の
+        //         UTF-16 で、処理されて戻ったときは戻るまで生きている (子の窓のプロシージャは文字列を写して保持し、
+        //         ポインタを残さない)。時間切れで戻ったときは、相手のスレッドが後で処理して lParam を読みうるので、
+        //         下で text_w を解放せずに残す。result は書き込み可能な usize。
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                child,
+                WM_SETTEXT,
+                0,
+                text_w.as_ptr() as LPARAM,
+                SMTO_ABORTIFHUNG,
+                2000,
+                &mut result,
+            )
+        };
+        if sent == 0 {
+            // 時間切れか失敗。送りが後で処理されたときに lParam が宙に浮かないよう、文字列を解放しない (テスト専用で、
+            // この道に入るのはテストが落ちるときだけ。漏れるのは文字列 1 つ)
+            let err = super::last_error();
+            std::mem::forget(text_w);
+            return Err(format!(
+                "ID {id} の子の WM_SETTEXT が 2 秒で処理されないか失敗 (GetLastError={err}。0 は理由不明)"
+            ));
+        }
+        // WM_SETTEXT は設定できれば TRUE を返す
+        if result == 0 {
+            return Err(format!("ID {id} の子の WM_SETTEXT が偽を返した"));
+        }
+        Ok(())
     }
 
     /// クライアント領域の矩形 (スクリーン座標)。入力と撮影はこの中だけに限る。

@@ -16,6 +16,18 @@ use crate::geometry::{Point, Rect};
 use crate::run::ImageWriter;
 use crate::runner::DeviceFactory;
 
+/// 差し替えの列 (`World::elements_seq`、`World::top_seq`) に 1 要素を、`n` の昇順を保って入れる (同じ `n` は後に)
+fn insert_seq<T>(seq: &mut Vec<(usize, T)>, one: (usize, T)) {
+    let at = seq.partition_point(|(n, _)| *n <= one.0);
+    seq.insert(at, one);
+}
+
+/// 差し替えの列から、`calls` 回目 (0 始まり) の呼び出しまでに来た要素を取り出し、最後の一覧を返す (無ければ None)
+fn take_due<T>(seq: &mut Vec<(usize, T)>, calls: usize) -> Option<T> {
+    let due = seq.partition_point(|(n, _)| *n <= calls);
+    seq.drain(..due).last().map(|(_, list)| list)
+}
+
 /// モックの世界の状態。sink と desktop で共有する。
 #[derive(Debug)]
 pub struct World {
@@ -134,6 +146,13 @@ pub struct World {
     /// `(n, list)`: n 回の `ui_elements` の後 (0 始まりで n 番目の呼び出しの前) に `elements` をこの一覧に置き換える
     /// (待っている間に要素が現れる / 消えるのを模す。D-068)
     pub elements_after_reads: Option<(usize, Vec<(usize, crate::elements::UiElement)>)>,
+    /// `(n, list)` の昇順の列: n 回の `ui_elements` の後 (0 始まりで n 番目の呼び出しの前) に `elements` をその一覧に
+    /// 置き換える (待つ間の名前の移り変わりを模す。D-169)。差し替えの判定はこの列の 1 か所だけで、
+    /// `elements_after_reads` は読みの頭でこの列の 1 要素に移す
+    pub elements_seq: Vec<(usize, Vec<(usize, crate::elements::UiElement)>)>,
+    /// `(n, list)` の昇順の列: n 回の `find_window` の後に `top` をその一覧に置き換える (D-169)。
+    /// `top_after_finds` は呼び出しの頭でこの列の 1 要素に移す
+    pub top_seq: Vec<(usize, Vec<TopWindow>)>,
     /// `(n, e)`: n 回目 (0 始まり) の `ui_elements` だけ e で失敗する (読む直前にウィンドウが閉じられた競合を模す。D-068)
     pub ui_elements_fail_at: Option<(usize, BackendError)>,
     /// `idle_ms` がこのエラーを返す (ロック中の読み取りの失敗を模す。D-073)。既定は None
@@ -370,6 +389,8 @@ impl World {
             top_after_finds: None,
             ui_element_calls: 0,
             elements_after_reads: None,
+            elements_seq: Vec::new(),
+            top_seq: Vec::new(),
             ui_elements_fail_at: None,
             idle_ms_err: None,
             keys_held_err: None,
@@ -738,11 +759,10 @@ impl Desktop for MockDesktop {
         let mut w = self.0.borrow_mut();
         let n = w.find_window_calls;
         w.find_window_calls += 1;
-        if w.top_after_finds
-            .as_ref()
-            .is_some_and(|(after, _)| n >= *after)
-            && let Some((_, list)) = w.top_after_finds.take()
-        {
+        if let Some(one) = w.top_after_finds.take() {
+            insert_seq(&mut w.top_seq, one);
+        }
+        if let Some(list) = take_due(&mut w.top_seq, n) {
             w.top = list;
         }
         let popup = &w.popup;
@@ -957,11 +977,10 @@ impl Desktop for MockDesktop {
         let mut w = self.0.borrow_mut();
         let n = w.ui_element_calls;
         w.ui_element_calls += 1;
-        if w.elements_after_reads
-            .as_ref()
-            .is_some_and(|(after, _)| n >= *after)
-            && let Some((_, list)) = w.elements_after_reads.take()
-        {
+        if let Some(one) = w.elements_after_reads.take() {
+            insert_seq(&mut w.elements_seq, one);
+        }
+        if let Some(list) = take_due(&mut w.elements_seq, n) {
             w.elements = list;
         }
         if let Some((at, e)) = &w.ui_elements_fail_at
@@ -1003,6 +1022,17 @@ impl Desktop for MockDesktop {
             }
             let mut e = e.clone();
             e.text = None;
+            // 実装置と同じ: names_only の読み (wait_for の trace) ではフォーカスとパスワードを読まず、状態も読まない。
+            // 判定は問い合わせの 2 つのメソッド (`reads_focus_and_password`、`reads_states`) で、生のフィールドで分けない (D-169)
+            if !query.reads_focus_and_password() {
+                e.focused = false;
+                e.password = false;
+            }
+            if !query.reads_states() {
+                e.toggle = None;
+                e.selected = None;
+                e.expanded = None;
+            }
             out.elements.push(e);
         }
         Ok(out)

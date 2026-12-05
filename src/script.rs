@@ -221,6 +221,10 @@ fn is_default_key_interval(ms: &u64) -> bool {
 
 /// `wait_for` の `timeout_ms` の既定 (D-068)。起動や描画の待ちに足り、MCP のクライアントの制限時間にも収まる
 pub const DEFAULT_WAIT_FOR_TIMEOUT_MS: u64 = 10_000;
+/// `wait_for` の `trace` の語の個数の上限 (D-169)
+pub const MAX_TRACE_NAMES: usize = 8;
+/// `wait_for` の `trace` の語 1 つの文字数 (char) の上限 (D-169)
+pub const MAX_TRACE_NAME_CHARS: usize = 100;
 
 fn default_wait_for_timeout() -> u64 {
     DEFAULT_WAIT_FOR_TIMEOUT_MS
@@ -416,6 +420,10 @@ pub enum Action {
         /// 待つ間は人のマウスで止めない (D-167)
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         foreground: bool,
+        /// 待つ間、名前がどれかを含む (大文字小文字を無視) 要素の名前の移り変わりを時刻つきで記録する
+        /// (1〜8 個、各 1〜100 文字)。省略すると記録しない (D-169)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace: Option<Vec<String>>,
         /// 待つ上限 (既定 10000、最大 600000)。0 は 1 回だけ確かめる
         #[serde(default = "default_wait_for_timeout")]
         timeout_ms: u64,
@@ -759,6 +767,7 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             element,
             text,
             foreground,
+            trace,
             timeout_ms,
             ..
         } => {
@@ -793,6 +802,25 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             }
             if text.as_deref().is_some_and(|t| t.is_empty()) {
                 return Some("wait_for の text は省略するか、空でない文字列にする".into());
+            }
+            if let Some(names) = trace {
+                if names.is_empty() {
+                    return Some("wait_for の trace は 1 個以上 (省略するなら書かない)".into());
+                }
+                if names.len() > MAX_TRACE_NAMES {
+                    return Some(format!("wait_for の trace は {MAX_TRACE_NAMES} 個まで"));
+                }
+                if names.iter().any(|n| n.trim().is_empty()) {
+                    return Some("wait_for の trace に空の文字列がある".into());
+                }
+                if names
+                    .iter()
+                    .any(|n| n.chars().count() > MAX_TRACE_NAME_CHARS)
+                {
+                    return Some(format!(
+                        "wait_for の trace の文字列は {MAX_TRACE_NAME_CHARS} 文字まで"
+                    ));
+                }
             }
             if *timeout_ms > MAX_SINGLE_WAIT_MS {
                 return Some(format!(
@@ -1512,6 +1540,7 @@ mod tests {
                 text: None,
                 absent: false,
                 foreground: false,
+                trace: None,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
             }
         );
@@ -1528,6 +1557,7 @@ mod tests {
                 text: Some("保存しました".into()),
                 absent: true,
                 foreground: false,
+                trace: None,
                 timeout_ms: 500,
             }
         );
@@ -1565,6 +1595,7 @@ mod tests {
             text: None,
             absent: false,
             foreground: false,
+            trace: None,
             timeout_ms: 100,
         };
         let with = |f: &dyn Fn(&mut Action)| {
@@ -1755,6 +1786,7 @@ mod tests {
                 text: None,
                 absent: false,
                 foreground: true,
+                trace: None,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
             }
         );
@@ -1787,6 +1819,74 @@ mod tests {
             assert!(issue.contains("foreground"), "{issue}");
         }
         assert!(shape_issue(&parse(r#","absent":true"#)).is_none());
+    }
+
+    /// wait_for の trace (D-169): 語の配列が順に読め、無ければシリアライズに trace が出ない
+    #[test]
+    fn script_wait_for_trace_parses_and_skips_none_in_output() {
+        let s = Script::from_json(
+            r#"{"version":1,"actions":[{"type":"wait_for","process":"notepad.exe","trace":["生成中","エンジン"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.actions[0],
+            Action::WaitFor {
+                process: "notepad.exe".into(),
+                title: None,
+                element: None,
+                text: None,
+                absent: false,
+                foreground: false,
+                trace: Some(vec!["生成中".into(), "エンジン".into()]),
+                timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
+            }
+        );
+        assert!(shape_issue(&s.actions[0]).is_none());
+        let v = serde_json::to_value(&s.actions[0]).unwrap();
+        assert_eq!(v["trace"], serde_json::json!(["生成中", "エンジン"]));
+        let mut off = s.actions[0].clone();
+        if let Action::WaitFor { trace, .. } = &mut off {
+            *trace = None;
+        }
+        let v = serde_json::to_value(&off).unwrap();
+        assert!(v.get("trace").is_none(), "{v}");
+    }
+
+    /// wait_for の trace の形の誤り (D-169): 空の配列、個数の超過、空白だけの語、文字数の超過は
+    /// `wait_for の trace` で始まる文で断る。上限ちょうど (8 個、100 文字) と foreground との組は通る
+    #[test]
+    fn script_wait_for_trace_rejects_bad_shapes() {
+        let with = |trace: Vec<String>, foreground: bool| Action::WaitFor {
+            process: "notepad.exe".into(),
+            title: None,
+            element: None,
+            text: None,
+            absent: false,
+            foreground,
+            trace: Some(trace),
+            timeout_ms: 100,
+        };
+        let names = |n: usize| (0..n).map(|i| format!("語{i}")).collect::<Vec<_>>();
+        let bad = [
+            Vec::new(),
+            names(MAX_TRACE_NAMES + 1),
+            vec!["生成中".into(), "  ".into()],
+            vec!["あ".repeat(MAX_TRACE_NAME_CHARS + 1)],
+        ];
+        for trace in bad {
+            let a = with(trace, false);
+            let issue = shape_issue(&a).unwrap_or_else(|| panic!("{a:?}"));
+            assert!(issue.starts_with("wait_for の trace"), "{issue}");
+        }
+        assert_eq!(MAX_TRACE_NAMES, 8);
+        assert_eq!(MAX_TRACE_NAME_CHARS, 100);
+        for ok in [
+            with(names(MAX_TRACE_NAMES), false),
+            with(vec!["あ".repeat(MAX_TRACE_NAME_CHARS)], false),
+            with(vec!["生成中".into()], true),
+        ] {
+            assert!(shape_issue(&ok).is_none(), "{ok:?}");
+        }
     }
 
     /// wait_stable と wait_change (D-081): 最小 (type だけ) と全フィールドつきの解析、既定値 (stable_ms 300、

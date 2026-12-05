@@ -9,8 +9,8 @@ use crate::device::{
     WindowPresence,
 };
 use crate::elements::{
-    ElementQuery, UiElement, element_json, first_text, normalize_newlines, parse_control_type,
-    textless_note,
+    ElementQuery, Elements, UiElement, element_json, first_text, normalize_newlines,
+    parse_control_type, short_name, textless_note,
 };
 use crate::error::{AppError, ErrorKind, reason};
 use crate::estop::{StopReason, StopSet};
@@ -213,6 +213,108 @@ pub struct WaitInfo {
     /// 次に確かめる道具 (windows / find / text) を書く。無ければキーごと省く
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
+    /// `wait_for` の `trace` の記録 (待つ間の名前の移り変わり。D-169)。trace の無い待ちと画面の待ちでは省く
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<Vec<TraceEntry>>,
+    /// 上限で捨てた古い件の数 (D-169)。捨てていなければ省く
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_dropped: Option<usize>,
+}
+
+/// `wait_for` の `trace` の 1 回の読みの要素の上限 (D-169)。超えたら件に `truncated: true`
+pub const TRACE_READ_LIMIT: usize = 20;
+/// 1 つの `wait_for` の `trace` に残す件の上限 (D-169)。超えたら古い方を捨てて `trace_dropped` に数える
+pub const MAX_TRACE_ENTRIES: usize = 100;
+/// 1 回の run 全体で `trace` に残す件の上限 (D-169。`names: []` の件は文字の予算を使わないので件にも置く)
+pub const MAX_TRACE_ENTRIES_PER_RUN: usize = 200;
+/// 1 回の run 全体で `trace` に残す名前の文字数 (char) の合計の上限 (D-169)
+pub const MAX_TRACE_CHARS: usize = 20000;
+
+/// `wait_for` の `trace` の 1 件 (D-169)。名前の並び (木の順。`elements::short_name` で切ったもの) か、窓の有無か、
+/// 読みの打ち切りが前の件と違う回だけ立つ
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TraceEntry {
+    /// 待ち始めてからその回の判定まで (ミリ秒)
+    pub elapsed_ms: u64,
+    pub names: Vec<String>,
+    /// 窓が無い・最小化の回 (`names` は空)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub window_missing: bool,
+    /// 1 回の読みが `TRACE_READ_LIMIT` で切れた (それより先にも当たる要素がありうる)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+impl TraceEntry {
+    /// 名前の文字数 (char) の合計 (run の予算に数える分)
+    fn chars(&self) -> usize {
+        self.names.iter().map(|n| n.chars().count()).sum()
+    }
+
+    /// 時刻を除いて同じ読みか (変わったときだけ件を足す判定)
+    fn same_reading(&self, other: &TraceEntry) -> bool {
+        self.names == other.names
+            && self.window_missing == other.window_missing
+            && self.truncated == other.truncated
+    }
+}
+
+/// 1 つの `wait_for` の `trace` の記録 (D-169)。件の数が `entry_cap` を超えるか、名前の文字数の合計が `char_cap` を
+/// 超える間、古い方から捨てて `dropped` に数える (足したばかりの件も、収まらなければ捨てる)。「前の件と同じか」は
+/// 捨てた後も最後に読んだ件 (`last`) と比べる
+struct NameTrace {
+    entries: std::collections::VecDeque<TraceEntry>,
+    chars: usize,
+    char_cap: usize,
+    entry_cap: usize,
+    dropped: usize,
+    last: Option<TraceEntry>,
+}
+
+impl NameTrace {
+    fn new(char_cap: usize, entry_cap: usize) -> NameTrace {
+        NameTrace {
+            entries: std::collections::VecDeque::new(),
+            chars: 0,
+            char_cap,
+            entry_cap,
+            dropped: 0,
+            last: None,
+        }
+    }
+
+    fn push(&mut self, e: TraceEntry) {
+        if self.last.as_ref().is_some_and(|l| l.same_reading(&e)) {
+            return;
+        }
+        self.last = Some(e.clone());
+        self.chars += e.chars();
+        self.entries.push_back(e);
+        while self.entries.len() > self.entry_cap || self.chars > self.char_cap {
+            let Some(old) = self.entries.pop_front() else {
+                break;
+            };
+            self.chars -= old.chars();
+            self.dropped += 1;
+        }
+    }
+}
+
+/// `wait_for` を終えるとき (満たされたか 15) の記録の取り出し (D-169)。残した件の名前の文字数と件の数を run の残りから
+/// 引き、件の列 (trace の無い待ちは None) と、捨てた件の数 (0 なら None) を返す
+fn finish_trace(
+    trace: Option<NameTrace>,
+    ctx: &mut Ctx<'_>,
+) -> (Option<Vec<TraceEntry>>, Option<usize>) {
+    let Some(t) = trace else {
+        return (None, None);
+    };
+    ctx.trace_chars_left = ctx.trace_chars_left.saturating_sub(t.chars);
+    ctx.trace_entries_left = ctx.trace_entries_left.saturating_sub(t.entries.len());
+    (
+        Some(t.entries.into_iter().collect()),
+        (t.dropped > 0).then_some(t.dropped),
+    )
 }
 
 /// フォーカスを動かしうるキー (Tab と Enter) を押す束か。type の `\t` と改行、key の `tab` / `enter` がこれに当たり、
@@ -1414,6 +1516,11 @@ struct Ctx<'h> {
     waited: Vec<WaitInfo>,
     resized: Vec<ResizeInfo>,
     clipboard: Vec<ClipboardInfo>,
+    /// run の残りの `trace` の名前の文字数 (始めは `MAX_TRACE_CHARS`)。trace つきの wait_for が記録を返すたびに、
+    /// 残した件の名前の文字数を引く (D-169)
+    trace_chars_left: usize,
+    /// run の残りの `trace` の件の数 (始めは `MAX_TRACE_ENTRIES_PER_RUN`。引き方は `trace_chars_left` と同じ。D-169)
+    trace_entries_left: usize,
 }
 
 impl Ctx<'_> {
@@ -1465,6 +1572,8 @@ struct WaitSpec<'a> {
     absent: bool,
     /// 対象の窓が前面になるまで (absent なら前面でなくなるまで) 待つ。待つ間は人のマウスで止めない (D-167)
     foreground: bool,
+    /// 待つ間、名前がどれかを含む要素の名前の移り変わりを記録する (D-169)
+    trace: Option<&'a [String]>,
     timeout_ms: u64,
 }
 
@@ -1490,6 +1599,9 @@ impl WaitSpec<'_> {
         }
         if self.foreground {
             s.push_str(", foreground=true");
+        }
+        if let Some(t) = self.trace {
+            s.push_str(&format!(", trace={t:?}"));
         }
         s.push_str(&format!(", absent={}", self.absent));
         s
@@ -1782,6 +1894,8 @@ impl Executor<'_> {
             waited: Vec::new(),
             resized: Vec::new(),
             clipboard: Vec::new(),
+            trace_chars_left: MAX_TRACE_CHARS,
+            trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
         };
         let result = self.run_plans(&v.plans, &mut state, &mut ctx);
         // 失敗や停止の後でも、押したままのキーとボタンを必ず離す
@@ -2027,6 +2141,7 @@ impl Executor<'_> {
                         text,
                         absent,
                         foreground,
+                        trace,
                         timeout_ms,
                     } => {
                         let spec = WaitSpec {
@@ -2036,6 +2151,7 @@ impl Executor<'_> {
                             text: text.as_deref(),
                             absent: *absent,
                             foreground: *foreground,
+                            trace: trace.as_deref(),
                             timeout_ms: *timeout_ms,
                         };
                         self.wait_for(i, &spec, state, ctx).map_err(|e| e.at(i))?;
@@ -3054,7 +3170,9 @@ impl Executor<'_> {
     /// 待って 15、`absent` なら満たされる。D-139)。名前だけの判定 (4) は検証 (validate) が先に掛ける。
     /// `foreground` の待ちは人のマウスを見ずに待ち (`sleep_unwatched`)、どの出口 (満たされた、15、判定の失敗、停止) でも
     /// 返る前にマウスの見張りの基準を外す。次の `check_user_mouse` (続く操作、失敗の撮影) が今のカーソルから見張りを
-    /// 始め直す (監視なしで始めた枝。D-167)
+    /// 始め直す (監視なしで始めた枝。D-167)。
+    /// `trace` があれば、各回の判定の後に名前だけを 1 回読み (`trace_read`)、変わった回だけ件を足して、満たされたら
+    /// `waited[].trace`、15 なら `error.detail.trace` に返す (他の失敗では返さない。D-169)
     fn wait_for(
         &mut self,
         i: usize,
@@ -3079,11 +3197,25 @@ impl Executor<'_> {
     ) -> Result<(), AppError> {
         let start = self.clock.now_ms();
         let mut checks = 0usize;
+        // trace の記録 (D-169)。上限は run の残り (前の wait_for が使った分を引いた残り) を超えない
+        let mut trace = spec.trace.map(|_| {
+            NameTrace::new(
+                ctx.trace_chars_left,
+                MAX_TRACE_ENTRIES.min(ctx.trace_entries_left),
+            )
+        });
         loop {
             let obs = self.observe_wait(spec, ctx)?;
             checks += 1;
             let now = self.clock.now_ms();
+            // 条件の判定の後に、同じ窓を名前だけ 1 回読む (条件の読みとは別の読み。D-169)
+            if let (Some(names), Some(t)) = (spec.trace, trace.as_mut()) {
+                let mut e = self.trace_read(names, spec, &obs, ctx)?;
+                e.elapsed_ms = now.saturating_sub(start);
+                t.push(e);
+            }
             if obs.present != spec.absent {
+                let (trace, trace_dropped) = finish_trace(trace.take(), ctx);
                 ctx.waited.push(WaitInfo {
                     action_index: i,
                     elapsed_ms: now.saturating_sub(start),
@@ -3101,6 +3233,8 @@ impl Executor<'_> {
                     // timeout_ms 0 は「1 回だけ確かめる」と明示した使い方なので付けない
                     note: (spec.absent && checks == 1 && spec.timeout_ms > 0)
                         .then(|| absent_note(obs.unmet, obs.textless)),
+                    trace,
+                    trace_dropped,
                 });
                 return Ok(());
             }
@@ -3137,13 +3271,21 @@ impl Executor<'_> {
                         textless_note(obs.textless)
                     ));
                 }
-                let err =
-                    AppError::new(ErrorKind::WaitTimeout, message).with_detail(serde_json::json!({
-                        "timeout_ms": spec.timeout_ms,
-                        "checks": checks,
-                        "unmet": obs.unmet,
-                        "window": obs.window.as_ref().map(|w| window_detail(&w.info)),
-                    }));
+                let mut detail = serde_json::json!({
+                    "timeout_ms": spec.timeout_ms,
+                    "checks": checks,
+                    "unmet": obs.unmet,
+                    "window": obs.window.as_ref().map(|w| window_detail(&w.info)),
+                });
+                // 時間切れでも途中の記録を返す (D-169。題名と同じ名前は trace_read で外してある)
+                let (trace, trace_dropped) = finish_trace(trace.take(), ctx);
+                if let Some(t) = trace {
+                    detail["trace"] = serde_json::to_value(t).unwrap_or_default();
+                }
+                if let Some(d) = trace_dropped {
+                    detail["trace_dropped"] = serde_json::Value::from(d);
+                }
+                let err = AppError::new(ErrorKind::WaitTimeout, message).with_detail(detail);
                 // 前面の段で切れたときだけ、待ち直しを許す専用の次の手 (窓の段は今までの既定の hint。D-167)
                 return Err(if obs.unmet == "foreground" {
                     err.with_hint(hint(Hint::ForegroundWait, ctx.surface))
@@ -3182,15 +3324,7 @@ impl Executor<'_> {
             element: None,
             textless: 0,
         };
-        let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
-        let find = |d: &dyn Desktop| -> Result<Option<TopWindow>, AppError> {
-            Ok(d.find_window(spec.process, spec.title, &|w| {
-                named_window_admitted(policy, w, host_pids, self_hwnd)
-            })
-            .map_err(backend_error)?
-            .filter(|w| !w.minimized))
-        };
-        let Some(w) = find(self.desktop)? else {
+        let Some(w) = self.find_wait_window(spec, ctx)? else {
             return Ok(no_window());
         };
         check_ui_window(self.policy, &w, ctx.host_pids, ctx.self_hwnd, &spec.shown())?;
@@ -3230,6 +3364,8 @@ impl Executor<'_> {
                 automation_id: None,
                 focused: false,
                 with_text: false,
+                name_any: Vec::new(),
+                names_only: false,
             }
         } else {
             return Ok(WaitObservation {
@@ -3240,16 +3376,9 @@ impl Executor<'_> {
                 textless: 0,
             });
         };
-        let found = match self.desktop.ui_elements(w.info.hwnd, &query) {
-            Ok(f) => f,
-            // 読む直前に閉じられた (absent でダイアログが消えるのを待つときの競合) なら、その回は「無い」
-            Err(e) => {
-                return if find(self.desktop)?.is_none() {
-                    Ok(no_window())
-                } else {
-                    Err(backend_error(e))
-                };
-            }
+        // 読む直前に閉じられた (absent でダイアログが消えるのを待つときの競合) なら、その回は「無い」
+        let Some(found) = self.read_elements_or_vanished(spec, w.info.hwnd, &query, ctx)? else {
+            return Ok(no_window());
         };
         let (present, unmet, element, textless) = match spec.text {
             // 条件の文字列も LF にそろえる (CRLF で書かれた text が決して一致せずに 15 になるのを防ぐ)
@@ -3275,6 +3404,91 @@ impl Executor<'_> {
             window: Some(w),
             element,
             textless,
+        })
+    }
+
+    /// `wait_for` の対象の窓を探す (D-068、D-139)。`named_window_admitted` を通る窓だけから探し、最小化は無いと数える
+    fn find_wait_window(
+        &self,
+        spec: &WaitSpec<'_>,
+        ctx: &Ctx<'_>,
+    ) -> Result<Option<TopWindow>, AppError> {
+        let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
+        Ok(self
+            .desktop
+            .find_window(spec.process, spec.title, &|w| {
+                named_window_admitted(policy, w, host_pids, self_hwnd)
+            })
+            .map_err(backend_error)?
+            .filter(|w| !w.minimized))
+    }
+
+    /// `wait_for` の要素の読み (条件の読みと trace の読みが共有する。D-068、D-169)。読みが失敗したら窓を探し直し、
+    /// 無ければ None (その回は窓なし。閉じられた直後の競合)、まだあれば失敗 (多くは 8)
+    fn read_elements_or_vanished(
+        &self,
+        spec: &WaitSpec<'_>,
+        hwnd: usize,
+        query: &ElementQuery,
+        ctx: &Ctx<'_>,
+    ) -> Result<Option<Elements>, AppError> {
+        match self.desktop.ui_elements(hwnd, query) {
+            Ok(f) => Ok(Some(f)),
+            Err(e) => {
+                if self.find_wait_window(spec, ctx)?.is_none() {
+                    Ok(None)
+                } else {
+                    Err(backend_error(e))
+                }
+            }
+        }
+    }
+
+    /// `wait_for` の trace の 1 回の読み (D-169)。条件と同じ窓 (`obs.window`。`observe_wait` が見つけて
+    /// `check_ui_window` を通した窓) だけを、名前のどれかの部分一致 (`name_any`) で名前だけ読む (`names_only`。窓の根は
+    /// 結果に入らない)。窓が無い回と、読みの後に窓が消えた回は `window_missing`。重ねの守りとして、その回の窓の題名と
+    /// 同じ名前の要素と、種類が `title_bar` の要素 (題名が読みの間に変わると新しい題名を名前に持つ) を外す
+    /// (`error.detail` に題名を入れない作法)。名前は `tree` と同じ切り方。`elapsed_ms` は呼び手が入れる (0 で返す)
+    fn trace_read(
+        &self,
+        names: &[String],
+        spec: &WaitSpec<'_>,
+        obs: &WaitObservation,
+        ctx: &Ctx<'_>,
+    ) -> Result<TraceEntry, AppError> {
+        let missing = TraceEntry {
+            elapsed_ms: 0,
+            names: Vec::new(),
+            window_missing: true,
+            truncated: false,
+        };
+        let Some(w) = obs.window.as_ref() else {
+            return Ok(missing);
+        };
+        let query = ElementQuery {
+            name: None,
+            control_type: None,
+            automation_id: None,
+            focused: false,
+            limit: TRACE_READ_LIMIT,
+            with_text: false,
+            name_any: names.to_vec(),
+            names_only: true,
+        };
+        let Some(found) = self.read_elements_or_vanished(spec, w.info.hwnd, &query, ctx)? else {
+            return Ok(missing);
+        };
+        let title = &w.info.title;
+        Ok(TraceEntry {
+            elapsed_ms: 0,
+            names: found
+                .elements
+                .iter()
+                .filter(|e| e.name != *title && e.control_type != "title_bar")
+                .map(|e| short_name(&e.name))
+                .collect(),
+            window_missing: false,
+            truncated: found.truncated,
         })
     }
 
@@ -3601,6 +3815,8 @@ impl Executor<'_> {
                 },
                 element: None,
                 note: None,
+                trace: None,
+                trace_dropped: None,
             });
             return Ok(());
         }
@@ -9352,6 +9568,8 @@ mod tests {
             waited: Vec::new(),
             resized: Vec::new(),
             clipboard: Vec::new(),
+            trace_chars_left: MAX_TRACE_CHARS,
+            trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
         };
         let mouse = Target::Mouse {
             points: vec![Point::new(600, 100)],
@@ -10910,6 +11128,548 @@ mod tests {
         let el = wi.element.as_ref().unwrap();
         assert_eq!(el["name"], "行A 完了");
         assert_eq!(el["type"], "list_item");
+    }
+
+    // --- wait_for の trace (D-169) ---
+
+    /// trace の語に当たる要素 (対象のメモ帳 0x20 の list_item)
+    fn named(name: &str) -> (usize, UiElement) {
+        (
+            0x20,
+            el(name, "list_item", Some(Rect::new(100, 200, 300, 20)), None),
+        )
+    }
+
+    /// 終わりの条件の印 (trace の語には当たらない)
+    fn done_mark() -> (usize, UiElement) {
+        (
+            0x20,
+            el("完了", "text", Some(Rect::new(100, 240, 60, 20)), None),
+        )
+    }
+
+    /// 件ごとの名前の並び
+    fn trace_names(t: &[TraceEntry]) -> Vec<Vec<String>> {
+        t.iter().map(|e| e.names.clone()).collect()
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 80 char ちょうどの名前 (`tag` を x で埋める。切られない最長)
+    fn long_name(tag: &str) -> String {
+        format!("{tag:x<80}")
+    }
+
+    /// 1 件に 80 char の名前を 20 個 (計 1600 char) 持つ一覧。`k` で並びの中身を変える
+    fn long_names(k: usize) -> Vec<(usize, UiElement)> {
+        (0..20)
+            .map(|i| named(&long_name(&format!("生成中{k:02}-{i:02}"))))
+            .collect()
+    }
+
+    /// 名前が「生成中 28%」→「生成中 38%」→「エンジンの起動を待っています」→「生成中 42%」→ 消える (完了の印だけ) と
+    /// 移り変わる。1 回の判定で条件と trace の 2 読み。「生成中 28%」は 2 回の判定で続くが件は 1 つ (変わった回だけ)。
+    /// 件は 5 つで、時刻はその件が立った判定の経過
+    #[test]
+    fn wait_for_trace_records_name_transitions_until_done() {
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 28%")];
+        w.elements_seq = vec![
+            (4, vec![named("生成中 38%")]),
+            (6, vec![named("エンジンの起動を待っています")]),
+            (8, vec![named("生成中 42%")]),
+            (10, vec![done_mark()]),
+        ];
+        let world = w.shared();
+        let s = script(&wait_json(
+            r#","element":{"name":"完了"},"trace":["生成中","エンジン"]"#,
+            5000,
+        ));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let wi = &report.waited[0];
+        assert_eq!(wi.checks, 6);
+        let t = wi.trace.as_ref().expect("trace");
+        assert_eq!(
+            trace_names(t),
+            vec![
+                strs(&["生成中 28%"]),
+                strs(&["生成中 38%"]),
+                strs(&["エンジンの起動を待っています"]),
+                strs(&["生成中 42%"]),
+                Vec::new(),
+            ]
+        );
+        let times: Vec<u64> = t.iter().map(|e| e.elapsed_ms).collect();
+        assert_eq!(times, vec![0, 500, 750, 1000, 1250]);
+        assert!(t.iter().all(|e| !e.window_missing && !e.truncated));
+        assert_eq!(wi.trace_dropped, None);
+        let w = world.borrow();
+        assert_eq!(w.ui_element_calls, 12, "判定ごとに条件と trace の 2 読み");
+        assert!(w.sent.is_empty(), "読むだけ");
+    }
+
+    /// 時間切れ (15) では error.detail.trace に途中の件が入る (捨てていなければ trace_dropped は無い)
+    #[test]
+    fn wait_for_trace_returned_in_timeout_detail() {
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 28%")];
+        w.elements_seq = vec![(2, vec![named("生成中 38%")])];
+        let world = w.shared();
+        let s = script(&wait_json(
+            r#","element":{"name":"完了"},"trace":["生成中"]"#,
+            600,
+        ));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        let d = wait_timeout(&e);
+        assert_eq!(
+            d["trace"],
+            serde_json::json!([
+                {"elapsed_ms": 0, "names": ["生成中 28%"]},
+                {"elapsed_ms": 250, "names": ["生成中 38%"]},
+            ])
+        );
+        assert!(d.get("trace_dropped").is_none(), "{d}");
+        assert!(!e.to_json().to_string().contains("\"waited\""));
+    }
+
+    /// 種類が title_bar の要素は、trace の語に当たっても件に入らない (題名が読みの間に変わったときの守り)
+    #[test]
+    fn wait_for_trace_skips_title_bar() {
+        let mut w = wait_world();
+        w.elements = vec![
+            (
+                0x20,
+                el(
+                    "生成中 - 別の題名",
+                    "title_bar",
+                    Some(Rect::new(100, 100, 800, 30)),
+                    None,
+                ),
+            ),
+            named("生成中 10%"),
+        ];
+        let world = w.shared();
+        let s = script(&wait_json(r#","trace":["生成中"]"#, 1000));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let t = report.waited[0].trace.as_ref().unwrap();
+        assert_eq!(trace_names(t), vec![strs(&["生成中 10%"])]);
+    }
+
+    /// 窓の題名と同じ名前の要素は、trace の語に当たっても件にも 15 の detail にも出ない
+    #[test]
+    fn wait_for_trace_skips_element_named_like_window_title() {
+        let mut w = wait_world();
+        w.elements = vec![
+            (
+                0x20,
+                el(
+                    "a.txt - メモ帳",
+                    "text",
+                    Some(Rect::new(100, 100, 300, 20)),
+                    None,
+                ),
+            ),
+            named("メモ帳の進捗"),
+        ];
+        let world = w.shared();
+        // 15: detail に題名が無い (wait_timeout が assert_no_title も見る)
+        let s = script(&wait_json(
+            r#","element":{"name":"完了"},"trace":["メモ帳"]"#,
+            300,
+        ));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        let d = wait_timeout(&e);
+        assert_eq!(d["trace"][0]["names"], serde_json::json!(["メモ帳の進捗"]));
+        assert!(!d.to_string().contains("a.txt"), "{d}");
+        // 満たされたときの waited の trace にも出ない
+        let world = {
+            let mut w = wait_world();
+            w.elements = world.borrow().elements.clone();
+            w.shared()
+        };
+        let s = script(&wait_json(r#","trace":["メモ帳"]"#, 300));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let t = report.waited[0].trace.as_ref().unwrap();
+        assert_eq!(trace_names(t), vec![strs(&["メモ帳の進捗"])]);
+        assert!(!serde_json::to_string(t).unwrap().contains("a.txt"));
+    }
+
+    /// 窓が待つ途中で消えて戻る: 「名前」「names: [] と window_missing」「戻った名前」の順
+    #[test]
+    fn wait_for_trace_marks_window_missing_and_recovers() {
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 10%")];
+        w.top_seq = vec![
+            (1, Vec::new()),
+            (2, vec![top(0x20, "notepad.exe", "a.txt - メモ帳")]),
+        ];
+        // 窓の無い回は読まないので、3 回目の判定の条件の読みは 0 始まりで 2 番目
+        w.elements_seq = vec![(2, vec![named("生成中 10%"), done_mark()])];
+        let world = w.shared();
+        let s = script(&wait_json(
+            r#","element":{"name":"完了"},"trace":["生成中"]"#,
+            5000,
+        ));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let t = report.waited[0].trace.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(t).unwrap(),
+            serde_json::json!([
+                {"elapsed_ms": 0, "names": ["生成中 10%"]},
+                {"elapsed_ms": 250, "names": [], "window_missing": true},
+                {"elapsed_ms": 500, "names": ["生成中 10%"]},
+            ])
+        );
+    }
+
+    /// 1 回の読みが上限 (20) で切れたら件に truncated
+    #[test]
+    fn wait_for_trace_marks_truncated_read() {
+        let mut w = wait_world();
+        w.elements = (0..=TRACE_READ_LIMIT)
+            .map(|i| named(&format!("生成中 {i}")))
+            .collect();
+        let world = w.shared();
+        let s = script(&wait_json(r#","trace":["生成中"]"#, 1000));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let t = report.waited[0].trace.as_ref().unwrap();
+        assert_eq!(t.len(), 1);
+        assert!(t[0].truncated);
+        assert_eq!(t[0].names.len(), TRACE_READ_LIMIT);
+        assert_eq!(
+            serde_json::to_value(&t[0]).unwrap()["truncated"],
+            serde_json::json!(true)
+        );
+    }
+
+    /// 条件が要素を読まない待ち (窓だけ、foreground) でも trace の読みは行われる
+    #[test]
+    fn wait_for_trace_reads_even_when_condition_reads_no_elements() {
+        // 窓だけ
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 10%")];
+        let world = w.shared();
+        let s = script(&wait_json(r#","trace":["生成中"]"#, 1000));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let t = r.unwrap().waited[0].trace.clone().unwrap();
+        assert_eq!(trace_names(&t), vec![strs(&["生成中 10%"])]);
+        assert_eq!(world.borrow().ui_element_calls, 1, "trace の読みだけ");
+        // foreground
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 10%")];
+        w.foreground = Some(top(0x20, "notepad.exe", "a.txt - メモ帳").info);
+        let world = w.shared();
+        let s = script(&wait_json(r#","foreground":true,"trace":["生成中"]"#, 1000));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let t = r.unwrap().waited[0].trace.clone().unwrap();
+        assert_eq!(trace_names(&t), vec![strs(&["生成中 10%"])]);
+        assert_eq!(world.borrow().ui_element_calls, 1, "trace の読みだけ");
+    }
+
+    /// timeout_ms 0 (1 回だけ確かめる) でも、満たされても満たされなくても件はちょうど 1 つ
+    #[test]
+    fn wait_for_trace_first_check_recorded_with_timeout_zero() {
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 10%")];
+        let world = w.shared();
+        let s = script(&wait_json(r#","trace":["生成中"]"#, 0));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        assert_eq!(r.unwrap().waited[0].trace.as_ref().unwrap().len(), 1);
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 10%")];
+        let world = w.shared();
+        let s = script(&wait_json(
+            r#","element":{"name":"完了"},"trace":["生成中"]"#,
+            0,
+        ));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        let d = wait_timeout(&e);
+        assert_eq!(d["trace"].as_array().map(Vec::len), Some(1), "{d}");
+    }
+
+    /// 名前の並びの順だけが変わる (A,B → B,A) のも別の件
+    #[test]
+    fn wait_for_trace_order_change_counts_as_transition() {
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 A"), named("生成中 B")];
+        w.elements_seq = vec![
+            (2, vec![named("生成中 B"), named("生成中 A")]),
+            (4, vec![named("生成中 B"), named("生成中 A"), done_mark()]),
+        ];
+        let world = w.shared();
+        let s = script(&wait_json(
+            r#","element":{"name":"完了"},"trace":["生成中"]"#,
+            5000,
+        ));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let t = report.waited[0].trace.as_ref().unwrap();
+        assert_eq!(
+            trace_names(t),
+            vec![
+                strs(&["生成中 A", "生成中 B"]),
+                strs(&["生成中 B", "生成中 A"])
+            ]
+        );
+    }
+
+    fn entry(names: Vec<String>) -> TraceEntry {
+        TraceEntry {
+            elapsed_ms: 0,
+            names,
+            window_missing: false,
+            truncated: false,
+        }
+    }
+
+    /// 記録の上限: 件は entry_cap、名前の文字数の合計は char_cap を超えたら古い方から捨てて dropped に数える
+    #[test]
+    fn name_trace_caps_entries_and_chars_and_counts_dropped() {
+        // (a) 件の上限 100: 105 回足すと 100 件、5 つ捨て、残る最初は 6 回目に足したもの
+        let mut t = NameTrace::new(MAX_TRACE_CHARS, MAX_TRACE_ENTRIES);
+        for k in 0..105 {
+            t.push(entry(vec![format!("n{k}")]));
+        }
+        assert_eq!(t.entries.len(), 100);
+        assert_eq!(t.dropped, 5);
+        assert_eq!(t.entries[0].names, vec!["n5".to_string()]);
+        // (b) 文字数の上限 20000: 1600 char の件を 20 回 → 12 件 (19200) が残り、8 つ捨てる
+        let mut t = NameTrace::new(MAX_TRACE_CHARS, MAX_TRACE_ENTRIES);
+        for k in 0..20 {
+            t.push(entry(
+                (0..20)
+                    .map(|i| long_name(&format!("{k:02}-{i:02}")))
+                    .collect(),
+            ));
+        }
+        assert_eq!(t.entries.len(), 12);
+        assert_eq!(t.dropped, 8);
+        let total: usize = t.entries.iter().map(TraceEntry::chars).sum();
+        assert_eq!(total, 19200);
+        assert_eq!(t.chars, total);
+        assert!(t.chars <= MAX_TRACE_CHARS);
+        // (c) 残りが 1000 で 1600 char の件 → 足したばかりの件も捨てる
+        let mut t = NameTrace::new(1000, MAX_TRACE_ENTRIES);
+        let big: Vec<String> = (0..20).map(|i| long_name(&format!("{i:02}"))).collect();
+        t.push(entry(big.clone()));
+        assert_eq!(t.entries.len(), 0);
+        assert_eq!(t.dropped, 1);
+        assert_eq!(t.chars, 0);
+        // 捨てて件が空でも、同じ読みは最後の件 (last) と比べて足さない。dropped は増えない
+        t.push(entry(big));
+        assert_eq!(t.entries.len(), 0);
+        assert_eq!(t.dropped, 1);
+        // (d) 件の上限 3 で 5 回 → 3 件、2 つ捨てる。前の件と同じ読みは足さない (捨てた後も最後の件と比べる)
+        let mut t = NameTrace::new(MAX_TRACE_CHARS, 3);
+        for k in 0..5 {
+            t.push(entry(vec![format!("n{k}")]));
+        }
+        t.push(entry(vec!["n4".to_string()]));
+        assert_eq!(t.entries.len(), 3);
+        assert_eq!(t.dropped, 2);
+    }
+
+    /// 実行器を通さず `wait_for` を呼ぶ (run の予算を `Ctx` に直に置く)。結果と、呼んだ後の残りの予算を返す
+    fn direct_wait(
+        world: &Rc<RefCell<World>>,
+        spec: &WaitSpec<'_>,
+        chars_left: usize,
+        entries_left: usize,
+    ) -> (Result<(), AppError>, Vec<WaitInfo>, usize, usize) {
+        let p = policy(ENABLED);
+        let mut sink = MockSink(world.clone());
+        let desktop = MockDesktop(world.clone());
+        let mut clock = MockClock(world.clone());
+        let mut images = MemoryImages::default();
+        let mut stops = StopSet::new();
+        let mut indicator = MockIndicator(world.clone());
+        let mut input_lock = MockInputLock(world.clone());
+        let mut ex = Executor {
+            policy: &p,
+            sink: &mut sink,
+            desktop: &desktop,
+            clock: &mut clock,
+            stops: &mut stops,
+            images: &mut images,
+            indicator: &mut indicator,
+            input_lock: &mut input_lock,
+        };
+        let mut ctx = Ctx {
+            screen: world.borrow().screen,
+            start_ms: 0,
+            self_elevated: false,
+            self_hwnd: None,
+            host_pids: &[],
+            surface: Surface::Cli,
+            executed: 0,
+            partial: false,
+            batches_sent: 0,
+            shots: Vec::new(),
+            focused: Vec::new(),
+            closed: Vec::new(),
+            waited: Vec::new(),
+            resized: Vec::new(),
+            clipboard: Vec::new(),
+            trace_chars_left: chars_left,
+            trace_entries_left: entries_left,
+        };
+        let mut state = State::default();
+        let r = ex.wait_for(0, spec, &mut state, &mut ctx);
+        (r, ctx.waited, ctx.trace_chars_left, ctx.trace_entries_left)
+    }
+
+    /// 名前が毎回変わり、5 回目の判定で完了の印が出る world (件は 5 つ立つ)
+    fn changing_world() -> Rc<RefCell<World>> {
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 0")];
+        w.elements_seq = (1..5)
+            .map(|k| {
+                let mut list = vec![named(&format!("生成中 {k}"))];
+                if k == 4 {
+                    list.push(done_mark());
+                }
+                (2 * k, list)
+            })
+            .collect();
+        w.shared()
+    }
+
+    /// run の件の予算は Ctx から NameTrace に渡り、記録を返した後に残した分だけ引かれる
+    #[test]
+    fn wait_for_trace_run_entries_budget_wired_through_ctx() {
+        let filter = ElementFilter {
+            name: Some("完了".into()),
+            control_type: None,
+        };
+        let names = strs(&["生成中"]);
+        let spec = WaitSpec {
+            process: "notepad.exe",
+            title: None,
+            element: Some(&filter),
+            text: None,
+            absent: false,
+            foreground: false,
+            trace: Some(&names),
+            timeout_ms: 5000,
+        };
+        // 残りが 3 件なら、5 件のうち古い 2 つを捨てる
+        let (r, waited, _, entries_left) = direct_wait(&changing_world(), &spec, 20000, 3);
+        r.unwrap();
+        let t = waited[0].trace.as_ref().unwrap();
+        assert_eq!(t.len(), 3);
+        assert_eq!(waited[0].trace_dropped, Some(2));
+        assert_eq!(t[0].names, strs(&["生成中 2"]));
+        assert_eq!(entries_left, 0);
+        // 予算が足りれば 5 件が残り、件の数と名前の文字数がその分だけ引かれる
+        let (r, waited, chars_left, entries_left) =
+            direct_wait(&changing_world(), &spec, 20000, 200);
+        r.unwrap();
+        let t = waited[0].trace.as_ref().unwrap();
+        assert_eq!(t.len(), 5);
+        assert_eq!(waited[0].trace_dropped, None);
+        let used: usize = t.iter().map(TraceEntry::chars).sum();
+        assert_eq!(used, 5 * "生成中 0".chars().count());
+        assert_eq!(entries_left, 195);
+        assert_eq!(chars_left, 20000 - used);
+    }
+
+    /// 1 回の run の名前の文字数の予算は、trace つきの wait_for の間で共有される: 1 つ目が 12 件 19200 char を残すと、
+    /// 2 つ目は残り 800 char を上限にして 1600 char の件を捨てる
+    #[test]
+    fn wait_for_trace_run_budget_shared_across_actions() {
+        let mut w = wait_world();
+        w.elements = long_names(1);
+        // 1 つ目: 判定 k (1〜13) の条件の読みは 0 始まりで 2(k-1) 番目。13 回目で完了の印が出る
+        w.elements_seq = (2..=13)
+            .map(|k| {
+                let mut list = long_names(k);
+                if k == 13 {
+                    list.push(done_mark());
+                }
+                (2 * (k - 1), list)
+            })
+            .collect();
+        let world = w.shared();
+        let one = wait_json(r#","element":{"name":"完了"},"trace":["生成中"]"#, 10000);
+        let s = script(&format!("{one},{one}"));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let v = serde_json::to_value(r.unwrap()).unwrap();
+        let first = v["waited"][0]["trace"].as_array().unwrap();
+        assert_eq!(first.len(), 12, "13 件のうち古い 1 つを捨てる");
+        assert_eq!(v["waited"][0]["trace_dropped"], 1);
+        assert_eq!(v["waited"][1]["trace_dropped"], 1, "{}", v["waited"][1]);
+        let second: usize = v["waited"][1]["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|e| e["names"].as_array().unwrap().iter())
+            .map(|n| n.as_str().unwrap().chars().count())
+            .sum();
+        assert!(second <= MAX_TRACE_CHARS - 19200, "{second}");
+    }
+
+    /// trace の読みの失敗は条件の読みと同じ扱い: (a) 探し直して窓が無ければその回は window_missing で待ちは続く
+    /// (b) 窓が残っていれば 8
+    #[test]
+    fn wait_for_trace_read_failure_follows_condition_rule() {
+        let s = script(&wait_json(
+            r#","element":{"name":"完了"},"trace":["生成中"]"#,
+            5000,
+        ));
+        // (a) 1 回目の判定の trace の読み (0 始まりで 1 番目) が失敗し、同じ回の探し直し (find の 1 番目) で窓が無い
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 10%")];
+        w.ui_elements_fail_at = Some((1, BackendError::Os("読めない".into())));
+        w.top_seq = vec![
+            (1, Vec::new()),
+            (2, vec![top(0x20, "notepad.exe", "a.txt - メモ帳")]),
+        ];
+        w.elements_seq = vec![(2, vec![named("生成中 10%"), done_mark()])];
+        let world = w.shared();
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        assert_eq!(report.waited[0].checks, 2, "待ちは続いた");
+        let t = report.waited[0].trace.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(t).unwrap(),
+            serde_json::json!([
+                {"elapsed_ms": 0, "names": [], "window_missing": true},
+                {"elapsed_ms": 250, "names": ["生成中 10%"]},
+            ])
+        );
+        // (b) 窓が残れば 8
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 10%")];
+        w.ui_elements_fail_at = Some((1, BackendError::Os("読めない".into())));
+        let world = w.shared();
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind.exit_code(), 8, "{e}");
+    }
+
+    /// trace の無い待ちの出力は今までどおり (trace と trace_dropped のキーが無い)
+    #[test]
+    fn wait_for_without_trace_output_unchanged() {
+        let world = wait_world().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json("", 1000)),
+        );
+        let v = serde_json::to_value(r.unwrap()).unwrap();
+        assert!(v["waited"][0].get("trace").is_none(), "{v}");
+        assert!(v["waited"][0].get("trace_dropped").is_none(), "{v}");
     }
 
     /// 要素の条件で満たされた waited の element に、フォーカスと状態が出る (D-089。要素の条件は find の問い合わせ)
