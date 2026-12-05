@@ -791,6 +791,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             absent: *absent,
             // 形の誤り (--name / --type / --text との組) は操作列と同じ文で script の検査が断る (D-167)
             foreground: *foreground,
+            trace: None,
             timeout_ms: timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
         },
         _ => {
@@ -4695,6 +4696,7 @@ mod tests {
                 text: None,
                 absent: false,
                 foreground: false,
+                trace: None,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
             }]
         );

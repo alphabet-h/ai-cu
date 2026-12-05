@@ -2027,6 +2027,7 @@ impl Executor<'_> {
                         text,
                         absent,
                         foreground,
+                        trace: _,
                         timeout_ms,
                     } => {
                         let spec = WaitSpec {
