@@ -2418,6 +2418,7 @@ pub fn action_summary(a: &Action) -> String {
             element,
             text,
             absent,
+            foreground,
             ..
         } => {
             let mut s = format!("{kind} {process}");
@@ -2433,6 +2434,9 @@ pub fn action_summary(a: &Action) -> String {
             }
             if let Some(t) = text {
                 s.push_str(&format!(" text=\"{t}\""));
+            }
+            if *foreground {
+                s.push_str(" foreground");
             }
             if *absent {
                 s.push_str(" absent");
@@ -6636,6 +6640,15 @@ mod tests {
             "wait_for notepad.exe \"メモ\" element=保存/button text=\"保存しました\" absent"
         );
         assert_eq!(action_summary(&drag.actions[6]), "wait_for notepad.exe");
+        // 前面の待ち (D-167) は absent の前に foreground
+        let fg = crate::script::Script::from_json(
+            r#"{"version":1,"actions":[{"type":"wait_for","process":"notepad.exe","foreground":true,"absent":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            action_summary(&fg.actions[0]),
+            "wait_for notepad.exe foreground absent"
+        );
         // 画面の待ち (D-081) の要約: 撮る対象 (window、region、全画面) と主な値
         let screen = crate::script::Script::from_json(
             r#"{"version":1,"actions":[{"type":"wait_stable","window":{"process":"app.exe","title":"メモ"},"stable_ms":500},{"type":"wait_change","region":{"x":1,"y":2,"w":30,"h":40},"threshold":0.05},{"type":"wait_stable"}]}"#,

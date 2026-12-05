@@ -2149,6 +2149,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         element: a.element,
                         text: a.text,
                         absent: a.absent,
+                        foreground: false,
                         timeout_ms: a.timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
                     },
                     a.shot,

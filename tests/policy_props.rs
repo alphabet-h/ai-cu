@@ -1007,6 +1007,7 @@ fn arb_action() -> BoxedStrategy<Action> {
             element: None,
             text: None,
             absent: false,
+            foreground: false,
             timeout_ms,
         }),
         arb_wait_stable(),

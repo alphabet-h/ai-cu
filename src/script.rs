@@ -376,6 +376,10 @@ pub enum Action {
         /// true なら「無くなるまで」待つ
         #[serde(default)]
         absent: bool,
+        /// true なら対象の窓が前面になるまで (absent なら前面でなくなるまで) 待つ。element / text と一緒に使えない。
+        /// 待つ間は人のマウスで止めない (D-167)
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        foreground: bool,
         /// 待つ上限 (既定 10000、最大 600000)。0 は 1 回だけ確かめる
         #[serde(default = "default_wait_for_timeout")]
         timeout_ms: u64,
@@ -703,11 +707,18 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             title,
             element,
             text,
+            foreground,
             timeout_ms,
             ..
         } => {
             if process.trim().is_empty() {
                 return Some("wait_for の process が空".into());
+            }
+            if *foreground && (element.is_some() || text.is_some()) {
+                return Some(
+                    "wait_for の foreground は element / text と一緒に使えない (窓の前面だけを待つ)"
+                        .into(),
+                );
             }
             if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
                 return Some("wait_for の title は省略するか、空でない文字列にする".into());
@@ -1449,6 +1460,7 @@ mod tests {
                 element: None,
                 text: None,
                 absent: false,
+                foreground: false,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
             }
         );
@@ -1464,6 +1476,7 @@ mod tests {
                 }),
                 text: Some("保存しました".into()),
                 absent: true,
+                foreground: false,
                 timeout_ms: 500,
             }
         );
@@ -1500,6 +1513,7 @@ mod tests {
             element: None,
             text: None,
             absent: false,
+            foreground: false,
             timeout_ms: 100,
         };
         let with = |f: &dyn Fn(&mut Action)| {
@@ -1605,6 +1619,56 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    /// wait_for の foreground (D-167): true で読め、false はシリアライズに出さない
+    #[test]
+    fn script_wait_for_foreground_parses_and_skips_false_in_output() {
+        let s = Script::from_json(
+            r#"{"version":1,"actions":[{"type":"wait_for","process":"notepad.exe","foreground":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.actions[0],
+            Action::WaitFor {
+                process: "notepad.exe".into(),
+                title: None,
+                element: None,
+                text: None,
+                absent: false,
+                foreground: true,
+                timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
+            }
+        );
+        assert!(shape_issue(&s.actions[0]).is_none());
+        let v = serde_json::to_value(&s.actions[0]).unwrap();
+        assert_eq!(v["foreground"], true);
+        let mut off = s.actions[0].clone();
+        if let Action::WaitFor { foreground, .. } = &mut off {
+            *foreground = false;
+        }
+        let v = serde_json::to_value(&off).unwrap();
+        assert!(v.get("foreground").is_none(), "{v}");
+    }
+
+    /// wait_for の foreground (D-167) は element / text と一緒に使えない。absent とは重ねてよい
+    #[test]
+    fn script_wait_for_foreground_rejects_element_or_text() {
+        let parse = |extra: &str| {
+            Script::from_json(&format!(
+                r#"{{"version":1,"actions":[{{"type":"wait_for","process":"notepad.exe","foreground":true{extra}}}]}}"#
+            ))
+            .unwrap()
+            .actions
+            .remove(0)
+        };
+        for extra in [r#","element":{"name":"保存"}"#, r#","text":"保存しました""#] {
+            let a = parse(extra);
+            let issue = shape_issue(&a).unwrap_or_else(|| panic!("{a:?}"));
+            assert!(issue.starts_with("wait_for の"), "{issue}");
+            assert!(issue.contains("foreground"), "{issue}");
+        }
+        assert!(shape_issue(&parse(r#","absent":true"#)).is_none());
     }
 
     /// wait_stable と wait_change (D-081): 最小 (type だけ) と全フィールドつきの解析、既定値 (stable_ms 300、

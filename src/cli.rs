@@ -768,6 +768,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             }),
             text: text.clone(),
             absent: *absent,
+            foreground: false,
             timeout_ms: timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
         },
         _ => {
@@ -4618,6 +4619,7 @@ mod tests {
                 element: None,
                 text: None,
                 absent: false,
+                foreground: false,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
             }]
         );

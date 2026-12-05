@@ -102,6 +102,9 @@ pub enum Step {
         #[serde(skip_serializing_if = "Option::is_none")]
         text: Option<String>,
         absent: bool,
+        /// 対象の窓が前面になるまで (absent なら前面でなくなるまで) 待つ (D-167)。false は出力に出さない
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        foreground: bool,
         timeout_ms: u64,
     },
     /// 画面が落ち着く / 変わるまで待つ (D-081)。撮る対象は `Capture` と同じ (`window` は撮るたびに矩形を解く)。
@@ -438,6 +441,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             element,
             text,
             absent,
+            foreground,
             timeout_ms,
         } => vec![Step::WaitFor {
             process: process.clone(),
@@ -445,6 +449,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             element: element.clone(),
             text: text.clone(),
             absent: *absent,
+            foreground: *foreground,
             timeout_ms: *timeout_ms,
         }],
         Action::WaitStable {
@@ -1079,6 +1084,7 @@ mod tests {
             element: Some(filter.clone()),
             text: Some("保存しました".into()),
             absent: true,
+            foreground: false,
             timeout_ms: 1234,
         })
         .unwrap();
@@ -1090,6 +1096,7 @@ mod tests {
                 element: Some(filter),
                 text: Some("保存しました".into()),
                 absent: true,
+                foreground: false,
                 timeout_ms: 1234,
             }]
         );
@@ -1111,6 +1118,7 @@ mod tests {
             element: None,
             text: None,
             absent: false,
+            foreground: false,
             timeout_ms: 0,
         })
         .unwrap();
@@ -1120,6 +1128,33 @@ mod tests {
             serde_json::json!({"step":"wait_for","process":"notepad.exe","absent":false,"timeout_ms":0})
         );
         assert_eq!(time_budget_ms(&minimal), 0);
+    }
+
+    /// wait_for の foreground (D-167) はドライランの出力に true のときだけ出る
+    #[test]
+    fn plan_wait_for_foreground_in_dry_run_only_when_true() {
+        let action = |foreground| Action::WaitFor {
+            process: "notepad.exe".into(),
+            title: None,
+            element: None,
+            text: None,
+            absent: false,
+            foreground,
+            timeout_ms: 0,
+        };
+        let on = plan(&action(true)).unwrap();
+        assert!(matches!(
+            on[0],
+            Step::WaitFor {
+                foreground: true,
+                ..
+            }
+        ));
+        let v = serde_json::to_value(&on[0]).unwrap();
+        assert_eq!(v["foreground"], true, "{v}");
+        let off = plan(&action(false)).unwrap();
+        let v = serde_json::to_value(&off[0]).unwrap();
+        assert!(v.get("foreground").is_none(), "{v}");
     }
 
     /// screenshot の window と scale (D-053) と max_edge (D-072) は、そのまま Capture の手順に乗る (矩形は実行時に解く)

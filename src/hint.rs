@@ -126,10 +126,12 @@ pub enum Hint {
     ClipboardBusy,
     /// clipboard: 空にした後に置けず、空にして閉じた (8、partial。D-157)。人の元の中身は失われた。CLI と MCP で同じ文
     ClipboardEmptied,
+    /// wait_for の foreground: 時間切れ (15。D-167)。人に前面にしてもらう待ちの待ち直しを許す。CLI と MCP で同じ文
+    ForegroundWait,
 }
 
 impl Hint {
-    pub const ALL: [Hint; 47] = [
+    pub const ALL: [Hint; 48] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -177,9 +179,12 @@ impl Hint {
         Hint::ClipboardUserActive,
         Hint::ClipboardBusy,
         Hint::ClipboardEmptied,
+        Hint::ForegroundWait,
     ];
 }
 
+/// wait_for の foreground の時間切れ (15。D-167)。CLI と MCP で同じ文。人の操作の待ちだけ、同じ条件での待ち直しを許す
+pub const FOREGROUND_WAIT_HINT: &str = "対象の窓が時間内に前面にならなかった (absent なら前面のままだった)。何も送っていない。人に対象の窓を前面にしてもらうのを待っているなら、同じ条件で待ち直してよい (人の操作の待ちは「同じ条件で繰り返し待たない」の例外)。待ち直す前に、人に頼んだかと、windows の foreground で今の前面を確かめる (対象が開いたダイアログが前面なら、windows ではダイアログが foreground になるが、この待ちは前面と数える)。前面にしようとして click、Alt+Tab、他のツールを使わない";
 /// clipboard: 人が操作中 (CLI。D-157)。close の `CLOSE_USER_ACTIVE_HINT` の言い方にそろえる
 pub const CLIPBOARD_USER_ACTIVE_HINT: &str = "クリップボードは書き換えていない。人がマウスやキーボードを使っている最中 (ai-cu 自身の入力の直後も含む) なので置かなかった (クリップボードは前面のアプリによらず 1 つなので、人のコピーと貼り付けを壊さない)。clipboard は入力の前に置く ([clipboard, click 欄, key ctrl+v])。入力の後に置くなら、前に 3 秒以上の wait を置くか、clipboard を別の呼び出しにする。そうでなければ数秒待って 1 回だけ再試行し、だめなら人間に確かめる";
 /// clipboard: 人が操作中 (MCP。D-073、D-157)。待つ時間は `status` の `retry_after_ms`
@@ -401,6 +406,8 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         // 道具やサブコマンドの名前を含まない文なので、CLI と MCP で同じ (D-157)
         Hint::ClipboardBusy => CLIPBOARD_BUSY_HINT,
         Hint::ClipboardEmptied => CLIPBOARD_EMPTIED_HINT,
+        // 道具やサブコマンドの名前を含まない文なので、CLI と MCP で同じ (D-167)
+        Hint::ForegroundWait => FOREGROUND_WAIT_HINT,
     }
 }
 
@@ -730,6 +737,7 @@ mod tests {
                 Hint::ClipboardBusy => 44,
                 Hint::ClipboardEmptied => 45,
                 Hint::FocusRefusedConsole => 46,
+                Hint::ForegroundWait => 47,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1004,7 +1012,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 47);
+        assert_eq!(Hint::ALL.len(), 48);
     }
 
     /// 途中で前面が変わった (D-100): 途中まで送ったと言い、残りだけを送るよう勧め、全文の送り直しを止める
@@ -1139,6 +1147,27 @@ mod tests {
         assert!(mcp.contains("繰り返し待たない"), "{mcp}");
         assert!(mcp.contains("executed"), "{mcp}");
         for word in ["windows", "find", "text", "shot"] {
+            assert!(mcp.contains(word), "{word}: {mcp}");
+        }
+    }
+
+    /// 前面の待ちの 15 の文 (D-167): CLI と MCP で同じ文で、コマンド名を含まない。15 の既定の文とは違い、
+    /// 人の操作の待ちに限って待ち直しを許し、windows で前面を確かめることと、前面にする回り道をしないことを書く
+    #[test]
+    fn foreground_wait_hint_is_same_on_both_surfaces_and_allows_rewait() {
+        let mcp = hint(Hint::ForegroundWait, Surface::Mcp);
+        assert_eq!(mcp, hint(Hint::ForegroundWait, Surface::Cli));
+        assert_eq!(mcp, FOREGROUND_WAIT_HINT);
+        assert_ne!(mcp, ErrorKind::WaitTimeout.hint());
+        assert!(!mcp.contains("ai-cu"), "{mcp}");
+        assert!(!mcp.contains("--"), "{mcp}");
+        for word in [
+            "何も送っていない",
+            "待ち直してよい",
+            "windows",
+            "foreground",
+            "ダイアログ",
+        ] {
             assert!(mcp.contains(word), "{word}: {mcp}");
         }
     }
