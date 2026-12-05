@@ -2325,6 +2325,30 @@ mod tests {
         );
     }
 
+    /// 手引きの全文の「要素を探す」節は、wait_for の `trace` が名前の移り変わりを `waited[].trace` と
+    /// 15 の `error.detail.trace` に返すことと、終わりの条件を完了の印にすることを 1 行に書き、操作列の種類の一覧と
+    /// ほかのコマンドの wait-for の行にも `trace` を書く。要点版は上限 (21000 バイト) のほぼ上限なので、その行は
+    /// 要点版に入れない (D-169)
+    #[test]
+    fn guide_mentions_wait_for_trace() {
+        let lines: Vec<&str> = GUIDE
+            .lines()
+            .filter(|l| l.contains("`trace`") && l.contains("`error.detail.trace`"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines[0];
+        assert!(line.contains("`waited[].trace`"), "{line}");
+        assert!(line.contains("完了の印"), "{line}");
+        assert!(
+            GUIDE.contains("`foreground`、`trace`、`timeout_ms`"),
+            "{GUIDE}"
+        );
+        assert!(GUIDE.contains("[--foreground] [--trace NAME]"), "{GUIDE}");
+        let s = guide_summary();
+        assert!(!s.lines().any(|l| l == line), "要点版に入っている: {line}");
+        assert!(!s.contains("error.detail.trace"), "{s}");
+    }
+
     /// 手引きの全文の操作列の節に、修飾キーを押したままのクリック (`modifiers`) の 1 文がある。
     /// 要点版は上限 (21000 バイト) のほぼ上限なので、その行は要点版には入れない (D-137)
     #[test]
