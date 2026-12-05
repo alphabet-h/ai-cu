@@ -158,7 +158,8 @@ pub struct ShotInfo {
     pub y: i32,
     pub width: u32,
     pub height: u32,
-    /// 画像の縮尺 (D-053)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)
+    /// 画像の縮尺 (D-053。実際に掛けた値)。1 以下なら縮小、2 以上の整数なら最近傍の拡大 (D-170)。
+    /// 画像の点 (px, py) は画面の (x + px / scale, y + py / scale)
     pub scale: f64,
     /// `window` で指定して撮ったウィンドウ (D-053)。取り違えに気づけるよう結果に出す
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1636,7 +1637,7 @@ struct ScreenWatch {
     window: Option<WindowInfo>,
     /// 最後の比較の差 (stable は直前との差、change は基準との差)。比べる前に終わったなら None
     last_diff: Option<f64>,
-    /// 最後に撮った縮める前の画像 (screenshot の settle はこれを保存する。撮り直さない)
+    /// 最後に撮った縮尺を掛ける前の画像 (screenshot の settle はこれを保存する。撮り直さない)
     frame: Image,
 }
 
@@ -3595,7 +3596,7 @@ impl Executor<'_> {
     }
 
     /// screenshot。`settle` があれば、撮る前に `wait_stable` と同じ判定 (`watch_screen`) で落ち着くのを待ち、
-    /// 落ち着いたときか時間切れのときの最後のフレームを縮めて保存する (撮り直さない。時間切れも成功。D-081)。
+    /// 落ち着いたときか時間切れのときの最後のフレームに縮尺 (`rescale`) を掛けて保存する (撮り直さない。時間切れも成功。D-081)。
     /// 撮った 1 枚を返す (操作列の撮影は呼び手が `ctx.shots` に積む。on_error の 1 枚は積まない。D-158)
     fn capture(
         &mut self,
@@ -3624,9 +3625,9 @@ impl Executor<'_> {
             }
         };
         let window = window.as_ref().map(ShotWindow::of);
-        // 長辺の上限 (D-072): 矩形が決まってから、scale と max_edge / 長辺 の小さい方にする。結果の scale もこの値
+        // 実際の縮尺は矩形が決まってから `effective_scale` で決める (縮小は D-072、拡大は D-170)。結果の scale もこの値
         let scale = crate::image::effective_scale(spec.scale, spec.max_edge, rect.w, rect.h);
-        let img = crate::image::downscale(&img, scale);
+        let img = crate::image::rescale(&img, scale);
         let saved = self
             .images
             .write_png(spec.path, &img)
@@ -3650,7 +3651,7 @@ impl Executor<'_> {
     /// `window` なら撮る直前に矩形を解く (D-053。撮影の矩形の規則もその中で通す。`window` が隠れていれば
     /// `OCCLUDED_GRACE_MS` まで 50 ms ごとに入力デスクトップの判定から解き直す。D-082)、region と全画面なら撮影の
     /// 矩形の規則 → deny の窓が見えていないか (D-077。window の経路も通す。隠れの確認の間引きが見ない所を拾う) →
-    /// 撮る。返すのは撮った矩形、ウィンドウ、縮める前の画像と、使った隠れの猶予の長さ (ms。使わなければ 0)
+    /// 撮る。返すのは撮った矩形、ウィンドウ、縮尺を掛ける前の画像と、使った隠れの猶予の長さ (ms。使わなければ 0)
     fn grab(
         &mut self,
         rect: Option<Rect>,
@@ -7865,7 +7866,24 @@ mod tests {
         assert_eq!((saved.width, saved.height), (20, 10));
     }
 
-    /// 長辺の上限 (D-072): 縮尺は scale と max_edge / 長辺 の小さい方。結果の scale に実際の値が入る。原点は変わらない
+    /// 拡大 (D-170): 2 以上の整数の scale は保存する画像を最近傍で拡げ、結果の scale と大きさに反映する。原点は変わらない
+    #[test]
+    fn screenshot_integer_scale_upscales_saved_image() {
+        let world = World::new().shared();
+        let s = script(
+            r#"{"type":"screenshot","path":"a.png","region":{"x":10,"y":20,"w":40,"h":20},"scale":3}"#,
+        );
+        let (r, images) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let shot = &report.screenshots[0];
+        assert_eq!((shot.x, shot.y, shot.width, shot.height), (10, 20, 120, 60));
+        assert_eq!(shot.scale, 3.0);
+        let saved = &images.written[0].1;
+        assert_eq!((saved.width, saved.height), (120, 60));
+        assert_eq!(saved.rgba.len(), 120 * 60 * 4);
+    }
+
+    /// 長辺の上限 (D-072。scale が 1 以下のときの規則): 縮尺は scale と max_edge / 長辺 の小さい方。結果の scale に実際の値が入る。原点は変わらない
     #[test]
     fn screenshot_max_edge_shrinks_long_edge_and_reports_effective_scale() {
         let region = r#""region":{"x":10,"y":20,"w":40,"h":20}"#;

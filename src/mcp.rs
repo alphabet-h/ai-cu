@@ -464,11 +464,11 @@ fn schema_region() -> Value {
 }
 
 fn schema_scale() -> Value {
-    json!({ "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "保存する画像の縮尺 (既定 1)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)。長辺は既定で max_edge (1568) まで縮むので、さらに小さくしたいときに使う" })
+    json!({ "type": "number", "exclusiveMinimum": 0, "maximum": crate::image::MAX_UPSCALE, "description": format!("保存する画像の縮尺 (既定 1)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)。長辺は既定で max_edge ({DEFAULT_MCP_MAX_EDGE}) まで縮むので、さらに小さくしたいときに使う。1 より大きい値は 2〜{} の整数で最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。出力の長辺は max_edge (既定 {DEFAULT_MCP_MAX_EDGE}) を超えない整数倍に落ち、元の長辺が既に超えるなら拡大しない (結果の scale に実際の値が入る)", crate::image::MAX_UPSCALE) })
 }
 
 fn schema_max_edge() -> Value {
-    json!({ "type": "integer", "minimum": 1, "description": "画像の長辺の上限 (ピクセル。既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、結果の scale に実際の値が入る。縮めたくなければ大きい値を渡す" })
+    json!({ "type": "integer", "minimum": 1, "description": format!("画像の長辺の上限 (ピクセル。既定 {DEFAULT_MCP_MAX_EDGE})。縮尺は scale と max_edge / 長辺 の小さい方で、結果の scale に実際の値が入る。縮めたくなければ大きい値を渡す。拡大 (scale が 2 以上) は、長辺が max_edge (大きい値も {limit} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない。拡大と組むときは大きい値を渡さない (モデルの長辺の上限を超える)", limit = crate::image::UPSCALE_EDGE_LIMIT) })
 }
 
 fn schema_window() -> Value {
@@ -795,7 +795,11 @@ pub fn tools() -> Vec<Value> {
         tool(
             "shot",
             "画面を撮る",
-            "画面の矩形 (region) または対象のウィンドウ (window) を png に撮り、結果の image に入れる (path を書けばファイルにも保存)。どちらも省くと全画面 (既定の設定では拒否)。人が操作中 (最後の入力から min_idle_ms 未満) なら撮らずに user_active。対象の一部が別のウィンドウに隠れていれば foreground_guard (先に focus)。設定で拒否されたウィンドウが矩形に見えていれば撮らずに foreground_guard。既定で長辺を 1568 に縮める (max_edge。scale と小さい方)",
+            &format!(
+                "画面の矩形 (region) または対象のウィンドウ (window) を png に撮り、結果の image に入れる (path を書けばファイルにも保存)。どちらも省くと全画面 (既定の設定では拒否)。人が操作中 (最後の入力から min_idle_ms 未満) なら撮らずに user_active。対象の一部が別のウィンドウに隠れていれば foreground_guard (先に focus)。設定で拒否されたウィンドウが矩形に見えていれば撮らずに foreground_guard。既定で長辺を {DEFAULT_MCP_MAX_EDGE} に縮める (max_edge。scale と小さい方)。scale が 2〜{} の整数なら最近傍で拡大し、長辺が max_edge (大きい値も {} まで) を超えない整数倍に落ちる (元の長辺が既に超えるなら拡大しない)",
+                crate::image::MAX_UPSCALE,
+                crate::image::UPSCALE_EDGE_LIMIT
+            ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "region": schema_region(), "scale": schema_scale(), "max_edge": schema_max_edge(), "path": { "type": "string", "description": "png の保存先 (省略可。.png に限る)" }, "inline": schema_inline() } }),
             read_only(),
         ),
@@ -1276,10 +1280,9 @@ fn parse_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T, AppError>
 }
 
 fn check_scale(scale: f64) -> Result<(), AppError> {
-    if scale.is_finite() && scale > 0.0 && scale <= 1.0 {
-        Ok(())
-    } else {
-        Err(usage(format!("scale は 0 より大きく 1 以下: {scale}")))
+    match crate::image::scale_issue(scale) {
+        None => Ok(()),
+        Some(m) => Err(usage(format!("{m}: {scale}"))),
     }
 }
 
@@ -4852,6 +4855,65 @@ mod tests {
         );
         assert_eq!(text_json(&r)["error"]["code"], "usage", "{r}");
         assert_eq!(exit_code(&r), 2);
+    }
+
+    /// MCP の `shot` の拡大 (D-170): 2 以上の整数の scale は最近傍で拡げ、出力の長辺は既定の max_edge (1568) を
+    /// 超えない整数倍に落ちる。1.5 は usage。schema の scale の maximum は MAX_UPSCALE
+    #[test]
+    fn mcp_shot_upscale_respects_default_max_edge() {
+        let dir = unique_temp_dir("mcp-shot-upscale");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let mut s = f.server(paths(&floor));
+        for (id, (rw, rh), scale, (w, h), expect) in [
+            (1, (8, 4), 4, (32, 16), 4.0),
+            (2, (200, 100), 16, (1400, 700), 7.0),
+        ] {
+            let args = json!({ "region": { "x": 0, "y": 0, "w": rw, "h": rh }, "scale": scale });
+            let r = reply(&mut s, &call(id, "shot", args.clone()));
+            assert_eq!(r["result"]["isError"], false, "{args} {r}");
+            let v = text_json(&r);
+            assert_eq!(v["scale"], expect, "{args} {v}");
+            assert_eq!(
+                (v["width"].as_u64(), v["height"].as_u64()),
+                (Some(w), Some(h)),
+                "{args} {v}"
+            );
+            let data = r["result"]["content"][1]["data"].as_str().unwrap();
+            let img = crate::image::decode_png(&base64_decode(data).unwrap()).unwrap();
+            assert_eq!((img.width as u64, img.height as u64), (w, h), "{args}");
+        }
+        let r = reply(
+            &mut s,
+            &call(
+                3,
+                "shot",
+                json!({ "region": { "x": 0, "y": 0, "w": 8, "h": 4 }, "scale": 1.5 }),
+            ),
+        );
+        let e = &text_json(&r)["error"];
+        assert_eq!(e["code"], "usage", "{r}");
+        assert!(e["message"].as_str().unwrap().contains("1.5"), "{e}");
+        // schema: 道具 shot、各道具の shot オブジェクト、run の screenshot の scale.maximum
+        let t = tools();
+        let tool = |n: &str| t.iter().find(|x| x["name"] == n).unwrap().clone();
+        let max = crate::image::MAX_UPSCALE;
+        assert_eq!(
+            tool("shot")["inputSchema"]["properties"]["scale"]["maximum"],
+            max
+        );
+        assert_eq!(
+            tool("click")["inputSchema"]["properties"]["shot"]["properties"]["scale"]["maximum"],
+            max
+        );
+        let shot_action = tool("run")["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["type"]["const"] == "screenshot")
+            .unwrap()
+            .clone();
+        assert_eq!(shot_action["properties"]["scale"]["maximum"], max);
     }
 
     /// 各道具の shot オブジェクトの max_edge 0 は usage (2)。run の screenshot の 0 は操作列の形の誤り (3) (D-072)

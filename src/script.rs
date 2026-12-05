@@ -372,10 +372,13 @@ pub enum Action {
         /// 撮る対象のウィンドウ (D-053)。矩形は撮る直前に `focus` と同じ探し方で解く
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window: Option<WindowTarget>,
-        /// 保存する画像の縮尺 (0 より大きく 1 以下。既定 1)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)
+        /// 保存する画像の縮尺 (0 より大きく 1 以下、または 2〜16 の整数 (最近傍で拡大。D-170)。既定 1)。
+        /// 画像の点 (px, py) は画面の (x + px / scale, y + py / scale)
         #[serde(default = "default_scale")]
         scale: f64,
-        /// 長辺の上限 (1 以上、物理ピクセル)。縮尺は scale と max_edge / 長辺 の小さい方 (D-072)
+        /// 長辺の上限 (1 以上、物理ピクセル)。縮尺は scale と max_edge / 長辺 の小さい方 (D-072)。
+        /// 拡大 (scale が 2 以上) は、長辺が max_edge (無ければ 4096。大きい値も 4096 まで) を超えない整数倍に落ちる。
+        /// 元の長辺が既にそれを超えるなら拡大しない (D-170)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_edge: Option<u32>,
         /// 撮る前に画面が落ち着くのを待つ (D-081)。省略すると待たずに撮る
@@ -726,8 +729,8 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             if let Some(m) = capture_target_issue("screenshot", region.as_ref(), window.as_ref()) {
                 return Some(m);
             }
-            if !(scale.is_finite() && *scale > 0.0 && *scale <= 1.0) {
-                return Some("screenshot の scale は 0 より大きく 1 以下".into());
+            if let Some(m) = crate::image::scale_issue(*scale) {
+                return Some(format!("screenshot の {m}"));
             }
             if *max_edge == Some(0) {
                 return Some("screenshot の max_edge は 1 以上".into());
@@ -1416,7 +1419,8 @@ mod tests {
         }
     }
 
-    /// screenshot の window (D-053): region と排他。process は必須、title は省略可。scale は 0 より大きく 1 以下
+    /// screenshot の window (D-053): region と排他。process は必須、title は省略可。
+    /// scale は 0 より大きく 1 以下、または 2 以上 16 以下の整数 (D-170)
     #[test]
     fn script_parses_screenshot_window_and_scale_and_rejects_bad_shapes() {
         let s = Script::from_json(
@@ -1489,6 +1493,20 @@ mod tests {
             .is_err(),
             "未知のフィールドは拒否"
         );
+    }
+
+    /// screenshot の scale (D-170): 2 以上 16 以下の整数は拡大として通り、1 より大きい非整数と 16 を超える値は形の誤り
+    #[test]
+    fn script_screenshot_scale_accepts_integer_upscale_and_rejects_fractions_above_one() {
+        let s = Script::from_json(
+            r#"{"version":1,"actions":[{"type":"screenshot","path":"a.png","region":{"x":0,"y":0,"w":4,"h":4},"scale":4},{"type":"screenshot","path":"b.png","region":{"x":0,"y":0,"w":4,"h":4},"scale":1.5},{"type":"screenshot","path":"c.png","region":{"x":0,"y":0,"w":4,"h":4},"scale":17}]}"#,
+        )
+        .unwrap();
+        assert_eq!(shape_issue(&s.actions[0]), None);
+        for a in &s.actions[1..] {
+            let m = shape_issue(a).expect("形の誤り");
+            assert!(m.starts_with("screenshot の scale は"), "{m}");
+        }
     }
 
     /// screenshot の max_edge (D-072): 書けば読み、書かなければ None。0 は形の誤り。null は省略と同じ
