@@ -31,10 +31,10 @@ pub use crate::runner::{DeviceFactory, RealDevices};
 use crate::runner::{RunOptions, read_script_file, require_dpi};
 use crate::script::{
     Action, ActionKind, Button, CLIPBOARD_MAX_CHARS, ClickModifier, DEFAULT_DRAG_MS,
-    DEFAULT_DRAG_STEPS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS,
-    DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter, ErrorShot,
-    MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MIN_STABLE_MS, OnError, Pos, RESIZE_MAX, Region, ResizeArea,
-    SCRIPT_VERSION, Script, Settle, WindowTarget,
+    DEFAULT_DRAG_STEPS, DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE,
+    DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter,
+    ErrorShot, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MIN_STABLE_MS, OnError, Pos, RESIZE_MAX, Region,
+    ResizeArea, SCRIPT_VERSION, Script, Settle, WindowTarget,
 };
 use crate::validate::{Validation, validate};
 
@@ -723,7 +723,11 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
         Command::Clipboard { text, .. } => Action::Clipboard {
             text: text_or_stdin(text, stdin)?,
         },
-        Command::Key { keys, .. } => Action::Key { keys: keys.clone() },
+        Command::Key { keys, .. } => Action::Key {
+            keys: keys.clone(),
+            repeat: 1,
+            interval_ms: DEFAULT_KEY_INTERVAL_MS,
+        },
         Command::Focus { process, title, .. } => Action::Focus {
             process: process.clone(),
             title: title.clone(),

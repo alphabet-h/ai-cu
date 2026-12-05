@@ -122,6 +122,10 @@ pub struct Validation {
     /// 各操作の手順 (ドライランの出力に使う)。形の誤りがある操作は空
     #[serde(skip)]
     pub plans: Vec<Vec<Step>>,
+    /// 各操作の key の回数 (D-168)。key なら `repeat`、それ以外は 0。`plans` と同じ長さ。
+    /// 失敗の進み具合の `keys_sent` を出すかを実行器が引く (添字で直に引かず `get`)
+    #[serde(skip)]
+    pub key_repeats: Vec<u32>,
     /// 失敗のとき撮る 1 枚の計画 (D-158。`Step::Capture`)。on_error が無いか形の誤りなら None
     #[serde(skip)]
     pub on_error: Option<Step>,
@@ -159,12 +163,18 @@ impl Validation {
 pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Validation {
     let mut issues = Vec::new();
     let mut plans = Vec::new();
+    let mut key_repeats = Vec::new();
     if let Err(d) = policy.check_action_count(script.actions.len()) {
         issues.push(Issue::denied(None, d));
     }
     let mut total_sleep: u64 = 0;
     let cwd = current_dir_or_empty();
     for (i, action) in script.actions.iter().enumerate() {
+        // plans と同じく、形の誤りの枝でも積んで長さをそろえる
+        key_repeats.push(match action {
+            Action::Key { repeat, .. } => *repeat,
+            _ => 0,
+        });
         let Some(mut steps) = check_one(i, action, policy, screen, &cwd, &mut issues) else {
             plans.push(Vec::new());
             continue;
@@ -200,6 +210,7 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
     Validation {
         issues,
         plans,
+        key_repeats,
         on_error,
     }
 }
@@ -280,7 +291,8 @@ fn check_action_policy(
         }
     }
     match action {
-        Action::Key { keys } => {
+        // 組み合わせで 1 回判定する (repeat で変わらない。D-168)
+        Action::Key { keys, .. } => {
             if let Ok(combo) = keys.parse::<KeyCombo>()
                 && let Err(d) = policy.check_key(&combo)
             {
@@ -737,6 +749,33 @@ mod tests {
         let v = validate(&close, &tight, None);
         assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
         assert!(v.issues[0].message.contains("close"), "{:?}", v.issues);
+    }
+
+    /// key の repeat の待ちの合計 ((repeat - 1) × interval_ms + KEY_SETTLE_MS) は時間の予算に数える (D-168)。
+    /// 超えれば 4 (`limits.max_duration_ms`) で何も送らない。キーの規則は組み合わせで 1 回
+    #[test]
+    fn validate_key_repeat_counts_intervals_in_duration() {
+        let key = script(r#"{"type":"key","keys":"down","repeat":3,"interval_ms":500}"#);
+        let budget = 500 + 500 + crate::plan::KEY_SETTLE_MS + DEADLINE_MARGIN_MS;
+        let fits = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = {budget}\n"));
+        let v = validate(&key, &fits, None);
+        assert!(v.ok(), "{:?}", v.issues);
+        assert_eq!(v.key_repeats, vec![3]);
+        let tight = policy(&format!(
+            "{ENABLED}[limits]\nmax_duration_ms = {}\n",
+            budget - 1
+        ));
+        let v = validate(&key, &tight, None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
+        assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+        assert_eq!(v.issues[0].rule, Some("limits.max_duration_ms"));
+        // 形の誤りの枝でも key_repeats は plans と同じ長さ
+        let mixed = script(
+            r#"{"type":"key","keys":"a","repeat":0},{"type":"wait","ms":1},{"type":"key","keys":"b","repeat":2}"#,
+        );
+        let v = validate(&mixed, &policy(ENABLED), None);
+        assert_eq!(v.key_repeats, vec![0, 0, 2]);
+        assert_eq!(v.key_repeats.len(), v.plans.len());
     }
 
     /// resize の対象 (D-150): close と同じく対象のプロセスを allow / deny に通し、deny.actions でも止められる。

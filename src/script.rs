@@ -196,6 +196,29 @@ fn default_type_interval() -> u64 {
     DEFAULT_TYPE_INTERVAL_MS
 }
 
+/// `key` の `interval_ms` の既定 (D-168)。`plan::KEY_SETTLE_MS` と同じ値だが、意味が違う (回と回の間の待ち)
+pub const DEFAULT_KEY_INTERVAL_MS: u64 = 50;
+/// `key` の `repeat` の上限 (D-168)
+pub const MAX_KEY_REPEAT: u32 = 100;
+/// `key` の `interval_ms` の上限 (D-168。`type` の `interval_ms` とそろえる)
+pub const MAX_KEY_INTERVAL_MS: u64 = 1000;
+
+fn default_key_repeat() -> u32 {
+    1
+}
+
+fn is_default_key_repeat(n: &u32) -> bool {
+    *n == default_key_repeat()
+}
+
+fn default_key_interval() -> u64 {
+    DEFAULT_KEY_INTERVAL_MS
+}
+
+fn is_default_key_interval(ms: &u64) -> bool {
+    *ms == DEFAULT_KEY_INTERVAL_MS
+}
+
 /// `wait_for` の `timeout_ms` の既定 (D-068)。起動や描画の待ちに足り、MCP のクライアントの制限時間にも収まる
 pub const DEFAULT_WAIT_FOR_TIMEOUT_MS: u64 = 10_000;
 
@@ -318,8 +341,21 @@ pub enum Action {
         #[serde(default = "default_type_interval")]
         interval_ms: u64,
     },
+    /// 同じ組み合わせを `repeat` 回送り、回と回の間に `interval_ms` 待つ (D-168)
     Key {
         keys: String,
+        /// 送る回数 (1〜100。既定 1)。1 なら出力に出さない
+        #[serde(
+            default = "default_key_repeat",
+            skip_serializing_if = "is_default_key_repeat"
+        )]
+        repeat: u32,
+        /// 回と回の間の待ち (ミリ秒。0〜1000。既定 50)。既定なら出力に出さない
+        #[serde(
+            default = "default_key_interval",
+            skip_serializing_if = "is_default_key_interval"
+        )]
+        interval_ms: u64,
     },
     Wait {
         ms: u64,
@@ -649,7 +685,22 @@ pub fn shape_issue(action: &Action) -> Option<String> {
         Action::Type { text, .. } if text.chars().any(forbidden_control) => {
             Some("type の text に改行とタブ以外の制御文字は使えない".into())
         }
-        Action::Key { keys } => keys.parse::<KeyCombo>().err(),
+        Action::Key {
+            keys,
+            repeat,
+            interval_ms,
+        } => {
+            if let Err(m) = keys.parse::<KeyCombo>() {
+                return Some(m);
+            }
+            if *repeat == 0 || *repeat > MAX_KEY_REPEAT {
+                return Some(format!("key の repeat は 1 から {MAX_KEY_REPEAT}"));
+            }
+            if *interval_ms > MAX_KEY_INTERVAL_MS {
+                return Some(format!("key の interval_ms は {MAX_KEY_INTERVAL_MS} 以下"));
+            }
+            None
+        }
         Action::Wait { ms } if *ms > MAX_SINGLE_WAIT_MS => {
             Some(format!("wait の ms は {MAX_SINGLE_WAIT_MS} 以下"))
         }
@@ -1621,6 +1672,73 @@ mod tests {
         }
     }
 
+    /// key の repeat と interval_ms (D-168): 読めて、既定の値はシリアライズに出さない
+    #[test]
+    fn script_key_repeat_parses_and_skips_defaults_in_output() {
+        let s = Script::from_json(
+            r#"{"version":1,"actions":[{"type":"key","keys":"down","repeat":20,"interval_ms":60}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.actions[0],
+            Action::Key {
+                keys: "down".into(),
+                repeat: 20,
+                interval_ms: 60,
+            }
+        );
+        assert!(shape_issue(&s.actions[0]).is_none());
+        let v = serde_json::to_value(&s.actions[0]).unwrap();
+        assert_eq!(v["repeat"], 20);
+        assert_eq!(v["interval_ms"], 60);
+        // 何も書かない key と、既定の値を明示した key は同じ値になり、どちらも 2 つのキーを出さない
+        let bare =
+            Script::from_json(r#"{"version":1,"actions":[{"type":"key","keys":"down"}]}"#).unwrap();
+        let explicit = Script::from_json(&format!(
+            r#"{{"version":1,"actions":[{{"type":"key","keys":"down","repeat":1,"interval_ms":{DEFAULT_KEY_INTERVAL_MS}}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(bare.actions[0], explicit.actions[0]);
+        for a in [&bare.actions[0], &explicit.actions[0]] {
+            let v = serde_json::to_value(a).unwrap();
+            assert_eq!(v, serde_json::json!({"type":"key","keys":"down"}), "{v}");
+        }
+    }
+
+    /// key の repeat は 1 から 100、interval_ms は 1000 以下 (D-168)。外れれば形の誤り
+    #[test]
+    fn script_key_repeat_and_interval_bounds() {
+        let key = |repeat: u32, interval_ms: u64| Action::Key {
+            keys: "down".into(),
+            repeat,
+            interval_ms,
+        };
+        for (a, word) in [
+            (key(0, 50), "repeat"),
+            (key(MAX_KEY_REPEAT + 1, 50), "repeat"),
+            (key(2, MAX_KEY_INTERVAL_MS + 1), "interval_ms"),
+        ] {
+            let issue = shape_issue(&a).unwrap_or_else(|| panic!("{a:?}"));
+            assert!(issue.contains(word), "{issue}");
+            assert!(issue.starts_with("key の "), "{issue}");
+        }
+        for a in [
+            key(1, 50),
+            key(MAX_KEY_REPEAT, 50),
+            key(3, 0),
+            key(3, MAX_KEY_INTERVAL_MS),
+        ] {
+            assert!(shape_issue(&a).is_none(), "{a:?}");
+        }
+        // 組み合わせの誤りが先に出る
+        let bad = Action::Key {
+            keys: "ctrl+nope".into(),
+            repeat: 0,
+            interval_ms: 50,
+        };
+        assert!(!shape_issue(&bad).unwrap().contains("repeat"));
+    }
+
     /// wait_for の foreground (D-167): true で読め、false はシリアライズに出さない
     #[test]
     fn script_wait_for_foreground_parses_and_skips_false_in_output() {
@@ -2084,6 +2202,8 @@ mod tests {
             },
             Action::Key {
                 keys: "ctrl+nope".into(),
+                repeat: 1,
+                interval_ms: DEFAULT_KEY_INTERVAL_MS,
             },
             Action::Wait {
                 ms: MAX_SINGLE_WAIT_MS + 1,

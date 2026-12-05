@@ -48,10 +48,10 @@ use crate::run::ImageWriter;
 use crate::runner::{DeviceFactory, load_policy, require_dpi, sentinel_paths};
 use crate::script::{
     Action, ActionKind, Button, ClickModifier, DEFAULT_DRAG_MS, DEFAULT_DRAG_STEPS,
-    DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS,
-    DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter, MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS,
-    MAX_STABLE_MS, MIN_STABLE_MS, OnError, Pos, Region, ResizeArea, SCRIPT_VERSION, Script,
-    WindowTarget,
+    DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS,
+    DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter, MAX_SCROLL_CLICKS,
+    MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MIN_STABLE_MS, OnError, Pos, Region, ResizeArea,
+    SCRIPT_VERSION, Script, WindowTarget,
 };
 
 pub const SERVER_NAME: &str = "ai-cu";
@@ -2275,7 +2275,16 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
             }
             "key" => {
                 let a: KeyArgs = parse_args(args)?;
-                step(Action::Key { keys: a.keys }, a.shot, a.dry_run, ctx)
+                step(
+                    Action::Key {
+                        keys: a.keys,
+                        repeat: 1,
+                        interval_ms: DEFAULT_KEY_INTERVAL_MS,
+                    },
+                    a.shot,
+                    a.dry_run,
+                    ctx,
+                )
             }
             "run" => {
                 let mut a: RunArgs = parse_args(args)?;

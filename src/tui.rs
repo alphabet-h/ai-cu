@@ -2404,7 +2404,9 @@ pub fn action_summary(a: &Action) -> String {
             if *horizontal { " (横)" } else { "" }
         ),
         Action::Type { text, .. } => format!("{kind} {} 文字", text.chars().count()),
-        Action::Key { keys } => format!("{kind} {keys}"),
+        // 回数は 2 以上のときだけ添える (D-168)
+        Action::Key { keys, repeat, .. } if *repeat >= 2 => format!("{kind} {keys} ×{repeat}"),
+        Action::Key { keys, .. } => format!("{kind} {keys}"),
         Action::Wait { ms } => format!("{kind} {ms} ms"),
         Action::Screenshot { path, .. } => format!("{kind} → {path}"),
         Action::Focus { process, title } => match title {
@@ -6612,6 +6614,18 @@ mod tests {
             }),
             "double_click (3, 4) right alt"
         );
+    }
+
+    /// key の 1 行要約は、repeat が 2 以上なら回数を添える。1 なら今の文字列のまま (D-168)
+    #[test]
+    fn action_summary_shows_key_repeat() {
+        let key = |repeat: u32| Action::Key {
+            keys: "down".into(),
+            repeat,
+            interval_ms: 60,
+        };
+        assert_eq!(action_summary(&key(20)), "key down ×20");
+        assert_eq!(action_summary(&key(1)), "key down");
     }
 
     #[test]

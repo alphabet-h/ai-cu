@@ -401,15 +401,27 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             }
             out
         }
-        Action::Key { keys } => {
+        // 組み合わせの束を repeat 回、回と回の間に interval_ms (0 なら待たない。束は分けたまま) の待ち、最後に
+        // KEY_SETTLE_MS (D-168)。束ごとに実行器の守り (前面、pid の固定、パスワード欄、停止) が掛かる
+        Action::Key {
+            keys,
+            repeat,
+            interval_ms,
+        } => {
             let combo: KeyCombo = keys.parse()?;
-            vec![
-                Step::Batch {
+            let events = key_events(&combo);
+            let mut out = Vec::new();
+            for i in 0..*repeat {
+                if i > 0 && *interval_ms > 0 {
+                    out.push(Step::Sleep { ms: *interval_ms });
+                }
+                out.push(Step::Batch {
                     target: Target::Keyboard,
-                    events: key_events(&combo),
-                },
-                Step::Sleep { ms: KEY_SETTLE_MS },
-            ]
+                    events: events.clone(),
+                });
+            }
+            out.push(Step::Sleep { ms: KEY_SETTLE_MS });
+            out
         }
         Action::Wait { ms } => vec![Step::Sleep { ms: *ms }],
         Action::Screenshot {
@@ -562,7 +574,7 @@ pub fn time_budget_ms(steps: &[Step]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::script::Pos;
+    use crate::script::{DEFAULT_KEY_INTERVAL_MS, Pos};
 
     #[test]
     fn plan_click_is_single_atomic_batch() {
@@ -836,11 +848,56 @@ mod tests {
         })
         .unwrap();
         assert_eq!(total_sleep_ms(&fast), 0);
-        let key = plan(&Action::Key {
-            keys: "delete".into(),
-        })
-        .unwrap();
+        let key = plan(&key_action("delete", 1, DEFAULT_KEY_INTERVAL_MS)).unwrap();
         assert_eq!(key.last(), Some(&Step::Sleep { ms: KEY_SETTLE_MS }));
+    }
+
+    fn key_action(keys: &str, repeat: u32, interval_ms: u64) -> Action {
+        Action::Key {
+            keys: keys.into(),
+            repeat,
+            interval_ms,
+        }
+    }
+
+    /// key の repeat (D-168): 束を回数分、回と回の間に interval_ms、最後に KEY_SETTLE_MS。0 なら間の待ちが無い。
+    /// repeat 1 は今の展開 (束 1 つ + KEY_SETTLE_MS) と等しい
+    #[test]
+    fn plan_key_repeat_expands_batches_with_interval() {
+        let combo: KeyCombo = "down".parse().unwrap();
+        let batch = Step::Batch {
+            target: Target::Keyboard,
+            events: key_events(&combo),
+        };
+        let gap = Step::Sleep { ms: 60 };
+        let settle = Step::Sleep { ms: KEY_SETTLE_MS };
+        assert_eq!(
+            plan(&key_action("down", 3, 60)).unwrap(),
+            vec![
+                batch.clone(),
+                gap.clone(),
+                batch.clone(),
+                gap,
+                batch.clone(),
+                settle.clone()
+            ]
+        );
+        assert_eq!(
+            plan(&key_action("down", 3, 0)).unwrap(),
+            vec![batch.clone(), batch.clone(), batch.clone(), settle.clone()]
+        );
+        assert_eq!(
+            plan(&key_action("down", 1, 999)).unwrap(),
+            vec![batch.clone(), settle.clone()]
+        );
+        assert_eq!(
+            plan(&key_action("down", 1, DEFAULT_KEY_INTERVAL_MS)).unwrap(),
+            vec![batch, settle]
+        );
+        assert_eq!(
+            total_sleep_ms(&plan(&key_action("down", 3, 60)).unwrap()),
+            60 + 60 + KEY_SETTLE_MS
+        );
     }
 
     /// クリックの直後のキーと文字の前にだけ待ちを足す (D-059)
@@ -862,9 +919,7 @@ mod tests {
             text: "a".into(),
             interval_ms: 20,
         };
-        let key = Action::Key {
-            keys: "ctrl+a".into(),
-        };
+        let key = key_action("ctrl+a", 1, DEFAULT_KEY_INTERVAL_MS);
         let settle = Some(Step::Sleep {
             ms: CLICK_SETTLE_MS,
         });

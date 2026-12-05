@@ -17,7 +17,10 @@ use ai_cu::error::ErrorKind;
 use ai_cu::geometry::{Point, Rect};
 use ai_cu::keys::KeyCombo;
 use ai_cu::policy::Policy;
-use ai_cu::script::{Action, ActionKind, Button, ClickModifier, Pos, Region, Script, WindowTarget};
+use ai_cu::script::{
+    Action, ActionKind, Button, ClickModifier, DEFAULT_KEY_INTERVAL_MS, Pos, Region, Script,
+    WindowTarget,
+};
 use ai_cu::validate::{Validation, validate};
 use proptest::bool::weighted;
 use proptest::collection::vec;
@@ -990,7 +993,11 @@ fn arb_action() -> BoxedStrategy<Action> {
             }
         ),
         (text, 0u64..=20).prop_map(|(text, interval_ms)| Action::Type { text, interval_ms }),
-        arb_key().prop_map(|keys| Action::Key { keys }),
+        arb_key().prop_map(|keys| Action::Key {
+            keys,
+            repeat: 1,
+            interval_ms: DEFAULT_KEY_INTERVAL_MS,
+        }),
         (0u64..=500).prop_map(|ms| Action::Wait { ms }),
         arb_screenshot(),
         arb_process().prop_map(|process| Action::Focus {
