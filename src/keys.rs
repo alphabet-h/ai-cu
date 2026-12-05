@@ -82,6 +82,25 @@ const NAMED_KEYS: &[(&str, u16, bool)] = &[
     ("printscreen", 0x2C, true),
     ("insert", 0x2D, true),
     ("delete", 0x2E, true),
+    // テンキーの演算子 (D-171)。テンキーの / は主キーの / と同じスキャンコードなので拡張キーの印を付ける
+    ("multiply", 0x6A, false),
+    ("add", 0x6B, false),
+    ("subtract", 0x6D, false),
+    ("divide", 0x6F, true),
+    // 記号のキー (OEM。D-171)。名前は仮想キーを指し、oemN は配列で字が変わる
+    ("oem1", 0xBA, false),
+    ("plus", 0xBB, false),
+    ("comma", 0xBC, false),
+    ("minus", 0xBD, false),
+    ("period", 0xBE, false),
+    ("oem2", 0xBF, false),
+    ("oem3", 0xC0, false),
+    ("oem4", 0xDB, false),
+    ("oem5", 0xDC, false),
+    ("oem6", 0xDD, false),
+    ("oem7", 0xDE, false),
+    ("oem8", 0xDF, false),
+    ("oem102", 0xE2, false),
 ];
 
 const KEY_ALIASES: &[(&str, &str)] = &[
@@ -221,10 +240,15 @@ impl FromStr for KeyCombo {
         if lowered.is_empty() {
             return Err("キーが空".into());
         }
-        // "ctrl++" のように + 自体を押すことはできない (OEM キーは配列依存なので扱わない)
+        // "ctrl++" のように + 自体を押すことはできない (+ のキーは組み合わせの中で `plus` と書く。D-171)
         let parts: Vec<&str> = lowered.split('+').map(str::trim).collect();
         if parts.iter().any(|p| p.is_empty()) {
-            return Err(format!("キーの書き方が不正: {s:?}"));
+            let plus_hint = if lowered.ends_with('+') {
+                "。+ のキーは plus と書く (例 ctrl+plus)"
+            } else {
+                ""
+            };
+            return Err(format!("キーの書き方が不正: {s:?}{plus_hint}"));
         }
         let (last, mods) = parts.split_last().expect("非空");
         let mut modifiers = Vec::new();
@@ -293,9 +317,64 @@ mod tests {
             "f0",
             "f25",
             "f01",
+            "ctrl++",
+            "oem0",
+            "oem9",
+            "oem10",
+            "oem_1",
+            "semicolon",
+            "equals",
         ] {
             assert!(bad.parse::<KeyCombo>().is_err(), "{bad}");
         }
+    }
+
+    /// 記号のキーとテンキーの演算子の仮想キーコード。拡張キーは `divide` だけ (D-171)
+    #[test]
+    fn keys_oem_and_numpad_names_map_to_virtual_keys() {
+        for (name, vk) in [
+            ("multiply", 0x6A),
+            ("add", 0x6B),
+            ("subtract", 0x6D),
+            ("divide", 0x6F),
+            ("oem1", 0xBA),
+            ("plus", 0xBB),
+            ("comma", 0xBC),
+            ("minus", 0xBD),
+            ("period", 0xBE),
+            ("oem2", 0xBF),
+            ("oem3", 0xC0),
+            ("oem4", 0xDB),
+            ("oem5", 0xDC),
+            ("oem6", 0xDD),
+            ("oem7", 0xDE),
+            ("oem8", 0xDF),
+            ("oem102", 0xE2),
+        ] {
+            let k = combo(name).key;
+            assert_eq!(k.vk, vk, "{name}");
+            assert_eq!(k.is_extended(), name == "divide", "{name}");
+        }
+    }
+
+    /// 記号のキーの名前は大文字まじりでも修飾キーつきでも正規の表記に戻る (D-171)
+    #[test]
+    fn keys_oem_names_normalize_with_modifiers() {
+        assert_eq!(combo("Shift+MINUS").to_string(), "shift+minus");
+        assert_eq!(combo("ctrl+Plus").to_string(), "ctrl+plus");
+        assert_eq!(combo("OEM102").to_string(), "oem102");
+    }
+
+    /// + で終わる書き損じの誤りの文は `plus` の名前を示す。頭の + は示さなくてよい (D-171)
+    #[test]
+    fn keys_plus_sign_error_points_to_plus_name() {
+        for s in ["ctrl++", "+"] {
+            let e = s.parse::<KeyCombo>().unwrap_err();
+            assert!(e.contains("キーの書き方が不正"), "{s}: {e}");
+            assert!(e.contains("plus と書く"), "{s}: {e}");
+        }
+        let e = "+a".parse::<KeyCombo>().unwrap_err();
+        assert!(!e.contains("plus と書く"), "{e}");
     }
 
     #[test]
@@ -336,6 +415,10 @@ mod tests {
             "ctrl+shift+t",
             "insert",
             "pause",
+            "ctrl+plus",
+            "ctrl+minus",
+            "shift+minus",
+            "alt+divide",
         ] {
             assert!(combo(ok).builtin_denied().is_none(), "{ok}");
         }

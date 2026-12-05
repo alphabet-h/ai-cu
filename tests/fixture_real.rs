@@ -822,6 +822,35 @@ fn fixture_real_ime_keys_reach_foreground_fixture() {
     println!("FIXTURE ime_keys vk={vks:02x?}");
 }
 
+/// 記号のキー (OEM) とテンキーの演算子 (D-171): 名前が仮想キーに写り、`WM_KEYDOWN` としてフィクスチャに届く。
+/// フィクスチャは vk (wParam) だけを記録するので、`divide` の拡張キーの印はここでは見ない (単体テストの `is_extended`)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_oem_keys_reach_foreground_fixture() {
+    let f = Fixture::open("oem-keys");
+    f.activate();
+    f.execute(r#"{"type":"key","keys":"minus"},{"type":"key","keys":"plus"},{"type":"key","keys":"oem1"},{"type":"key","keys":"oem102"},{"type":"key","keys":"add"},{"type":"key","keys":"divide"}"#)
+        .expect("記号のキーの操作列");
+    let ev = f.events_until(|e| {
+        e.iter()
+            .filter(|x| matches!(x, FixtureEvent::KeyDown { .. }))
+            .count()
+            >= 6
+    });
+    let vks: Vec<u16> = ev
+        .iter()
+        .filter_map(|e| {
+            if let FixtureEvent::KeyDown { vk } = e {
+                Some(*vk)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(vks, vec![0xBD, 0xBB, 0xBA, 0xE2, 0x6B, 0x6F], "{ev:?}");
+    println!("FIXTURE oem_keys vk={vks:02x?}");
+}
+
 /// IME の測定で打つ和文 (D-133)
 const IME_MEASURE_TEXT: &str = "今日は天気が良いです";
 
