@@ -132,6 +132,8 @@
   (via: `python scripts/verify.py --ignored` の target/verify/ignored.log の `FIXTURE foreground_watch hook ... fixture_seen_ms=Some(0)` と `FIXTURE foreground_watch poll ... fixture_seen_ms=Some(40)`。コールバックの記録を外す対照で `fixture_seen_ms=None` になって落ちた。HEAD 65dd66f、2026-11-22)
 - 記号のキーとテンキーの演算子 (D-171) について。(1) テンキーの / (VK_DIVIDE 0x6F) は `MapVirtualKeyW` で主キーの / (VK_OEM_2) と同じスキャンコード 0x35 になる。テンキーの / は E0 35 なので、拡張キーの印 (`KEYEVENTF_EXTENDEDKEY`) を付けて送る (他のテンキーの演算子と OEM キーは拡張キーではない)。(2) VK_OEM_PLUS は + の刻印のキーだが、Shift なしでは US で `=`、JIS で `;` を打つ (字の + は Shift が要る)。(3) JIS (配列 0x04110411) で VK_OEM_5 (刻印 ¥) と VK_OEM_102 (刻印 ろ) はどちらも `\` を打つ。VK_OEM_8 はスキャンコード 0 (このキーが無い)
   (via: 作業領域の読むだけの ctypes のスクリプトで `GetKeyboardLayout(0)` と `MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR / MAPVK_VK_TO_VSC)` を読んだ (2026-12-06)。US の字は Microsoft Learn の Virtual-Key Codes の表)
+  実機: `minus`、`plus`、`oem1`、`oem102`、`add`、`divide` の `key` は、フィクスチャに WM_KEYDOWN の vk 0xBD、0xBB、0xBA、0xE2、0x6B、0x6F として届いた。フィクスチャは wParam だけを記録するので、拡張キーの印の効きはここでは見ていない
+  (via: 主エージェントが HEAD e703808 で `python scripts/verify.py --ignored` を打ち、exit 0。ログの `FIXTURE oem_keys vk=[bd, bb, ba, e2, 6b, 6f]`)
 
 ## 実装して分かったこと (2026-10-07)
 
