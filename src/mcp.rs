@@ -49,9 +49,9 @@ use crate::runner::{DeviceFactory, load_policy, require_dpi, sentinel_paths};
 use crate::script::{
     Action, ActionKind, Button, ClickModifier, DEFAULT_DRAG_MS, DEFAULT_DRAG_STEPS,
     DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS,
-    DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter, MAX_SCROLL_CLICKS,
-    MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MIN_STABLE_MS, OnError, Pos, Region, ResizeArea,
-    SCRIPT_VERSION, Script, WindowTarget,
+    DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter, MAX_KEY_INTERVAL_MS,
+    MAX_KEY_REPEAT, MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MIN_STABLE_MS, OnError,
+    Pos, Region, ResizeArea, SCRIPT_VERSION, Script, WindowTarget,
 };
 
 pub const SERVER_NAME: &str = "ai-cu";
@@ -413,6 +413,26 @@ fn schema_scroll_clicks() -> Value {
     })
 }
 
+/// key の回数 (D-168)。道具 key と run の操作の key の両方で使う。範囲と説明の数は script の定数から作る
+fn schema_key_repeat() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_KEY_REPEAT,
+        "description": format!("同じ組み合わせを送る回数 (既定 1、{MAX_KEY_REPEAT} まで)。2 以上で途中で失敗すると、結果の最上位に keys_sent (その key で送り終えた回数) が出る。打ち直すなら残りの回数だけ"),
+    })
+}
+
+/// key の回と回の間の待ち (D-168)。道具 key と run の操作の key の両方で使う
+fn schema_key_interval() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "maximum": MAX_KEY_INTERVAL_MS,
+        "description": format!("回と回の間の待ち (ミリ秒。既定 {DEFAULT_KEY_INTERVAL_MS}、{MAX_KEY_INTERVAL_MS} まで。0 なら間を空けない)。repeat × interval_ms がクライアントの制限時間に近づくなら回数を分ける"),
+    })
+}
+
 fn schema_button() -> Value {
     json!({ "type": "string", "enum": ["left", "right", "middle"], "description": "ボタン (既定 left)" })
 }
@@ -662,7 +682,7 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "properties": { "type": t("move"), "x": schema_int("X"), "y": schema_int("Y") }, "required": ["type", "x", "y"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("scroll"), "clicks": schema_scroll_clicks(), "x": schema_int("省略可 (y と組)"), "y": schema_int("省略可 (x と組)"), "horizontal": { "type": "boolean" } }, "required": ["type", "clicks"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("type"), "text": { "type": "string", "description": format!("改行は Enter、タブは Tab。{TYPE_IME_NOTE}") }, "interval_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "文字の間の待ち (既定 20)" } }, "required": ["type", "text"] },
-            { "type": "object", "additionalProperties": false, "properties": { "type": t("key"), "keys": { "type": "string", "description": "例 ctrl+s、alt+tab、enter、f5、kanji (半角/全角) (反応は IME とアプリに依る)。未知のキーの失敗の issues の message に使える名前が出る" } }, "required": ["type", "keys"] },
+            { "type": "object", "additionalProperties": false, "properties": { "type": t("key"), "keys": { "type": "string", "description": "例 ctrl+s、alt+tab、enter、f5、kanji (半角/全角) (反応は IME とアプリに依る)。未知のキーの失敗の issues の message に使える名前が出る" }, "repeat": schema_key_repeat(), "interval_ms": schema_key_interval() }, "required": ["type", "keys"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("wait"), "ms": { "type": "integer", "minimum": 0, "maximum": 600000 } }, "required": ["type", "ms"] },
             { "type": "object", "additionalProperties": false, "properties": screenshot_props(Some(t("screenshot"))), "required": ["type", "path"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("focus"), "process": schema_window(), "title": schema_named_title() }, "required": ["type", "process"] },
@@ -863,7 +883,7 @@ pub fn tools() -> Vec<Value> {
             &format!(
                 "前面のウィンドウにキーの組み合わせを送る (例 ctrl+s、alt+tab、enter、f5、shift+left)。Win を含むもの、Alt+F4、Ctrl+Alt+ 系、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否。{STEP_NOTE}。{LEAD_NOTE}"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "keys": { "type": "string", "description": "組み合わせ (大文字小文字と修飾キーの順序は問わない)。IME のキーは kanji (半角/全角)、convert (変換)、nonconvert (無変換)、imeon、imeoff (反応は IME とアプリに依る)。未知のキーの失敗の issues の message に使える名前が出る" } })), "required": ["keys"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "keys": { "type": "string", "description": "組み合わせ (大文字小文字と修飾キーの順序は問わない)。IME のキーは kanji (半角/全角)、convert (変換)、nonconvert (無変換)、imeon、imeoff (反応は IME とアプリに依る)。未知のキーの失敗の issues の message に使える名前が出る" }, "repeat": schema_key_repeat(), "interval_ms": schema_key_interval() })), "required": ["keys"] }),
             input_tool(false),
         ),
         tool(
@@ -1067,6 +1087,10 @@ struct TypeArgs {
 #[serde(deny_unknown_fields)]
 struct KeyArgs {
     keys: String,
+    /// 同じ組み合わせを送る回数 (D-168。省略で 1)
+    repeat: Option<u32>,
+    /// 回と回の間の待ち (D-168。省略で `DEFAULT_KEY_INTERVAL_MS`)
+    interval_ms: Option<u64>,
     shot: Option<ShotArgs>,
     #[serde(default)]
     dry_run: bool,
@@ -2278,8 +2302,8 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 step(
                     Action::Key {
                         keys: a.keys,
-                        repeat: 1,
-                        interval_ms: DEFAULT_KEY_INTERVAL_MS,
+                        repeat: a.repeat.unwrap_or(1),
+                        interval_ms: a.interval_ms.unwrap_or(DEFAULT_KEY_INTERVAL_MS),
                     },
                     a.shot,
                     a.dry_run,
@@ -3142,6 +3166,29 @@ mod tests {
             assert_eq!(clicks["minimum"], -MAX_SCROLL_CLICKS, "{clicks}");
             assert_eq!(clicks["maximum"], MAX_SCROLL_CLICKS, "{clicks}");
         }
+        // key の repeat と interval_ms (D-168) の範囲は、道具と run の操作の両方で script の定数と一致する
+        let key = a.iter().find(|t| t["name"] == "key").unwrap();
+        let run_key = run["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["type"]["const"] == "key")
+            .unwrap();
+        for props in [&key["inputSchema"]["properties"], &run_key["properties"]] {
+            assert_eq!(props["repeat"]["minimum"], 1, "{props}");
+            assert_eq!(props["repeat"]["maximum"], MAX_KEY_REPEAT, "{props}");
+            assert_eq!(props["interval_ms"]["minimum"], 0, "{props}");
+            assert_eq!(
+                props["interval_ms"]["maximum"], MAX_KEY_INTERVAL_MS,
+                "{props}"
+            );
+            let d = props["interval_ms"]["description"].as_str().unwrap();
+            assert!(d.contains("クライアントの制限時間"), "{d}");
+            assert!(
+                d.contains(&format!("既定 {DEFAULT_KEY_INTERVAL_MS}")),
+                "{d}"
+            );
+        }
         // 画面の待ち (D-081) の stable_ms と timeout_ms の範囲は script の定数と一致する
         let run_action = |kind: &str| {
             run["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
@@ -3410,6 +3457,32 @@ mod tests {
         let v = text_json(&r);
         assert_eq!(v["dry_run"], true);
         assert_eq!(v["batches"], 1);
+        // key の repeat (D-168): 束は回数分。範囲の外は形の誤り (3)
+        let r = reply(
+            &mut s,
+            &call(
+                3,
+                "key",
+                json!({ "keys": "down", "repeat": 3, "interval_ms": 10, "dry_run": true }),
+            ),
+        );
+        let v = text_json(&r);
+        assert_eq!(v["batches"], 3, "{r}");
+        // interval_ms も Action::Key に渡る: 押す間に 10 の待ちが入る (既定の 50 ではない)
+        let steps = v["plan"][0]["steps"].as_array().expect("plan の steps");
+        assert!(
+            steps.iter().any(|s| s["step"] == "sleep" && s["ms"] == 10),
+            "{steps:?}"
+        );
+        let r = reply(
+            &mut s,
+            &call(
+                4,
+                "key",
+                json!({ "keys": "down", "repeat": 0, "dry_run": true }),
+            ),
+        );
+        assert_eq!(exit_code(&r), 3, "{r}");
         let r = reply(
             &mut s,
             &call(
