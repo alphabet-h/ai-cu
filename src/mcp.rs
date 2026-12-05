@@ -549,6 +549,11 @@ fn schema_wait_absent() -> Value {
     json!({ "type": "boolean", "description": "true なら無くなるまで待つ (既定 false)" })
 }
 
+/// `wait_for` の `foreground` (D-167)
+fn schema_wait_foreground() -> Value {
+    json!({ "type": "boolean", "description": "true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。element / text と一緒に使えない。人に前面にしてもらうのを待つときに使う (待つ間は人のマウスで止めない)" })
+}
+
 /// 画面の待ち (`wait_stable` と screenshot の settle。D-081) の `stable_ms`。範囲は script の定数から作る (scroll の clicks の上限と同じ流儀)
 fn schema_stable_ms() -> Value {
     json!({
@@ -662,7 +667,7 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "properties": screenshot_props(Some(t("screenshot"))), "required": ["type", "path"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("focus"), "process": schema_window(), "title": schema_named_title() }, "required": ["type", "process"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("close"), "process": schema_window(), "title": schema_close_title() }, "required": ["type", "process", "title"] },
-            { "type": "object", "additionalProperties": false, "properties": { "type": t("wait_for"), "process": schema_window(), "title": schema_window_title(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "timeout_ms": schema_wait_timeout() }, "required": ["type", "process"] },
+            { "type": "object", "additionalProperties": false, "properties": { "type": t("wait_for"), "process": schema_window(), "title": schema_window_title(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "timeout_ms": schema_wait_timeout() }, "required": ["type", "process"] },
             { "type": "object", "additionalProperties": false, "description": "画面が落ち着くまで待つ (直前のフレームとの差が threshold 以下の比較が stable_ms 続けば満たす)", "properties": { "type": t("wait_stable"), "region": schema_region(), "window": schema_capture_window(), "stable_ms": schema_stable_ms(), "threshold": schema_threshold("直前のフレームとの差 (変わった点の割合) の許容 (既定 0)"), "timeout_ms": schema_screen_timeout(MIN_STABLE_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS) }, "required": ["type"] },
             { "type": "object", "additionalProperties": false, "description": "画面が変わるまで待つ (待ち始めの画像との差が threshold を超えれば満たす)", "properties": { "type": t("wait_change"), "region": schema_region(), "window": schema_capture_window(), "threshold": schema_threshold("待ち始めの画像 (基準) との差 (変わった点の割合) の下限 (既定 0.001)。狭い region ではキャレットの点滅でも超えうる"), "timeout_ms": schema_screen_timeout(1, DEFAULT_WAIT_FOR_TIMEOUT_MS) }, "required": ["type"] },
             { "type": "object", "additionalProperties": false, "description": "窓の大きさを変える (左上は動かさない。前面は変えず入力も送らない。最小化・最大化の窓は断る)。結果の resized[] に実際の frame と client、exact (狙いに届いたか)", "properties": { "type": t("resize"), "process": schema_window(), "title": schema_named_title(), "width": schema_resize_size("幅"), "height": schema_resize_size("高さ"), "logical": schema_resize_logical(), "area": schema_resize_area() }, "required": ["type", "process", "width", "height"] },
@@ -791,8 +796,8 @@ pub fn tools() -> Vec<Value> {
         tool(
             "wait_for",
             "条件がそろうまで待つ",
-            "対象のウィンドウ (process、title)、その要素 (element の name / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない",
-            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_window_title(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "timeout_ms": schema_wait_timeout() })), "required": ["process"] }),
+            "対象のウィンドウ (process、title)、その要素 (element の name / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground)。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない",
+            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_window_title(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "timeout_ms": schema_wait_timeout() })), "required": ["process"] }),
             read_only(),
         ),
         tool(
@@ -1187,6 +1192,9 @@ struct WaitForArgs {
     text: Option<String>,
     #[serde(default)]
     absent: bool,
+    /// 対象の窓が前面になるまで待つ (D-167)
+    #[serde(default)]
+    foreground: bool,
     timeout_ms: Option<u64>,
     shot: Option<ShotArgs>,
     #[serde(default)]
@@ -2149,7 +2157,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         element: a.element,
                         text: a.text,
                         absent: a.absent,
-                        foreground: false,
+                        foreground: a.foreground,
                         timeout_ms: a.timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
                     },
                     a.shot,
@@ -4447,6 +4455,101 @@ mod tests {
         );
         assert_eq!(text_json(&r)["error"]["code"], "usage", "{r}");
         assert!(world.borrow().sent.is_empty());
+    }
+
+    /// 道具 wait_for の foreground (D-167): 対象が前面なら満たされ、前面でなければ 15 で unmet が foreground、
+    /// hint は待ち直しの文。element と一緒なら形の誤り (3)。どれも何も送らない
+    #[test]
+    fn mcp_wait_for_foreground_tool_is_met() {
+        let dir = unique_temp_dir("mcp-wait-for-foreground");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let mut info = crate::testing::window("notepad.exe", "TargetClass");
+        info.hwnd = 0x20;
+        info.title = "a.txt".into();
+        {
+            let mut w = f.world.borrow_mut();
+            w.top = vec![crate::device::TopWindow {
+                info: info.clone(),
+                rect: Some(crate::geometry::Rect::new(100, 100, 800, 600)),
+                minimized: false,
+            }];
+            w.foreground = Some(info.clone());
+        }
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        let r = reply(
+            &mut s,
+            &call(
+                1,
+                "wait_for",
+                json!({ "process": "notepad.exe", "foreground": true, "timeout_ms": 0 }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["waited"][0]["window"]["hwnd"], 0x20, "{v}");
+        assert!(v["waited"][0].get("element").is_none(), "{v}");
+        // 前面が別の窓: 15 で unmet は foreground、hint は待ち直しの文 (CLI と MCP で同じ)
+        world.borrow_mut().foreground = Some(crate::testing::window("other.exe", "OtherClass"));
+        let r = reply(
+            &mut s,
+            &call(
+                2,
+                "wait_for",
+                json!({ "process": "notepad.exe", "foreground": true, "timeout_ms": 0 }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert_eq!(exit_code(&r), 15);
+        let v = text_json(&r);
+        assert_eq!(v["error"]["code"], "wait_timeout", "{v}");
+        assert_eq!(v["error"]["detail"]["unmet"], "foreground", "{v}");
+        assert_eq!(v["error"]["hint"], crate::hint::FOREGROUND_WAIT_HINT, "{v}");
+        // element と一緒なら形の誤り (操作列と同じ文)
+        let r = reply(
+            &mut s,
+            &call(
+                3,
+                "wait_for",
+                json!({ "process": "notepad.exe", "foreground": true, "element": { "name": "保存" } }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert_eq!(exit_code(&r), 3, "{r}");
+        let v = text_json(&r);
+        assert!(
+            v["issues"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("foreground"),
+            "{v}"
+        );
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// wait_for の foreground (D-167) は、道具 wait_for の inputSchema と run の操作列の schema の両方にある
+    #[test]
+    fn mcp_wait_for_foreground_in_schemas() {
+        let list = tools();
+        let tool = |name: &str| list.iter().find(|t| t["name"] == name).unwrap().clone();
+        let p = &tool("wait_for")["inputSchema"]["properties"]["foreground"];
+        assert_eq!(p["type"], "boolean", "{p}");
+        let wf = tool("run")["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["properties"]["type"]["const"] == "wait_for")
+            .unwrap()
+            .clone();
+        assert_eq!(wf["properties"]["foreground"]["type"], "boolean", "{wf}");
+        let d = tool("wait_for")["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(d.contains("foreground: true"), "{d}");
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 
     #[test]
