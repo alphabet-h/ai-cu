@@ -2642,3 +2642,18 @@
   - 限界: 配線のテストは標準エラーの警告の行で見分けている。開発シェルでは記録が None でも `Failed` でも `status` の出力が同じ (`foreground_history` が null で `unreadable` に名前) なので、`server.foreground_log = Some(…)` の代入だけが抜けて警告の行が残った場合は、既定の `cargo test` では捕まえられない (実機の手動確認の `status` で見る)
   - win32-reviewer の指摘と直した所 (must-fix は 0): (1) イベントの hwnd をそのまま記録すると、タイマーや initial の `GetForegroundWindow` の読みとの前後が保証されない (OUTOFCONTEXT のイベントどうしの順だけが保証される) ので、読み直しで C を記録した後に遅れて届いた B→C のイベントが C, B, C の偽の移りを作りうる。コールバックはイベントを「前面を読み直す合図」として `record_current` を呼ぶ形に改めた (数 ms だけの前面は落ちうるが、時刻と窓が食い違わない) (2) `stop` が false を返す道 (WM_QUIT を置けない、時間内に終わらない) で状態が Running のまま残っていたので、`ForegroundWatch` に log を持たせ、どの終わり方でも返る前に `Failed` にする (3) `PostThreadMessageW` の SAFETY に、`JoinHandle` がスレッドのハンドルを開いているので ID が再利用されないことを書き足した (4) 起動の時間切れの道のコメントを直した。見張りのスレッドの panic でフックが残る点は、Learn の UnhookWinEvent の「スレッドが終われば OS が外す」で実害が無いので直していない
   - 実機の結果 (主エージェント、HEAD 65dd66f、2026-11-22): `python scripts/verify.py --ignored` が exit 0 (fixture_real `71 passed`)。target/verify/ignored.log の `FIXTURE foreground_watch hook state=Running entries=2 activate_ms=100 fixture_seen_ms=Some(0) stopped=true after=Failed("見張りを止めた")` と `FIXTURE foreground_watch poll state=Running entries=2 activate_ms=100 fixture_seen_ms=Some(40) stopped=true after=Failed("見張りを止めた")`。対照は作業領域の control_hook_real.py で、コールバックの `record_current(false)` を外して `cargo test --test fixture_real -- --ignored --nocapture --test-threads=1 --exact fixture_real_foreground_watch_hook_records_fixture_activation` を打ち、exit 101 (`fixture_seen_ms=None`、tests/fixture_real.rs:4946 で panicked)、finally で書き戻して sha256 が一致した。ログは target/verify/control-hook-real.log。手動確認は CHECKLIST の手順 39 (ロックを挟む回を含む)
+
+### D-167 `wait_for` に、対象の窓が前面になるまで (`absent` なら前面でなくなるまで) 待つ `foreground` を足す
+- 日付: 2026-12-05
+- 場面: 別のプロジェクトの受け入れで、`focus` が `refused_other_app` で断られ、人に対象の窓を 1 回クリックしてもらう場面が 4 回あった。人が前面にしたことを知る手が `windows` を読むことしか無く、毎回呼び出し側が自前の shell の輪で `windows` を読み続けた (出力のキーの並びに頼る grep、3 時間の輪の時間切れ、メモリ不足での停止)。前面になるまで待つ手が要る (/autopilot で利用者が選び、書式を足すことも了承した)
+- 選択肢: A `wait_for` に `foreground: bool` を足す (CLI は `--foreground`) / B 新しい道具 `wait_foreground` / C 書式を足さず focus の hint に「windows を数秒おきに読む」と書く
+- 判断: A (◎)
+  - `foreground` は窓の段の条件で、`element` / `text` と一緒に使えない (形の検査で断る)。`absent: true` と重ねると「前面でなくなるまで」(窓が無い・最小化も前面でないと数える)
+  - 前面の判定は `focus` の成功の判定と同じ形: 前面の窓の pid が対象と同じで 0 でなく、hwnd が対象と同じか、前面の窓の所有者のルートが対象 (対象が開いたモーダルのダイアログが前面なら、キーはそこに届く)。所有のダイアログ自身の許可は掛けず、結果には対象の窓だけを出す (読むだけで真偽しか返さない)
+  - 窓が見つからなければ今までどおり `unmet: "window"`、あるが前面でなければ `unmet: "foreground"`。前面の段の時間切れ (15) には専用の次の手を付け、人の操作を待っているなら同じ条件で待ち直してよい (「同じ条件で繰り返し待たない」の例外) と書く
+  - `foreground: true` の待ちの間だけ、人のマウスの動きで止めない (6 の `user_mouse` を掛けない。利用者が /autopilot の ② で選び、ホットキーの停止要因が無いことを伝えて聞き直しても同じ答えだった)。今の `wait_for` は待つ間も人のマウスを見張るので、人がクリックしに行くと必ず 6 で止まり、この待ちが成り立たない。何も送らない待ちの間だけの緩めで、目印のファイル (stop.sentinel_file と AI_CU_STOP_FILE)・MCP の取り消しと標準入力の EOF・実行の期限 (limits.max_duration_ms) は効く (CLI は人がプロセスを止めてもよい)。待ち終えたら見張りの基準を今のカーソルに置き直し、同じ run の続く入力の間は今どおり見張る (D-134 の「wait_for は人のマウスで止まるので勧めない」は、foreground を付けない wait_for について今もそのまま)
+  - MCP の focus の断りの次の手 (4 つの文、サーバーの instructions、focus の道具の説明) と手引きは「windows で foreground を確かめる」から「wait_for の foreground で待つ」に替える。CLI の hint の文は変えない (D-056 の一字一句の固定、D-156 の利用者の決定)。CLI の `--foreground` は手引きと docs/reference で伝える
+  - 待ちの上限 (600000 ms) とクライアントの制限時間は変えない。「前面が今のアプリ (許可の外) から移るまで」の条件は入れない (許可の外の窓は名指しできない (D-139) ので、別の形と守りの検討が要る)
+- 根拠: A は待ちの輪・停止要因・結果の `waited` をそのまま使え、道具が増えない。B は道具の一覧と結果の形が増える。C は回り道を道具の外に残し、輪の誤り (キーの並びに頼る grep) を防げない。判定は trait `Desktop` の既存の `foreground_window` と `owner_root` だけで足り、FFI と依存を変えない
+- 覆る条件: 所有のダイアログを前面に数えたせいで続く操作が foreground_guard で断られる報告が来たら、hwnd の一致だけにする。待ち直しの輪が際限なく続く報告が来たら、回数の目安を次の手に足す。前面以外の窓の状態 (最小化など) も待ちたい声が続けば、列挙の欄に広げる
+- 状態: 採用
