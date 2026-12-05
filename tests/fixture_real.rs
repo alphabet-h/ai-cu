@@ -3351,6 +3351,159 @@ fn fixture_real_wait_for_foreground_is_met_when_fixture_is_foreground() {
     );
 }
 
+/// `wait_for` の `trace` の移り変わり (D-169): 子つきのフィクスチャのボタンの名前を、待つ間に別のスレッドから
+/// 「ai-cu trace step2」、「ai-cu trace done」の順に書き換えると、`waited[0].trace` に初めの名前・途中・最後の名前の
+/// 件が時刻の順に並ぶ。どの件にも題名 (窓の根の名前) を含む名前が無い (根の除外の性質そのものは
+/// `fixture_real_names_only_skips_root` が撃つ)。読むだけ (入力も撮影も前面化もしない)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_wait_for_trace_records_button_name_changes() {
+    let f = Fixture::open_with_controls("wait-trace");
+    let exe = std::env::current_exe().unwrap();
+    let exe_name = exe.file_name().unwrap().to_string_lossy().into_owned();
+    // 題名は部分一致 (フィクスチャの題名は "ai-cu fixture wait-trace <pid>")。`wait-trace` は題名に当たる語
+    let action = format!(
+        r#"{{"type":"wait_for","process":{},"title":{},"element":{{"name":"ai-cu trace done"}},"trace":["ai-cu fixture button","ai-cu trace","wait-trace"],"timeout_ms":8000}}"#,
+        serde_json::to_string(&exe_name).unwrap(),
+        serde_json::to_string("ai-cu fixture wait-trace").unwrap()
+    );
+    let win = &f.win;
+    let (tx, rx) = mpsc::channel::<()>();
+    let (r, renamed) = std::thread::scope(|s| {
+        // フィクスチャはスコープを抜けるまで Drop しない (書き換えのスレッドは借りるだけ)
+        let renamer = s.spawn(move || {
+            if rx.recv().is_err() {
+                return (false, false);
+            }
+            let start = Instant::now();
+            let sleep_until = |ms: u64| {
+                let at = Duration::from_millis(ms);
+                let now = start.elapsed();
+                if now < at {
+                    std::thread::sleep(at - now);
+                }
+            };
+            sleep_until(1000);
+            let step2 = win.set_child_text(FIXTURE_BUTTON_ID, "ai-cu trace step2");
+            sleep_until(2500);
+            let done = win.set_child_text(FIXTURE_BUTTON_ID, "ai-cu trace done");
+            (step2, done)
+        });
+        // 合図を送ってから実行器を始める (書き換えの時計は合図から数える)
+        tx.send(()).expect("合図を送れない");
+        let r = f.execute(&action);
+        (r, renamer.join().expect("書き換えのスレッドが落ちた"))
+    });
+    assert_eq!(renamed, (true, true), "ボタンの名前を書き換えられない");
+    let r = r.expect("wait_for (trace)");
+    assert_eq!(r.executed, 1);
+    assert_eq!(r.waited.len(), 1, "{:?}", r.waited);
+    let trace = r.waited[0].trace.as_ref().expect("trace が無い");
+    assert!(!trace.is_empty(), "{:?}", r.waited);
+    assert!(
+        trace[0].names.iter().any(|n| n == FIXTURE_BUTTON_TEXT),
+        "最初の件に初めの名前が無い: {trace:?}"
+    );
+    assert!(
+        trace
+            .iter()
+            .any(|e| e.names.iter().any(|n| n == "ai-cu trace step2")),
+        "途中の名前の件が無い: {trace:?}"
+    );
+    assert!(
+        trace
+            .last()
+            .is_some_and(|e| e.names.iter().any(|n| n == "ai-cu trace done")),
+        "最後の件に最後の名前が無い: {trace:?}"
+    );
+    assert!(
+        trace.windows(2).all(|w| w[0].elapsed_ms < w[1].elapsed_ms),
+        "elapsed_ms が増えていかない: {trace:?}"
+    );
+    for e in trace {
+        assert!(
+            !e.names
+                .iter()
+                .any(|n| n.contains("ai-cu fixture wait-trace")),
+            "題名を含む名前が記録に入った: {trace:?}"
+        );
+        assert!(!e.truncated, "{trace:?}");
+        assert!(!e.window_missing, "{trace:?}");
+    }
+    assert!(f.win.events().is_empty(), "{:?}", f.win.events());
+    let elapsed: Vec<u64> = trace.iter().map(|e| e.elapsed_ms).collect();
+    println!(
+        "FIXTURE wait_for trace entries={} elapsed={elapsed:?}",
+        trace.len()
+    );
+}
+
+/// 名前だけの読み `names_only` (D-169): 実行器と題名の比較を通さない直の読みで、(1) 題名に当たる語は
+/// `names_only: false` なら根に当たる (前提の確かめ) (2) `names_only: true` では根が返らない (3) パスワード欄は
+/// `names_only: false` で `password` が真 (前提)、`names_only: true` では要素は返るが `password` が偽 (読まない)。
+/// フィクスチャは WS_POPUP でタイトルバーを持たない (タイトルバーの除外はモックのテストが撃つ)。フォーカスを
+/// 読まないことは名前だけの読みでは撃てない (クリックが要る)。読むだけ (入力も撮影もしない)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_names_only_skips_root() {
+    {
+        // 題名は "ai-cu fixture wait-trace <pid>" (子なし)
+        let f = Fixture::open("wait-trace");
+        let desktop = Win32Desktop::for_fixture(f.scope());
+        let title_word = ElementQuery {
+            name_any: vec!["wait-trace".into()],
+            limit: 20,
+            ..Default::default()
+        };
+        // (1) 当たる前提: names_only なしでは根が 1 件返る
+        let roots = desktop
+            .ui_elements(f.win.hwnd(), &title_word)
+            .expect("UIA の問い合わせ (names_only なし)");
+        assert_eq!(roots.elements.len(), 1, "{roots:?}");
+        // (2) names_only では根が返らない
+        let names = desktop
+            .ui_elements(
+                f.win.hwnd(),
+                &ElementQuery {
+                    names_only: true,
+                    ..title_word.clone()
+                },
+            )
+            .expect("UIA の問い合わせ (names_only)");
+        assert!(names.elements.is_empty(), "根が返った: {names:?}");
+        assert!(f.win.events().is_empty(), "{:?}", f.win.events());
+    }
+    // (3) パスワード欄: names_only ではパスワードを読まない
+    let f = Fixture::open_with_password("names-only-pw");
+    let desktop = Win32Desktop::for_fixture(f.scope());
+    let found = desktop
+        .ui_elements(f.win.hwnd(), &password_query(false))
+        .expect("UIA の問い合わせ (names_only なし)");
+    assert_eq!(found.elements.len(), 1, "{found:?}");
+    assert!(
+        found.elements[0].password,
+        "前提: password が真でない: {found:?}"
+    );
+    let names = desktop
+        .ui_elements(
+            f.win.hwnd(),
+            &ElementQuery {
+                names_only: true,
+                ..password_query(false)
+            },
+        )
+        .expect("UIA の問い合わせ (names_only)");
+    assert_eq!(names.elements.len(), 1, "{names:?}");
+    assert!(
+        !names.elements[0].password,
+        "names_only でパスワードを読んだ: {names:?}"
+    );
+    assert!(f.win.events().is_empty(), "{:?}", f.win.events());
+    println!(
+        "FIXTURE names_only root_plain=1 root_names_only=0 password_plain=true password_names_only=false"
+    );
+}
+
 /// 条件がそろうまで待つ `wait_for` (D-068)。読むだけで、入力も撮影もしない。フィクスチャのウィンドウと要素が
 /// 「ある」で `waited` に入り (要素の矩形はフィクスチャの矩形)、無い題名の `absent` は即時に満たされ、
 /// 無い題名の present と無い文字列は 15 になる。最後に 1 回の判定 (`find_window` + `ui_elements`) の所要を出す

@@ -6,7 +6,7 @@
 //! (`WM_IME_STARTCOMPOSITION` など) も記録する (IME がオンのときの `type` の測定用。D-133)。
 //!
 //! `open_with_controls` は BUTTON と読み取り専用の EDIT を子に持つ (UIA の実機テスト用。子のメッセージは
-//! 記録しない。D-088)。`open_with_password` は `ES_PASSWORD` の EDIT を 1 つ子に持つ (D-090)。`open` は子を持たない。
+//! 記録しない。D-088。子の題名は `set_child_text` で書き換えられる。D-169)。`open_with_password` は `ES_PASSWORD` の EDIT を 1 つ子に持つ (D-090)。`open` は子を持たない。
 //!
 //! `open_dpi_unaware` は窓を DPI 非対応で作る (DPI 非対応の窓の大きさの読みと `resize` の実機テスト用。D-150)。
 //!
@@ -57,12 +57,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetDlgItem, GetMessageW, GetWindowRect, GetWindowThreadProcessId, HMENU, HTCAPTION, IDC_ARROW,
     IsHungAppWindow, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
     RegisterClassExW, SC_KEYMENU, SMTO_ABORTIFHUNG, SW_HIDE, SendMessageTimeoutW, SendMessageW,
-    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, ShowWindowAsync, TranslateMessage,
-    WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETTEXT,
-    WM_GETTEXTLENGTH, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCOMMAND,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowTextW, ShowWindow, ShowWindowAsync,
+    TranslateMessage, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETTEXT, WM_GETTEXTLENGTH, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
@@ -892,6 +892,28 @@ impl FixtureWindow {
         let copied = unsafe { SendMessageW(child, WM_GETTEXT, cap, buf.as_mut_ptr() as LPARAM) };
         let n = usize::try_from(copied).unwrap_or(0).min(cap - 1);
         Ok(String::from_utf16_lossy(&buf[..n]))
+    }
+
+    /// 子つきのフィクスチャの子 (`id` は `FIXTURE_BUTTON_ID` など) の題名を `text` に書き換える (wait_for の trace の
+    /// 実機テスト用。ボタンなら UIA の名前が変わる。D-169)。`GetDlgItem` で子を引き、`SetWindowTextW` を呼ぶ。
+    /// 子が無いか、書き換えが失敗したら偽。入力は送らない。
+    /// 窓は別のスレッド (フィクスチャのスレッド) が持つが、同じプロセスの窓には `SetWindowTextW` が `WM_SETTEXT` を
+    /// 送り (Microsoft Learn の SetWindowTextW の Remarks「If the target window is owned by the current process,
+    /// SetWindowText causes a WM_SETTEXT message to be sent」)、送ったメッセージは別スレッドの窓では、その窓の
+    /// スレッドが処理するまで戻らない (SendMessage の Remarks)。フィクスチャのスレッドはメッセージループを回しているので
+    /// 処理されて戻る (`stall` で眠らせている間は戻らないので、眠らせている間に呼ばない)。`&self` で呼ぶので、
+    /// フィクスチャが生きている間だけ呼べる (別スレッドから呼ぶときは `std::thread::scope` の中で借りる)。
+    pub fn set_child_text(&self, id: i32, text: &str) -> bool {
+        // SAFETY: このフィクスチャのウィンドウのハンドルと整数の ID を渡すだけ。無ければ null が返り、メモリは参照しない。
+        let child = unsafe { GetDlgItem(self.handle(), id) };
+        if child.is_null() {
+            return false;
+        }
+        let text_w = super::wide(text);
+        // SAFETY: child は上で引いた、このプロセスのフィクスチャの子の窓のハンドル (フィクスチャは &self で借りていて
+        //         生きている)。text_w は NUL 終端の UTF-16 で、SetWindowTextW が戻るまで (WM_SETTEXT が子のスレッドで
+        //         処理し終わるまで) 生きている。子の窓のプロシージャは文字列を写して保持し、ポインタを残さない。
+        unsafe { SetWindowTextW(child, text_w.as_ptr()) != 0 }
     }
 
     /// クライアント領域の矩形 (スクリーン座標)。入力と撮影はこの中だけに限る。
