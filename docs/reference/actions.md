@@ -25,10 +25,31 @@ README の「操作列 JSON」の詳細。[README に戻る](../../README.md#操
 | `wait_stable` | `region: {x, y, w, h}` または `window: {process, title?}` (`screenshot` と同じ形と検証。どちらも省略で全画面、既定の設定では拒否)、`stable_ms` (既定 300、100 以上 60000 以下)、`threshold` (既定 0。0 以上 1 未満)、`timeout_ms` (既定 10000、`stable_ms` 以上 600000 以下) | 画面が落ち着くまで待つ (何も送らない)。UI Automation に要素を出さないアプリや、描き終わるまでの時間が読めない画面に使う。最初の撮影は待たずに行い (`window` が隠れて見えたときは猶予だけ待つ。D-082)、100 ミリ秒の間を空けて撮り直す (撮影の時間は間に含めない。その間も緊急停止と最大実行時間を見る)。各フレームを長辺 256 以下に縮め、RGB のどれかの差が 16 を超える点の割合を直前のフレームと比べ、その差が `threshold` 以下の比較が `stable_ms` 以上続いたら満たす。`window` の矩形は撮るたびに解き、矩形が前と違えば (移動、大きさの変化) 変わったと数える。撮るたびに `screenshot` と同じ判定 (入力デスクトップ、`window` の解決、領域と全画面の規則、deny のウィンドウ) を通し、当たれば止める (`window` の隠れだけは 50 ms ごとに 500 ms まで解き直してから 7。D-082。ロックやセーバーは 14、`window` が見つからない / 最小化は 12 (許可の外と起動した側の窓も見つからない 12。D-139)、`window` が隠れている、または deny のウィンドウが見えていれば 7 (待つ間に現れても同じ)、領域の規則と全画面の禁止の外れは 4)。`timeout_ms` のうちに満たされなければ 15 (`unmet: stable`)。満たされると出力の `waited` に最後に撮った矩形の `rect` が入る。`waited[].elapsed_ms` は最初の撮影の前の隠れの猶予 (D-082) を含めず、途中の猶予の分だけ `timeout_ms` を超えうる。`timeout_ms` は時間の予算に全額数える (D-081)。許可は、撮影の許可 (`capture_enabled` と、`allow.actions` / `deny.actions` の `screenshot`) に加えて、`allow.actions` / `deny.actions` の `wait_stable` も要る (`allow.actions` を書いた設定では `wait_stable` と `screenshot` の両方を並べる。撮影の許可が無ければ検証で 4 で、`rule` は撮影を断った軸。D-153) |
 | `wait_change` | `region` または `window` (`wait_stable` と同じ)、`threshold` (既定 0.001。0 以上 1 未満)、`timeout_ms` (既定 10000、1 以上 600000 以下) | 画面が変わるまで待つ (何も送らない)。待ち始めの最初のフレームを基準にし、以後のフレームと基準との差が `threshold` を超えたら満たす (直前のフレームとは比べないので、少しずつ変わる画面でも積もれば満たす)。撮り方、間隔、判定、止まり方、許可は `wait_stable` と同じ (`allow.actions` を書いた設定では `wait_change` と `screenshot` の両方を並べる。D-153)。`timeout_ms` のうちに満たされなければ 15 (`unmet: change`)。満たされると `waited` に `rect` と、そのときの基準との差の `changed_ratio` (小数第 4 位まで) が入る。待ち始めに既に変わっていた画面は基準になるので満たされない。狭い `region` では、キャレットの点滅 1 回でも 0.001 を超えうる (`threshold` を上げるか、広く撮る。D-081) |
 
-キーの名前: `a`-`z`、`0`-`9`、`f1`-`f24`、`enter`、`esc`、`tab`、`space`、`backspace`、`delete`、`insert`、`home`、`end`、`pageup`、`pagedown`、`up`、`down`、`left`、`right`、`pause`、`capslock`、`printscreen` (組み込みで拒否)、`kanji` (半角/全角)、`convert` (変換)、`nonconvert` (無変換)、`imeon`、`imeoff`。
+キーの名前: `a`-`z`、`0`-`9`、`f1`-`f24`、`enter`、`esc`、`tab`、`space`、`backspace`、`delete`、`insert`、`home`、`end`、`pageup`、`pagedown`、`up`、`down`、`left`、`right`、`pause`、`capslock`、`printscreen` (組み込みで拒否)、`kanji` (半角/全角)、`convert` (変換)、`nonconvert` (無変換)、`imeon`、`imeoff`、`plus`、`minus`、`comma`、`period`、`oem1`、`oem2`、`oem3`、`oem4`、`oem5`、`oem6`、`oem7`、`oem8`、`oem102`、テンキーの `add`、`subtract`、`multiply`、`divide`。
 IME のキーの別名: `hankaku` と `zenkaku` は `kanji`、`henkan` は `convert`、`muhenkan` は `nonconvert`。IME のキーの反応は IME とアプリに依る (送った後に撮って確かめる。D-131)。IME がオンのとき、`key` で 1 字ずつ送った文字は未確定に入る (`type` の文字が入るかは受け手と文字に依る。D-133)。
 修飾キー: `ctrl` (`control`)、`alt`、`shift`、`win` (`super`)。大文字小文字と修飾キーの順序は問わない。
 未知のキーの失敗では、`issues[].message` に使える名前が出る (`error.message` は「N 件の問題」のまま。D-131)。
+
+記号のキーの名前は仮想キーを指す (字ではない)。`plus`・`minus`・`comma`・`period` はどの配列でもその記号の刻印のあるキー、`oemN` は配列で字が変わる (下の表)。`plus` は Shift なしでは US で `=`、JIS で `;` を打つので、字の `+` は `shift+plus` か `type` で入れる。組み合わせの中の + のキーは `plus` と書く (`ctrl++` とは書けない)。D-171
+
+| 名前 | 仮想キー | US の字 | JIS (106/109) の字 |
+|---|---|---|---|
+| `oem1` | VK_OEM_1 0xBA | `;` | `:` |
+| `plus` | VK_OEM_PLUS 0xBB | `=` | `;` |
+| `comma` | VK_OEM_COMMA 0xBC | `,` | `,` |
+| `minus` | VK_OEM_MINUS 0xBD | `-` | `-` |
+| `period` | VK_OEM_PERIOD 0xBE | `.` | `.` |
+| `oem2` | VK_OEM_2 0xBF | `/` | `/` |
+| `oem3` | VK_OEM_3 0xC0 | `` ` `` | `@` |
+| `oem4` | VK_OEM_4 0xDB | `[` | `[` |
+| `oem5` | VK_OEM_5 0xDC | `\` | `\` (刻印は ¥) |
+| `oem6` | VK_OEM_6 0xDD | `]` | `]` |
+| `oem7` | VK_OEM_7 0xDE | `'` | `^` |
+| `oem8` | VK_OEM_8 0xDF | (無い) | (無い) |
+| `oem102` | VK_OEM_102 0xE2 | (無い。ISO の `\`) | `\` (刻印は ろ) |
+| `multiply` `add` `subtract` `divide` | テンキー 0x6A 0x6B 0x6D 0x6F | `*` `+` `-` `/` | 同じ |
+
+表の字は Shift なしで打つ字。US は Microsoft の表、JIS は日本語の配列で読んだ文字コード (キートップの刻印が違うものは括弧に添えた)
 
 例:
 

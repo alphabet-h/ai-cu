@@ -1450,6 +1450,15 @@ mod tests {
         assert_eq!(d.rule, Some("deny.keys"), "{}", d.message);
     }
 
+    /// 記号のキーの名前で書いた deny.keys が大文字まじりの操作に効き、他の記号のキーは通す (D-171)
+    #[test]
+    fn deny_keys_matches_oem_names() {
+        let p = policy(&[&format!("{ENABLED}[deny]\nkeys=[\"ctrl+minus\"]\n")]);
+        let d = p.check_key(&key("Ctrl+Minus")).unwrap_err();
+        assert_eq!(d.rule, Some("deny.keys"), "{}", d.message);
+        assert!(p.check_key(&key("ctrl+plus")).is_ok());
+    }
+
     #[test]
     fn policy_overlay_can_add_deny_but_not_widen_allow() {
         // 床は notepad だけ許可。追加の層が calc を allow しても、床で拒否される

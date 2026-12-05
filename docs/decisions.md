@@ -1839,7 +1839,7 @@
   - OEM キーや `kana` / `eisu` の依頼が来たとき
   - `type` の IME の挙動を読み違えた事例が出たとき (要点版に足す)
   - IME の状態を読む機能が入り、自動で確かめられるようになったとき
-- 状態: 採用 (2026-11-09)。`type` が IME を通らないという断定は D-133 で改めた。覆る条件の「読み違えた事例」には当たったが、要点版には足さない判断も D-133。実機テストの範囲は自前のフィクスチャの測定に限って D-133 で広げた
+- 状態: 採用 (2026-11-09)。`type` が IME を通らないという断定は D-133 で改めた。覆る条件の「読み違えた事例」には当たったが、要点版には足さない判断も D-133。実機テストの範囲は自前のフィクスチャの測定に限って D-133 で広げた。覆る条件の『OEM キーや `kana` / `eisu` の依頼が来たとき』の OEM の部分に当たり、OEM キーを足さない点 (細部の箇条) は D-171 で改めた (`kana` / `eisu` は足さないまま)
 - 追記 (2026-11-09、手順 33 の結果): 手動確認の手順 33 の (a) から (d) は期待どおりで、覆る条件のどれにも当たらなかった。VK_OEM_AUTO / VK_OEM_ENLW への切り替え、`imeon` / `imeoff` の取り下げ、スキャンコードの指定は要らない。(c) で `key` の文字が未確定に入ると確かめられたので、未確認のまま手引きに書かなかった点を src/guide.md と docs/reference/actions.md に足した。確かめた事実は docs/design-notes.md
 
 ### D-132 drag が補間の途中でガードに断られたときは、判定を変えず、ドラッグの途中の専用の hint で組み直し方を伝える
@@ -2721,3 +2721,38 @@
 - 覆る条件: 16 倍で足りない声が出たとき (上限 16 は利用者の決定なので、利用者に返す)。4096 で足りない声が出たとき (上げる)。滑らかな拡大を求める声が出たとき (D を足す)。上限で拡大が落ちたことに呼び出し側が気づけず困ったとき (出力に印を足す)。客が inputSchema の oneOf を素直に扱えると分かったとき (整数の制約を schema に書く)
 - 状態: 採用
 - 追記 (実装、2026-12-06): 変えた所: src/image.rs に `MAX_UPSCALE` (16)・`UPSCALE_EDGE_LIMIT` (4096)・`scale_issue`・`upscale`・`rescale` と `effective_scale` の拡大の側。src/script.rs の screenshot の形の検査、src/cli.rs の `parse_scale` と `shot`、src/mcp.rs の `check_scale` と `schema_scale` (`maximum` を `MAX_UPSCALE` に)。src/run.rs の `capture` と src/cli.rs の `shot` が `rescale` を呼ぶ。`--scale` と `--max-edge` の help、schema と道具 `shot` の説明に拡大と 4096 を書いた (format! で組めない clap の doc はテストで定数と結ぶ)。手引き (src/guide.md) の一手ずつの節と、docs/reference/actions.md と docs/reference/mcp.md に書いた。全文の上限 (45000 バイト、D-097) に収めるため、同じ節の撮影の隠れの箇条から「 (ウィンドウ自身の中身ではない)」を削った (直後の文が写り込みを具体で言うので意味は残る)。`wc -c src/guide.md` で 44986 から 44976 バイト。要点版は変えていない。テスト: `scale_issue_accepts_fractions_up_to_one_and_integers_up_to_16`、`upscale_repeats_each_pixel_k_by_k`、`rescale_picks_direction`、`effective_scale_upscale_is_capped_to_whole_multiples`、`script_screenshot_scale_accepts_integer_upscale_and_rejects_fractions_above_one`、`screenshot_integer_scale_upscales_saved_image`、`shot_cli_integer_scale_upscales_and_reports_scale`、`scale_help_mentions_upscale_limit`、`mcp_shot_upscale_respects_default_max_edge`。MCP で `max_edge` を大きくして拡大と組むと客のモデルの上限を超えうる。D-072 で大きい `max_edge` が全画面を大きく返すのと同じ扱いで、説明に書いて呼び出し側に任せる
+
+### D-171 `key` に記号のキー (OEM) とテンキーの演算子を仮想キーの名前で足す
+- 日付: 2026-12-06
+- 場面: 別のプロジェクトの受け入れ (ダイアログの枠を ＋ / − のキーで拡大・縮小する動き) を確かめようとして、`key` に `minus`・`semicolon` を渡すと「未知のキー」になった。`type` は Unicode の文字で送るので、キー名 (仮想キー) で受けるアプリの操作には使えず、日本語配列の `Shift + −` のような配列に依る不具合も確かめられない。本人の手に回した (/autopilot で利用者が選んだ)
+- 本人 (利用者) が決めたこと: この案に着手する。名前は仮想キーの名にし、字の名前を今の配列で引く形は採らない。drag の途中のキー (引いている最中の Esc) はこの回に含めず、別の案に分けて先送りする
+- 選択肢: A 仮想キーの名 (配列によらない `plus`・`comma`・`minus`・`period`、配列で字が変わる `oem1`〜`oem8`・`oem102`、テンキーの `add`・`subtract`・`multiply`・`divide`) / B 配列によらない 4 つだけ / C 字の名前 (`semicolon` など) を今の配列で引く
+- 判断: A (◎。本人の選択)。細部は次のとおり (自分で決めた)
+  - 仮想キーコード: `oem1` 0xBA、`plus` 0xBB、`comma` 0xBC、`minus` 0xBD、`period` 0xBE、`oem2` 0xBF、`oem3` 0xC0、`oem4` 0xDB、`oem5` 0xDC、`oem6` 0xDD、`oem7` 0xDE、`oem8` 0xDF、`oem102` 0xE2、`multiply` 0x6A、`add` 0x6B、`subtract` 0x6D、`divide` 0x6F。`src/keys.rs` の `NAMED_KEYS` に行を足すだけで、名前の一覧 (未知のキーの失敗の文、`ai-cu schema` の `key_names`) は表から組み立てる
+  - 拡張キーの印は `divide` だけに付ける
+  - 別名 (`equals`、`semicolon`、`dash`、`numpadadd` など) は足さない。テンキーの数字 (`numpad0`〜`numpad9`) と `decimal` も足さない
+  - 組み込みの拒否と `allow.keys` / `deny.keys` の扱いは変えず、新しいキーも既存の規則で判定する
+  - 送る経路は変えない (`InputEvent::Key`、スキャンコードは `MapVirtualKeyW`)。src/win32/ を触らない
+  - `ctrl++` のように + で終わる書き損じの誤りの文に「+ のキーは plus と書く (例 ctrl+plus)」を添える。他の誤りの文は変えない
+  - 参照 (docs/reference/actions.md) に、各名前が US と JIS (日本語 106/109) で何の字のキーかの表を置く。`plus` は Shift なしでは US で `=`、JIS で `;` を打つので、字の `+` は `shift+plus` か `type` と書く
+  - `ai-cu schema` の `key` の説明、MCP の道具 `key` と `run` の操作 `key` の `keys` の説明の 3 か所に、同じ 1 句 (src/cli.rs の `KEY_SYMBOL_NOTE`) で記号のキーの名前と「oemN は配列で字が変わる」を足す。手引き (src/guide.md) は変えない
+  - 測った事実 (VK_DIVIDE のスキャンコード、VK_OEM_PLUS が打つ字、JIS の `oem5` と `oem102`) は docs/design-notes.md に書く
+  - 実機のテスト (tests/fixture_real.rs) で、新しい名前の仮想キーがフィクスチャに `WM_KEYDOWN` として届くことを見る。手動確認 (CHECKLIST) の手順は足さない
+- 根拠:
+  - 仮想キーコードは Microsoft Learn の「Virtual-Key Codes」の表。VK_OEM_PLUS などは「For any country/region」、VK_OEM_1〜8・102 は「It can vary by keyboard」
+  - テンキーの / は E0 35 で、主キーの / と同じスキャンコード 0x35 になる (この PC の JIS 配列で `MapVirtualKeyExW(VK_DIVIDE, MAPVK_VK_TO_VSC)` が 0x35 を返した。docs/design-notes.md)。他のテンキーの演算子と OEM キーは拡張キーではない
+  - 字の名前は配列で別のキーを指す (US の `;` は VK_OEM_1、JIS の `;` は VK_OEM_PLUS)。名前が仮想キーを指すことを崩さない。D-131 で一覧を正規名だけにした方針と同じ
+  - テンキーの数字は NumLock の状態で受け手の解釈が変わり、依頼 (＋ / −) に要らない
+  - 記号のキーは前面のアプリの中の入力で、画面の外に作用しない (D-131 の IME のキーと同じ根拠)
+  - + で終わる書き損じは依頼のもとの使い方で最初に試されやすく、今の文は名前の一覧を出さない経路を通る
+  - 名前が仮想キーを指すので、字との対応が分からないと使えない。JIS の字はこの PC (配列 0x04110411) で `MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR)` で読んだ
+  - MCP の AI は道具の説明、CLI の AI は `ai-cu schema` を読む (D-131)。3 か所で同じ定数を使う先例は `TYPE_IME_NOTE`。手引きは全文の上限 45000 に対して余りが 24 バイト (`wc -c src/guide.md` で 44976)
+  - 届くことまでがこのツールの責務で、アプリの ＋ / − の反応は受け手に依る (D-131 で IME の反応だけを手順にしたのは、IME が OS の部品だったため)
+- 覆る条件:
+  - スキャンコードを読むアプリで、`divide` がテンキーの / として届かない事例が出たとき
+  - 別名を試して失敗を繰り返す事例が出たとき
+  - テンキーの数字の依頼が来たとき
+  - 記号のキーで前面の外に作用する組み合わせが見つかったとき
+  - フィクスチャや実機テストで届かないキーがあったとき
+  - 記号のキーの名前に辿りつけない事例が出たとき (手引きに足す)
+- 状態: 採用
