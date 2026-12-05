@@ -142,7 +142,7 @@ codex mcp add ai-cu -- C:\Users\<名前>\.cargo\bin\ai-cu.exe mcp    # Codex CLI
 | `move` | カーソルを動かす |
 | `scroll` | ホイールを 1 ノッチずつ回す (縦か横) |
 | `type` | 文字を 1 文字ずつ入れる (既定で文字の間を 20 ミリ秒空ける) |
-| `key` | キーの組み合わせ (`ctrl+s` など) を送る |
+| `key` | キーの組み合わせ (`ctrl+s` など) を送る (`repeat` で回数分、`interval_ms` の間を空けて続けて送る) |
 | `wait` | 決まった時間だけ待つ |
 | `screenshot` | 画面の矩形か対象のウィンドウを png に保存する |
 | `focus` | 許可されたアプリのウィンドウを前面にする |

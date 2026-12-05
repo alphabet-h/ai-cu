@@ -765,6 +765,34 @@ fn fixture_real_key_combos_reach_foreground_fixture() {
     println!("FIXTURE key ctrl+a f5 left shift+tab vk={vks:02x?}");
 }
 
+/// key の repeat (D-168): 同じ組み合わせが回数分、束ごとの守りを通ってフィクスチャに届く
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_key_repeat_reaches_foreground_fixture() {
+    let f = Fixture::open("key-repeat");
+    f.activate();
+    f.execute(r#"{"type":"key","keys":"down","repeat":5,"interval_ms":20}"#)
+        .expect("repeat の key");
+    let ev = f.events_until(|e| {
+        e.iter()
+            .filter(|x| matches!(x, FixtureEvent::KeyDown { .. }))
+            .count()
+            >= 5
+    });
+    let vks: Vec<u16> = ev
+        .iter()
+        .filter_map(|e| {
+            if let FixtureEvent::KeyDown { vk } = e {
+                Some(*vk)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(vks, vec![0x28; 5], "{ev:?}");
+    println!("FIXTURE key repeat down x5");
+}
+
 /// IME のキー (D-131): 名前が vk に写り、`WM_KEYDOWN` としてフィクスチャに届く。フィクスチャは IME を外してあるので、
 /// IME の反応そのものはここでは見ない (手動確認の手順 33)
 #[test]

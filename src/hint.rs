@@ -247,9 +247,9 @@ pub const DRAG_GUARD_MIDWAY_HINT: &str = "途中まで送った。ドラッグ�
 const MCP_DRAG_GUARD_MIDWAY_HINT: &str = "途中まで送った。ドラッグの途中の点の下に許可された窓が無かった (または点がモニターの隙間かカーソルの動く範囲の外だった。error.reason。範囲の外なら範囲は error.detail.clip) ので、残りの点を送らず、押したボタンを離して止めた (断った点は error.detail.point)。窓を動かす drag (タイトルバーを掴むなど) なら、窓が途中まで動いていることがあるので windows の道具で rect を読み直す。窓はカーソルの後から動くので、1 歩を、掴んだ点から進む向きの窓の端までの距離の半分以下にする (steps を増やし、duration_ms も 1 歩 50 ms ほどに)。同じ始点と終点で送り直さず、読み直した rect から新しい始点で作る。窓の外へ運ぶ drag なら、途中の点と終点の下が許可された窓になる経路にするか、人間に頼む (設定は書き換えない)。組み直しは各点が同じガードを通すもので、ガードの回避ではない。組み直しは 1 回だけで、また断られたら繰り返さず人間に頼む";
 
 /// 操作の途中で前面が別のプロセスに変わった (CLI。D-100)
-pub const TARGET_CHANGED_HINT: &str = "途中まで送った。文字を打っている間に前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、最初の窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、`ai-cu focus` で対象を前面にしてから残りだけを送る。全文を送り直すと二重に入る";
+pub const TARGET_CHANGED_HINT: &str = "途中まで送った。入力の途中で前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、最初の窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、`ai-cu focus` で対象を前面にしてから残りだけを送る。操作ごと送り直すと二重に入る";
 /// 操作の途中で前面が別のプロセスに変わった (MCP。D-100)
-const MCP_TARGET_CHANGED_HINT: &str = "途中まで送った。文字を打っている間に前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、最初の窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、focus の道具で対象を前面にしてから残りだけを送る (run なら先頭に focus)。全文を送り直すと二重に入る";
+const MCP_TARGET_CHANGED_HINT: &str = "途中まで送った。入力の途中で前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、最初の窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、focus の道具で対象を前面にしてから残りだけを送る (run なら先頭に focus)。操作ごと送り直すと二重に入る";
 
 /// 予告の間に人の入力があった (CLI。D-093)
 pub const LEAD_USER_ACTIVE_HINT: &str = "何も送っていない。予告の間 (画面の縁に枠を出してから動かすまで) に人がマウスかキーボードに触れたので止めた。人が離れるのを数秒待って 1 回だけやり直し、続くなら人間に確かめる";
@@ -453,12 +453,16 @@ pub fn default_hint(kind: ErrorKind, surface: Surface) -> &'static str {
 /// 足すかどうかの判定はここだけに置く: k == 0 で partial でなければ空文字 (hint は元のまま)。
 /// partial のときの結びは「止まった所から先について」で、続く個々の hint の「何も送っていない」は、
 /// 止まった束から先の話として読む (type の途中で断ったときに前半と食い違わないように)。
-/// 断った (4、7) 場合だけでなく、停止 (6)、OS の失敗 (8)、focus と close の途中にも付くので、中立の語にする
+/// 断った (4、7) 場合だけでなく、停止 (6)、OS の失敗 (8)、focus と close の途中にも付くので、中立の語にする。
+/// `keys_sent` は失敗した操作が repeat 2 以上の key のときだけ Some (その key で送り終えた回数。D-168)。
+/// 頭の一文を付けるときだけ、partial の文の後に回数の一文を入れる (k == 0 で partial でなければ付けない。
+/// そのとき回数は 0 で、進み具合の `keys_sent` で分かる)
 pub fn done_prefix(
     executed: usize,
     partial: bool,
     failed_index: usize,
     surface: Surface,
+    keys_sent: Option<usize>,
 ) -> String {
     if executed == 0 && !partial {
         return String::new();
@@ -475,6 +479,11 @@ pub fn done_prefix(
     if partial {
         s.push_str(&format!(
             "actions[{failed_index}] も途中まで行った (partial=true)。"
+        ));
+    }
+    if let Some(n) = keys_sent {
+        s.push_str(&format!(
+            "actions[{failed_index}] の key は keys_sent={n} 回送った (打ち直すなら残りの回数だけ)。"
         ));
     }
     s.push_str(match surface {
@@ -504,36 +513,72 @@ mod tests {
     /// 実行済みの一文 (D-065): 範囲の書き方は k で変わり、何も済んでいなければ空。MCP の文に CLI の書き方を出さない
     #[test]
     fn done_prefix_ranges_surfaces_and_empty() {
-        assert_eq!(done_prefix(0, false, 0, Surface::Cli), "");
-        assert_eq!(done_prefix(0, false, 0, Surface::Mcp), "");
+        assert_eq!(done_prefix(0, false, 0, Surface::Cli, None), "");
+        assert_eq!(done_prefix(0, false, 0, Surface::Mcp, None), "");
         assert_eq!(
-            done_prefix(1, false, 1, Surface::Cli),
+            done_prefix(1, false, 1, Surface::Cli, None),
             "actions[0] は実行済み (executed=1)。操作ごと打ち直さない。残りは、以下の hint に従い、ai-cu windows や ai-cu shot で状態を見直してから送る。以下は失敗した actions[1] について: "
         );
         assert_eq!(
-            done_prefix(3, false, 3, Surface::Mcp),
+            done_prefix(3, false, 3, Surface::Mcp, None),
             "actions[0]〜actions[2] は実行済み (executed=3)。操作ごと打ち直さない。残りは、以下の hint に従い、windows や shot の道具で状態を見直してから送る。以下は失敗した actions[3] について: "
         );
         assert_eq!(
-            done_prefix(0, true, 0, Surface::Cli),
+            done_prefix(0, true, 0, Surface::Cli, None),
             "actions[0] も途中まで行った (partial=true)。操作ごと打ち直さない。残りは、以下の hint に従い、ai-cu windows や ai-cu shot で状態を見直してから送る。以下は actions[0] の止まった所から先について (それより前に起こしたことはそのまま): "
         );
         assert_eq!(
-            done_prefix(2, true, 2, Surface::Mcp),
+            done_prefix(2, true, 2, Surface::Mcp, None),
             "actions[0]〜actions[1] は実行済み (executed=2)。actions[2] も途中まで行った (partial=true)。操作ごと打ち直さない。残りは、以下の hint に従い、windows や shot の道具で状態を見直してから送る。以下は actions[2] の止まった所から先について (それより前に起こしたことはそのまま): "
         );
         assert!(
-            done_prefix(2, true, 2, Surface::Cli)
+            done_prefix(2, true, 2, Surface::Cli, None)
                 .starts_with("actions[0]〜actions[1] は実行済み (executed=2)。actions[2] も途中まで行った (partial=true)。")
         );
         // partial のときは「失敗した…について」を言わない (続く「何も送っていない」と食い違うため)
-        assert!(!done_prefix(0, true, 0, Surface::Cli).contains("以下は失敗した"));
-        assert!(!done_prefix(2, true, 2, Surface::Mcp).contains("以下は失敗した"));
+        assert!(!done_prefix(0, true, 0, Surface::Cli, None).contains("以下は失敗した"));
+        assert!(!done_prefix(2, true, 2, Surface::Mcp, None).contains("以下は失敗した"));
         for (k, p) in [(1, false), (3, false), (0, true), (2, true)] {
-            let s = done_prefix(k, p, k, Surface::Mcp);
+            let s = done_prefix(k, p, k, Surface::Mcp, None);
             assert!(!s.contains("ai-cu"), "{s}");
             assert!(!s.contains("--"), "{s}");
         }
+    }
+
+    /// key の回数の一文 (D-168): partial の文の後、「操作ごと打ち直さない」の前、「以下は」より前に入る。
+    /// executed 0 で partial でなければ頭の一文ごと付けない。両方の呼ばれ方で同じ文
+    #[test]
+    fn done_prefix_names_keys_sent() {
+        let sent = "actions[0] の key は keys_sent=2 回送った (打ち直すなら残りの回数だけ)。";
+        for s in SURFACES {
+            let p = done_prefix(0, true, 0, s, Some(2));
+            let order = [
+                "actions[0] も途中まで行った (partial=true)。",
+                sent,
+                "操作ごと打ち直さない",
+                "以下は",
+            ];
+            let at: Vec<usize> = order
+                .iter()
+                .map(|w| p.find(w).unwrap_or_else(|| panic!("{w}: {p}")))
+                .collect();
+            assert!(at.windows(2).all(|w| w[0] < w[1]), "{p}");
+            assert!(
+                p.starts_with(&format!(
+                    "actions[0] も途中まで行った (partial=true)。{sent}"
+                )),
+                "{p}"
+            );
+        }
+        assert_eq!(done_prefix(0, false, 0, Surface::Mcp, Some(0)), "");
+        let p = done_prefix(2, false, 2, Surface::Mcp, Some(0));
+        assert!(
+            p.starts_with(
+                "actions[0]〜actions[1] は実行済み (executed=2)。actions[2] の key は keys_sent=0 回送った (打ち直すなら残りの回数だけ)。操作ごと打ち直さない"
+            ),
+            "{p}"
+        );
+        assert!(!done_prefix(2, false, 2, Surface::Mcp, None).contains("keys_sent"));
     }
 
     const SURFACES: [Surface; 2] = [Surface::Cli, Surface::Mcp];

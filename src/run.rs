@@ -1105,13 +1105,26 @@ pub(crate) fn idle_refusal(
 
 /// 実行器が操作に入った後の失敗に、その時点の進み具合 (`RunReport` と `partial`) を付け、何か済んでいれば
 /// hint の頭に実行済みの一文を足す (D-065)。元の hint は状況の hint か、呼ばれ方の既定の文
-/// (`AppError::hint()` は CLI の既定を返すので使わない。MCP の結果に `ai-cu ...` が混ざる)
-fn with_progress(mut e: AppError, report: RunReport, partial: bool, surface: Surface) -> AppError {
+/// (`AppError::hint()` は CLI の既定を返すので使わない。MCP の結果に `ai-cu ...` が混ざる)。
+/// 失敗した操作が repeat 2 以上の key のときだけ、送り終えた回数 (`batches_sent`) を `keys_sent` として
+/// 進み具合と hint の頭に出す (D-168)。失敗した操作の番号はここで 1 回だけ求め、`keys_sent` の判定と hint の頭の両方に使う
+fn with_progress(
+    mut e: AppError,
+    report: RunReport,
+    partial: bool,
+    key_repeats: &[u32],
+    batches_sent: usize,
+    surface: Surface,
+) -> AppError {
     let executed = report.executed;
+    let i = e.action_index.unwrap_or(executed);
+    let keys_sent = (key_repeats.get(i).copied().unwrap_or(0) >= 2).then_some(batches_sent);
     let mut progress = serde_json::to_value(&report).expect("RunReport は JSON にできる");
     progress["partial"] = serde_json::json!(partial);
-    let i = e.action_index.unwrap_or(executed);
-    let prefix = crate::hint::done_prefix(executed, partial, i, surface);
+    if let Some(n) = keys_sent {
+        progress["keys_sent"] = serde_json::json!(n);
+    }
+    let prefix = crate::hint::done_prefix(executed, partial, i, surface, keys_sent);
     if !prefix.is_empty() {
         let original = e
             .hint
@@ -1393,6 +1406,8 @@ struct Ctx<'h> {
     /// 今の操作 (plans の 1 要素) の副作用 (入力のバッチ、前面化の依頼、WM_CLOSE) を一部でも起こしたか (D-065)。
     /// 各操作の頭で false にする
     partial: bool,
+    /// 今の操作で送り終えた入力の束の数 (D-168)。各操作の頭で 0 にする。repeat の key の `keys_sent` に使う
+    batches_sent: usize,
     shots: Vec<ShotInfo>,
     focused: Vec<FocusInfo>,
     closed: Vec<CloseInfo>,
@@ -1760,6 +1775,7 @@ impl Executor<'_> {
             surface,
             executed: 0,
             partial: false,
+            batches_sent: 0,
             shots: Vec::new(),
             focused: Vec::new(),
             closed: Vec::new(),
@@ -1793,7 +1809,14 @@ impl Executor<'_> {
         }
         match result {
             Ok(()) => Ok(report),
-            Err(e) => Err(with_progress(e, report, ctx.partial, surface)),
+            Err(e) => Err(with_progress(
+                e,
+                report,
+                ctx.partial,
+                &v.key_repeats,
+                ctx.batches_sent,
+                surface,
+            )),
         }
     }
 
@@ -1893,6 +1916,7 @@ impl Executor<'_> {
     ) -> Result<(), AppError> {
         for (i, steps) in plans.iter().enumerate() {
             ctx.partial = false;
+            ctx.batches_sent = 0;
             // パスワード欄の判定は、操作ごとに最初のキーの束と、フォーカスを動かしうるキー (Tab と Enter) を
             // 送った後の次のキーの束で行う (D-090)
             let mut password_checked = false;
@@ -1937,6 +1961,7 @@ impl Executor<'_> {
                             return Err(backend_error(e).at(i));
                         }
                         ctx.partial = true;
+                        ctx.batches_sent += 1;
                         state.apply(events);
                         if moves_focus(events) {
                             password_checked = false;
@@ -9320,6 +9345,7 @@ mod tests {
             surface: Surface::Cli,
             executed: 0,
             partial: false,
+            batches_sent: 0,
             shots: Vec::new(),
             focused: Vec::new(),
             closed: Vec::new(),
@@ -9434,6 +9460,256 @@ mod tests {
         );
         r.unwrap();
         assert_eq!(world.borrow().sent.len(), 2);
+    }
+
+    // --- key の repeat と keys_sent (D-168) ---
+
+    /// 送った束が n 個になった後の最初の確認で止める (repeat の key の回の間に停止の目印が立つのを模す)
+    struct StopWhenSent(Rc<RefCell<World>>, usize);
+
+    impl StopSource for StopWhenSent {
+        fn poll(&mut self) -> Option<StopReason> {
+            (self.0.borrow().sent.len() >= self.1).then(|| StopReason::External {
+                message: "test".into(),
+            })
+        }
+    }
+
+    /// 送った押下のうち、仮想キー vk のもの
+    fn key_downs(world: &World, vk: u16) -> usize {
+        world
+            .all_events()
+            .iter()
+            .filter(|e| matches!(e, InputEvent::Key { vk: v, down: true, .. } if *v == vk))
+            .count()
+    }
+
+    const VK_DOWN: u16 = 0x28;
+
+    /// repeat 3 の down は 3 回の押下を送り、前面の確認 (ガード) は束ごとに掛かる (D-168)
+    #[test]
+    fn run_key_repeat_sends_each_press_through_guard() {
+        let mut calls = Vec::new();
+        for repeat in 1..=3 {
+            let world = World::new().shared();
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&format!(
+                    r#"{{"type":"key","keys":"down","repeat":{repeat},"interval_ms":60}}"#
+                )),
+            );
+            r.unwrap();
+            let w = world.borrow();
+            assert_eq!(w.sent.len(), repeat, "束は回数分");
+            assert_eq!(key_downs(&w, VK_DOWN), repeat);
+            calls.push(w.foreground_calls);
+        }
+        // 1 回増えるごとに前面の読みが同じ数だけ (0 より多く) 増える: 束ごとにガードを通している
+        let per_press = calls[1] - calls[0];
+        assert!(per_press > 0, "{calls:?}");
+        assert_eq!(calls[2] - calls[1], per_press, "{calls:?}");
+    }
+
+    /// 2 回目の束の後 (回の間の待ち) に止められると 6 で、keys_sent は 2、partial。hint の頭に回数の一文 (D-168)
+    #[test]
+    fn run_key_repeat_stopped_midway_reports_keys_sent() {
+        let world = World::new().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopWhenSent(world.clone(), 2)));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut stops,
+            &script(r#"{"type":"key","keys":"down","repeat":5,"interval_ms":60}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(e.action_index, Some(0));
+        assert_eq!(progress(&e)["keys_sent"], 2);
+        assert_eq!(progress(&e)["partial"], true);
+        assert_eq!(progress(&e)["executed"], 0);
+        let h = e.hint.as_deref().unwrap();
+        assert!(
+            h.starts_with(
+                "actions[0] も途中まで行った (partial=true)。actions[0] の key は keys_sent=2 回送った (打ち直すなら残りの回数だけ)。"
+            ),
+            "{h}"
+        );
+        assert_eq!(key_downs(&world.borrow(), VK_DOWN), 2);
+        // 出力の最上位に executed / partial と並んで出る (CLI と MCP は同じ to_json)
+        let v = e.to_json();
+        assert_eq!(v["keys_sent"], 2, "{v}");
+        assert_eq!(v["partial"], true, "{v}");
+    }
+
+    /// 1 回目の前に断られれば keys_sent は 0 で partial でない。先頭の操作なら hint は元のまま。
+    /// 前の操作の束は数えない (各操作の頭で 0 に戻す)
+    #[test]
+    fn run_key_repeat_refused_before_first_press_reports_zero() {
+        let world = World::new().shared();
+        world.borrow_mut().foreground = Some(chrome());
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &script(r#"{"type":"key","keys":"down","repeat":3}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(progress(&e)["keys_sent"], 0);
+        assert_eq!(progress(&e)["partial"], false);
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(hint(Hint::KeyboardGuard, Surface::Cli))
+        );
+        assert!(world.borrow().sent.is_empty());
+
+        // 1 つ目の key の束を送った後に前面が許可の外へ: 2 つ目の key の 1 回目の前に断る
+        let world = World::new().shared();
+        world
+            .borrow_mut()
+            .foreground_after_sends
+            .push((0, chrome()));
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &script(r#"{"type":"key","keys":"a"},{"type":"key","keys":"down","repeat":3}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.action_index, Some(1));
+        assert_eq!(progress(&e)["executed"], 1);
+        assert_eq!(progress(&e)["partial"], false);
+        assert_eq!(progress(&e)["keys_sent"], 0, "1 つ目の操作の束を数えない");
+        let h = e.hint.as_deref().unwrap();
+        assert!(
+            h.starts_with(
+                "actions[0] は実行済み (executed=1)。actions[1] の key は keys_sent=0 回送った (打ち直すなら残りの回数だけ)。"
+            ),
+            "{h}"
+        );
+        assert_eq!(world.borrow().sent.len(), 1);
+    }
+
+    /// repeat 1 の key や他の操作の失敗では keys_sent を出さない (D-168)
+    #[test]
+    fn run_keys_sent_absent_for_single_key_and_other_actions() {
+        let cases = [
+            // repeat 1 の key が 2 つ目で断られる
+            (
+                r#"{"type":"key","keys":"a"},{"type":"key","keys":"b"}"#,
+                0,
+                Some(1),
+            ),
+            // repeat 3 の key の後の type で断られる (失敗した操作は type)
+            (
+                r#"{"type":"key","keys":"down","repeat":3,"interval_ms":0},{"type":"type","text":"ab"}"#,
+                2,
+                Some(1),
+            ),
+            // type の途中で断られる
+            (
+                r#"{"type":"type","text":"abc","interval_ms":0}"#,
+                0,
+                Some(0),
+            ),
+        ];
+        for (actions, after, index) in cases {
+            let world = World::new().shared();
+            world
+                .borrow_mut()
+                .foreground_after_sends
+                .push((after, chrome()));
+            let (r, _) = exec(
+                &world,
+                &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+                &mut StopSet::new(),
+                &script(actions),
+            );
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{actions}: {e}");
+            assert_eq!(e.action_index, index, "{actions}");
+            assert!(progress(&e).get("keys_sent").is_none(), "{actions}");
+            assert!(e.to_json().get("keys_sent").is_none(), "{actions}");
+            assert!(
+                !e.hint.as_deref().unwrap().contains("keys_sent"),
+                "{actions}"
+            );
+        }
+    }
+
+    /// repeat の enter は回ごとにフォーカスを動かしうるので、次の束の前にパスワード欄を読み直す (D-090、D-168)
+    #[test]
+    fn run_key_repeat_enter_rechecks_password_each_press() {
+        let world = pw_world(Ok(Some(false)));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"key","keys":"enter","repeat":2}"#),
+        );
+        r.unwrap();
+        assert_eq!(world.borrow().focused_password_calls, 2);
+        // フォーカスを動かさないキーは最初の束だけ
+        let world = pw_world(Ok(Some(false)));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"key","keys":"a","repeat":2}"#),
+        );
+        r.unwrap();
+        assert_eq!(world.borrow().focused_password_calls, 1);
+        // 1 回目の enter の後にパスワード欄へ移れば、2 回目は送らずに 4
+        let world = pw_world(Ok(Some(false)));
+        world.borrow_mut().password_after_calls = Some((1, Ok(Some(true))));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"key","keys":"enter","repeat":2}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PolicyDenied, "{e}");
+        assert_eq!(progress(&e)["keys_sent"], 1);
+        assert_eq!(world.borrow().sent.len(), 1);
+    }
+
+    /// 3 回目の束の前に前面が許可された別のプロセスへ移れば 7 (target_changed)。hint の頭に keys_sent=2 と
+    /// 残りの回数の一文が「以下は」より前に入り、書き替えた TargetChanged の文で終わる。CLI と MCP の両方 (D-168)
+    #[test]
+    fn run_key_repeat_target_changed_hint_names_keys_sent() {
+        for surface in [Surface::Cli, Surface::Mcp] {
+            let world = World::new().shared();
+            world
+                .borrow_mut()
+                .foreground_after_sends
+                .push((1, other("notepad.exe", 0x3000, 77)));
+            let e = exec_on_with(
+                &world,
+                &policy(&format!("{ENABLED}{ALLOW_TARGET_AND_NOTEPAD}")),
+                &mut StopSet::new(),
+                &script(r#"{"type":"key","keys":"down","repeat":4,"interval_ms":0}"#),
+                &[],
+                surface,
+            )
+            .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+            assert_eq!(e.reason, Some(reason::TARGET_CHANGED));
+            assert_eq!(progress(&e)["keys_sent"], 2);
+            assert_eq!(progress(&e)["partial"], true);
+            let h = e.hint.as_deref().unwrap();
+            let sent = h.find("keys_sent=2").expect(h);
+            assert!(h.contains("残りの回数だけ"), "{h}");
+            assert!(sent < h.find("以下は").expect(h), "{h}");
+            assert!(h.ends_with(hint(Hint::TargetChanged, surface)), "{h}");
+            assert!(!h.contains("文字を打っている間に"), "{h}");
+            assert!(!h.contains("全文を送り直す"), "{h}");
+            assert_eq!(world.borrow().sent.len(), 2, "残りは送らない");
+        }
     }
 
     /// ガード → 読む の順: 前面が許可されていなければ、読まずにガードの 7
@@ -13542,6 +13818,7 @@ mod tests {
             let v = crate::validate::Validation {
                 issues: vec![],
                 plans,
+                key_repeats: vec![],
                 on_error: None,
             };
             let mut sink = MockSink(world.clone());

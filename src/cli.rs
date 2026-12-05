@@ -31,10 +31,11 @@ pub use crate::runner::{DeviceFactory, RealDevices};
 use crate::runner::{RunOptions, read_script_file, require_dpi};
 use crate::script::{
     Action, ActionKind, Button, CLIPBOARD_MAX_CHARS, ClickModifier, DEFAULT_DRAG_MS,
-    DEFAULT_DRAG_STEPS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS,
-    DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter, ErrorShot,
-    MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MIN_STABLE_MS, OnError, Pos, RESIZE_MAX, Region, ResizeArea,
-    SCRIPT_VERSION, Script, Settle, WindowTarget,
+    DEFAULT_DRAG_STEPS, DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE,
+    DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter,
+    ErrorShot, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS,
+    MIN_STABLE_MS, OnError, Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION, Script, Settle,
+    WindowTarget,
 };
 use crate::validate::{Validation, validate};
 
@@ -351,6 +352,12 @@ pub enum Command {
     Key {
         /// 組み合わせ (例 ctrl+s、shift+left、f5)。Win を含むもの、Alt+F4 などは組み込みで拒否
         keys: String,
+        /// 同じ組み合わせを送る回数 (既定 1、100 まで)
+        #[arg(long, value_name = "N")]
+        repeat: Option<u32>,
+        /// 回と回の間の待ち (ミリ秒。既定 50、1000 まで)
+        #[arg(long, value_name = "MS")]
+        interval_ms: Option<u64>,
         #[command(flatten)]
         step: StepOpts,
     },
@@ -723,7 +730,17 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
         Command::Clipboard { text, .. } => Action::Clipboard {
             text: text_or_stdin(text, stdin)?,
         },
-        Command::Key { keys, .. } => Action::Key { keys: keys.clone() },
+        // key の回数と間 (D-168): 書かなければ既定 (1 回、50 ミリ秒)。範囲の検査は script の形の検査 (3)
+        Command::Key {
+            keys,
+            repeat,
+            interval_ms,
+            ..
+        } => Action::Key {
+            keys: keys.clone(),
+            repeat: repeat.unwrap_or(1),
+            interval_ms: interval_ms.unwrap_or(DEFAULT_KEY_INTERVAL_MS),
+        },
         Command::Focus { process, title, .. } => Action::Focus {
             process: process.clone(),
             title: title.clone(),
@@ -2140,7 +2157,7 @@ pub fn schema() -> Value {
             "move": { "x": "整数", "y": "整数" },
             "scroll": { "clicks": "0 以外で絶対値 100 以下の整数。正で上 / 右 (1 = 1 ノッチ。1 ノッチずつ 20 ミリ秒空けて送る)", "horizontal": "真偽 (既定 false)", "x": "省略可 (y と組で、先にそこへ移動)", "y": "省略可" },
             "type": { "text": format!("文字列 (改行は Enter、タブは Tab、その他は KEYEVENTF_UNICODE)。{TYPE_IME_NOTE}"), "interval_ms": "文字と文字の間の待ち (既定 20、最大 1000。1 文字ずつ送る。0 は受け手が文字を落としうる)" },
-            "key": { "keys": "組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)" },
+            "key": { "keys": "組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)", "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS) },
             "wait": { "ms": "待つミリ秒 (最大 600000)" },
             "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と排他)", "title": "省略可。題名に含む文字列", "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": "保存する画像の縮尺 (0 より大きく 1 以下。既定 1)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)", "max_edge": "長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る", "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下)。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
             "focus": { "process": "実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回す。権限で断られれば 7) を SetForegroundWindow で前面にする。既に前面なら何もしない。最小化は復元しない。人が操作中 (capture.min_idle_ms) なら 10。できなければ終了コード 11 (何も送らない)。成功の出力の focused に、前面にしたウィンドウが入る。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、focused の title は null" },
@@ -2275,6 +2292,28 @@ mod tests {
             "{s}"
         );
         assert!(!s.contains("`windows` の `foreground` で確かめて"), "{s}");
+    }
+
+    /// 手引きの全文の操作列の節は、key の `repeat` と `interval_ms`、止まったときの `keys_sent`、操作と操作の
+    /// 間合いを保証しないことを 1 行に書く。要点版は上限 (21000 バイト) のほぼ上限なので、その行は要点版に入れない (D-168)
+    #[test]
+    fn guide_mentions_key_repeat() {
+        let lines: Vec<&str> = GUIDE
+            .lines()
+            .filter(|l| l.contains("`repeat`") && l.contains("`keys_sent`"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines[0];
+        assert!(line.contains("`interval_ms`"), "{line}");
+        assert!(line.contains("間合いは保証しない"), "{line}");
+        assert!(
+            !guide_summary().lines().any(|l| l == line),
+            "要点版に入っている: {line}"
+        );
+        assert!(
+            guide_summary().contains("`type` か repeat の `key` の途中で"),
+            "要点版の終了コード 7 の行"
+        );
     }
 
     /// 手引きの全文の操作列の節に、修飾キーを押したままのクリック (`modifiers`) の 1 文がある。
@@ -4535,6 +4574,11 @@ mod tests {
                 r#"{"type":"type","text":"こんにちは","interval_ms":5}"#,
             ),
             (&["key", "ctrl+s"], r#"{"type":"key","keys":"ctrl+s"}"#),
+            // key の回数と間 (D-168)
+            (
+                &["key", "down", "--repeat", "20", "--interval-ms", "60"],
+                r#"{"type":"key","keys":"down","repeat":20,"interval_ms":60}"#,
+            ),
             (
                 &["focus", "notepad.exe", "--title", "メモ"],
                 r#"{"type":"focus","process":"notepad.exe","title":"メモ"}"#,
@@ -4884,6 +4928,122 @@ mod tests {
         for k in ["stable_ms", "threshold", "timeout_ms"] {
             assert!(settle.get(k).is_some(), "{k}: {settle}");
         }
+    }
+
+    /// `schema()` の key に repeat と interval_ms があり、数は script の定数と合う (D-168)
+    #[test]
+    fn schema_key_lists_repeat_and_interval() {
+        let s = schema();
+        let key = &s["actions"]["key"];
+        let repeat = key["repeat"].as_str().unwrap();
+        assert!(
+            repeat.contains(&format!("{MAX_KEY_REPEAT} 以下")),
+            "{repeat}"
+        );
+        assert!(repeat.contains("keys_sent"), "{repeat}");
+        let interval = key["interval_ms"].as_str().unwrap();
+        assert!(
+            interval.contains(&format!("既定 {DEFAULT_KEY_INTERVAL_MS}")),
+            "{interval}"
+        );
+        assert!(
+            interval.contains(&format!("最大 {MAX_KEY_INTERVAL_MS}")),
+            "{interval}"
+        );
+    }
+
+    /// `ai-cu key` の `--repeat` と `--interval-ms` の help の数は script の定数と合う (D-168)。
+    /// clap の doc コメントには定数を埋められないので、数を書いた文をここで照合する
+    #[test]
+    fn cli_key_help_numbers_match_constants() {
+        let cmd = Cli::command();
+        let key = cmd.find_subcommand("key").unwrap();
+        let help = |id: &str| {
+            key.get_arguments()
+                .find(|a| a.get_id() == id)
+                .unwrap_or_else(|| panic!("{id}"))
+                .get_help()
+                .unwrap()
+                .to_string()
+        };
+        let repeat = help("repeat");
+        assert!(repeat.contains("既定 1"), "{repeat}");
+        assert!(
+            repeat.contains(&format!("{MAX_KEY_REPEAT} まで")),
+            "{repeat}"
+        );
+        let interval = help("interval_ms");
+        assert!(
+            interval.contains(&format!("既定 {DEFAULT_KEY_INTERVAL_MS}")),
+            "{interval}"
+        );
+        assert!(
+            interval.contains(&format!("{MAX_KEY_INTERVAL_MS} まで")),
+            "{interval}"
+        );
+    }
+
+    /// `ai-cu key down --repeat 3 --interval-ms 10` は Action::Key の repeat と interval_ms に写り、
+    /// 書かなければ既定 (1 回、`DEFAULT_KEY_INTERVAL_MS`)。dry_run の束は回数分 (D-168)
+    #[test]
+    fn cli_key_repeat_maps_to_action_and_dry_run_batches() {
+        for (args, repeat, interval_ms) in [
+            (
+                &["key", "down", "--repeat", "3", "--interval-ms", "10"][..],
+                3,
+                10,
+            ),
+            (&["key", "down"][..], 1, DEFAULT_KEY_INTERVAL_MS),
+        ] {
+            let cli = parse(args);
+            let s = step_script(&cli.command.unwrap(), &mut "".as_bytes()).unwrap();
+            assert_eq!(
+                s.actions,
+                vec![Action::Key {
+                    keys: "down".into(),
+                    repeat,
+                    interval_ms,
+                }],
+                "{args:?}"
+            );
+        }
+        let dir = unique_temp_dir("cli-key-repeat-dry");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let o = go(
+            &[
+                "key",
+                "down",
+                "--repeat",
+                "3",
+                "--interval-ms",
+                "10",
+                "--dry-run",
+            ],
+            &env,
+            "",
+            &mut NoDevices,
+            (false, false),
+        );
+        match o {
+            Outcome::Json { code, value, .. } => {
+                assert_eq!(code, 0, "{value}");
+                assert_eq!(value["batches"], 3, "{value}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // 範囲の外は形の誤り (3)
+        assert_eq!(
+            go(
+                &["key", "down", "--repeat", "0", "--dry-run"],
+                &env,
+                "",
+                &mut NoDevices,
+                (false, false)
+            )
+            .code(),
+            Some(3)
+        );
     }
 
     /// `schema()` の wait_for に foreground と、備考に element / text と使えないこと (D-167)
