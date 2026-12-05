@@ -296,12 +296,12 @@ const MCP_CAPTURE_OCCLUDED_HINT: &str = "何も撮っていない。対象のウ
 const MCP_CAPTURE_SENSITIVE_HINT: &str = "何も撮っていない。撮る矩形に、設定で拒否されたウィンドウ (error.detail の window。見えている部分は visible) が見えている。region (と全画面) なら、そのウィンドウにかからないよう region を狭めるか、window で対象のウィンドウだけを撮る。window で撮っていて対象の手前に重なっているなら、先に focus の道具で対象を前面にしてから撮る (focus は 1 回だけ。focus_failed なら繰り返さない)。中身を読むだけなら find と text の道具で足りる。そのウィンドウを閉じる・動かすのは人間に頼む。設定を緩めるよう頼まない";
 const MCP_HOST_UNKNOWN_HINT: &str = "何も送っていない。ai-cu を起動した側のプロセスを特定できないので、実入力をすべて止めている。focus や再試行では変わらない。読むだけの道具 (windows、shot、pixel、find、tree、text、status) は使える。人間に ai-cu の起動のしかたを確かめてもらう";
 const MCP_FOCUS_NOT_FOUND_HINT: &str = "何も送っていない。その実行ファイル名 (と題名) の見えているウィンドウが無い。windows の道具で名前と題名を確かめる。起動した直後なら数秒待って windows を見直す";
-const MCP_FOCUS_REFUSED_HINT: &str = "何も送っていない。前面 (キーの届く窓) が別のアプリ (前面のプロセスは message と error.detail にある) なので、Windows が前面の切り替えを断った (人が使っている、または前面のまま置かれている。対象の窓が一番手前に見えていても前面とは限らない)。focus を繰り返さず、人間に対象の窓を 1 回クリックしてもらい、windows で対象の foreground が true になったのを確かめてから続ける。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
+const MCP_FOCUS_REFUSED_HINT: &str = "何も送っていない。前面 (キーの届く窓) が別のアプリ (前面のプロセスは message と error.detail にある) なので、Windows が前面の切り替えを断った (人が使っている、または前面のまま置かれている。対象の窓が一番手前に見えていても前面とは限らない)。focus を繰り返さず、人間に対象の窓を 1 回クリックしてもらい、wait_for の道具に foreground: true を付けて、対象が前面になるのを待ってから続ける (時間切れなら同じ条件で待ち直してよい)。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
 /// 前面が端末のアプリ (ホストでない) で断られた (MCP。D-159)。判定はプロセス名だけなので、
 /// 起こし直しの手を先に置き、従来の人に 1 回クリックしてもらう手と D-156 の句を残す
-const MCP_FOCUS_REFUSED_CONSOLE_HINT: &str = "何も送っていない。前面 (キーの届く窓) は端末のアプリ (前面のプロセスは message と error.detail にある) で、ai-cu を起動した側としては見つかっていない (人が使っている、または前面のまま置かれている。対象の窓が一番手前に見えていても前面とは限らない)。対象がコンソールのアプリなら、Windows の既定のターミナルが対象自身のコンソールの窓を開き、それが前面を取ったことがある。対象を起動し直せるなら、新しいコンソールを作らせずに起動する (PowerShell なら Start-Process -NoNewWindow)。そうでなければ focus を繰り返さず、人間に対象の窓を 1 回クリックしてもらい、windows で対象の foreground が true になったのを確かめてから続ける。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
-const MCP_FOCUS_HOST_FRONT_HINT: &str = "何も送っていない。前面はあなたの端末なのに、Windows が前面の切り替えを断った (前面化の補助プロセスを試したかと、その結果は error.detail の helper と helper_result にある)。focus を繰り返さず、人間に対象のウィンドウを前面に出してもらい (クリックでよい)、windows で対象の foreground が true になったのを確かめてから続ける。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない。find と text は前面でなくても読める";
-const MCP_FOCUS_REFUSED_UNKNOWN_HINT: &str = "何も送っていない。Windows が前面の切り替えを断った (前面のウィンドウを確かめられない)。focus を繰り返さず、人間に対象を前面に出してもらい、windows で対象の foreground が true になったのを確かめてから続ける。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
+const MCP_FOCUS_REFUSED_CONSOLE_HINT: &str = "何も送っていない。前面 (キーの届く窓) は端末のアプリ (前面のプロセスは message と error.detail にある) で、ai-cu を起動した側としては見つかっていない (人が使っている、または前面のまま置かれている。対象の窓が一番手前に見えていても前面とは限らない)。対象がコンソールのアプリなら、Windows の既定のターミナルが対象自身のコンソールの窓を開き、それが前面を取ったことがある。対象を起動し直せるなら、新しいコンソールを作らせずに起動する (PowerShell なら Start-Process -NoNewWindow)。そうでなければ focus を繰り返さず、人間に対象の窓を 1 回クリックしてもらい、wait_for の道具に foreground: true を付けて、対象が前面になるのを待ってから続ける (時間切れなら同じ条件で待ち直してよい)。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
+const MCP_FOCUS_HOST_FRONT_HINT: &str = "何も送っていない。前面はあなたの端末なのに、Windows が前面の切り替えを断った (前面化の補助プロセスを試したかと、その結果は error.detail の helper と helper_result にある)。focus を繰り返さず、人間に対象のウィンドウを前面に出してもらい (クリックでよい)、wait_for の道具に foreground: true を付けて、対象が前面になるのを待ってから続ける (時間切れなら同じ条件で待ち直してよい)。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない。find と text は前面でなくても読める";
+const MCP_FOCUS_REFUSED_UNKNOWN_HINT: &str = "何も送っていない。Windows が前面の切り替えを断った (前面のウィンドウを確かめられない)。focus を繰り返さず、人間に対象を前面に出してもらい、wait_for の道具に foreground: true を付けて、対象が前面になるのを待ってから続ける (時間切れなら同じ条件で待ち直してよい)。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
 const MCP_CLOSE_NOT_FOUND_HINT: &str = "何も閉じていない。その実行ファイル名と題名の見えているウィンドウが無い (もう閉じている場合を含む)。windows の道具で名前と題名を確かめる";
 /// 押されたままのキー (MCP。D-073)。`KEYS_HELD_HINT` の再試行の部分を `MCP_KEYS_HELD_RETRY` に替えた文
 /// (`concat!` は const を参照できないので文字列で書き、テストで `MCP_KEYS_HELD_RETRY` を含むことを見る)
@@ -798,12 +798,35 @@ mod tests {
             // 読み取りの tree はホスト不明でも通るので、使えるものの列挙に入れる (D-084)
             assert!(h.contains("find、tree、text"), "{h}");
         }
-        // 前面がホストで断られたときは、人間に頼み、windows の foreground で確かめると書く
+        // 前面がホストで断られたときは、人間に頼み、wait_for の foreground: true で待つと書く (D-167)
         let h = hint(Hint::FocusHostFront, Surface::Mcp);
         assert!(h.contains("人間") && h.contains("foreground"), "{h}");
         assert!(!h.contains("人が別のアプリ"), "{h}");
         // 補助プロセスでも断られた後の文 (D-057)。補助を試したことを書く
         assert!(h.contains("補助プロセス"), "{h}");
+    }
+
+    /// MCP の focus の断りの 4 つの文は、次の手として wait_for の foreground: true で待つことを指し、
+    /// windows で確かめる旧い句を含まない。CLI の文は D-056 の固定のまま (D-167)
+    #[test]
+    fn mcp_focus_refusal_hints_point_to_wait_for_foreground() {
+        for h in [
+            Hint::FocusRefused,
+            Hint::FocusRefusedConsole,
+            Hint::FocusHostFront,
+            Hint::FocusRefusedUnknown,
+        ] {
+            let m = hint(h, Surface::Mcp);
+            assert!(m.contains("wait_for"), "{h:?}: {m}");
+            assert!(m.contains("foreground: true"), "{h:?}: {m}");
+            assert!(m.contains("待ち直してよい"), "{h:?}: {m}");
+            assert!(
+                !m.contains("windows で対象の foreground が true"),
+                "{h:?}: {m}"
+            );
+            let c = hint(h, Surface::Cli);
+            assert!(!c.contains("wait_for"), "{h:?}: {c}");
+        }
     }
 
     /// 人が離れれば解ける 10 の MCP の文は status の道具に向け、CLI の文は status を含まない (D-073)。

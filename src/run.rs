@@ -5715,7 +5715,7 @@ mod tests {
             "前面のまま置かれている",
             "一番手前に見えていても",
             "click、他のツールで前面にしようとしない",
-            "foreground が true",
+            "foreground: true",
         ] {
             assert!(h.contains(part), "{part}: {h}");
         }
@@ -5761,7 +5761,7 @@ mod tests {
         for part in [
             "-NoNewWindow",
             "1 回クリック",
-            "foreground が true",
+            "foreground: true",
             "click、他のツールで前面にしようとしない",
             "一番手前に見えていても",
             "人が使っている",

@@ -94,7 +94,7 @@ pub const INSTRUCTIONS: &str = "ai-cu は Windows のデスクトップを操作
 使っていて困ったこと (拒否や失敗の理由・次の手が読めなかった、結果を読み違えかけた、道具に無い機能を自前のスクリプトで補った。許可の外を読む・動かす回り道はしない) は、頼まれなくても人間に伝える (人間は ai-cu の GitHub の Issues に送れる)。伝える文に画面の文字や窓の題名を写さない (道具の名前、code、reason で足りる)。\n\
 最初に guide (要点版) を読む (全文は guide の full: true)。基本の流れ: windows で対象を知る → (前面でなければ focus。断られたら人間に頼む) → find で要素の中心 (center) を取る (何があるか分からなければ先に tree で木を見る) → click / type / key で操作し、shot オブジェクトで直後に撮る (画面が落ち着いてから撮るなら shot の settle_ms を \"auto\") → 起動やクリックの後に何かを待つなら wait_for (固定の wait と撮り直しの往復を減らす) → text か shot で結果を確かめる。\n\
 座標はすべて物理ピクセルのスクリーン座標。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)。画像から座標を測るより find の center を使う。撮った画像は結果の image に入る (path を書けばファイルにも保存する)。\n\
-失敗は {\"ok\": false, \"error\": {code, exit_code, message, hint}} で返る (理由の reason と補足の detail が付くことがある。設定による拒否なら、設定のキーの rule と人間向けの直し方の fix。fix はそのまま人間に伝え、設定を書き換えない)。失敗でも、操作に入った後なら最上位に executed (どこまで実行したか) と partial (失敗した操作も途中まで行ったか) が付く。executed が 1 以上か partial なら、操作ごと打ち直さない。hint が次の手。focus は、断られて前面があなたの端末なら、補助プロセスで 1 回だけ試し直す。それでも focus_failed (reason=refused_host_front など) なら、繰り返さず人間に前面に出してもらい (対象の窓のクリックでよい)、windows の foreground で確かめてから続ける。user_active や desktop_unavailable で断られたら、再試行の前に status で待つべきか (retry_after_ms) を読む。拒否 (policy_denied、foreground_guard、user_active、focus_failed、window_not_found、desktop_unavailable) や停止 (stopped) を、繰り返しや別の手段で突破しない。クライアントの制限時間で切れた呼び出しを、そのまま再発行しない (windows や shot で状態を見直す)。1 回の run は短く保つ。全画面を撮らない。秘密を type も clipboard もしない。";
+失敗は {\"ok\": false, \"error\": {code, exit_code, message, hint}} で返る (理由の reason と補足の detail が付くことがある。設定による拒否なら、設定のキーの rule と人間向けの直し方の fix。fix はそのまま人間に伝え、設定を書き換えない)。失敗でも、操作に入った後なら最上位に executed (どこまで実行したか) と partial (失敗した操作も途中まで行ったか) が付く。executed が 1 以上か partial なら、操作ごと打ち直さない。hint が次の手。focus は、断られて前面があなたの端末なら、補助プロセスで 1 回だけ試し直す。それでも focus_failed (reason=refused_host_front など) なら、繰り返さず人間に前面に出してもらい (対象の窓のクリックでよい)、wait_for の foreground: true で待ってから続ける。user_active や desktop_unavailable で断られたら、再試行の前に status で待つべきか (retry_after_ms) を読む。拒否 (policy_denied、foreground_guard、user_active、focus_failed、window_not_found、desktop_unavailable) や停止 (stopped) を、繰り返しや別の手段で突破しない。クライアントの制限時間で切れた呼び出しを、そのまま再発行しない (windows や shot で状態を見直す)。1 回の run は短く保つ。全画面を撮らない。秘密を type も clipboard もしない。";
 
 /// ai-cu を起動した側を特定できないときの、実入力の道具の拒否 (D-055、D-056)。focus や再試行では変わらないので、
 /// 専用の理由と次の手を付ける (既定の 7 の次の手は focus を勧めてしまう)
@@ -804,7 +804,7 @@ pub fn tools() -> Vec<Value> {
             "focus",
             "ウィンドウを前面にする",
             &format!(
-                "許可されたアプリのウィンドウを前面にする (キーと文字は前面のウィンドウに届く)。SetForegroundWindow を 1 回呼ぶだけで、最小化は復元しない。常駐の MCP サーバーは人の入力で前面化の権利を失うので、断られて前面があなたの端末なら、使い捨ての補助プロセスに 1 回だけ頼む。それでも断られたら focus_failed (error.reason=refused_host_front)。前面 (キーの届く窓) が別のアプリなら OS が断り focus_failed (refused_other_app。対象が一番手前に見えていても前面とは限らない。前面が別のアプリなら補助は起動しない。補助を使ったかは error.detail の helper。前面が端末なら対象のコンソールのアプリ自身の窓のことがあり、起こし直しの手を hint が言う)。どちらも繰り返さず hint の手を取る (人間に頼むなら対象の窓のクリックでよい。windows の foreground で確かめてから続ける)。人が操作中なら user_active。{STEP_NOTE}。{LEAD_NOTE}"
+                "許可されたアプリのウィンドウを前面にする (キーと文字は前面のウィンドウに届く)。SetForegroundWindow を 1 回呼ぶだけで、最小化は復元しない。常駐の MCP サーバーは人の入力で前面化の権利を失うので、断られて前面があなたの端末なら、使い捨ての補助プロセスに 1 回だけ頼む。それでも断られたら focus_failed (error.reason=refused_host_front)。前面 (キーの届く窓) が別のアプリなら OS が断り focus_failed (refused_other_app。対象が一番手前に見えていても前面とは限らない。前面が別のアプリなら補助は起動しない。補助を使ったかは error.detail の helper。前面が端末なら対象のコンソールのアプリ自身の窓のことがあり、起こし直しの手を hint が言う)。どちらも繰り返さず hint の手を取る (人間に頼むなら対象の窓のクリックでよい。wait_for の foreground: true で待ってから続ける)。人が操作中なら user_active。{STEP_NOTE}。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_named_title() })), "required": ["process"] }),
             input_tool(true),
@@ -7476,6 +7476,21 @@ mod tests {
         // 補助プロセスで効くようになったこと (D-057)
         assert!(d.contains("補助プロセス"), "{d}");
         assert!(!d.contains("端末が前面でも断られることがある"), "{d}");
+    }
+
+    /// サーバーの instructions と focus の道具の説明は、断られた後の次の手として wait_for の
+    /// foreground: true で待つことを指し、windows で確かめる旧い句を含まない (D-167)
+    #[test]
+    fn instructions_and_focus_description_point_to_wait_for_foreground() {
+        let t = tools();
+        let focus = t.iter().find(|t| t["name"] == "focus").unwrap();
+        let d = focus["description"].as_str().unwrap();
+        for text in [INSTRUCTIONS, d] {
+            assert!(text.contains("wait_for の foreground: true"), "{text}");
+            assert!(!text.contains("windows の foreground で確かめて"), "{text}");
+        }
+        assert!(INSTRUCTIONS.chars().count() <= 2048);
+        assert!(d.chars().count() <= 2048);
     }
 
     /// focus / resize / close の title の説明は撮影の許可が要ることを書き、共有の `schema_window_title`

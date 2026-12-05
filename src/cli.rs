@@ -2253,6 +2253,30 @@ mod tests {
         assert!(GUIDE.contains("送った文字は未確定に入る"), "{GUIDE}");
     }
 
+    /// 手引きの全文は wait_for の foreground と CLI の `--foreground` を書き、要点版は focus の断りの次の手として
+    /// wait_for の foreground で待つことを指し、windows で確かめる旧い句を含まない (D-167)
+    #[test]
+    fn guide_mentions_wait_for_foreground() {
+        assert!(
+            GUIDE
+                .lines()
+                .any(|l| l.contains("`foreground: true`") && l.contains("前面になるまで待つ")),
+            "{GUIDE}"
+        );
+        assert!(GUIDE.contains("[--foreground]"), "{GUIDE}");
+        let s = guide_summary();
+        assert!(
+            s.contains("`wait_for` の `foreground` で待ってから続ける"),
+            "{s}"
+        );
+        assert!(s.contains("`text` / `foreground`"), "{s}");
+        assert!(
+            !s.contains("`windows` で対象の `foreground` が true"),
+            "{s}"
+        );
+        assert!(!s.contains("`windows` の `foreground` で確かめて"), "{s}");
+    }
+
     /// 手引きの全文の操作列の節に、修飾キーを押したままのクリック (`modifiers`) の 1 文がある。
     /// 要点版は上限 (21000 バイト) のほぼ上限なので、その行は要点版には入れない (D-137)
     #[test]
