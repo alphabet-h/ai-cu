@@ -3230,6 +3230,8 @@ impl Executor<'_> {
                 automation_id: None,
                 focused: false,
                 with_text: false,
+                name_any: Vec::new(),
+                names_only: false,
             }
         } else {
             return Ok(WaitObservation {

@@ -61,6 +61,12 @@ pub struct ElementQuery {
     /// 文字列を読む。一致した要素のうち、文字列を持つ最初の 1 つだけを (文字列つきで) 返して打ち切る。
     /// パスワードの要素は文字列を持っていても飛ばす (`skips_text_of_password`、D-090)
     pub with_text: bool,
+    /// どれかの部分一致 (大文字小文字を無視)。空なら判定しない。`name` とは AND。D-169
+    pub name_any: Vec<String>,
+    /// 名前を拾うだけの読み (wait_for の trace。D-169)。窓の根 (名前が題名) は生存だけを見て結果に入れず、
+    /// 当たった要素のフォーカス・パスワード・状態を読まない (名前・種類・矩形は今どおり describe で読む)。
+    /// 立てるのは `with_text: false` かつ `focused: false` の組だけ (実装置の `query_elements_with` が debug_assert で見る)
+    pub names_only: bool,
 }
 
 impl ElementQuery {
@@ -76,16 +82,25 @@ impl ElementQuery {
             focused: false,
             limit: 200,
             with_text: true,
+            name_any: Vec::new(),
+            names_only: false,
         }
     }
 
-    /// フォーカス以外の判定: 名前の部分一致 (大文字小文字を無視)、種類の一致、automation_id の完全一致
-    /// (大文字小文字を区別) の AND。判定の本体はここ 1 か所 (D-089)。実装置はフォーカスを読む前にこれで捨てる
+    /// フォーカス以外の判定: 名前の部分一致 (大文字小文字を無視)、名前のどれかの部分一致 (`name_any`。OR で、
+    /// 大文字小文字を無視。空なら判定しない。D-169)、種類の一致、automation_id の完全一致 (大文字小文字を区別) の AND。
+    /// 判定の本体はここ 1 か所 (D-089)。実装置はフォーカスを読む前にこれで捨てる
     pub fn matches_except_focus(&self, e: &UiElement) -> bool {
+        let lower = e.name.to_lowercase();
         let name_ok = self
             .name
             .as_deref()
-            .is_none_or(|n| e.name.to_lowercase().contains(&n.to_lowercase()));
+            .is_none_or(|n| lower.contains(&n.to_lowercase()));
+        let any_ok = self.name_any.is_empty()
+            || self
+                .name_any
+                .iter()
+                .any(|n| lower.contains(&n.to_lowercase()));
         let type_ok = self
             .control_type
             .as_deref()
@@ -94,7 +109,7 @@ impl ElementQuery {
             .automation_id
             .as_deref()
             .is_none_or(|a| e.automation_id == a);
-        name_ok && type_ok && aid_ok
+        name_ok && any_ok && type_ok && aid_ok
     }
 
     /// 要素の判定 (`matches_except_focus` にフォーカスを足したもの)。実装置もモックもこれで結果に入れるかを決める
@@ -103,9 +118,16 @@ impl ElementQuery {
     }
 
     /// 状態 (toggle / selected / expanded) を読む問い合わせか。文字列を読む問い合わせ (`text` と `wait_for` の
-    /// 文字列の条件) では読まない。実装置 (src/win32/uia.rs の `consider`) とモックがこれで分ける (D-089)
+    /// 文字列の条件) では読まない。`names_only` の読みでも読まない (D-169)。実装置 (src/win32/uia.rs の `consider`) と
+    /// モックがこれで分ける (D-089)
     pub fn reads_states(&self) -> bool {
-        !self.with_text
+        !self.with_text && !self.names_only
+    }
+
+    /// 結果に入れる要素のフォーカスとパスワードを読む問い合わせか。`names_only` の読みでは読まない (focused・password は
+    /// false のまま)。実装置 (src/win32/uia.rs の `consider`) とモックがこれで分ける。D-169
+    pub fn reads_focus_and_password(&self) -> bool {
+        !self.names_only
     }
 
     /// 文字列を読む問い合わせで、パスワードの要素 (`password` が真) を読まずに飛ばすか。判定の本体はここ 1 か所
@@ -497,20 +519,25 @@ fn tree_folds(e: &UiElement) -> bool {
     nameless_container || e.offscreen
 }
 
+/// 名前の切り方 (`tree` の行と wait_for の trace で共有。D-084、D-169): 80 char (`TREE_NAME_MAX_CHARS`) を超えたら
+/// 79 char + `…` に切る。それ以下はそのまま
+pub fn short_name(name: &str) -> String {
+    if name.chars().count() > TREE_NAME_MAX_CHARS {
+        name.chars()
+            .take(TREE_NAME_MAX_CHARS - 1)
+            .chain(std::iter::once('…'))
+            .collect()
+    } else {
+        name.to_string()
+    }
+}
+
 /// 1 行 (字下げを除く): `種類[ "名前"][ @cx,cy][ disabled]`。名前は 80 char を超えたら 79 char + `…` に切ってから
 /// JSON の文字列として引用する
 fn tree_line(e: &UiElement) -> String {
     let mut line = e.control_type.clone();
     if !e.name.is_empty() {
-        let name: String = if e.name.chars().count() > TREE_NAME_MAX_CHARS {
-            e.name
-                .chars()
-                .take(TREE_NAME_MAX_CHARS - 1)
-                .chain(std::iter::once('…'))
-                .collect()
-        } else {
-            e.name.clone()
-        };
+        let name = short_name(&e.name);
         line.push(' ');
         line.push_str(&serde_json::to_string(&name).expect("文字列は JSON にできる"));
     }
@@ -664,6 +691,101 @@ mod tests {
         assert!(both.matches_element(&qe("本文", "edit", "", true)));
         assert!(!both.matches_element(&qe("本文", "edit", "", false)));
         assert!(!both.matches_element(&qe("保存", "button", "", true)));
+    }
+
+    /// name_any はどれかの部分一致 (OR、大文字小文字を無視)。空なら判定しない。name とは AND (D-169)
+    #[test]
+    fn element_query_name_any_matches_any_substring_case_insensitive() {
+        let q = ElementQuery {
+            name_any: vec!["生成中".into(), "Engine".into()],
+            ..Default::default()
+        };
+        assert!(q.matches_except_focus(&qe("生成中 28%", "text", "", false)));
+        assert!(
+            q.matches_except_focus(&qe("waiting ENGINE start", "text", "", false)),
+            "大文字小文字を無視"
+        );
+        assert!(!q.matches_except_focus(&qe("完了", "text", "", false)));
+        let empty = ElementQuery::default();
+        assert!(empty.matches_except_focus(&qe("完了", "text", "", false)));
+        assert!(empty.matches_except_focus(&qe("", "pane", "", false)));
+        let both = ElementQuery {
+            name: Some("28".into()),
+            name_any: vec!["生成中".into()],
+            ..Default::default()
+        };
+        assert!(both.matches_except_focus(&qe("生成中 28%", "text", "", false)));
+        assert!(
+            !both.matches_except_focus(&qe("生成中 38%", "text", "", false)),
+            "name と name_any は AND"
+        );
+    }
+
+    /// 名前の切り方は tree の行と同じ: 80 char はそのまま、81 char は 79 char + `…` (D-169)
+    #[test]
+    fn short_name_matches_tree_cut() {
+        let eighty: String = "あ".repeat(80);
+        assert_eq!(short_name(&eighty), eighty);
+        let long: String = "い".repeat(81);
+        let cut = short_name(&long);
+        assert_eq!(cut.chars().count(), 80);
+        assert_eq!(cut, format!("{}…", "い".repeat(79)));
+        assert_eq!(short_name(""), "");
+    }
+
+    /// names_only の問い合わせは状態もフォーカスとパスワードも読まない。立てない問い合わせは読む (D-169)
+    #[test]
+    fn element_query_names_only_skips_states() {
+        let q = ElementQuery {
+            name_any: vec!["生成中".into()],
+            names_only: true,
+            limit: 20,
+            ..Default::default()
+        };
+        assert!(!q.reads_states());
+        assert!(!q.reads_focus_and_password());
+        assert!(ElementQuery::default().reads_focus_and_password());
+        assert!(ElementQuery::for_text(None, None).reads_focus_and_password());
+
+        // モックの names_only の読み: フォーカスのある要素も focused: false、toggle のある要素も toggle: None で返る
+        use crate::device::Desktop;
+        let w = crate::testing::World::new().shared();
+        w.borrow_mut().elements = vec![
+            (
+                1,
+                UiElement {
+                    focused: true,
+                    password: true,
+                    ..el("生成中 28%", "edit", None, None)
+                },
+            ),
+            (
+                1,
+                UiElement {
+                    toggle: Some("on".into()),
+                    selected: Some(true),
+                    expanded: Some("expanded".into()),
+                    ..el("生成中 オプション", "check_box", None, None)
+                },
+            ),
+            (1, el("完了", "text", None, None)),
+        ];
+        let d = crate::testing::MockDesktop(w);
+        let read = d.ui_elements(1, &q).unwrap();
+        assert_eq!(read.elements.len(), 2, "{read:?}");
+        assert!(!read.elements[0].focused, "{read:?}");
+        assert!(!read.elements[0].password, "{read:?}");
+        assert_eq!(read.elements[1].toggle, None, "{read:?}");
+        assert_eq!(read.elements[1].selected, None, "{read:?}");
+        assert_eq!(read.elements[1].expanded, None, "{read:?}");
+        // 立てない問い合わせでは今のまま読む
+        let plain = ElementQuery {
+            limit: 20,
+            ..Default::default()
+        };
+        let read = d.ui_elements(1, &plain).unwrap();
+        assert!(read.elements[0].focused, "{read:?}");
+        assert_eq!(read.elements[1].toggle.as_deref(), Some("on"), "{read:?}");
     }
 
     /// 状態を読むのは文字列を読まない問い合わせだけ

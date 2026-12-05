@@ -1003,6 +1003,17 @@ impl Desktop for MockDesktop {
             }
             let mut e = e.clone();
             e.text = None;
+            // 実装置と同じ: names_only の読み (wait_for の trace) ではフォーカスとパスワードを読まず、状態も読まない。
+            // 判定は問い合わせの 2 つのメソッド (`reads_focus_and_password`、`reads_states`) で、生のフィールドで分けない (D-169)
+            if !query.reads_focus_and_password() {
+                e.focused = false;
+                e.password = false;
+            }
+            if !query.reads_states() {
+                e.toggle = None;
+                e.selected = None;
+                e.expanded = None;
+            }
             out.elements.push(e);
         }
         Ok(out)

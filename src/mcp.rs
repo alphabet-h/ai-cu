@@ -2133,6 +2133,8 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                     automation_id: a.automation_id,
                     focused: a.focused.unwrap_or(false),
                     with_text: false,
+                    name_any: Vec::new(),
+                    names_only: false,
                 };
                 with_policy(paths, |policy| {
                     require_dpi(&ctx.dpi)?;

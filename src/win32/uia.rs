@@ -824,12 +824,16 @@ fn query_elements(hwnd: usize, query: &ElementQuery) -> Result<Elements, ReadErr
 }
 
 /// 要素の読みの本体 (D-054、D-109)。`automation` と窓の要素 `root` から、コントロールビューの子孫を `FindAll` で取り、
-/// 根、子の順に `consider` で見る。本番 (`query_elements`) と計測の入口 (`probe_elements`) が同じ呼び出しを同じ順で行う。
+/// 根、子の順に `consider` で見る。`query.names_only` の読み (wait_for の trace。D-169) では、根は `consider` の代わりに
+/// `describe` だけで生存を見て (消えていれば、時間切れも、全体を失敗にする)、結果に入れない。
+/// 本番 (`query_elements`) と計測の入口 (`probe_elements`) が同じ呼び出しを同じ順で行う。
 /// 子の取得 (`GetElement`) と子の `consider` の Err は `elements::skip_or_abort` に通し、時間切れでない失敗 (取得の後に
 /// 消えた要素) は `skipped` に数えて次の子へ、UIA の時間切れは残りを読まずに Err (文の頭は `CHILD_READ_CONTEXT`) にする。
-/// 根の側 (`ControlViewCondition`、`FindAll`、`Length`、根の `consider`) の Err は頭を付けずにそのまま返す (D-110)。
-/// `between` は根の `consider` の後・子の繰り返しの前に 1 回だけ呼ぶ (`FindAll` か `Length` か根の `consider` が Err なら、
-/// または根で続けない (上限や文字列の打ち切り) なら呼ばずに返る)。本番は何もしない閉包。
+/// 根の側 (`ControlViewCondition`、`FindAll`、`Length`、根の `consider` か `names_only` の根の `describe`) の Err は頭を
+/// 付けずにそのまま返す (D-110)。
+/// `between` は根の判定 (`consider`、`names_only` なら `describe`) の後・子の繰り返しの前に 1 回だけ呼ぶ (`FindAll` か
+/// `Length` か根の判定が Err なら、または根で続けない (上限や文字列の打ち切り。`names_only` では起きない) なら呼ばずに
+/// 返る)。本番は何もしない閉包。
 /// `between` の約束は `read_focus_raw` の `between` と同じ: COM を MTA で初期化したこのスレッドで、UIA のオブジェクトを
 /// 持ったまま走る。COM のオブジェクトをスレッドの外へ持ち出さない閉包だけを渡す (計測の入口では、上限で切り離された後に
 /// 走りうる)
@@ -839,6 +843,8 @@ fn query_elements_with(
     query: &ElementQuery,
     between: impl FnOnce(),
 ) -> Result<Elements, ReadError> {
+    // names_only は with_text: false かつ focused: false の組だけ (ElementQuery::names_only の約束。D-169)
+    debug_assert!(!(query.names_only && (query.with_text || query.focused)));
     // SAFETY: 有効な automation オブジェクトの getter。コントロールビュー (レイアウト用の要素を除く) の条件。
     let cond = unsafe { automation.ControlViewCondition() }
         .map_err(|e| read_error("ControlViewCondition", &e))?;
@@ -850,7 +856,11 @@ fn query_elements_with(
     let n = unsafe { found.Length() }.map_err(|e| read_error("Length", &e))?;
     let mut out = Elements::default();
     // ウィンドウ自身が消えていれば (時間切れも)、全体を失敗にする
-    if !consider(root, query, &mut out)? {
+    if query.names_only {
+        // 名前だけの読み (wait_for の trace。D-169): 根 (名前が窓の題名) は describe で生存だけを見て、結果に
+        // 入れない (題名を結果 (trace) に載せない。根が上限の枠を使わないので truncated も誤って立たない)
+        describe(root)?;
+    } else if !consider(root, query, &mut out)? {
         return Ok(out);
     }
     // 窓の根は値を持たない要素に数えない。数えると UIA に子孫の要素を出さないアプリ (D-070) でも常に
@@ -885,6 +895,7 @@ fn query_elements_with(
 /// フォーカスは判定を通った要素についてだけ読み (focused で絞る問い合わせは判定の前、それ以外は結果に入れる直前)、
 /// 状態は文字列を読まない問い合わせで結果に入れる要素 (上限の判定の後) についてだけ読む (D-089)。
 /// IsPassword は、文字列を読む問い合わせでは read_text の前に、それ以外は状態と同じ位置で読む (D-090)。
+/// `names_only` の読みではフォーカスとパスワードを読まない (`reads_focus_and_password`。D-169。状態も `reads_states` で読まない)。
 /// どの読みの UIA の時間切れも、既定値に替えずに `?` で Err として返す (D-110)
 fn consider(
     el: &IUIAutomationElement,
@@ -933,10 +944,13 @@ fn consider(
         out.truncated = true;
         return Ok(false);
     }
-    if !query.focused {
-        e.focused = read_focus(el)?;
+    // names_only の読み (wait_for の trace) ではフォーカスとパスワードを読まない (false のまま。D-169)
+    if query.reads_focus_and_password() {
+        if !query.focused {
+            e.focused = read_focus(el)?;
+        }
+        e.password = read_password(el)?;
     }
-    e.password = read_password(el)?;
     if query.reads_states() {
         read_states(el, &mut e)?;
     }

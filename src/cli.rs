@@ -1262,6 +1262,8 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
                 automation_id,
                 focused,
                 with_text: false,
+                name_any: Vec::new(),
+                names_only: false,
             };
             find_cmd(policy, &target, &query, ctx)
         }),
