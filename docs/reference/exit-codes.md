@@ -34,7 +34,7 @@ README の「終了コード」の詳細。[README に戻る](../../README.md#�
 
 ### `stopped`
 
-緊急停止 (目印のファイル、最大実行時間、利用者のマウス操作)。操作の前の予告の間 (D-093) に目印のファイル、マウスで止まったときも 6 で、何も送っていない (`executed` が無い。MCP の取り消しは応答を返さない)。別の ai-cu の入力の錠を待つ間 (D-113) に目印のファイルか MCP の取り消しで止まったときも、錠の待ちの 6 で何も送っていない
+緊急停止 (目印のファイル、最大実行時間、利用者のマウス操作)。操作の前の予告の間 (D-093) に目印のファイル、マウスで止まったときも 6 で、何も送っていない (`executed` が無い。MCP の取り消しは応答を返さない)。別の ai-cu の入力の錠を待つ間 (D-113) に目印のファイルか MCP の取り消しで止まったときも、錠の待ちの 6 で何も送っていない。`foreground` の `wait_for` が待つ間は利用者のマウスを見ない (人が対象の窓をクリックしに行くため。目印のファイル、MCP の取り消しと標準入力の EOF、最大実行時間は見る。待ち終えたら今のカーソルから見張りを始め直し、続く操作の間は今どおり 6 になる。D-167)
 
 送ったマウスの移動が、別のアプリ (ゲーム、リモートデスクトップなど) が絞ったカーソルの動く範囲 (`ClipCursor`) に寄せられ、予定の位置から `mouse_threshold_px` を超えて離れたときも 6 で、`reason` が `cursor_clipped` (人の操作ではない)。`error.detail` は利用者のマウスでの停止と同じ 4 つに、範囲の `clip` (`x`、`y`、`w`、`h`) を足す。それより前の束は送ってある。人を待つ理由が無いので、MCP の止められた後の待ち (10) を立てず、枠も止められた扱いで消さない。範囲を読めないとき、予定の位置が範囲の中のとき、読んだカーソルが予定の位置を範囲の中へ丸めた点 (OS が寄せる先) から `mouse_threshold_px` を超えて離れているとき (範囲が掛かったのと同じ頃に人が動かした) は、今どおり `reason` の無い 6 (D-151)
 
@@ -68,7 +68,7 @@ OS の呼び出しの失敗 (`SendInput`、撮影、保存)。UIA の読み取�
 
 ### `focus_failed`
 
-`focus` の対象を前面にできなかった (見つからない、最小化、閉じられた、Windows が断った。`error.reason` で分かる)。断られたときは前面のプロセスで分ける: 前面 (キーの届く窓) が別のアプリ (`refused_other_app`。人が使っている、または前面のまま置かれている。対象の窓が一番手前に見えていても前面とは限らない。人に頼むときは対象の窓を 1 回クリックしてもらう)、前面は ai-cu を起動した側なのに断られた (`refused_host_front`。常駐の `ai-cu mcp` では、補助プロセスを試しても前面にならなかったときなど。試したかは `error.detail` の `helper`)、前面を確かめられない (`refused_unknown`)。`refused_other_app` で前面が端末のアプリ (`WindowsTerminal.exe` など) なら、コンソールのアプリのために既定のターミナルが開いた対象自身のコンソールの窓のことがある (起動し直すなら新しいコンソールを作らせない。PowerShell なら `Start-Process -NoNewWindow`。message と MCP の hint も言う。D-159)。入力は送っていない (タスクバーのボタンは点滅しうる)
+`focus` の対象を前面にできなかった (見つからない、最小化、閉じられた、Windows が断った。`error.reason` で分かる)。断られたときは前面のプロセスで分ける: 前面 (キーの届く窓) が別のアプリ (`refused_other_app`。人が使っている、または前面のまま置かれている。対象の窓が一番手前に見えていても前面とは限らない。人に頼むときは対象の窓を 1 回クリックしてもらう)、前面は ai-cu を起動した側なのに断られた (`refused_host_front`。常駐の `ai-cu mcp` では、補助プロセスを試しても前面にならなかったときなど。試したかは `error.detail` の `helper`)、前面を確かめられない (`refused_unknown`)。`refused_other_app` で前面が端末のアプリ (`WindowsTerminal.exe` など) なら、コンソールのアプリのために既定のターミナルが開いた対象自身のコンソールの窓のことがある (起動し直すなら新しいコンソールを作らせない。PowerShell なら `Start-Process -NoNewWindow`。message と MCP の hint も言う。D-159)。入力は送っていない (タスクバーのボタンは点滅しうる)。人に前面にしてもらうよう頼んだ後は、`wait_for` の `foreground` (CLI は `ai-cu wait-for <exe> --foreground`、MCP は道具 `wait_for` の `foreground: true`) で対象が前面になるのを待ってから続ける (D-167)
 
 ### `window_not_found`
 
@@ -88,7 +88,7 @@ OS の呼び出しの失敗 (`SendInput`、撮影、保存)。UIA の読み取�
 
 ### `wait_timeout`
 
-`wait_for`、`wait_stable`、`wait_change` の条件が時間内に満たされなかった。何も送っていない (操作列なら、それより前の操作は済んでいて `executed` で分かる)。`error.detail` に `timeout_ms`、`checks` (確かめた回数)、`unmet` (`wait_for` は `window` / `element` / `text`。`text` は要素はあるが文字列の条件がそろわない (一致した要素が値を持たないときも。そのときは message の末尾に値を持たない要素の数と、名前の変化は `element.name` で待つことが付く。D-154)、`wait_stable` は `stable`、`wait_change` は `change`)、`window` (最後の判定で見た対象。題名なし。無ければ null)。画面の待ちでは、最後に撮った矩形の `rect` と最後の比較の差の `last_changed_ratio` も入る。同じ条件で繰り返し待たない。`wait_for` なら `windows`、`find`、`text`、`shot` で状態と条件を見直す (D-068)。`wait_for` は許可の外と起動した側の窓を無いと数えるので、そうした窓を待つと時間切れの 15 になる (`unmet` が `window` の 15 は、message の末尾に 12 と同じ名指しの範囲の 1 文が付く。D-139)。画面の待ちなら `shot` で今の画面を見て、動き続ける部分 (動画、スピナー、点滅) があれば `region` を狭めるか `threshold` を上げ、変わるのを待っていたなら待つ前に既に変わっていなかったか (待ち始めの画像が基準になる) を確かめる (D-081)
+`wait_for`、`wait_stable`、`wait_change` の条件が時間内に満たされなかった。何も送っていない (操作列なら、それより前の操作は済んでいて `executed` で分かる)。`error.detail` に `timeout_ms`、`checks` (確かめた回数)、`unmet` (`wait_for` は `window` / `element` / `text` / `foreground`。`foreground` は窓はあるが前面でない (`absent` なら前面のまま)。`text` は要素はあるが文字列の条件がそろわない (一致した要素が値を持たないときも。そのときは message の末尾に値を持たない要素の数と、名前の変化は `element.name` で待つことが付く。D-154)、`wait_stable` は `stable`、`wait_change` は `change`)、`window` (最後の判定で見た対象。題名なし。無ければ null)。画面の待ちでは、最後に撮った矩形の `rect` と最後の比較の差の `last_changed_ratio` も入る。同じ条件で繰り返し待たない。ただし `unmet` が `foreground` で、人に対象の窓を前面にしてもらうのを待っているなら、人に頼んだかと `windows` の `foreground` で今の前面を確かめてから、同じ条件で待ち直してよい (人の操作の待ちの例外。前面にしようとして click や Alt+Tab を使わない。D-167)。`wait_for` なら `windows`、`find`、`text`、`shot` で状態と条件を見直す (D-068)。`wait_for` は許可の外と起動した側の窓を無いと数えるので、そうした窓を待つと時間切れの 15 になる (`unmet` が `window` の 15 は、message の末尾に 12 と同じ名指しの範囲の 1 文が付く。D-139)。画面の待ちなら `shot` で今の画面を見て、動き続ける部分 (動画、スピナー、点滅) があれば `region` を狭めるか `threshold` を上げ、変わるのを待っていたなら待つ前に既に変わっていなかったか (待ち始めの画像が基準になる) を確かめる (D-081)
 
 ### `input_busy`
 
