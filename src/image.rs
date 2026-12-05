@@ -27,7 +27,7 @@ pub fn encode_png(img: &Image) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// 画像を `scale` (0 より大きく 1 以下) に縮める (D-053)。箱型の平均で、各出力の点は元の対応する範囲の平均 (四捨五入)。
+/// 画像を `scale` (0 より大きく 1 以下) に縮める (D-053。拡大は `upscale`、撮影の入口は `rescale`)。箱型の平均で、各出力の点は元の対応する範囲の平均 (四捨五入)。
 /// 大きさは四捨五入で、最小 1x1。1 なら元のまま。
 pub fn downscale(img: &Image, scale: f64) -> Image {
     if !(scale.is_finite() && scale > 0.0 && scale < 1.0) || img.width == 0 || img.height == 0 {
@@ -70,6 +70,69 @@ pub fn downscale(img: &Image, scale: f64) -> Image {
     }
 }
 
+/// 拡大の倍率の上限 (D-170)。`scale` は 1 以下か、2 以上これ以下の整数。
+pub const MAX_UPSCALE: u32 = 16;
+
+/// 拡大したときの出力の長辺の上限 (物理ピクセル。D-170)。`max_edge` が無いか、これより大きくても、拡大はここで止める。
+pub const UPSCALE_EDGE_LIMIT: u32 = 4096;
+
+/// 撮影の `scale` の形の確かめ (D-053、D-170)。有限で `0 < scale <= 1` か、
+/// `2 <= scale <= MAX_UPSCALE` の整数 (`2.0` のような整数の浮動小数を含む) なら None。
+/// それ以外は誤りの文 (値は含めない。呼び出し側が足す)。操作列、CLI、MCP が呼ぶ。
+pub fn scale_issue(scale: f64) -> Option<String> {
+    let shrink = scale.is_finite() && scale > 0.0 && scale <= 1.0;
+    let grow = scale.is_finite()
+        && scale >= 2.0
+        && scale <= f64::from(MAX_UPSCALE)
+        && scale.fract() == 0.0;
+    if shrink || grow {
+        None
+    } else {
+        Some(format!(
+            "scale は 0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数"
+        ))
+    }
+}
+
+/// 画像を整数倍 `k` に拡大する (D-170)。最近傍で、各画素を k×k の同じ色の塊に複製する
+/// (出力の (x, y) は元の (x / k, y / k))。k が 1 以下か、幅か高さが 0 なら元のまま。
+pub fn upscale(img: &Image, k: u32) -> Image {
+    if k <= 1 || img.width == 0 || img.height == 0 {
+        return img.clone();
+    }
+    let (sw, sh, k) = (img.width as usize, img.height as usize, k as usize);
+    let (dw, dh) = (sw * k, sh * k);
+    let mut rgba = Vec::with_capacity(dw * dh * 4);
+    for y in 0..sh {
+        let mut row = Vec::with_capacity(dw * 4);
+        for x in 0..sw {
+            let i = (y * sw + x) * 4;
+            let px = &img.rgba[i..i + 4];
+            for _ in 0..k {
+                row.extend_from_slice(px);
+            }
+        }
+        for _ in 0..k {
+            rgba.extend_from_slice(&row);
+        }
+    }
+    Image {
+        width: dw as u32,
+        height: dh as u32,
+        rgba,
+    }
+}
+
+/// 撮影の画像に縮尺を掛ける入口 (D-170)。1 より大きければ整数倍の拡大 (`upscale`)、
+/// そうでなければ縮小 (`downscale`。1 なら元のまま)。`scale` は `effective_scale` の結果を渡す。
+pub fn rescale(img: &Image, scale: f64) -> Image {
+    if scale > 1.0 {
+        upscale(img, scale as u32)
+    } else {
+        downscale(img, scale)
+    }
+}
+
 /// 画像の点 (x, y) の色を `#RRGGBB` (大文字の 16 進) で返す (D-146)。アルファは見ない。
 /// 画像の外、または画素の数が大きさに足りなければ None
 pub fn hex_color(img: &Image, x: u32, y: u32) -> Option<String> {
@@ -81,8 +144,15 @@ pub fn hex_color(img: &Image, x: u32, y: u32) -> Option<String> {
     Some(format!("#{:02X}{:02X}{:02X}", p[0], p[1], p[2]))
 }
 
-/// 実際に使う縮尺 (D-072): `scale` と `max_edge / 長辺` の小さい方。縮める向きだけで、
-/// `max_edge` が無い、長辺が 0、長辺が `max_edge` 以下なら `scale` のまま。長辺は撮る矩形の `max(w, h)` (物理ピクセル)。
+/// 実際に使う縮尺。長辺は撮る矩形の `max(w, h)` (物理ピクセル)。
+///
+/// - `scale` が 1 以下 (D-072): `scale` と `max_edge / 長辺` の小さい方。縮める向きだけで、
+///   `max_edge` が無い、長辺が 0、長辺が `max_edge` 以下なら `scale` のまま
+/// - `scale` が 1 より大きい (拡大。D-170): 上限 `cap` を `max_edge` (無ければ `UPSCALE_EDGE_LIMIT`) と
+///   `UPSCALE_EDGE_LIMIT` の小さい方とし、`k = cap / 長辺` (整数の割り算) が 1 以上なら `min(scale, k)`
+///   (出力の長辺が `cap` を超えない整数倍)。`k` が 0 (元の長辺が既に `cap` を超える) なら拡大せず、
+///   `max_edge` があって長辺がそれを超えるときは `max_edge / 長辺` (D-072 の縮小)、そうでなければ 1。長辺が 0 なら `scale` のまま
+///
 /// `Some(0)` は呼び出し側の形の確認で弾く (debug では panic)。
 pub fn effective_scale(scale: f64, max_edge: Option<u32>, w: u32, h: u32) -> f64 {
     debug_assert!(
@@ -90,6 +160,22 @@ pub fn effective_scale(scale: f64, max_edge: Option<u32>, w: u32, h: u32) -> f64
         "max_edge は 1 以上 (D-072。形の確認で弾く)"
     );
     let long = w.max(h);
+    if scale > 1.0 {
+        if long == 0 {
+            return scale;
+        }
+        let cap = max_edge
+            .unwrap_or(UPSCALE_EDGE_LIMIT)
+            .min(UPSCALE_EDGE_LIMIT);
+        let k = cap / long;
+        if k >= 1 {
+            return scale.min(f64::from(k));
+        }
+        return match max_edge {
+            Some(m) if long > m => f64::from(m) / f64::from(long),
+            _ => 1.0,
+        };
+    }
     match max_edge {
         Some(m) if long > 0 && long > m => scale.min(f64::from(m) / f64::from(long)),
         _ => scale,
@@ -402,7 +488,79 @@ mod tests {
         assert_eq!(tiny.rgba, vec![128, 128, 128, 255]);
     }
 
-    /// 長辺の上限 (D-072): 縮尺は scale と max_edge / 長辺 の小さい方。縮める向きだけ
+    /// 撮影の scale の形 (D-170): 0 より大きく 1 以下か、2 以上 16 以下の整数。ほかは誤りの文
+    #[test]
+    fn scale_issue_accepts_fractions_up_to_one_and_integers_up_to_16() {
+        for ok in [0.5, 1.0, 2.0, 16.0] {
+            assert_eq!(scale_issue(ok), None, "{ok} は通る");
+        }
+        for bad in [0.0, -1.0, 1.5, 2.5, 16.5, 17.0, f64::NAN, f64::INFINITY] {
+            let m = scale_issue(bad).unwrap_or_else(|| panic!("{bad} は誤り"));
+            assert!(m.contains("2 以上 16 以下の整数"), "{bad}: {m}");
+        }
+    }
+
+    /// 拡大 (D-170): 最近傍で各画素を k×k に複製する。アルファも写す。1 なら変えない
+    #[test]
+    fn upscale_repeats_each_pixel_k_by_k() {
+        let mut rgba = Vec::new();
+        for i in 0..6u8 {
+            rgba.extend_from_slice(&[10 + i, 20 + i, 30 + i, 100 + i * 30]);
+        }
+        let img = Image {
+            width: 3,
+            height: 2,
+            rgba,
+        };
+        // k = 2 は元の幅 (3) と違う。元の行の幅と k を取り違えると落ちる
+        for (k, size) in [(3usize, (9, 6)), (2, (6, 4))] {
+            let out = upscale(&img, k as u32);
+            assert_eq!((out.width, out.height), size, "k={k}");
+            let (ow, oh) = (out.width as usize, out.height as usize);
+            let sw = img.width as usize;
+            assert_eq!(out.rgba.len(), ow * oh * 4, "k={k}");
+            for y in 0..oh {
+                for x in 0..ow {
+                    let o = (y * ow + x) * 4;
+                    let s = ((y / k) * sw + x / k) * 4;
+                    assert_eq!(out.rgba[o..o + 4], img.rgba[s..s + 4], "k={k} ({x}, {y})");
+                }
+            }
+        }
+        assert_eq!(upscale(&img, 1), img, "1 なら変えない");
+    }
+
+    /// 縮尺の入口 (D-170): 1 より大きければ拡大、1 以下は downscale と同じ
+    #[test]
+    fn rescale_picks_direction() {
+        let img = flat(4, 2, 77);
+        let up = rescale(&img, 2.0);
+        assert_eq!((up.width, up.height), (8, 4));
+        assert_eq!(rescale(&img, 0.5), downscale(&img, 0.5));
+        assert_eq!(rescale(&img, 1.0), img);
+    }
+
+    /// 拡大の縮尺 (D-170): 出力の長辺が max_edge (無ければ 4096。大きい値も 4096 まで) を超えない整数倍に落ちる。
+    /// 元の長辺が既に上限を超えるなら拡大せず、max_edge を超える分は D-072 の縮小
+    #[test]
+    fn effective_scale_upscale_is_capped_to_whole_multiples() {
+        let cases = [
+            (16.0, Some(1568), 90, 60, 16.0, "収まる"),
+            (16.0, Some(1568), 200, 100, 7.0, "整数倍に落ちる"),
+            (4.0, None, 90, 60, 4.0, "上限なし"),
+            (16.0, None, 1000, 10, 4.0, "既定の 4096"),
+            (16.0, Some(10000), 1000, 10, 4.0, "4096 が勝つ"),
+            (16.0, Some(1568), 1000, 10, 1.0, "2 倍も入らない"),
+            (16.0, None, 5000, 10, 1.0, "元が 4096 を超える"),
+            (16.0, Some(1568), 3136, 10, 0.5, "元が max_edge を超える"),
+            (4.0, Some(5), 0, 0, 4.0, "長辺 0"),
+        ];
+        for (scale, edge, w, h, want, why) in cases {
+            assert_eq!(effective_scale(scale, edge, w, h), want, "{why}");
+        }
+    }
+
+    /// 長辺の上限 (D-072): scale が 1 以下のときの規則。縮尺は scale と max_edge / 長辺 の小さい方で、縮める向きだけ
     #[test]
     fn effective_scale_takes_smaller_of_scale_and_edge_limit() {
         assert_eq!(effective_scale(1.0, None, 40, 20), 1.0, "上限なし");
