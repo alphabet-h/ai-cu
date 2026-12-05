@@ -50,8 +50,9 @@ use crate::script::{
     Action, ActionKind, Button, ClickModifier, DEFAULT_DRAG_MS, DEFAULT_DRAG_STEPS,
     DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS,
     DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter, MAX_KEY_INTERVAL_MS,
-    MAX_KEY_REPEAT, MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MIN_STABLE_MS, OnError,
-    Pos, Region, ResizeArea, SCRIPT_VERSION, Script, WindowTarget,
+    MAX_KEY_REPEAT, MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MAX_TRACE_NAME_CHARS,
+    MAX_TRACE_NAMES, MIN_STABLE_MS, OnError, Pos, Region, ResizeArea, SCRIPT_VERSION, Script,
+    WindowTarget,
 };
 
 pub const SERVER_NAME: &str = "ai-cu";
@@ -574,6 +575,23 @@ fn schema_wait_foreground() -> Value {
     json!({ "type": "boolean", "description": "true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。element / text と一緒に使えない。人に前面にしてもらうのを待つときに使う (待つ間は人のマウスで止めない)" })
 }
 
+/// `wait_for` の `trace` (D-169)。個数と文字数の上限は script の定数から作る
+fn schema_wait_trace() -> Value {
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": MAX_TRACE_NAMES,
+        "items": { "type": "string", "minLength": 1, "maxLength": MAX_TRACE_NAME_CHARS },
+        "description": format!(
+            "待つ間、名前がどれかを含む要素 (大文字小文字を無視) の名前の移り変わりを記録する。確かめるたびに読み ({} 要素まで)、並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す。満たされると waited[].trace、時間切れ (15) なら error.detail.trace。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方を捨てて trace_dropped に数える。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件は途中の名前で満たされない完了の印にする",
+            crate::run::TRACE_READ_LIMIT,
+            crate::run::MAX_TRACE_ENTRIES,
+            crate::run::MAX_TRACE_ENTRIES_PER_RUN,
+            crate::run::MAX_TRACE_CHARS
+        ),
+    })
+}
+
 /// 画面の待ち (`wait_stable` と screenshot の settle。D-081) の `stable_ms`。範囲は script の定数から作る (scroll の clicks の上限と同じ流儀)
 fn schema_stable_ms() -> Value {
     json!({
@@ -687,7 +705,7 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "properties": screenshot_props(Some(t("screenshot"))), "required": ["type", "path"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("focus"), "process": schema_window(), "title": schema_named_title() }, "required": ["type", "process"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("close"), "process": schema_window(), "title": schema_close_title() }, "required": ["type", "process", "title"] },
-            { "type": "object", "additionalProperties": false, "properties": { "type": t("wait_for"), "process": schema_window(), "title": schema_window_title(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "timeout_ms": schema_wait_timeout() }, "required": ["type", "process"] },
+            { "type": "object", "additionalProperties": false, "properties": { "type": t("wait_for"), "process": schema_window(), "title": schema_window_title(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "trace": schema_wait_trace(), "timeout_ms": schema_wait_timeout() }, "required": ["type", "process"] },
             { "type": "object", "additionalProperties": false, "description": "画面が落ち着くまで待つ (直前のフレームとの差が threshold 以下の比較が stable_ms 続けば満たす)", "properties": { "type": t("wait_stable"), "region": schema_region(), "window": schema_capture_window(), "stable_ms": schema_stable_ms(), "threshold": schema_threshold("直前のフレームとの差 (変わった点の割合) の許容 (既定 0)"), "timeout_ms": schema_screen_timeout(MIN_STABLE_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS) }, "required": ["type"] },
             { "type": "object", "additionalProperties": false, "description": "画面が変わるまで待つ (待ち始めの画像との差が threshold を超えれば満たす)", "properties": { "type": t("wait_change"), "region": schema_region(), "window": schema_capture_window(), "threshold": schema_threshold("待ち始めの画像 (基準) との差 (変わった点の割合) の下限 (既定 0.001)。狭い region ではキャレットの点滅でも超えうる"), "timeout_ms": schema_screen_timeout(1, DEFAULT_WAIT_FOR_TIMEOUT_MS) }, "required": ["type"] },
             { "type": "object", "additionalProperties": false, "description": "窓の大きさを変える (左上は動かさない。前面は変えず入力も送らない。最小化・最大化の窓は断る)。結果の resized[] に実際の frame と client、exact (狙いに届いたか)", "properties": { "type": t("resize"), "process": schema_window(), "title": schema_named_title(), "width": schema_resize_size("幅"), "height": schema_resize_size("高さ"), "logical": schema_resize_logical(), "area": schema_resize_area() }, "required": ["type", "process", "width", "height"] },
@@ -816,8 +834,8 @@ pub fn tools() -> Vec<Value> {
         tool(
             "wait_for",
             "条件がそろうまで待つ",
-            "対象のウィンドウ (process、title)、その要素 (element の name / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground)。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない",
-            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_window_title(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "timeout_ms": schema_wait_timeout() })), "required": ["process"] }),
+            "対象のウィンドウ (process、title)、その要素 (element の name / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground)。trace で待つ間の名前の移り変わりを返す。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない",
+            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_window_title(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "trace": schema_wait_trace(), "timeout_ms": schema_wait_timeout() })), "required": ["process"] }),
             read_only(),
         ),
         tool(
@@ -1219,6 +1237,9 @@ struct WaitForArgs {
     /// 対象の窓が前面になるまで待つ (D-167)
     #[serde(default)]
     foreground: bool,
+    /// 待つ間の名前の移り変わりを記録する語 (D-169)
+    #[serde(default)]
+    trace: Option<Vec<String>>,
     timeout_ms: Option<u64>,
     shot: Option<ShotArgs>,
     #[serde(default)]
@@ -2184,7 +2205,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         text: a.text,
                         absent: a.absent,
                         foreground: a.foreground,
-                        trace: None,
+                        trace: a.trace,
                         timeout_ms: a.timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
                     },
                     a.shot,
@@ -4634,6 +4655,109 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(d.contains("foreground: true"), "{d}");
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
+    }
+
+    /// 道具 wait_for の trace (D-169): 名前が 1 回変わると、結果の waited[0].trace に 2 件が順に入る。何も送らない
+    #[test]
+    fn mcp_wait_for_trace_tool_returns_transitions() {
+        let dir = unique_temp_dir("mcp-wait-for-trace");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let el = |name: &str| {
+            (
+                0x20,
+                crate::elements::UiElement {
+                    name: name.into(),
+                    control_type: "text".into(),
+                    automation_id: String::new(),
+                    class: String::new(),
+                    rect: Some(crate::geometry::Rect::new(110, 200, 200, 20)),
+                    enabled: true,
+                    offscreen: false,
+                    focused: false,
+                    password: false,
+                    toggle: None,
+                    selected: None,
+                    expanded: None,
+                    text: None,
+                },
+            )
+        };
+        {
+            let mut w = f.world.borrow_mut();
+            let mut info = crate::testing::window("notepad.exe", "TargetClass");
+            info.hwnd = 0x20;
+            info.title = "a.txt".into();
+            w.top = vec![crate::device::TopWindow {
+                info,
+                rect: Some(crate::geometry::Rect::new(100, 100, 800, 600)),
+                minimized: false,
+            }];
+            w.elements = vec![el("生成中 28%")];
+            // 1 回の判定で条件と trace の 2 読み。2 回目の判定 (読みの添字 2) から名前が変わり、完了の印が出る
+            w.elements_seq = vec![(2, vec![el("生成中 38%"), el("完了")])];
+        }
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        let r = reply(
+            &mut s,
+            &call(
+                1,
+                "wait_for",
+                json!({ "process": "notepad.exe", "element": { "name": "完了" }, "trace": ["生成中"], "timeout_ms": 5000 }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["ok"], true, "{v}");
+        let t = v["waited"][0]["trace"].as_array().expect("trace");
+        assert_eq!(t.len(), 2, "{v}");
+        assert_eq!(t[0]["names"], json!(["生成中 28%"]), "{v}");
+        assert_eq!(t[1]["names"], json!(["生成中 38%"]), "{v}");
+        assert!(
+            t[0]["elapsed_ms"].as_u64().unwrap() < t[1]["elapsed_ms"].as_u64().unwrap(),
+            "{v}"
+        );
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// wait_for の trace (D-169) は、道具 wait_for の inputSchema と run の操作列の schema の両方にあり、
+    /// 上限は script の定数と合う。道具の説明に 1 句ある
+    #[test]
+    fn mcp_wait_for_trace_in_schemas() {
+        let list = tools();
+        let tool = |name: &str| list.iter().find(|t| t["name"] == name).unwrap().clone();
+        let wf = tool("run")["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["properties"]["type"]["const"] == "wait_for")
+            .unwrap()
+            .clone();
+        for p in [
+            tool("wait_for")["inputSchema"]["properties"]["trace"].clone(),
+            wf["properties"]["trace"].clone(),
+        ] {
+            assert_eq!(p["type"], "array", "{p}");
+            assert_eq!(p["minItems"], 1, "{p}");
+            assert_eq!(p["maxItems"], MAX_TRACE_NAMES, "{p}");
+            assert_eq!(MAX_TRACE_NAMES, 8);
+            assert_eq!(p["items"]["type"], "string", "{p}");
+            assert_eq!(p["items"]["maxLength"], MAX_TRACE_NAME_CHARS, "{p}");
+            // 上限は 1 つの名前ではなく run 全体の合計 (CLI の schema と同じ言い回し)。
+            let pd = p["description"].as_str().unwrap();
+            let total = format!(
+                "名前の文字数の合計は 1 回の run 全体で {} まで",
+                crate::run::MAX_TRACE_CHARS
+            );
+            assert!(pd.contains(&total), "{pd}");
+        }
+        let d = tool("wait_for")["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(d.contains("trace で待つ間の名前の移り変わりを返す"), "{d}");
         assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 
