@@ -868,7 +868,7 @@
   - 画面領域 (`allow.regions` / `deny.regions`) は `close` に掛けない。`focus` と同じく領域はマウスの点と撮影の矩形の規則 (D-028) なので。領域で絞った設定で閉じさせたくなければ `deny.actions = ["close"]` (README に書いた)
   - `PostMessageW` の失敗はすべて 12 にしている (閉じられた場合と、置けない相手の場合を分けない)。見つけた直後の失敗はまれなので、分けるのは報告が来てから
   - ガード hook (`.claude/hooks/guard_real_input.py`) の `ACTIONS` に `close` が無い。未知の語は実入力として扱う (fail-safe) ので通常の経路では止まるが、実行ファイルを変数で渡す経路などは `ACTIONS` の語だけを見る。`.claude/` は AI が編集しないので、利用者が足した (同じコミット)
-- 状態: 採用 (ロック中の close だけの操作列のマウスの監視は D-066 で外した。隠れただけの窓を見分ける `hidden` は D-096 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。close で title がポップアップと本体の両方に当たると、今までのポップアップではなく本体に WM_CLOSE が届く (title は一意に当たるものにし、結果の closed で確かめる)。D-152 で、撮影の許可が無ければ close は 4 (title が必須のため、題名を見ずに閉じる手は足さない))
+- 状態: 採用 (ロック中の close だけの操作列のマウスの監視は D-066 で外した。隠れただけの窓を見分ける `hidden` は D-096 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。close で title がポップアップと本体の両方に当たると、今までのポップアップではなく本体に WM_CLOSE が届く (title は一意に当たるものにし、結果の closed で確かめる)。D-152 で、撮影の許可が無ければ close は 4 (title が必須のため、題名を見ずに閉じる手は足さない)。D-172 で、同じ実行の自分の入力の直後は断らない (実装レビューの追記の「判定は緩めず」を置き換えた。送り終えた後に人の入力があれば今までどおり 10))
 
 ### D-063 `scroll` は 1 ノッチずつ、間に 20 ミリ秒を空けて送る
 - 日付: 2026-10-10
@@ -2245,7 +2245,7 @@
   - 最下層: 開発シェル (D-022) では拒否、フィクスチャ専用の装置はフィクスチャの hwnd だけ
 - 根拠: 許可された窓の縁を人がドラッグするのと結果は同じで、許可の範囲は広がらない。入力を送らず前面も変えないので、人の操作を奪わない。物理の点の drag では論理の大きさを狙えないので、大きさを数で受ける道具が要る。B は窓を deny の領域や画面の外に動かせるので、決める守りが増える (案のまま残す)
 - 覆る条件: DPI 非対応の窓で中身の大きさが物理で読めない事例 (`GetClientRect` + `MapWindowPoints` の読みは測っていない、推定)。送った後に中身が狙いとずれる事例 (メニューの折り返しなど) が多いとき (1 回測り直して送り直す)。同じ process の別の窓を変えて困った報告 (title を必須にする)。System-aware のアプリをシステム DPI と違う画面に置いた事例 (倍率がずれる)
-- 状態: 採用 (D-152 で、撮影の許可が無ければ title の指定を 4 で断り、結果の title を null にする)
+- 状態: 採用 (D-152 で、撮影の許可が無ければ title の指定を 4 で断り、結果の title を null にする。D-172 で、同じ実行の自分の入力の直後は断らない)
 - 追記 (実装、ステップ 1、2026-11-16): 装置の口。変えた所: src/device.rs に型 `WindowGeometry` (`outer`、`frame`、`client`、`maximized`、`dpi`) と trait `Desktop` の `window_geometry` (読み取り、窓が無ければ `Ok(None)`) と `set_window_size` (外側の大きさの要求を置けたか)。src/win32/window.rs に `geometry` と `set_size`。src/backend.rs の実装置 (`window_geometry` は読み取りの門 `focus_allowed`、`set_window_size` は新しい `resize_allowed` (`close_allowed` と同じ形)。u32 から i32 に収まらない大きさは SetWindowPos を呼ばずに `Os` の誤り)。src/testing.rs の `World` に `geometry` (hwnd ごと)、`resize_calls`、`resize_fails`、`resize_clamp` (最小の外側の大きさで止める)、`resize_ignored`。模擬の `set_window_size` は外側を新しい大きさにし、枠と中身は外側との差を保って書き換え、左上は動かさない。細部は推奨で決めた (○)
   - 根拠 (Microsoft Learn): SetWindowPos の `SWP_ASYNCWINDOWPOS` は「呼んだスレッドと窓のスレッドの入力の列が別なら、要求を窓のスレッドに置く (呼んだスレッドは止まらない)」。入力の列が同じ (同じスレッドか `AttachThreadInput` で結んだスレッド) なら同期で処理される (文書の裏返しの読み、推定)。ai-cu は相手の窓と入力の列を結ばないので、別のプロセスの窓では常に置くだけになる見込み (ステップ 5 の固まったフィクスチャの実機テストで測る)。MapWindowPoints は点の数に 2 を渡すと RECT と解釈し、鏡像の窓 (`WS_EX_LAYOUTRTL`) では left > right にならないよう入れ替える (Remarks)。戻り値の 0 は失敗とずらし 0 の両方でありうるので、`SetLastError(0)` の後に呼び、0 のときだけ `GetLastError` で見分ける (Return value)。GetDpiForMonitor の使い方は src/win32/overlay.rs と同じ (`MDT_EFFECTIVE_DPI`)。ただし読めないときに 96 に倒さず None を返す (論理の指定は実行器が 8 で断る)
   - 外側・中身の読みは、右が左より小さいか下が上より小さければ壊れている。中身の幅 0 (中身の無い窓) は通す。枠は `describe` と同じ `frame_rect_with_source` で、取れなければ外側
@@ -2443,7 +2443,7 @@
 - 限界: 元の中身は失われる (戻さない)。印は Windows の履歴と同期の機能に向けたもので、他のクリップボードの監視アプリが印を守るとは限らない。置いた文字は他のどのアプリからも読める
 - 目標外: クリップボードを読む、画像やファイルを置く、元の中身を戻す、貼り付けまで 1 手で行う (`paste` 操作)
 - 覆る条件: `CF_TEXT` の合成で文字化けするアプリの事例 (`CF_TEXT` も置く)。LF のまま貼りたい事例 (旗を足す)。長い文書を貼る要望 (上限を見直す)。3 つの印を重ねると貼り付けが壊れるアプリの事例 (1 つ目だけにする)。計画で文を確かめたい要望。1000 ms の試し直しで足りない事例。一手ずつの clipboard の予告の待ちが重いという報告 (予告を省く旗)。key ctrl+v がパスワード欄の判定を通らない経路が見つかったとき (clipboard の後の key を断る)。入力の直後の clipboard が断られて困る事例が多いとき (同じ run の自分の入力の後だけ除く形を検討)
-- 状態: 採用 (D-040 と D-133 の判断は変えない)
+- 状態: 採用 (D-040 と D-133 の判断は変えない。D-172 で close と resize は同じ実行の自分の入力を除く。clipboard は今のまま (本人の決定))
 - 追記 (実装、ステップ 1、2026-11-18): 装置の口。変えた所: Cargo.toml の windows-sys に feature `Win32_System_DataExchange` と `Win32_System_Memory`。新しい src/win32/clipboard.rs に `set_text` (印の登録 → 4 つの置き場の確保 → message-only の窓 → `OpenClipboard` → `EmptyClipboard` → 印 3 つ → 文の順。置き場・窓・開いたクリップボードは RAII の包み (`Global`、`OwnerWindow`、`OpenClipboardGuard`) で片付け、閉じてから窓を壊す)、定数 `HISTORY_FORMATS` とローカルの `CF_UNICODETEXT` (13)、実機テストの後始末と確かめだけが呼ぶ `read_text_and_formats`。src/device.rs に型 `ClipboardSet` (`Set`、`Busy(u32)`、`Emptied(理由)`) と trait `Desktop` の `set_clipboard_text`。src/backend.rs に純粋な門 `clipboard_allowed(fixture_only, env)` と実装置 (最初の行で門を `&ProcessEnv` で呼んでから `win32::clipboard::set_text`)。src/testing.rs の `World` に `clipboard_sets`・`clipboard_busy`・`clipboard_fail` (`ClipboardFail::{BeforeOpen, AfterEmpty}`)。細部は推奨で決めた (○)
   - 持ち主の窓のクラスの登録は、成功した後だけ覚える (`AtomicBool`。`ERROR_CLASS_ALREADY_EXISTS` は成功に数える)。失敗を覚えないので、次の呼び出しで試し直す。ウィンドウプロシージャは `DefWindowProcW` をそのまま渡す (遅延描画をしないので `WM_RENDERFORMAT` を受けない)
   - `SetClipboardData` が成功した置き場は持ち主が OS に移るので解放しない。失敗した置き場とまだ渡していない置き場は解放する (SetClipboardData の文書「If SetClipboardData succeeds, the system owns the object」)。空にし直す `EmptyClipboard` も失敗したときは、`Emptied` の理由にその旨を足す (文は最後に置くので、残りうるのは印だけ)
@@ -2757,3 +2757,33 @@
   - 記号のキーの名前に辿りつけない事例が出たとき (手引きに足す)
 - 状態: 採用
 - 追記 (2026-12-06、コミットの自動のセキュリティレビューの指摘): `deny.keys = ["ctrl+minus"]` だけを書いた設定では、同じ働きをしうるテンキーの `ctrl+subtract` が通る (`plus` と `add` も同じ)。判定は変えない (`deny.keys` は仮想キーで比べる今の規則のまま。同じ働きのキーをまとめて断ると、仮想キーを指す名前の約束 (この判断) と、既存の「名前は 1 つのキーを指す」比べ方が崩れ、アプリごとに違う「同じ働き」を ai-cu が決めることになる)。代わりに docs/reference/config.md の `allow.keys` / `deny.keys` の行に、比べるのは仮想キーで、両方を受けるアプリなら両方を並べる (例 `["ctrl+minus", "ctrl+subtract"]`) と書いた。覆る条件: 片方だけを書いた deny で困った事例が出たとき (同じ働きの組を設定の読み込みで注意に出すか、組で断るかを考える)
+
+### D-172 `close` と `resize` の無操作の判定で、同じ実行の自分の入力を人の操作に数えない
+- 日付: 2026-12-06
+- 場面: 別のプロジェクトの受け入れで「字を打った直後 (数十 ms 以内) に窓を閉じたとき、打った字が保存されるか」を確かめたかった。操作列で `type` の直後に `close` を置くと 10 (`user_active`、`idle_ms` 15、`min_idle_ms` 3000) で断られ、hint の「前に 3 秒以上の wait」では確かめたい間が過ぎる。`key` の `alt+f4` は組み込みで拒否 (D-062)。D-062 の実装レビューの追記は「`GetLastInputInfo` は人と注入を見分けられないので判定は緩めない」としていた
+- 本人 (利用者) が決めたこと: 自動で見分ける (表面 (引数) は足さない。`close` に `after_own_input` のような引数を足す案は採らない)。実行の前の人の入力も見る (最初の入力の束の直前にも無操作を読み、`capture.min_idle_ms` より短ければ免除しない。読みが失敗しても免除しない)。範囲は `close` と `resize` だけで、`clipboard`・`focus`・`shot`・`pixel` の同じ偽陽性は今のまま
+- 選択肢: A 実行器が自分の入力の束を送り終えた時刻を覚え、その後に入力が無ければ自動で操作中に数えない / B `close` に引数を足して呼び出し側が免除を頼む / C 足さない (別の呼び出しにするか、3 秒待つ案内のまま)
+- 判断: A (○。本人の選択)。細部は次のとおり (自分で決めた)
+  - 実行器の `State` に、成功した入力の束 (`send` が Ok) の直後の時計の時刻 (`own_input_end_ms`) を覚える。失敗の後始末の束 (押したままを離す) では更新しない (後始末は実行の最後で、その後に close は来ない)
+  - 見分けの式は純関数 `own_input_is_last(idle_ms, since_own_ms)` = `idle_ms + OWN_INPUT_SLACK_MS >= since_own_ms` (足し算は飽和、`since` は今 − 覚えた時刻を飽和の引き算で)。`GetLastInputInfo` の時刻は自分の `SendInput` も数え、束を送り終える前 (以下) なので、送り終えた後の人の入力だけが式を偽にする。FFI は足さない (既存の `Desktop::idle_ms` と `Clock` だけ)
+  - 余裕 `OWN_INPUT_SLACK_MS` は 32 ms。`GetTickCount` の刻みは約 15.6 ms で、`idle_ms` は今と最後の入力の両方で最大 1 刻みずつずれうる (推定。2 刻みで約 31 ms)
+  - 束と束の間 (`type` の文字ごとの間、`wait`) の人の入力も見落とさない: 入力の束を送る直前 (パスワード欄の判定の後、`send` のすぐ前) に無操作を読み、2 つ目以降の束の前は `own_input_is_last` が偽なら、実行の最初の束の前は `user_active` が真なら、`State` の `human_input_seen` を立てる。`GetLastInputInfo` は最新の入力の時刻だけを返し、後に続く自分の束が人の入力を上書きするため。立てばその実行の間ずっと close と resize の免除をしない。既に立っていれば読まない
+  - 束の前の読みが失敗 (Err) しても入力は止めず (8 にしない)、`human_input_seen` を立てる (免除をしないだけの安全側)
+  - `refuse_if_disabled_or_active` は close と resize の呼び出し元から `State::own_input_exemption()` (人の入力を見た実行では None、そうでなければ覚えた時刻) だけを受け、前面で `user_active` が真のとき、時刻があり式が真なら断らない。`idle_ms` の読みは今までどおり行い、失敗は 8 のまま。無効の窓 (7 `target_disabled`) の判定と、前面でなければ判定しない形は変えない
+  - 覚えるのは同じ実行 (1 回の `run`、一手ずつのサブコマンド 1 回、MCP の道具の呼び出し 1 回) の中だけ。別の呼び出しの自分の入力は今までどおり人の操作に数える
+  - 免除したことは結果に出さない (表面を足さない)。結果の JSON の形、引数、終了コード、`error.detail` (`idle_ms`、`min_idle_ms`) は変えない
+  - 見落とす範囲 (既知の限界): 束を送っている最中と、送り終えてから余裕 (32 ms) の内の人の入力。実行の前の入力は最初の束の前の読みで見る
+  - `clipboard` を範囲の外にしたのは本人の決定。D-157 が覆る条件に挙げた「同じ run の自分の入力の後だけ除く形」を、close と resize に先に入れた (D-157 の根拠の「人の入力と見分けられない」は、この式で覆る)
+- 根拠:
+  - `GetLastInputInfo` の時刻が `SendInput` でも更新されることは、この PC でキーとマウスの両方を確かめている (docs/design-notes.md の Windows の入力)。自分の束を送り終えた時刻より後の入力が無ければ、最後の入力は自分の束だと言える
+  - 「GetLastInputInfo は最新の入力の時刻だけを返す」(microsoft-learn の GetLastInputInfo の説明) ので、束ごとに読まないと、束と束の間の人の入力が後の自分の束に隠れる。束ごとの読みは安い呼び出し
+  - B は呼び出し側が「人がいない」と宣言できてしまい、守りが呼び出し側の自己申告に依る。C は確かめたい間 (打った直後) を作れない
+  - 実行の前の入力を見るのは、人が端末に打って 3 秒以内に始まった実行で、人の窓を閉じないため (本人の決定)
+- 覆る条件:
+  - 実機の対照で自分の入力の直後が偽になる (刻みの差が余裕を超える)、または 32 ms では足りないとき (余裕を見直す)
+  - 人の入力を見落として人の窓を閉じた・大きさを変えた報告 (余裕を縮めるか、免除を外す)
+  - 実行の前の入力で免除されず困る報告 (本人の決定の覆る条件)
+  - 束ごとの読みが遅さや失敗の元になる報告
+  - 別の呼び出しの直後に close したい要望 (実行をまたいで時刻を持ち越す)
+  - 呼び出し側が判定の中身 (免除したか) を知りたい報告
+- 状態: 採用 (D-062 の実装レビューの追記の「判定は緩めず」を、close と resize について置き換える。D-062・D-150・D-157 の状態に追記した)
