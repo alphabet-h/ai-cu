@@ -1092,6 +1092,7 @@
 - 追記 (2026-10-27、Phase 5、重い検査): フィクスチャの `#[ignore]` テストで測った撮影 1 回の時間 c は、debug ビルドで平均 55.8 ms、最大 65.4 ms (`python scripts/verify.py --ignored` のログの `FIXTURE wait_screen` の行)。見立ての前提の約 30 ms を debug では超える。release の c は手順 26 の (a) で測るまで判断を保留し、閾値と既定は変えない (design-notes の入力デスクトップの項の次)
 - 追記 (2026-10-27、手動確認の手順 26): release で (a) は 0 で落ち着いた (535 ms、`checks` 3。CHECKLIST の期待の「4 以上」には届かない)。(d) は `settled` true、`settle_ms` 993。(b) は 0 (`changed_ratio` 0.8761)。(c) は 2 回とも 12 ではなく 7 だった (先頭の `focus` の直後の撮影が前面になる前の重なりを見た 1 回と、`close` の後に消えかけの窓が次の窓に隠れた 1 回)。c は面積にほぼ比例し (800x500 で約 22 ms、1860x1304 で約 110 ms)、見立ての前提の約 30 ms を大きな窓では超えるが、キャレットの点滅で落ち着かない事例はまだ無いので、閾値と既定は変えない。12 と 7 の扱いと手順 26 の期待は別の課題で直す
 - 追記 (2026-10-27): 手順 26 の (c) の 7 は D-082 (操作列の撮影は隠れを 500 ms まで待って解き直す) で対応する
+- 追記 (2026-12-06、D-173): debug のフィクスチャの撮影 1 回の時間 c は、平均 110.9〜113.2 ms、最大 286.0〜303.9 ms だった (`python scripts/verify.py --ignored` の打ち直しと、`cargo test --test fixture_real fixture_real_wait_stable_and_change_on_fixture -- --ignored --nocapture --test-threads=1 --exact` のログの `FIXTURE wait_screen` の行)。2026-10-27 の平均 55.8 ms から約 2 倍。製品の閾値と間隔は release の c で決めるので変えない
 
 ### D-082 操作列の撮影 (`Executor::grab`) で対象のウィンドウが隠れて見えたら、500 ms まで解き直してから 7 にする
 - 日付: 2026-10-27
@@ -1144,6 +1145,7 @@
 - 状態: 採用 (2026-10-27)
 - 追記 (2026-10-27、plan ステップ 1): 補助 `assert_real_clock_timeout_checks` に `#[track_caller]` を付けた。付けないと失敗の行が src/testing.rs の補助の中を指し、MCP と CLI のどちらの呼び出しで落ちたかを行番号で見分けられないため。引数と断言の中身は plan のとおり
 - 追記 (2026-11-19): 実の時計のテストの、取り消しを時間で入れる順序の競合は、B (時計の差し込み) ではなく send に結び付ける形で直した (D-160)。状態は変えない
+- 追記 (2026-12-06): 実機の wait_change のテストの時間の競合は、B ではなく待ちを撮影の所要から決める形で減らした (D-173)。状態は変えない
 
 ### D-086 focus / close / wait-for に `--window` を付けた usage の誤り (2) には、対象は位置引数で `--window` は撮る対象だと伝える hint を付ける
 - 日付: 2026-10-28
