@@ -24,6 +24,10 @@ pub const FOCUS_SETTLE_MS: u64 = 500;
 pub const SCROLL_NOTCH_INTERVAL_MS: u64 = 20;
 /// `close` で `WM_CLOSE` を置いた後、ウィンドウが消えるのを待つ上限 (D-062)。時間の予算にも数える
 pub const CLOSE_SETTLE_MS: u64 = 1000;
+/// 同じ実行で自分の入力を送った後の `close` が、`WM_CLOSE` を置く前に、送り終えた時刻から空ける間 (D-174)。
+/// 置いたメッセージは入力より先に取り出される (GetMessage の順) ので、配られていない打鍵を追い越さないように。
+/// 時間の予算にも数える
+pub const CLOSE_AFTER_OWN_INPUT_MS: u64 = 200;
 /// `resize` で大きさの要求を置いた後、狙いの大きさに届くのを読み直して待つ上限 (D-150)。時間の予算にも数える
 pub const RESIZE_SETTLE_MS: u64 = 1000;
 /// `clipboard` で他のアプリが開いているとき、開き直す上限 (D-157)。間隔は実行器の `STOP_POLL_MS`。時間の予算にも数える
@@ -555,8 +559,8 @@ pub fn total_sleep_ms(steps: &[Step]) -> u64 {
         .sum()
 }
 
-/// 時間の予算 (ミリ秒): 待ちの合計に、`focus` が前面になるのを待つ上限、`close` で消えるのを待つ上限、
-/// `resize` で狙いの大きさに届くのを待つ上限、`clipboard` を開き直す上限、
+/// 時間の予算 (ミリ秒): 待ちの合計に、`focus` が前面になるのを待つ上限、`close` で消えるのを待つ上限と
+/// 自分の入力の後に置く前の間 (`CLOSE_AFTER_OWN_INPUT_MS`。前に入力があるかによらず常に。D-174)、`resize` で狙いの大きさに届くのを待つ上限、`clipboard` を開き直す上限、
 /// `wait_for`、`wait_stable`、`wait_change` と screenshot の `settle` の `timeout_ms` (全額) を足したもの。実行時の期限の検証に使う。
 pub fn time_budget_ms(steps: &[Step]) -> u64 {
     steps
@@ -564,7 +568,7 @@ pub fn time_budget_ms(steps: &[Step]) -> u64 {
         .map(|s| match s {
             Step::Sleep { ms } => *ms,
             Step::Focus { .. } => FOCUS_SETTLE_MS,
-            Step::Close { .. } => CLOSE_SETTLE_MS,
+            Step::Close { .. } => CLOSE_SETTLE_MS + CLOSE_AFTER_OWN_INPUT_MS,
             Step::Resize { .. } => RESIZE_SETTLE_MS,
             Step::Clipboard { .. } => CLIPBOARD_OPEN_MS,
             Step::WaitFor { timeout_ms, .. } | Step::WaitScreen { timeout_ms, .. } => *timeout_ms,
@@ -1035,7 +1039,7 @@ mod tests {
         );
     }
 
-    /// close は入力のバッチにならず、点も待ちも持たない。予算には消えるのを待つ上限を数える (D-062)
+    /// close は入力のバッチにならず、点も待ちも持たない。予算には消えるのを待つ上限と置く前の間を数える (D-062、D-174)
     #[test]
     fn plan_close_is_single_step_without_input() {
         let steps = plan(&Action::Close {
@@ -1052,7 +1056,11 @@ mod tests {
         );
         assert!(mouse_points(&steps).is_empty());
         assert_eq!(total_sleep_ms(&steps), 0, "待ちではない");
-        assert_eq!(time_budget_ms(&steps), CLOSE_SETTLE_MS);
+        assert_eq!(
+            time_budget_ms(&steps),
+            CLOSE_SETTLE_MS + CLOSE_AFTER_OWN_INPUT_MS,
+            "消えるのを待つ上限と、自分の入力の後に置く前の間 (D-174) を数える"
+        );
     }
 
     /// clipboard の改行は CRLF にそろう (単独の LF と CR だけを変え、既にある CRLF に CR を重ねない。D-157)

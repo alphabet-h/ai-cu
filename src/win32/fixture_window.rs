@@ -12,6 +12,10 @@
 //!
 //! `set_hide_on_close(true)` にしたフィクスチャは、`WM_CLOSE` で壊れず隠れるだけになる (トレイに入るアプリを模す。D-096)。
 //!
+//! `set_keydown_delay(Some(dur))` にしたフィクスチャは、キーの押下 (`WM_KEYDOWN`・`WM_SYSKEYDOWN`) を記録した後に窓の
+//! スレッドを `dur` だけ眠らせ、後に続く入力を入力の列に残す (打った直後の close が配られていない打鍵を追い越さないかの
+//! 実機テスト用。D-174)。
+//!
 //! `stall` は窓のスレッドを一時的に眠らせ、メッセージを汲まない自プロセスの窓を作る (D-105)。
 //! 別のスレッドから眠らせるときは `staller` の値 (`FixtureStaller`) を渡す (D-108)。
 //!
@@ -185,6 +189,36 @@ fn hides_on_close(hwnd: HWND) -> bool {
         .contains(&(hwnd as usize))
 }
 
+/// キーの押下を記録した後に窓のスレッドを眠らせるフィクスチャのハンドルと眠る長さ (`set_keydown_delay`。D-174)
+static KEYDOWN_DELAY: Mutex<Vec<(usize, Duration)>> = Mutex::new(Vec::new());
+
+/// `hwnd` のキーの押下の後に眠る長さ。lock が毒されていても中身を読む (`hides_on_close` と同じ。窓の手続きの中で
+/// panic させない)。眠る間は lock を持たないように、値を写して返す
+fn keydown_delay(hwnd: HWND) -> Option<Duration> {
+    KEYDOWN_DELAY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(h, _)| *h == hwnd as usize)
+        .map(|(_, d)| *d)
+}
+
+/// キーの押下の後に実際に眠った回数をフィクスチャのハンドルごとに数える (`keydown_sleeps`。D-174)。
+/// `WM_DESTROY` では外さない (閉じた後にテストが読む)。`set_keydown_delay` が 0 に戻し、Drop が外す
+static KEYDOWN_SLEEPS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// `hwnd` の眠った回数を 1 足す。lock が毒されていても中身を使う (窓の手続きの中で panic させない)
+fn count_keydown_sleep(hwnd: HWND) {
+    let mut v = KEYDOWN_SLEEPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, n)) = v.iter_mut().find(|(h, _)| *h == hwnd as usize) {
+        *n += 1;
+    } else {
+        v.push((hwnd as usize, 1));
+    }
+}
+
 /// フィクスチャの窓のスレッドを `wparam` ミリ秒だけ眠らせる自前のメッセージ (`stall`。D-105 の実機テスト用)。
 /// 枠の窓 (`overlay.rs`) が使う `WM_APP + 1..=3` と重ならない値にする (クラスは別だが、grep で見分けやすくする)
 const WM_FIXTURE_STALL: u32 = WM_APP + 0x10;
@@ -298,12 +332,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 },
             );
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => record(
-            hwnd,
-            FixtureEvent::KeyDown {
-                vk: (wparam & 0xFFFF) as u16,
-            },
-        ),
+        // 眠りは記録の後 (`set_keydown_delay`。D-174)。TranslateMessage はメッセージループで既に呼ばれ、WM_CHAR は
+        // 置かれている。眠る間は後に続く入力が入力の列に残る。眠りの後、置かれた WM_CHAR は後続の入力より先に、
+        // 眠りの間に置かれた WM_CLOSE とは置かれた順に取り出される
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            record(
+                hwnd,
+                FixtureEvent::KeyDown {
+                    vk: (wparam & 0xFFFF) as u16,
+                },
+            );
+            if let Some(d) = keydown_delay(hwnd) {
+                std::thread::sleep(d);
+                count_keydown_sleep(hwnd);
+            }
+        }
         // 離しは先に既定の処理に渡し (Alt の離しでメニューに入るかは既定の処理が決め、SC_KEYMENU はその中で同期に
         // 送られてくる)、その後に記録する。KeyUp が見えた時点で、同期の KeyMenu は記録済みになる (D-137)
         WM_KEYUP | WM_SYSKEYUP => {
@@ -402,6 +445,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             caption_windows().retain(|h| *h != hwnd as usize);
+            // 押下の眠りも外す (ハンドルが再利用されても別の窓を眠らせない。眠った回数は残す。D-174)
+            KEYDOWN_DELAY
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|(h, _)| *h != hwnd as usize);
             // SAFETY: このスレッドのメッセージループに WM_QUIT を置くだけ。
             unsafe { PostQuitMessage(0) };
             return 0;
@@ -1033,6 +1081,36 @@ impl FixtureWindow {
         }
     }
 
+    /// キーを押したときに窓のスレッドを眠らせ、後に続く入力を入力の列に残す (D-174 の実機テスト用)。入力は送らない。
+    /// `Some(dur)` なら、`WM_KEYDOWN`・`WM_SYSKEYDOWN` を記録した後に `dur` だけ眠る。`None` なら眠らない (既定)。
+    /// 呼ぶたびに眠った回数 (`keydown_sleeps`) を 0 に戻す。Drop は自分で外してから閉じる。
+    pub fn set_keydown_delay(&self, delay: Option<Duration>) {
+        // 毒されていても中身を使う (`set_hide_on_close` と同じ)
+        let mut v = KEYDOWN_DELAY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        v.retain(|(h, _)| *h != self.hwnd);
+        if let Some(d) = delay {
+            v.push((self.hwnd, d));
+        }
+        drop(v);
+        KEYDOWN_SLEEPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(h, _)| *h != self.hwnd);
+    }
+
+    /// `set_keydown_delay` の後に、キーの押下で実際に眠った回数 (D-174 の実機テストが眠りの効きを確かめる)。
+    /// 窓が閉じた後も読める
+    pub fn keydown_sleeps(&self) -> usize {
+        KEYDOWN_SLEEPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(h, _)| *h == self.hwnd)
+            .map_or(0, |(_, n)| *n)
+    }
+
     /// フィクスチャに表示のアフィニティ (`WDA_NONE`、`WDA_EXCLUDEFROMCAPTURE` など) を付ける (D-077 の実機テスト用)。
     /// 戻り値は OS が受け付けたか。付けるのは自分のプロセスの窓だけで、入力は送らない。
     pub fn set_display_affinity(&self, affinity: u32) -> bool {
@@ -1271,6 +1349,8 @@ impl Drop for FixtureWindow {
         *lock_alive(&self.alive) = false;
         // 隠れるだけの設定を先に外す (外さないと WM_CLOSE で隠れるだけで、メッセージループが終わらず join が返らない)
         self.set_hide_on_close(false);
+        // 押下の眠りも外す (閉じた後のハンドルが再利用されても、別の窓を眠らせないように。D-174)
+        self.set_keydown_delay(None);
         // SAFETY: このフィクスチャのウィンドウに WM_CLOSE を送るだけ (既に無ければ失敗するだけ)。
         unsafe { PostMessageW(self.handle(), WM_CLOSE, 0, 0) };
         if let Some(t) = self.thread.take() {

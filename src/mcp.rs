@@ -912,7 +912,7 @@ pub fn tools() -> Vec<Value> {
             "close",
             "ウィンドウを閉じる",
             &format!(
-                "許可されたアプリのウィンドウに WM_CLOSE を 1 回置いて閉じる (× ボタンと同じ。Alt+F4 は使えない)。前面は変えず、前面でなくても届くので、あなたの端末が前面のままでよい。title は必須 (windows で題名を確かめる) で、撮影の許可 (general.capture_enabled と actions の screenshot) も要る (無いと policy_denied)。見つからなければ window_not_found。対象が前面で人が操作中なら user_active。閉じるか (保存の確認を出すか) はアプリが決める。結果の closed[].gone は見える窓から消えたか (破棄とは限らない)。closed[].hidden が true なら窓は隠れただけでプロセスは動いている (トレイに入るアプリ)。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら確認が出ていることが多いので撮って確かめ、保存するかは人間に聞く。{STEP_NOTE}。{LEAD_NOTE}"
+                "許可されたアプリのウィンドウに WM_CLOSE を 1 回置いて閉じる (× ボタンと同じ。Alt+F4 は使えない)。前面は変えず、前面でなくても届くので、あなたの端末が前面のままでよい。title は必須 (windows で題名を確かめる) で、撮影の許可 (general.capture_enabled と actions の screenshot) も要る (無いと policy_denied)。見つからなければ window_not_found。対象が前面で人が操作中なら user_active。閉じるか (保存の確認を出すか) はアプリが決める。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理される。run の操作列で自分の入力の後に置いた close は、送り終えてから 200 ms 空けて置く (待つ間も停止を見る。dry_run の計画には出ない) が、別の呼び出し (type の直後のこの道具など) の直後や応答の遅いアプリでは、打った字が届く前に閉じうる。打った字が残るかを確かめるなら × の位置を click するか、前に wait を置く。結果の closed[].gone は見える窓から消えたか (破棄とは限らない)。closed[].hidden が true なら窓は隠れただけでプロセスは動いている (トレイに入るアプリ)。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら確認が出ていることが多いので撮って確かめ、保存するかは人間に聞く。{STEP_NOTE}。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_close_title() })), "required": ["process", "title"] }),
             input_tool(false),
@@ -7716,6 +7716,19 @@ mod tests {
             crate::hint::default_hint(ErrorKind::WindowNotFound, Surface::Mcp)
         );
         assert!(!v["error"]["hint"].as_str().unwrap().contains("`ai-cu"));
+    }
+
+    /// close の道具の説明は、run の自分の入力の後に空ける間と、別の呼び出しの直後の限界を書く (D-174)
+    #[test]
+    fn close_tool_description_explains_wait_after_own_input() {
+        let t = tools();
+        let close = t.iter().find(|t| t["name"] == "close").unwrap();
+        let d = close["description"].as_str().unwrap();
+        let ms = format!("{} ms 空けて", crate::plan::CLOSE_AFTER_OWN_INPUT_MS);
+        assert!(d.contains(&ms), "{d}");
+        assert!(d.contains("dry_run の計画には出ない"), "{d}");
+        assert!(d.contains("届く前に閉じうる"), "{d}");
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 
     /// close と run の道具の説明は、gone が破棄とは限らないことと hidden の意味を書く (D-096)

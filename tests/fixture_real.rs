@@ -1109,6 +1109,7 @@ fn wait_idle_at_least(at_least_ms: u64) -> u64 {
 }
 
 /// 同じ操作列で前面のフィクスチャに type した直後 (間の wait は `wait_ms`) に、そのフィクスチャを close する 1 回 (D-172)。
+/// close は送り終えてから 200 ms 空けてから判定するので (D-174)、wait 0 でも判定は送り終えた時刻 + 余裕 (32 ms) より後になる。
 /// `capture.min_idle_ms` は 3000。run の前に無操作が 3500 ms 以上になるまで待つ (最初の入力の前 3 秒 (capture.min_idle_ms) 以内の
 /// 入力があると免除されない。本人の決定)。FIXTURE の行は判定の内側の値ではなく、run の直前と直後の無操作の読みで近似する
 fn close_after_own_type_round(name: &'static str, wait_ms: u64) {
@@ -1156,14 +1157,90 @@ fn close_after_own_type_round(name: &'static str, wait_ms: u64) {
     assert!(r.closed[0].gone, "WM_CLOSE で消える: {:?}", r.closed);
 }
 
-/// 同じ操作列の type の直後の close を、前面のフィクスチャに実機で通す (D-172)。wait 0 の run は送り終えた時刻からの
-/// 経過が余裕 (32 ms) 以下で式が常に真になりうるので、wait 500 の run も走らせ、余裕の前提 (自分の入力の時刻は
-/// 送り終えた時刻 + 32 ms 以下) を実機の時刻で撃つ。入力は前面のフィクスチャにだけ送る
+/// 同じ操作列の type の直後の close を、前面のフィクスチャに実機で通す (D-172)。close は送り終えた時刻から
+/// `CLOSE_AFTER_OWN_INPUT_MS` (200 ms) 空けてから判定する (D-174) ので、wait 0 の run も wait 500 の run と同じく、
+/// 送り終えてから余裕 (32 ms) を超えて判定し、余裕の前提 (自分の入力の時刻は送り終えた時刻 + 32 ms 以下) を実機の時刻で
+/// 撃つ側になる。D-174 で失われたのは、送り終えてから余裕の内に判定する場面 (D-172 の「打った直後」) を実機で通すこと。
+/// 入力は前面のフィクスチャにだけ送る
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_close_right_after_own_key_closes() {
     close_after_own_type_round("close-own-0", 0);
     close_after_own_type_round("close-own-500", 500);
+}
+
+/// 同じ操作列の type の直後の close が、まだ配られていない打鍵を追い越さないことを実機で確かめる (D-174)。
+/// フィクスチャはキーの押下ごとに窓のスレッドを 40 ms 眠らせ (`set_keydown_delay`)、後の打鍵を入力の列に残す。
+/// 見積もり: パスワード欄の判定 (フィクスチャのスレッドと同期する UIA) は操作の最初の束の前だけ (D-090) で、
+/// "abc" の束は 0/20/40 ms に送られる。フィクスチャは a を 0〜40、b を 40〜80、c を 80〜120 ms で処理する。
+/// close は送り終えてから 200 ms 空けるので WM_CLOSE は 240 ms 以降に置かれ、全部が届いてから閉じる。待ちが 0 なら
+/// WM_CLOSE は 40 ms 台に置かれ、b の処理中に当たって (置かれたメッセージは入力より先に取り出される) c が消える
+/// (この「待ちが 0 なら c が消える」は実機で確かめていない見積もり。`CLOSE_AFTER_OWN_INPUT_MS` を 0 にした対照で確かめる)。
+/// 眠りが効いたことは、実際に眠った回数 (`keydown_sleeps`) が 3 以上で確かめる。
+/// 準備は `close_after_own_type_round` と同じ (前面、無操作 3500 ms を待つ、`capture.min_idle_ms` 3000)。
+/// 入力は前面のフィクスチャにだけ送る
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_close_after_own_type_delivers_all_keys() {
+    const MIN_IDLE_MS: u64 = 3000;
+    let name = "close-own-keys";
+    let f = Fixture::open(name);
+    f.activate();
+    f.win.set_keydown_delay(Some(Duration::from_millis(40)));
+    wait_idle_at_least(MIN_IDLE_MS + 500);
+    // 前面でない対象は無操作の判定を飛ばすので、免除の経路を通らずに通るのを防ぐ
+    assert!(
+        f.is_foreground(),
+        "NOT_FOREGROUND: 無操作を待つ間にフィクスチャが前面でなくなった"
+    );
+    f.win.clear_events();
+    let exe = std::env::current_exe().unwrap();
+    let exe_name = exe.file_name().unwrap().to_string_lossy().into_owned();
+    // 間隔は既定 (20 ms)
+    let actions = format!(
+        r#"{{"type":"type","text":"abc"}},{{"type":"close","process":"{exe_name}","title":"fixture {name}"}}"#
+    );
+    let policy = fixture_policy(f.client, |c| c.capture.min_idle_ms = MIN_IDLE_MS);
+    let started = Instant::now();
+    let r = f.execute_with(&policy, &actions);
+    let run_ms = started.elapsed().as_millis();
+    let ev = f.win.events();
+    let downs = ev
+        .iter()
+        .filter(|e| matches!(e, FixtureEvent::KeyDown { .. }))
+        .count();
+    let ups = ev
+        .iter()
+        .filter(|e| matches!(e, FixtureEvent::KeyUp { .. }))
+        .count();
+    let chars = String::from_utf16_lossy(&char_units(&ev));
+    let sleeps = f.win.keydown_sleeps();
+    let exit = match &r {
+        Ok(_) => 0,
+        Err(e) => e.kind.exit_code(),
+    };
+    // 失敗の回も exit と値が残るように、断言の前に出す
+    println!(
+        "FIXTURE close_after_own_type_keys exit={exit} downs={downs} ups={ups} chars={chars} sleeps={sleeps} run_ms={run_ms}"
+    );
+    let r = r.expect("同じ操作列の自分の入力の後の close は断られない (D-172)");
+    assert_eq!(r.closed.len(), 1, "{:?}", r.closed);
+    assert_eq!(r.closed[0].hwnd, f.win.hwnd());
+    assert!(r.closed[0].gone, "WM_CLOSE で消える: {:?}", r.closed);
+    assert_eq!(
+        chars, "abc",
+        "打った字が全部届いてから閉じる (D-174): {ev:?}"
+    );
+    assert!(
+        downs >= 3 && downs == ups,
+        "押下と離しがそろってから閉じる (D-174): downs={downs} ups={ups} {ev:?}"
+    );
+    // 打鍵が消えた回 (対照で待ちを 0 にした回など) は眠りも減るので、字と数の断言の後に置く。
+    // ここで落ちるのは、全部届いたのに眠りが効いていない (追い越しの場面を作れていない) 回だけ
+    assert!(
+        sleeps >= 3,
+        "押下ごとに眠りが効いている (眠らなければ追い越しの場面を作れていない): sleeps={sleeps}"
+    );
 }
 
 /// `window::presence_of` の 3 状態を実機の窓で見る (D-096)。見える窓は `Visible`、隠した窓は `Hidden`、隠れたまま
