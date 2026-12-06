@@ -185,7 +185,8 @@ impl Hint {
 
 /// wait_for の foreground の時間切れ (15。D-167)。CLI と MCP で同じ文。人の操作の待ちだけ、同じ条件での待ち直しを許す
 pub const FOREGROUND_WAIT_HINT: &str = "対象の窓が時間内に前面にならなかった (absent なら前面のままだった)。何も送っていない。人に対象の窓を前面にしてもらうのを待っているなら、同じ条件で待ち直してよい (人の操作の待ちは「同じ条件で繰り返し待たない」の例外)。待ち直す前に、人に頼んだかと、windows の foreground で今の前面を確かめる (対象が開いたダイアログが前面なら、windows ではダイアログが foreground になるが、この待ちは前面と数える)。前面にしようとして click、Alt+Tab、他のツールを使わない";
-/// clipboard: 人が操作中 (CLI。D-157)。close の `CLOSE_USER_ACTIVE_HINT` の言い方にそろえる
+/// clipboard: 人が操作中 (CLI。D-157)。D-172 の前の close の言い方にそろえた (clipboard は同じ操作列の自分の入力も
+/// 人の操作に数えるまま。D-172 の範囲の外)
 pub const CLIPBOARD_USER_ACTIVE_HINT: &str = "クリップボードは書き換えていない。人がマウスやキーボードを使っている最中 (ai-cu 自身の入力の直後も含む) なので置かなかった (クリップボードは前面のアプリによらず 1 つなので、人のコピーと貼り付けを壊さない)。clipboard は入力の前に置く ([clipboard, click 欄, key ctrl+v])。入力の後に置くなら、前に 3 秒以上の wait を置くか、clipboard を別の呼び出しにする。そうでなければ数秒待って 1 回だけ再試行し、だめなら人間に確かめる";
 /// clipboard: 人が操作中 (MCP。D-073、D-157)。待つ時間は `status` の `retry_after_ms`
 const MCP_CLIPBOARD_USER_ACTIVE_HINT: &str = "クリップボードは書き換えていない。人がマウスやキーボードを使っている最中 (ai-cu 自身の入力の直後も含む) なので置かなかった (クリップボードは前面のアプリによらず 1 つなので、人のコピーと貼り付けを壊さない)。clipboard は入力の前に置く ([clipboard, click 欄, key ctrl+v])。入力の後に置くなら、前に 3 秒以上の wait を置くか、clipboard を別の呼び出しにする。そうでなければ status の道具の retry_after_ms だけ待って 1 回だけ再試行し、だめなら人間に確かめる";
@@ -223,10 +224,10 @@ pub const RESIZE_DENIED_HINT: &str = "窓の大きさは変えていない。大
 pub const RESIZE_DISABLED_HINT: &str = "窓の大きさは変えていない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) で、人も縁を掴めない状態なので変えなかった。`ai-cu windows` と撮影でダイアログを確かめ、どう答えるかは人間に聞く";
 /// resize: 対象が無効 (MCP。D-150)
 const MCP_RESIZE_DISABLED_HINT: &str = "窓の大きさは変えていない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) で、人も縁を掴めない状態なので変えなかった。windows の道具と撮影でダイアログを確かめ、どう答えるかは人間に聞く";
-/// resize: 対象が前面で人が操作中 (CLI。D-150)
-pub const RESIZE_USER_ACTIVE_HINT: &str = "窓の大きさは変えていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中 (ai-cu 自身の入力の直後も含む) なので変えなかった。同じ操作列で対象に入力した直後なら、resize を別の呼び出しにするか、前に 3 秒以上の wait を置く。そうでなければ数秒待って 1 回だけ再試行し、だめなら人間に確かめる";
-/// resize: 対象が前面で人が操作中 (MCP。D-073、D-150)。待つ時間は `status` の `retry_after_ms`
-const MCP_RESIZE_USER_ACTIVE_HINT: &str = "窓の大きさは変えていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中 (ai-cu 自身の入力の直後も含む) なので変えなかった。同じ操作列で対象に入力した直後なら、resize を別の呼び出しにするか、前に 3 秒以上の wait を置く。そうでなければ status の道具の retry_after_ms だけ待って 1 回だけ再試行し、だめなら人間に確かめる";
+/// resize: 対象が前面で人が操作中 (CLI。D-150、D-172)
+pub const RESIZE_USER_ACTIVE_HINT: &str = "窓の大きさは変えていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので変えなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず resize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
+/// resize: 対象が前面で人が操作中 (MCP。D-073、D-150、D-172)。待つ時間は `status` の `retry_after_ms`
+const MCP_RESIZE_USER_ACTIVE_HINT: &str = "窓の大きさは変えていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので変えなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず resize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
 /// resize: 最小化か最大化 (CLI と MCP で同じ文。コマンドの書き方を含まない。D-150)
 pub const RESIZE_WINDOW_STATE_HINT: &str = "窓の大きさは変えていない。対象は最小化か最大化されている (どちらかは error.reason)。ai-cu は元に戻さない (元に戻すと前面が変わりうるため)。人間に元に戻してもらってから 1 回だけ再試行する";
 /// resize: logical の換算後が上限を超える (CLI と MCP で同じ文。コマンドの書き方を含まない。D-150)
@@ -308,8 +309,8 @@ const MCP_CLOSE_NOT_FOUND_HINT: &str = "何も閉じていない。その実行�
 const MCP_KEYS_HELD_HINT: &str = "何も送っていない。キー (Shift、Ctrl、Alt、Win) かマウスのボタンが押されたままなので、入力に混ざらないよう断った (どれかは error.detail)。少し後に status の道具の keys_held を読み直し、空になってから 1 回だけ再試行する。空にならなければ、キーが押されたままになっていないか人間に確かめてもらう。代わりに離す操作を送らない";
 /// focus: 人が操作中 (MCP。D-073)。待つ時間は `status` の `retry_after_ms`
 const MCP_FOCUS_USER_ACTIVE_HINT: &str = "何も送っていない。人がマウスやキーボードを使っている最中なので、対象を前面にしなかった (ai-cu 自身の run の直後も含む)。status の道具の retry_after_ms だけ待って 1 回だけ再試行し、だめなら人間に確かめる";
-/// close: 対象が前面で人が操作中 (MCP。D-073)
-const MCP_CLOSE_USER_ACTIVE_HINT: &str = "何も閉じていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中 (ai-cu 自身の入力の直後も含む) なので閉じなかった。同じ操作列で対象に入力した直後なら、close を別の呼び出しにするか、前に 3 秒以上の wait を置く。そうでなければ status の道具の retry_after_ms だけ待って 1 回だけ再試行し、だめなら人間に確かめる";
+/// close: 対象が前面で人が操作中 (MCP。D-073、D-172)
+const MCP_CLOSE_USER_ACTIVE_HINT: &str = "何も閉じていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので閉じなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず close だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
 /// 10 の既定 (MCP。D-073)
 const MCP_USER_ACTIVE_HINT: &str = "何もしていない (shot は撮らず、focus は前面にしていない)。人がマウスやキーボードを使っている最中 (ai-cu 自身の run の直後も含む)。status の道具の retry_after_ms だけ待って 1 回だけ再試行し、だめなら人間に確かめる";
 const MCP_CLOSE_DISABLED_HINT: &str = "何も閉じていない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) で、閉じるボタンが押せない状態なので閉じなかった。windows の道具と撮影でダイアログを確かめ、どう答えるかは人間に聞く";
@@ -1081,6 +1082,28 @@ mod tests {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
         assert_eq!(Hint::ALL.len(), 48);
+    }
+
+    /// close と resize の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、前の wait を
+    /// 勧めない。残る 10 の次の手 (入力を打ち直さずにその手だけを別の呼び出しで、直前の呼び出しの後は始まる前に待つ) を書く
+    #[test]
+    fn close_and_resize_user_active_hints_exempt_own_input_in_same_script() {
+        for s in SURFACES {
+            for (h, head) in [
+                (Hint::CloseUserActive, "何も閉じていない。"),
+                (Hint::ResizeUserActive, "窓の大きさは変えていない。"),
+            ] {
+                let text = hint(h, s);
+                assert!(text.starts_with(head), "{h:?}: {text}");
+                for word in ["3 秒以上の wait", "自身の入力の直後も含む"] {
+                    assert!(!text.contains(word), "{h:?} {word}: {text}");
+                }
+                for word in ["人の入力が無ければ", "打ち直さず", "最初の入力の前"]
+                {
+                    assert!(text.contains(word), "{h:?} {word}: {text}");
+                }
+            }
+        }
     }
 
     /// 途中で前面が変わった (D-100): 途中まで送ったと言い、残りだけを送るよう勧め、全文の送り直しを止める
