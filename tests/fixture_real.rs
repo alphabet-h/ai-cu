@@ -1091,6 +1091,81 @@ fn fixture_real_close_posts_wm_close_to_background_fixture_only() {
     println!("FIXTURE close: B gone, A still foreground");
 }
 
+/// 実機の無操作の読み (`GetLastInputInfo`) が `at_least_ms` 以上になるまで待つ (100 ms ごと、上限 15 秒)。
+/// 上限を超えたら読んだ値を出して落とす。返すのは最後に読んだ値
+fn wait_idle_at_least(at_least_ms: u64) -> u64 {
+    let start = Instant::now();
+    loop {
+        let idle = input::idle_ms().expect("無操作の読み");
+        if idle >= at_least_ms {
+            return idle;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "IDLE_NOT_REACHED: 15 秒待っても無操作が {at_least_ms} ms に届かない (最後の読み {idle} ms)"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 同じ操作列で前面のフィクスチャに type した直後 (間の wait は `wait_ms`) に、そのフィクスチャを close する 1 回 (D-172)。
+/// `capture.min_idle_ms` は 3000。run の前に無操作が 3500 ms 以上になるまで待つ (最初の入力の前 3 秒 (capture.min_idle_ms) 以内の
+/// 入力があると免除されない。本人の決定)。FIXTURE の行は判定の内側の値ではなく、run の直前と直後の無操作の読みで近似する
+fn close_after_own_type_round(name: &'static str, wait_ms: u64) {
+    const MIN_IDLE_MS: u64 = 3000;
+    let f = Fixture::open(name);
+    f.activate();
+    let idle_before = wait_idle_at_least(MIN_IDLE_MS + 500);
+    // 前面でない対象は無操作の判定を飛ばすので、免除の経路を通らずに通るのを防ぐ
+    assert!(
+        f.is_foreground(),
+        "NOT_FOREGROUND: 無操作を待つ間にフィクスチャが前面でなくなった"
+    );
+    let exe = std::env::current_exe().unwrap();
+    let exe_name = exe.file_name().unwrap().to_string_lossy().into_owned();
+    let wait = if wait_ms == 0 {
+        String::new()
+    } else {
+        format!(r#"{{"type":"wait","ms":{wait_ms}}},"#)
+    };
+    // "abc" は文字ごとに束が分かれ、2 つ目以降の束の前の無操作の読みが実機の時刻で走る
+    let actions = format!(
+        r#"{{"type":"type","text":"abc"}},{wait}{{"type":"close","process":"{exe_name}","title":"fixture {name}"}}"#
+    );
+    let policy = fixture_policy(f.client, |c| c.capture.min_idle_ms = MIN_IDLE_MS);
+    let started = Instant::now();
+    let r = f.execute_with(&policy, &actions);
+    let run_ms = started.elapsed().as_millis();
+    let idle_after = input::idle_ms().expect("無操作の読み");
+    let exit = match &r {
+        Ok(_) => 0,
+        Err(e) => e.kind.exit_code(),
+    };
+    let gone = r
+        .as_ref()
+        .ok()
+        .and_then(|r| r.closed.first())
+        .is_some_and(|c| c.gone);
+    // 失敗の回も exit と値が残るように、断言の前に出す。idle_after_ms + 32 と wait_ms を比べられる形にする
+    println!(
+        "FIXTURE close_after_own_input wait_ms={wait_ms} exit={exit} gone={gone} run_ms={run_ms} idle_before_ms={idle_before} idle_after_ms={idle_after}"
+    );
+    let r = r.expect("同じ操作列の自分の入力の後の close は断られない (D-172)");
+    assert_eq!(r.closed.len(), 1, "{:?}", r.closed);
+    assert_eq!(r.closed[0].hwnd, f.win.hwnd());
+    assert!(r.closed[0].gone, "WM_CLOSE で消える: {:?}", r.closed);
+}
+
+/// 同じ操作列の type の直後の close を、前面のフィクスチャに実機で通す (D-172)。wait 0 の run は送り終えた時刻からの
+/// 経過が余裕 (32 ms) 以下で式が常に真になりうるので、wait 500 の run も走らせ、余裕の前提 (自分の入力の時刻は
+/// 送り終えた時刻 + 32 ms 以下) を実機の時刻で撃つ。入力は前面のフィクスチャにだけ送る
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_close_right_after_own_key_closes() {
+    close_after_own_type_round("close-own-0", 0);
+    close_after_own_type_round("close-own-500", 500);
+}
+
 /// `window::presence_of` の 3 状態を実機の窓で見る (D-096)。見える窓は `Visible`、隠した窓は `Hidden`、隠れたまま
 /// 違う pid では `Destroyed` (pid を可視より先に見る)、壊した後は `Destroyed`。入力は送らない
 #[test]
