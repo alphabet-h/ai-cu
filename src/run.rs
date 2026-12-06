@@ -1022,9 +1022,21 @@ fn idle_detail(idle_ms: u64, min_idle_ms: u64) -> serde_json::Value {
 
 /// 人が操作中か (D-049): 無操作の下限 `min_idle_ms` が 0 より大きく、最後の入力からの経過 `idle_ms` がそれ未満。
 /// `min_idle_ms` が 0 なら無操作を見ない。実入力と撮影の門 (`shot`、`focus`、前面の `close`、MCP の cooldown)、
-/// MCP の `status` の `user_active` (D-073)、実行器の予告の間の終わりの人の入力の判定 (D-093) がこの 1 つの述語を共有する
+/// MCP の `status` の `user_active` (D-073)、実行器の予告の間の終わりの人の入力の判定 (D-093)、
+/// 入力の束の前の人の入力の記録 (実行の最初の束の前。D-172) がこの 1 つの述語を共有する
 pub fn user_active(idle_ms: u64, min_idle_ms: u64) -> bool {
     min_idle_ms > 0 && idle_ms < min_idle_ms
+}
+
+/// 自分の入力の束を送り終えた時刻からの経過 `since_own_ms` に対して、最後の入力からの経過 `idle_ms` の余裕 (D-172)。
+/// `GetTickCount` の刻み (約 15.6 ms) で、`idle_ms` は今と最後の入力の両方で最大 1 刻みずつずれうる (推定。2 刻みで約 31 ms)
+const OWN_INPUT_SLACK_MS: u64 = 32;
+
+/// 最後の入力が、実行器が送り終えた自分の入力の束か (D-172)。`GetLastInputInfo` は自分の `SendInput` も入力に数え、
+/// その時刻は束を送り終える前 (以下) なので、送り終えた後に人の入力が無ければ `idle_ms` は `since_own_ms` 以上になる。
+/// 刻みのずれの分 `OWN_INPUT_SLACK_MS` を足して比べる (足し算は飽和)。送り終えてから余裕の内の人の入力は見落とす
+fn own_input_is_last(idle_ms: u64, since_own_ms: u64) -> bool {
+    idle_ms.saturating_add(OWN_INPUT_SLACK_MS) >= since_own_ms
 }
 
 pub fn backend_error(e: BackendError) -> AppError {
@@ -1249,6 +1261,11 @@ struct State {
     expected: Option<Point>,
     /// この実行で移動 (MoveTo) を含む束を送ったか。送った後のずれだけをカーソルの動く範囲への寄せと読む (D-151)
     sent_move: bool,
+    /// この実行で最後に入力の束を送り終えた (`send` が Ok の直後の) 時計の時刻 (D-172)。後始末の束では更新しない
+    own_input_end_ms: Option<u64>,
+    /// この実行で人の入力を見たか (D-172)。入力の束を送る直前の読みで、実行の前の `capture.min_idle_ms` の内か、
+    /// 前の束の後に入力があった (または読めなかった) なら立てる。立てば close と resize の免除をしない
+    human_input_seen: bool,
 }
 
 /// 束 `events` を送った後に押されたままのボタン。`held` は送る前に押されたままのボタン。
@@ -1345,6 +1362,15 @@ fn password_mouse_checks(steps: &[Step]) -> Vec<MouseCheck> {
 }
 
 impl State {
+    /// close と resize の無操作の判定で、自分の入力の後とみなす起点 (D-172)。人の入力を見た実行では None
+    fn own_input_exemption(&self) -> Option<u64> {
+        if self.human_input_seen {
+            None
+        } else {
+            self.own_input_end_ms
+        }
+    }
+
     fn apply(&mut self, events: &[InputEvent]) {
         self.held_buttons = held_after(&self.held_buttons, events);
         for e in events {
@@ -2067,6 +2093,8 @@ impl Executor<'_> {
                             self.check_password_point(c, target, events, mid_drag, state, ctx)
                                 .map_err(|e| e.at(i))?;
                         }
+                        // 送る直前 (UIA の読みの後) に、前の束 (か実行の始まり) からの人の入力を見る (D-172)
+                        self.note_human_input_before_batch(state);
                         if let Err(e) = self.sink.send(events) {
                             if matches!(e, BackendError::Os(_)) {
                                 // OS の呼び出しで失敗したときは、一部が挿入された可能性がある
@@ -2075,6 +2103,8 @@ impl Executor<'_> {
                             }
                             return Err(backend_error(e).at(i));
                         }
+                        // 送り終えた時刻 (close と resize の無操作の判定で、自分の入力の後を見分ける。D-172)
+                        state.own_input_end_ms = Some(self.clock.now_ms());
                         ctx.partial = true;
                         ctx.batches_sent += 1;
                         state.apply(events);
@@ -2363,6 +2393,24 @@ impl Executor<'_> {
             .with_detail(serde_json::json!({ "window": window_detail(&now) })));
         }
         Ok(())
+    }
+
+    /// 入力の束を送る直前に、人の入力を見たかを記録する (D-172)。`GetLastInputInfo` は最新の入力だけを返し、
+    /// 後に続く自分の束が人の入力を上書きするので、束ごとに読む。実行の最初の束の前は `capture.min_idle_ms` の内の
+    /// 入力 (`user_active`)、2 つ目以降は前の束を送り終えた後の入力 (`own_input_is_last` が偽) を人の入力とみなす。
+    /// 読みの失敗 (Err) でも立てる (安全側。入力の経路は止めない)。既に立っていれば読まない
+    fn note_human_input_before_batch(&self, state: &mut State) {
+        if state.human_input_seen {
+            return;
+        }
+        // 無操作を先に読み、時計を後に読む (読みの間の分は経過を長く見る側 = 人の入力とみなす側に倒れる)
+        state.human_input_seen = match self.desktop.idle_ms() {
+            Ok(idle) => match state.own_input_end_ms {
+                Some(end) => !own_input_is_last(idle, self.clock.now_ms().saturating_sub(end)),
+                None => user_active(idle, self.policy.capture_min_idle_ms()),
+            },
+            Err(_) => true,
+        };
     }
 
     /// 右クリックとドロップの点のパスワード欄の判定 (D-149)。束のガード (`batch_guard`) が通った後・送る前に呼ぶ。
@@ -2879,6 +2927,7 @@ impl Executor<'_> {
             "閉じない",
             (Hint::CloseDisabled, Hint::CloseUserActive),
             ctx.surface,
+            state.own_input_exemption(),
         )?;
         if !self
             .desktop
@@ -2924,7 +2973,9 @@ impl Executor<'_> {
 
     /// 窓に触れる操作 (close、resize) の前の 2 つの判定 (D-062、D-150)。無効な窓 (モーダルのダイアログを開いている。
     /// 人も閉じるボタンや縁を押せない) は 7 (`target_disabled`)。対象か、対象に所有されたダイアログが前面で、人が
-    /// 操作中 (`capture.min_idle_ms`) なら 10。`refusal` は文の結び (「閉じない」など)、`hints` は (無効, 操作中) の次の手
+    /// 操作中 (`capture.min_idle_ms`) なら 10。`refusal` は文の結び (「閉じない」など)、`hints` は (無効, 操作中) の次の手。
+    /// `own_input_end_ms` は同じ実行で自分の入力の束を送り終えた時刻 (人の入力を見た実行では None。
+    /// `State::own_input_exemption`)。その後に入力が無ければ (`own_input_is_last`) 操作中に数えない (D-172)
     fn refuse_if_disabled_or_active(
         &self,
         w: &WindowInfo,
@@ -2932,6 +2983,7 @@ impl Executor<'_> {
         refusal: &str,
         hints: (Hint, Hint),
         surface: Surface,
+        own_input_end_ms: Option<u64>,
     ) -> Result<(), AppError> {
         let (disabled, active) = hints;
         if !self.desktop.window_enabled(w.hwnd).map_err(backend_error)? {
@@ -2953,7 +3005,11 @@ impl Executor<'_> {
             .is_some_and(|fg| self.front_is(&fg, w));
         if in_front {
             let idle = self.desktop.idle_ms().map_err(backend_error)?;
-            if user_active(idle, min_idle) {
+            // 最後の入力が同じ実行の自分の入力の束なら、人の操作に数えない (D-172)
+            let own_last = own_input_end_ms.is_some_and(|end| {
+                own_input_is_last(idle, self.clock.now_ms().saturating_sub(end))
+            });
+            if user_active(idle, min_idle) && !own_last {
                 return Err(AppError::new(
                     ErrorKind::UserActive,
                     format!(
@@ -3067,6 +3123,7 @@ impl Executor<'_> {
             "大きさを変えない",
             (Hint::ResizeDisabled, Hint::ResizeUserActive),
             surface,
+            state.own_input_exemption(),
         )?;
         // 狙いを物理にする。論理なら画面の有効 DPI で換算する (読めなければ 96 に倒さず 8)
         let (want_w, want_h) = if spec.logical {
@@ -3860,7 +3917,7 @@ mod tests {
 
     use crate::testing::{
         LockEvent, MemoryImages, MockClock, MockDesktop, MockIndicator, MockInputLock, MockSink,
-        World, window,
+        SendHook, World, window,
     };
 
     const ENABLED: &str = "[general]\ninput_enabled = true\ncapture_enabled = true\n";
@@ -5214,6 +5271,228 @@ mod tests {
         let closed = &r.unwrap().closed[0];
         assert!(closed.gone);
         assert!(!closed.hidden, "破棄なら hidden: false");
+    }
+
+    /// D-172 の場: 対象 (notepad.exe の a.txt) が前面で、SendInput も最後の入力に数える (`input_resets_idle`)。
+    /// 既定の `capture.min_idle_ms` は 3000
+    fn own_input_world() -> World {
+        let mut w = World::new();
+        w.top = vec![top(0x20, "notepad.exe", "a.txt")];
+        w.foreground = Some(w.top[0].info.clone());
+        w.input_resets_idle = true;
+        w
+    }
+
+    /// n 回目 (0 始まり) の send の後、模擬の時計で `after_ms` 経った時刻に人が入力する (D-172)
+    fn human_input_after_send(world: &Rc<RefCell<World>>, n: usize, after_ms: u64) {
+        let weak = Rc::downgrade(world);
+        let hook = SendHook(Rc::new(move || {
+            if let Some(w) = weak.upgrade() {
+                let mut w = w.borrow_mut();
+                w.input_at_lead_ms = Some(w.now_ms + after_ms);
+            }
+        }));
+        world.borrow_mut().hooks_after_sends.push((n, hook));
+    }
+
+    /// D-172: 送り終えた後の経過 (since) が、無操作 + 刻みの余裕 (32 ms) 以内なら自分の入力が最後。飽和する
+    #[test]
+    fn own_input_is_last_allows_tick_slack() {
+        assert!(own_input_is_last(0, 32));
+        assert!(!own_input_is_last(0, 33));
+        assert!(own_input_is_last(500, 500));
+        assert!(!own_input_is_last(100, 500));
+        assert!(own_input_is_last(u64::MAX, u64::MAX));
+    }
+
+    /// D-172: 同じ操作列の type の直後の close は、送り終えた後に人の入力が無ければ 10 で断らずに閉じる
+    #[test]
+    fn close_right_after_own_input_in_same_run_closes() {
+        let world = own_input_world().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(r#"{{"type":"type","text":"ab"}},{CLOSE_A}"#)),
+        );
+        let report = r.unwrap();
+        assert_eq!(report.closed.len(), 1);
+        assert!(report.closed[0].gone);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2, "1 文字ずつの束: {:?}", w.sent);
+        assert_eq!(w.close_calls, vec![0x20], "WM_CLOSE を置いた");
+    }
+
+    /// D-172: 自分の入力の後に間 (wait) があっても、人の入力が無ければ閉じる (since が正)
+    #[test]
+    fn close_after_own_input_and_quiet_wait_closes() {
+        let world = own_input_world().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(
+                r#"{{"type":"type","text":"ab"}},{{"type":"wait","ms":500}},{CLOSE_A}"#
+            )),
+        );
+        assert_eq!(r.unwrap().closed.len(), 1);
+        assert_eq!(world.borrow().close_calls, vec![0x20]);
+    }
+
+    /// D-172: 自分の入力の後の wait の間に人が触れたら、今までどおり 10 (detail も今と同じ形)。WM_CLOSE は置かない
+    #[test]
+    fn close_after_own_input_then_human_input_is_10() {
+        let world = own_input_world().shared();
+        // 最後の束 (send 1) を送り終えて 200 ms 後に人の入力
+        human_input_after_send(&world, 1, 200);
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(
+                r#"{{"type":"type","text":"ab"}},{{"type":"wait","ms":500}},{CLOSE_A}"#
+            )),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.action_index, Some(2));
+        // 途中の失敗なので hint の頭に進み具合が付く
+        assert!(
+            e.hint.as_deref().unwrap().ends_with(CLOSE_USER_ACTIVE_HINT),
+            "{:?}",
+            e.hint
+        );
+        assert_eq!(
+            e.detail.as_deref(),
+            Some(&serde_json::json!({"idle_ms": 300, "min_idle_ms": 3000}))
+        );
+        assert!(world.borrow().close_calls.is_empty());
+    }
+
+    /// D-172 (本人の決定): 実行の始まる前 capture.min_idle_ms の内に人の入力があった実行は、自分の入力の後でも免除しない
+    #[test]
+    fn close_after_human_input_before_run_is_10() {
+        let mut w = own_input_world();
+        w.now_ms = 10_000;
+        w.last_input_at_ms = Some(9_000);
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(r#"{{"type":"type","text":"ab"}},{CLOSE_A}"#)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.action_index, Some(1));
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2, "入力は送る");
+        assert!(w.close_calls.is_empty());
+    }
+
+    /// D-172: 束と束の間 (1 つ目の key の後の wait) の人の入力は、後に続く自分の束に上書きされても見落とさない。
+    /// 2 つ目の key は送り、close は 10
+    #[test]
+    fn close_after_human_input_between_own_batches_is_10() {
+        let world = own_input_world().shared();
+        human_input_after_send(&world, 0, 200);
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(
+                r#"{{"type":"key","keys":"a"}},{{"type":"wait","ms":500}},{{"type":"key","keys":"a"}},{CLOSE_A}"#
+            )),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.action_index, Some(3));
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2, "2 つ目の key も送る");
+        assert!(w.close_calls.is_empty());
+    }
+
+    /// D-172: 束の前の無操作の読みが失敗したら、入力は止めずに送り、close の免除はしない (安全側)
+    #[test]
+    fn own_batch_idle_read_failure_disables_exemption() {
+        let world = own_input_world().shared();
+        for (n, err) in [(0, Some(BackendError::Os("x".into()))), (1, None)] {
+            let weak = Rc::downgrade(&world);
+            let hook = SendHook(Rc::new(move || {
+                if let Some(w) = weak.upgrade() {
+                    w.borrow_mut().idle_ms_err = err.clone();
+                }
+            }));
+            world.borrow_mut().hooks_after_sends.push((n, hook));
+        }
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(
+                r#"{{"type":"key","keys":"a"}},{{"type":"key","keys":"a"}},{CLOSE_A}"#
+            )),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.action_index, Some(2));
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2, "読みの失敗で入力を止めない");
+        assert!(w.close_calls.is_empty());
+    }
+
+    /// D-172: resize も同じ。type の直後は大きさを変え、自分の入力の後の人の入力を挟むと 10 で要求を置かない
+    #[test]
+    fn resize_right_after_own_input_in_same_run_resizes() {
+        let mut w = resize_world(Some(96));
+        w.foreground = Some(w.top[0].info.clone());
+        w.input_resets_idle = true;
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(
+                r#"{"type":"type","text":"ab"},{"type":"resize","process":"notepad.exe","title":"a.txt","width":800,"height":600}"#,
+            ),
+        );
+        r.unwrap();
+        assert_eq!(world.borrow().resize_calls.len(), 1);
+    }
+
+    /// D-172: resize で、自分の入力の後の wait の間に人が触れたら 10 (今と同じ hint と detail)。要求を置かない
+    #[test]
+    fn resize_after_own_input_then_human_input_is_10() {
+        let mut w = resize_world(Some(96));
+        w.foreground = Some(w.top[0].info.clone());
+        w.input_resets_idle = true;
+        let world = w.shared();
+        human_input_after_send(&world, 1, 200);
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(
+                r#"{"type":"type","text":"ab"},{"type":"wait","ms":500},{"type":"resize","process":"notepad.exe","title":"a.txt","width":800,"height":600}"#,
+            ),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.action_index, Some(2));
+        // 途中の失敗なので hint の頭に進み具合が付く
+        assert!(
+            e.hint
+                .as_deref()
+                .unwrap()
+                .ends_with(resize_hint(Hint::ResizeUserActive).unwrap()),
+            "{:?}",
+            e.hint
+        );
+        assert_eq!(
+            e.detail.as_deref(),
+            Some(&serde_json::json!({"idle_ms": 300, "min_idle_ms": 3000}))
+        );
+        assert!(world.borrow().resize_calls.is_empty());
     }
 
     /// close: 置けても消えなければ (保存の確認など) 上限まで待って成功のまま gone: false。置けなければ 12
