@@ -35,6 +35,9 @@ pub struct World {
     pub cursor: Point,
     /// 送られたバッチ (1 回の send が 1 要素)
     pub sent: Vec<Vec<InputEvent>>,
+    /// `sent` の各束を送った模擬の時計の時刻 (`sent` と同じ順。D-174)。`last_input_at_ms` は人の入力の模擬にも
+    /// 書き換わるので、送った時刻はここで見る
+    pub sent_at_ms: Vec<u64>,
     pub foreground: Option<WindowInfo>,
     /// 座標の下のウィンドウ。最初に一致した矩形のものを返す。どれにも一致しなければ `default_window`
     pub windows_at: Vec<(Rect, WindowInfo)>,
@@ -105,6 +108,11 @@ pub struct World {
     pub close_hides: bool,
     /// 隠れた窓 (`top` から外した要素をそのまま持つ。また見えるときは `top` に戻す。D-096)
     pub hidden: Vec<TopWindow>,
+    /// `post_close` が呼ばれた模擬の時計の時刻 (呼ばれた順。置けなかった呼びも記録する。D-174)
+    pub close_at_ms: Vec<u64>,
+    /// Some(t) なら、模擬の時計が t 以上のときの `post_close` は、対象を `top` に残したまま置けなかった (false) と
+    /// 返す (置く前に対象が閉じられたことを模す。D-174)。`close_calls` と `close_at_ms` には積む。既定は None
+    pub close_post_fails_from_ms: Option<u64>,
     /// `close_hides` で最後に窓を隠した時刻 (モックの時計。`post_close` が書く)
     pub hidden_at_ms: Option<u64>,
     /// Some(d) なら、隠してから d ミリ秒を過ぎた後の `window_presence` の読みで `hidden` から外す (隠れた後に壊れる)
@@ -335,6 +343,7 @@ impl World {
             screen: Rect::new(0, 0, 3840, 2160),
             cursor: Point::new(100, 100),
             sent: Vec::new(),
+            sent_at_ms: Vec::new(),
             foreground: Some(window("target.exe", "TargetClass")),
             windows_at: Vec::new(),
             windows_at_from_ms: None,
@@ -370,6 +379,8 @@ impl World {
             close_kept: false,
             close_fails: false,
             close_hides: false,
+            close_at_ms: Vec::new(),
+            close_post_fails_from_ms: None,
             hidden: Vec::new(),
             hidden_at_ms: None,
             hidden_then_destroyed_after_ms: None,
@@ -502,6 +513,8 @@ impl InputSink for MockSink {
             }
         }
         w.sent.push(events.to_vec());
+        let now = w.now_ms;
+        w.sent_at_ms.push(now);
         if w.input_resets_idle {
             w.last_input_at_ms = Some(w.now_ms);
         }
@@ -827,7 +840,9 @@ impl Desktop for MockDesktop {
     fn post_close(&self, hwnd: usize) -> Result<bool, BackendError> {
         let mut w = self.0.borrow_mut();
         w.close_calls.push(hwnd);
-        if w.close_fails {
+        let now = w.now_ms;
+        w.close_at_ms.push(now);
+        if w.close_fails || w.close_post_fails_from_ms.is_some_and(|t| now >= t) {
             return Ok(false);
         }
         if !w.close_kept {

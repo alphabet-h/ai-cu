@@ -202,7 +202,7 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
         }
     }
     // 実行には待ち以外の時間もかかる。検証を通った操作列が実行時の期限で必ず止まることのないよう、余裕を見る
-    // (focus が前面になるのを待つ上限、close で消えるのを待つ上限、resize の読み直しの上限、clipboard を開き直す上限、
+    // (focus が前面になるのを待つ上限、close で消えるのを待つ上限と自分の入力の後に置く前の間 (D-174)、resize の読み直しの上限、clipboard を開き直す上限、
     // wait_for、wait_stable、wait_change、screenshot の settle の timeout_ms も数える)
     if let Err(d) = policy.check_duration(total_sleep, DEADLINE_MARGIN_MS) {
         issues.push(Issue::denied(None, d));
@@ -702,7 +702,8 @@ mod tests {
     }
 
     /// close の対象 (D-062): focus と同じく対象のプロセスを allow / deny に通し、deny.actions でも止められる。
-    /// title は必須 (形の誤り)。消えるのを待つ上限 (1000 ms) は時間の予算に数える
+    /// title は必須 (形の誤り)。消えるのを待つ上限 (1000 ms) は時間の予算に数える。自分の入力の後に置く前の間
+    /// (200 ms。D-174) も数える
     #[test]
     fn validate_close_checks_process_requires_title_and_counts_budget() {
         let close = script(r#"{"type":"close","process":"Notepad.exe","title":"メモ"}"#);
@@ -742,10 +743,17 @@ mod tests {
             .is_err(),
             "title の無い close は読めない"
         );
-        // 1000 + 余裕 1000 = 2000 は 2000 で通り、1999 では超える
-        let fits = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 2000\n"));
+        // 1000 + 置く前の間 200 + 余裕 1000 = 2200 は 2200 で通り、2199 では超える
+        let budget = crate::plan::CLOSE_SETTLE_MS
+            + crate::plan::CLOSE_AFTER_OWN_INPUT_MS
+            + DEADLINE_MARGIN_MS;
+        assert_eq!(budget, 2200);
+        let fits = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = {budget}\n"));
         assert!(validate(&close, &fits, None).ok());
-        let tight = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 1999\n"));
+        let tight = policy(&format!(
+            "{ENABLED}[limits]\nmax_duration_ms = {}\n",
+            budget - 1
+        ));
         let v = validate(&close, &tight, None);
         assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
         assert!(v.issues[0].message.contains("close"), "{:?}", v.issues);

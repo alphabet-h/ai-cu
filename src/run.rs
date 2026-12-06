@@ -17,8 +17,9 @@ use crate::estop::{StopReason, StopSet};
 use crate::geometry::{Point, Rect, bounding, visible_parts};
 use crate::hint::{Hint, Surface, hint};
 use crate::plan::{
-    CLIPBOARD_OPEN_MS, CLOSE_SETTLE_MS, FOCUS_SETTLE_MS, OCCLUDED_GRACE_MS, RESIZE_SETTLE_MS, Step,
-    Target, Until, WAIT_FOR_POLL_MS, WAIT_SCREEN_POLL_MS,
+    CLIPBOARD_OPEN_MS, CLOSE_AFTER_OWN_INPUT_MS, CLOSE_SETTLE_MS, FOCUS_SETTLE_MS,
+    OCCLUDED_GRACE_MS, RESIZE_SETTLE_MS, Step, Target, Until, WAIT_FOR_POLL_MS,
+    WAIT_SCREEN_POLL_MS,
 };
 use crate::policy::Policy;
 use crate::script::{Button, ElementFilter, RESIZE_MAX, ResizeArea, Script, Settle, WindowTarget};
@@ -2887,6 +2888,7 @@ impl Executor<'_> {
     /// 取り上げないよう 10 で断る。置いた後は消えるのを短く (`CLOSE_SETTLE_MS`) 待ち、見える窓から消えたか (`gone`) と、
     /// 破棄されず同じプロセスのまま隠れただけか (`hidden`。トレイに入るアプリ) を `closed` に残す (消えなくても成功。
     /// 保存の確認が出ていることが多い)。壊れたら待たずに抜け、隠れている間は上限まで待ってから決める (D-096)。
+    /// 同じ実行で自分の入力を送った後なら、置く前に送り終えてから `CLOSE_AFTER_OWN_INPUT_MS` を空ける (D-174)。
     fn close(
         &mut self,
         i: usize,
@@ -2919,6 +2921,16 @@ impl Executor<'_> {
         self.check_window(&w.info, ctx, "閉じる対象", Hint::CloseDenied)?;
         // 撮影の許可が無ければ題名を外す (D-152。今は入口で断るので、守りの重ね)
         let describe = target_label(policy, &w.info);
+        // 同じ実行で自分の入力を送ったなら、送り終えてから `CLOSE_AFTER_OWN_INPUT_MS` 経つまで待つ。置いた
+        // WM_CLOSE は入力の列に残る打鍵より先に取り出される (GetMessage の順。D-174)。人の入力を見たかによらず
+        // 生の時刻を見る。wait と同じく停止と人のマウスを見て、止まれば置かない。待つ間の人のキー入力は、この後の
+        // 操作中の判定が拾う
+        if let Some(end) = state.own_input_end_ms {
+            let elapsed = self.clock.now_ms().saturating_sub(end);
+            if elapsed < CLOSE_AFTER_OWN_INPUT_MS {
+                self.sleep(CLOSE_AFTER_OWN_INPUT_MS - elapsed, state, ctx)?;
+            }
+        }
         // モーダルのダイアログを開いている (無効な) ウィンドウは、閉じるボタンも押せない。click と同じ範囲に留める。
         // 対象 (か所有されたダイアログ) が前面で人が操作中なら取り上げない
         self.refuse_if_disabled_or_active(
@@ -5493,6 +5505,243 @@ mod tests {
             Some(&serde_json::json!({"idle_ms": 300, "min_idle_ms": 3000}))
         );
         assert!(world.borrow().resize_calls.is_empty());
+    }
+
+    // --- close が同じ実行の自分の入力を追い越さない (D-174) ---
+
+    /// `sends` 個の束を送り終え、最後の束から模擬の時計で `after_ms` 経った後の確認で止める
+    /// (close の置く前の間の途中を撃つ。D-174)
+    struct StopAfterLastSend {
+        world: Rc<RefCell<World>>,
+        sends: usize,
+        after_ms: u64,
+    }
+
+    impl StopSource for StopAfterLastSend {
+        fn poll(&mut self) -> Option<StopReason> {
+            let w = self.world.borrow();
+            let reached = w.sent_at_ms.len() >= self.sends
+                && w.sent_at_ms
+                    .last()
+                    .is_some_and(|last| w.now_ms >= last + self.after_ms);
+            reached.then(|| StopReason::External {
+                message: "test".into(),
+            })
+        }
+    }
+
+    /// `sends` 個の束を送り終え、最後の束から模擬の時計で `after_ms` 経った後の確認で、利用者がカーソルを
+    /// `to` へ動かしたことにする (close の置く前の間の途中を撃つ。D-174)
+    struct UserMovesAfterLastSend {
+        world: Rc<RefCell<World>>,
+        sends: usize,
+        after_ms: u64,
+        to: Point,
+    }
+
+    impl StopSource for UserMovesAfterLastSend {
+        fn poll(&mut self) -> Option<StopReason> {
+            let mut w = self.world.borrow_mut();
+            let reached = w.sent_at_ms.len() >= self.sends
+                && w.sent_at_ms
+                    .last()
+                    .is_some_and(|last| w.now_ms >= last + self.after_ms);
+            if reached {
+                w.cursor = self.to;
+            }
+            None
+        }
+    }
+
+    /// 最後に送った束の時刻から、最初に WM_CLOSE を置こうとした時刻までの間 (模擬の時計)
+    fn close_gap_after_last_send(w: &World) -> u64 {
+        w.close_at_ms[0] - *w.sent_at_ms.last().expect("送った束がある")
+    }
+
+    /// D-174: 同じ実行の type の直後の close は、送り終えてから CLOSE_AFTER_OWN_INPUT_MS 経つまで待ってから置く
+    #[test]
+    fn close_waits_after_own_input_before_posting() {
+        let world = own_input_world().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(r#"{{"type":"type","text":"ab"}},{CLOSE_A}"#)),
+        );
+        assert!(r.unwrap().closed[0].gone);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2);
+        assert_eq!(w.close_calls, vec![0x20]);
+        let gap = close_gap_after_last_send(&w);
+        assert!(gap >= CLOSE_AFTER_OWN_INPUT_MS, "{gap}");
+    }
+
+    /// D-174: 送り終えてから既に CLOSE_AFTER_OWN_INPUT_MS 以上経っていれば (間に wait 500)、余計に待たない
+    #[test]
+    fn close_after_long_wait_does_not_wait_more() {
+        let world = own_input_world().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(
+                r#"{{"type":"type","text":"ab"}},{{"type":"wait","ms":500}},{CLOSE_A}"#
+            )),
+        );
+        r.unwrap();
+        let gap = close_gap_after_last_send(&world.borrow());
+        assert!((500..500 + STOP_POLL_MS).contains(&gap), "{gap}");
+    }
+
+    /// D-174: 入力の無い実行の close (close だけ) は待たない
+    #[test]
+    fn close_without_own_input_does_not_wait() {
+        let mut w = World::new();
+        w.foreground = Some(terminal());
+        w.top = vec![top(0x20, "notepad.exe", "a.txt")];
+        let world = w.shared();
+        let start = world.borrow().now_ms;
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(CLOSE_A),
+        );
+        r.unwrap();
+        let w = world.borrow();
+        assert!(w.sent.is_empty());
+        let at = w.close_at_ms[0] - start;
+        assert!(at < STOP_POLL_MS, "{at}");
+    }
+
+    /// D-174: 置く前の間に人がキーを打ったら、間の後の操作中の判定で 10。WM_CLOSE は置かない
+    #[test]
+    fn close_settle_then_human_input_is_10() {
+        let world = own_input_world().shared();
+        // 最後の束 (send 1) を送り終えて 100 ms 後 (置く前の間の途中) に人の入力
+        human_input_after_send(&world, 1, 100);
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(r#"{{"type":"type","text":"ab"}},{CLOSE_A}"#)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.action_index, Some(1));
+        assert!(world.borrow().close_calls.is_empty());
+    }
+
+    /// D-174: 置く前の間も停止を見る。止まれば WM_CLOSE を置かない (type は全部送った)
+    #[test]
+    fn close_settle_stop_does_not_post() {
+        let world = own_input_world().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterLastSend {
+            world: world.clone(),
+            sends: 2,
+            after_ms: 50,
+        }));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut stops,
+            &script(&format!(r#"{{"type":"type","text":"ab"}},{CLOSE_A}"#)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(e.action_index, Some(1), "close の置く前の間で止まった");
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2, "type は全部送った");
+        assert!(w.close_calls.is_empty());
+        assert!(w.close_at_ms.is_empty());
+    }
+
+    /// D-174: 置く前の間の人のマウスの移動は、wait と同じく 6 (stopped)。WM_CLOSE は置かない
+    #[test]
+    fn close_settle_human_mouse_is_stopped() {
+        let world = own_input_world().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(UserMovesAfterLastSend {
+            world: world.clone(),
+            sends: 2,
+            after_ms: 50,
+            to: Point::new(900, 900),
+        }));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut stops,
+            &script(&format!(r#"{{"type":"type","text":"ab"}},{CLOSE_A}"#)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(e.action_index, Some(1));
+        let w = world.borrow();
+        assert!(w.close_calls.is_empty());
+        let last = *w.sent_at_ms.last().unwrap();
+        assert!(
+            w.now_ms >= last + STOP_POLL_MS,
+            "止まったのは間の途中: {}",
+            w.now_ms
+        );
+    }
+
+    /// D-174 (代償): 置く前の間に対象が閉じられたら (自分の Esc や Enter で閉じた場合など)、WM_CLOSE を
+    /// 置けずに 12。置こうとしたのは間の後
+    #[test]
+    fn close_target_gone_during_settle_is_12() {
+        let world = own_input_world().shared();
+        let weak = Rc::downgrade(&world);
+        let hook = SendHook(Rc::new(move || {
+            if let Some(w) = weak.upgrade() {
+                let mut w = w.borrow_mut();
+                w.close_post_fails_from_ms = Some(w.now_ms + 100);
+            }
+        }));
+        world.borrow_mut().hooks_after_sends.push((1, hook));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(r#"{{"type":"type","text":"ab"}},{CLOSE_A}"#)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WindowNotFound, "{e}");
+        assert!(
+            e.message.contains("WM_CLOSE を置けなかった"),
+            "{}",
+            e.message
+        );
+        assert_eq!(progress(&e)["partial"], false);
+        let w = world.borrow();
+        assert_eq!(w.close_calls.len(), 1);
+        let gap = close_gap_after_last_send(&w);
+        assert!(gap >= CLOSE_AFTER_OWN_INPUT_MS, "{gap}");
+    }
+
+    /// D-174: 待つ条件は免除 (`own_input_exemption`) ではなく生の送り終えた時刻。人の入力を見た実行でも待つ
+    /// (前面は対象の外なので 10 にはならない)
+    #[test]
+    fn close_waits_even_after_human_input_seen() {
+        let mut w = own_input_world();
+        w.top.push(top(0x40, "notepad.exe", "b.txt"));
+        w.foreground = Some(w.top[1].info.clone());
+        // 最初の入力の前 capture.min_idle_ms の内に人の入力 (human_input_seen が立つ)
+        w.now_ms = 10_000;
+        w.last_input_at_ms = Some(9_000);
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(r#"{{"type":"type","text":"ab"}},{CLOSE_A}"#)),
+        );
+        assert!(r.unwrap().closed[0].gone);
+        let w = world.borrow();
+        assert_eq!(w.close_calls, vec![0x20]);
+        let gap = close_gap_after_last_send(&w);
+        assert!(gap >= CLOSE_AFTER_OWN_INPUT_MS, "{gap}");
     }
 
     /// close: 置けても消えなければ (保存の確認など) 上限まで待って成功のまま gone: false。置けなければ 12
