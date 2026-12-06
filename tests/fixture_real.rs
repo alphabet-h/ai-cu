@@ -3753,7 +3753,8 @@ fn fixture_real_wait_for_sees_fixture_window_and_element_and_times_out_on_absenc
 /// 画面が落ち着くまで待つ `wait_stable` と、変わるまで待つ `wait_change` (D-081)。入力は送らず、撮った画像は
 /// 保存しない (差の割合だけを見る)。(1) 一色のフィクスチャの内側の region で `wait_stable` が満たされる。
 /// (2) 1 回の撮影 + 縮小 + 比較の所要を 10 回測る (フィクスチャが見えている間に測り、奥の画面を撮る回数を増やさない)。
-/// (3) 同じ region で `wait_change` を始め、別スレッドが 300 ms 後にフィクスチャを隠すと満たされる。隠した後は
+/// (3) 同じ region で `wait_change` を始め、別スレッドが (2) で測った撮影の最大の所要から決めた待ち
+/// (300 + 4 × 最大、上限 1500 ms。D-173) の後にフィクスチャを隠すと満たされる。隠した後は
 /// フィクスチャの奥の画面 (別のアプリの中身) を撮るが保存しない。奥がたまたまフィクスチャと同じ一色なら
 /// 満たされず 15 になる (そのときは机の状態を変えて打ち直す)
 #[test]
@@ -3803,12 +3804,15 @@ fn fixture_real_wait_stable_and_change_on_fixture() {
     }
     let one_frame_ms_max = costs.iter().cloned().fold(0.0, f64::max);
     let one_frame_ms_avg = costs.iter().sum::<f64>() / costs.len() as f64;
-    // (3) 変わるのを待つ間に、別スレッドが 300 ms 後にフィクスチャを隠す
+    // 隠すまでの待ち: 遅い回 (撮影、毎回の判定、準備) でも隠す前に基準と 2 枚目を撮れるよう、(2) の最大の
+    // 4 倍の余裕を 300 ms に足す。上限 1500 ms で timeout_ms 3000 の中に隠した後の撮影を収める (D-173)
+    let hide_delay_ms: u64 = (300 + 4 * one_frame_ms_max.ceil() as u64).min(1500);
+    // (3) 変わるのを待つ間に、別スレッドが hide_delay_ms の後にフィクスチャを隠す
     // 時刻はどれもテストの時計 (Instant)。hide の時刻は呼ぶ直前 (隠れる変化はこれより前に起きない)
     let (r, before_wait, done, hide_called) = std::thread::scope(|s| {
         let win = &f.win;
         let hider = s.spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(hide_delay_ms));
             let called = Instant::now();
             win.hide();
             called
@@ -3826,18 +3830,30 @@ fn fixture_real_wait_stable_and_change_on_fixture() {
     assert_eq!(r.waited.len(), 1, "{:?}", r.waited);
     let w = &r.waited[0];
     assert_eq!(w.rect, Some(inner), "{w:?}");
+    // 起動から待ち始めまでの差 (validate、入力デスクトップの判定) で揺れないよう、時刻はどれもテストの時計で比べる
+    let hide_at = hide_called.duration_since(before_wait);
+    let change_done = done.duration_since(before_wait);
+    // 次に落ちた回に、撮影・毎回の判定・準備のどれが遅いかを読む目安 (D-173)。prep_ms は待ち始めの直前から
+    // 製品の待ちの開始までと、戻りの後始末の和。per_check_ms は 1 回の撮影 + 判定 (撮る間隔は製品の
+    // WAIT_SCREEN_POLL_MS)
+    let prep_ms = change_done
+        .as_millis()
+        .saturating_sub(u128::from(w.elapsed_ms));
+    let checks = w.checks as u64;
+    let per_check_ms = w
+        .elapsed_ms
+        .saturating_sub(ai_cu::plan::WAIT_SCREEN_POLL_MS * checks.saturating_sub(1))
+        / checks.max(1);
     // 満たされた wait_change は、基準 (1 回目) と変わったフレームで必ず 2 回以上撮っている。3 回以上なら、
-    // 基準と比べて変わらなかったフレームが隠す前に 1 回以上ある (間隔は 100 ms + 撮影、hide は 300 ms 後)
+    // 基準と比べて変わらなかったフレームが隠す前に 1 回以上ある (間隔は 100 ms + 撮影、hide は
+    // hide_delay_ms の後。(2) で測った撮影の最大の所要から決めた待ち)
     assert!(
         w.checks >= 3,
-        "隠す前に基準と 1 回以上比べて、変わらなかった: {w:?}"
+        "隠す前に基準と 1 回以上比べて、変わらなかった: {w:?} hide_delay_ms={hide_delay_ms} hide_at={hide_at:?} change_done={change_done:?} prep_ms={prep_ms} per_check_ms={per_check_ms} one_frame_ms_max={one_frame_ms_max:.1}"
     );
     // 差の大きさは閾値を超えたこと (満たされたこと) と同じなので見ない。奥の画面しだいで値は揺れる
     let ratio = w.changed_ratio.expect("changed_ratio");
-    // 満たされたのは隠した後: 待ち始めの直前から戻るまでの時間は、待ち始めの直前から hide を呼ぶまでの時間以上。
-    // 起動から待ち始めまでの差 (validate、入力デスクトップの判定) で揺れないよう、どちらもテストの時計で比べる
-    let hide_at = hide_called.duration_since(before_wait);
-    let change_done = done.duration_since(before_wait);
+    // 満たされたのは隠した後: 待ち始めの直前から戻るまでの時間は、待ち始めの直前から hide を呼ぶまでの時間以上
     assert!(
         change_done >= hide_at,
         "hide より前に満たされた: 戻り {change_done:?} < hide {hide_at:?} ({w:?})"
@@ -3857,7 +3873,7 @@ fn fixture_real_wait_stable_and_change_on_fixture() {
         f.win.events()
     );
     println!(
-        "FIXTURE wait_screen stable_checks={stable_checks} stable_ms={stable_ms} change_ms={} one_frame_ms_max={one_frame_ms_max:.1} one_frame_ms_avg={one_frame_ms_avg:.1} (region {}x{}、debug ビルド。change_checks={} changed_ratio={ratio} hide_at_ms={})",
+        "FIXTURE wait_screen stable_checks={stable_checks} stable_ms={stable_ms} change_ms={} one_frame_ms_max={one_frame_ms_max:.1} one_frame_ms_avg={one_frame_ms_avg:.1} (region {}x{}、debug ビルド。change_checks={} changed_ratio={ratio} hide_at_ms={} hide_delay_ms={hide_delay_ms} prep_ms={prep_ms} per_check_ms={per_check_ms})",
         w.elapsed_ms,
         inner.w,
         inner.h,
