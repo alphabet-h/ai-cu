@@ -2848,3 +2848,4 @@
   - 実機テストの対照で落ちない、または直した後でも落ちるとき (眠りの長さを見直す)
   - D-062 が覆るとき (B を考え直す)
 - 状態: 採用 (D-062 と D-172 の状態に追記した)
+- 追記 (実機の確かめ、2026-12-06): 実装は d6cb9c1 (待ち)、3667411 (フィクスチャのキーを押したときの眠りと実機テスト)、4216d19 (説明文)。実機テストの見積もり (待ち 0 なら c が消える) を対照で確かめた: 待ちを一時的に 0 にすると `FIXTURE close_after_own_type_keys exit=0 downs=2 ups=1 chars=ab sleeps=2` で落ち (exit 101)、200 ms に戻すと `downs=3 ups=3 chars=abc sleeps=3` で通った (via: `cargo test --test fixture_real fixture_real_close_after_own_type_delivers_all_keys -- --ignored --nocapture --test-threads=1 --exact`。戻した後 `git diff` は空)。重い検査 (`python scripts/verify.py --ignored`) は HEAD 4216d19 で全手順 ok (実機 78 passed)。win32-reviewer のレビューは must-fix なし (should-fix の「眠りが効いたかを数える」と nit 2 つを 3667411 に反映)
