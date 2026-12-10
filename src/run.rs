@@ -1016,6 +1016,46 @@ fn mid_drag_hint(e: AppError, mid_drag: bool, target: &Target, surface: Surface)
     }
 }
 
+/// マウスの束のガードの失敗 `e` が、同じ実行の focus の直後の過渡か (D-175)。過渡なら、実行器は
+/// `OCCLUDED_GRACE_MS` まで解き直してから断る (`Executor::batch_guard_after_focus`)。
+/// なぜ待つか: focus は前面 (`GetForegroundWindow`) が対象になった時点で成功にするが、前面の切り替わりと
+/// Z 順の入れ替え (前面のスレッドが活性化を処理して窓を上げる) の間に隙があり、その間の点の下の窓
+/// (`WindowFromPoint`) はまだ前の前面を返す (推定。撮影では D-082 の事例 1 が同じ過渡を見た)。
+/// 真になるのは次のすべてがそろうとき: 押している最中 (`mid_drag`) でない、kind が `ForegroundGuard`、
+/// `error.detail` に `point` があり `window.hwnd` が数で読める、前面 `fg` がこの実行の focus の窓
+/// (`focused` のどれかの hwnd。既に前面だった focus も含む)、断られた窓が前面と違う。
+/// 「点の下の窓の 7 か」は `error.detail` の形 (point があり window.hwnd が数) で読む。これは `Executor::guard` の
+/// 点の下の窓の判定 (`check_window`) の枝だけが出す形で、他の枝 (画面の外・モニターの隙間・ClipCursor の外・
+/// 点の下に窓が無い) は window が null、設定の点 (`check_point`) は 4 で detail が無く、修飾キーつきのクリックの
+/// 前面のガードは point が無い。この形を判定の約束にする (D-175。ガードの全部の枝の出力をテストで固定する)
+fn focus_transient(
+    e: &AppError,
+    fg: Option<&WindowInfo>,
+    focused: &[FocusInfo],
+    mid_drag: bool,
+) -> bool {
+    if mid_drag || e.kind != ErrorKind::ForegroundGuard {
+        return false;
+    }
+    let Some(d) = e.detail.as_deref() else {
+        return false;
+    };
+    if d.get("point").is_none_or(serde_json::Value::is_null) {
+        return false;
+    }
+    let Some(refused) = d
+        .get("window")
+        .and_then(|w| w.get("hwnd"))
+        .and_then(serde_json::Value::as_u64)
+    else {
+        return false;
+    };
+    let Some(fg) = fg else {
+        return false;
+    };
+    focused.iter().any(|f| f.hwnd == fg.hwnd) && refused != fg.hwnd as u64
+}
+
 /// 無操作の不足 (10) の `error.detail` (D-065)
 fn idle_detail(idle_ms: u64, min_idle_ms: u64) -> serde_json::Value {
     serde_json::json!({ "idle_ms": idle_ms, "min_idle_ms": min_idle_ms })
@@ -2072,7 +2112,7 @@ impl Executor<'_> {
                     Step::Batch { target, events } => {
                         let mid_drag = !state.held_buttons.is_empty();
                         let fg = self
-                            .batch_guard(target, events, mid_drag, ctx)
+                            .batch_guard_after_focus(target, events, mid_drag, state, ctx)
                             .map_err(|e| e.at(i))?;
                         if let Some(fg) = &fg {
                             match pinned_pid {
@@ -2531,6 +2571,49 @@ impl Executor<'_> {
         }
         self.guard(target, ctx)
             .map_err(|e| mid_drag_hint(e, mid_drag, target, ctx.surface))
+    }
+
+    /// 束の最初のガード。`batch_guard` が断り、それが同じ実行の focus の直後の過渡 (`focus_transient`) なら、
+    /// `OCCLUDED_GRACE_MS` まで `STOP_POLL_MS` ごとに解き直す (D-175)。撮影の隠れの猶予 (D-082) と同じ形で、
+    /// 上限も同じ定数。待つ間は何も送らず、待ちは `sleep` (停止要因と期限を見る。時間の予算には数えない)。
+    /// 解き直しが断るたびに前面を読み直して判定し直し、過渡でなくなる (前面が focus の窓でなくなった、別の枝の
+    /// 7 になった) か使い切ったら、最後の失敗を返す。待ったなら message の末尾に待った時間を足す (hint・kind・
+    /// detail・reason は変えない)。前面が読めなければ待たずに返す。D-082 は撮影で「ホストの窓の 7」を待たないが、
+    /// ここでは点の下の窓の 7 の種類を分けない (前の前面が AI の端末である形がいちばん多い。D-175)
+    fn batch_guard_after_focus(
+        &mut self,
+        target: &Target,
+        events: &[InputEvent],
+        mid_drag: bool,
+        state: &mut State,
+        ctx: &Ctx<'_>,
+    ) -> Result<Option<WindowInfo>, AppError> {
+        let start = self.clock.now_ms();
+        loop {
+            let e = match self.batch_guard(target, events, mid_drag, ctx) {
+                Ok(fg) => return Ok(fg),
+                Err(e) => e,
+            };
+            let waited = self.clock.now_ms().saturating_sub(start);
+            let transient = waited < OCCLUDED_GRACE_MS
+                && self
+                    .desktop
+                    .foreground_window()
+                    .is_ok_and(|fg| focus_transient(&e, fg.as_ref(), &ctx.focused, mid_drag));
+            if !transient {
+                return Err(if waited > 0 {
+                    let mut e = e;
+                    e.message = format!(
+                        "{}。前面にした直後 (この実行の focus の後) のため {waited} ms 待って点の下の窓を確かめ直した",
+                        e.message
+                    );
+                    e
+                } else {
+                    e
+                });
+            }
+            self.sleep(STOP_POLL_MS.min(OCCLUDED_GRACE_MS - waited), state, ctx)?;
+        }
     }
 
     /// フォアグラウンドガード (D-020、D-033)。送る直前に、届く先のウィンドウを取り直して確かめる。
@@ -7318,6 +7401,517 @@ mod tests {
         assert_eq!(w.capture_calls, 0);
         assert_eq!(w.find_window_calls, 2);
         assert_eq!(w.now_ms, 2 * STOP_POLL_MS);
+    }
+
+    // --- 操作列の focus の直後のマウスの束のガードの猶予 (D-175) ---
+
+    /// メモ帳の矩形の中の点 (覆いの chrome の下)
+    const FOCUS_CLICK: &str =
+        r#"{"type":"focus","process":"notepad.exe"},{"type":"click","x":300,"y":300}"#;
+
+    /// `covered_notepad_world` で、前面は最初 chrome (focus の前の前面が対象の上に重なっている)
+    fn focus_cover_world() -> World {
+        let mut w = covered_notepad_world();
+        w.foreground = Some(chrome());
+        w
+    }
+
+    /// focus の後の時刻 (同じ世界で focus だけを打った時計)。focus の待ちを差し引いて読むため
+    fn after_focus_ms(w: World) -> u64 {
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(r#"{"type":"focus","process":"notepad.exe"}"#),
+        );
+        r.unwrap();
+        world.borrow().now_ms
+    }
+
+    fn is_click(events: &[InputEvent]) -> bool {
+        events
+            .iter()
+            .any(|e| matches!(e, InputEvent::Button { down: true, .. }))
+    }
+
+    /// 過渡が 120 ms で消える: 待って通り、送るのはガードが通った後の 1 回だけ
+    #[test]
+    fn click_after_focus_waits_out_transient_cover() {
+        let base = after_focus_ms(focus_cover_world());
+        let mut w = focus_cover_world();
+        w.windows_at_until_ms = Some(base + 120);
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(FOCUS_CLICK),
+        );
+        let report = r.unwrap();
+        assert_eq!(report.executed, 2);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 1, "{:?}", w.sent);
+        assert!(is_click(&w.sent[0]), "{:?}", w.sent);
+        let waited = w.now_ms - base;
+        assert!((120..OCCLUDED_GRACE_MS).contains(&waited), "{waited}");
+    }
+
+    /// 覆いが消えない: 使い切って今までどおりの 7。message に待った時間、hint は変えない。何も送らない
+    #[test]
+    fn click_after_focus_gives_up_after_grace_with_waited_note() {
+        let base = after_focus_ms(focus_cover_world());
+        let world = focus_cover_world().shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(FOCUS_CLICK),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.action_index, Some(1));
+        assert!(
+            e.message.ends_with(&format!(
+                "前面にした直後 (この実行の focus の後) のため {OCCLUDED_GRACE_MS} ms 待って点の下の窓を確かめ直した"
+            )),
+            "{}",
+            e.message
+        );
+        // hint は今までの点の下の窓の文 (頭に実行済みの前置きが付く)
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.ends_with(hint(Hint::MouseGuard, Surface::Cli)), "{h}");
+        assert_eq!(detail(&e)["window"]["process"], "chrome.exe");
+        assert_eq!(detail(&e)["point"], serde_json::json!({"x": 300, "y": 300}));
+        let w = world.borrow();
+        assert!(w.sent.is_empty(), "{:?}", w.sent);
+        assert!(w.now_ms - base >= OCCLUDED_GRACE_MS, "{}", w.now_ms);
+    }
+
+    /// focus の無い操作列 (人が前に置いた窓の上をクリック) の 7 は待たない
+    #[test]
+    fn click_without_focus_does_not_wait() {
+        let mut w = covered_notepad_world();
+        w.foreground = Some(w.top[0].info.clone());
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(r#"{"type":"click","x":300,"y":300}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert!(!e.message.contains("ms 待って"), "{}", e.message);
+        let w = world.borrow();
+        assert_eq!(w.now_ms, 0);
+        assert!(w.sent.is_empty(), "{:?}", w.sent);
+    }
+
+    /// focus の後でも、点の判定 (モニターの隙間、点の下に窓が無い) の 7 は待たない
+    #[test]
+    fn click_after_focus_off_monitor_or_no_window_does_not_wait() {
+        // (1) モニターの隙間 (two_monitors の (1920..3840, 0..200))
+        let gap = || {
+            let mut w = focus_cover_world();
+            two_monitors(&mut w);
+            w
+        };
+        let base = after_focus_ms(gap());
+        let world = gap().shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(
+                r#"{"type":"focus","process":"notepad.exe"},{"type":"click","x":2000,"y":100}"#,
+            ),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.reason, Some(reason::OFF_MONITOR));
+        assert_eq!(world.borrow().now_ms, base, "隙間では待たない");
+        // (2) 点の下に窓が無い
+        let none = || {
+            let mut w = focus_cover_world();
+            w.windows_at.clear();
+            w.default_window = None;
+            w
+        };
+        let base = after_focus_ms(none());
+        let world = none().shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(FOCUS_CLICK),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert!(detail(&e)["window"].is_null(), "{:?}", e.detail);
+        assert_eq!(world.borrow().now_ms, base, "窓が無ければ待たない");
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// `[focus, drag]` で、押した後の途中の点だけが覆われる: 押している最中は待たずにドラッグの途中の 7
+    #[test]
+    fn drag_after_focus_midway_cover_does_not_wait() {
+        let midway = || {
+            let mut w = focus_cover_world();
+            // 押す点 (300, 300) は覆わず、x が 450 以上の途中の点と離す点を覆う
+            w.windows_at = vec![(Rect::new(450, 100, 450, 600), chrome())];
+            w
+        };
+        let base = after_focus_ms(midway());
+        let world = midway().shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(
+                r#"{"type":"focus","process":"notepad.exe"},{"type":"drag","from":{"x":300,"y":300},"to":{"x":700,"y":300},"steps":4,"duration_ms":40}"#,
+            ),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(
+            h.ends_with(hint(Hint::DragGuardMidway, Surface::Cli)),
+            "{h}"
+        );
+        let w = world.borrow();
+        assert!(w.sent.iter().any(|b| is_button(b, true)), "{:?}", w.sent);
+        // ドラッグの間隔 (40 ms) の分だけ進み、猶予の分は延びない (時計の断言を message より先に置く)
+        assert!(
+            w.now_ms - base < OCCLUDED_GRACE_MS,
+            "時計: {} {base}",
+            w.now_ms
+        );
+        assert!(!e.message.contains("ms 待って"), "{}", e.message);
+    }
+
+    /// 猶予の途中で前面が focus の窓から変わったら、そこで待つのをやめて最後の失敗を返す
+    #[test]
+    fn click_after_focus_stops_waiting_when_foreground_moves() {
+        // focus だけで読む前面の回数。ガードの判定の読みはその後に始まる
+        let world = focus_cover_world().shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(r#"{"type":"focus","process":"notepad.exe"}"#),
+        );
+        r.unwrap();
+        let (base, reads) = {
+            let w = world.borrow();
+            (w.now_ms, w.foreground_calls)
+        };
+        let mut w = focus_cover_world();
+        // 判定の 1 回目 (待つ前) と 2 回目 (50 ms 後) は focus の窓、3 回目 (100 ms 後) から chrome
+        w.foreground_after_reads = Some((reads + 2, Some(chrome())));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(FOCUS_CLICK),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert!(
+            e.message.ends_with(&format!(
+                "のため {} ms 待って点の下の窓を確かめ直した",
+                2 * STOP_POLL_MS
+            )),
+            "{}",
+            e.message
+        );
+        let w = world.borrow();
+        assert_eq!(w.now_ms - base, 2 * STOP_POLL_MS);
+        assert!(w.sent.is_empty(), "{:?}", w.sent);
+    }
+
+    /// 猶予の間も停止要因を見る: 止まれば 6 で、何も送らない
+    #[test]
+    fn click_after_focus_grace_honors_stop() {
+        // focus だけで停止を見る回数
+        let world = focus_cover_world().shared();
+        let mut stops = StopSet::new();
+        let counter = Rc::new(RefCell::new(0u32));
+        struct Count(Rc<RefCell<u32>>);
+        impl StopSource for Count {
+            fn poll(&mut self) -> Option<StopReason> {
+                *self.0.borrow_mut() += 1;
+                None
+            }
+        }
+        stops.push(Box::new(Count(counter.clone())));
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut stops,
+            &script(r#"{"type":"focus","process":"notepad.exe"}"#),
+        );
+        r.unwrap();
+        let base = world.borrow().now_ms;
+        let polls = *counter.borrow();
+        // focus の分と、click の頭の 1 回と、猶予の 1 回目の待ちを通し、2 回目の待ちで止まる
+        let world = focus_cover_world().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterPolls(polls + 2)));
+        let (r, _) = exec(&world, &notepad_policy(), &mut stops, &script(FOCUS_CLICK));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(e.action_index, Some(1));
+        let w = world.borrow();
+        assert!(w.sent.is_empty(), "{:?}", w.sent);
+        assert_eq!(w.now_ms - base, 2 * STOP_POLL_MS);
+    }
+
+    /// 本物のガード (`batch_guard`) の断りの枝の出力を `focus_transient` に通し、点の下の窓の判定 (`check_window`) の
+    /// 枝でだけ真になることを確かめる (判定の約束の形を固定する。D-175)。前面は focus の窓 (メモ帳) という条件
+    #[test]
+    fn focus_transient_matches_only_point_window_branch_of_real_guard() {
+        let np = top(0x20, "Notepad.exe", "a.txt - メモ帳").info;
+        let focused = [FocusInfo::new(0, &np, None, false)];
+        let guard_err =
+            |w: World, p: &Policy, host_pids: &[u32], at: Point, events: &[InputEvent]| {
+                let world = w.shared();
+                let mut sink = MockSink(world.clone());
+                let desktop = MockDesktop(world.clone());
+                let mut clock = MockClock(world.clone());
+                let mut images = MemoryImages::default();
+                let mut stops = StopSet::new();
+                let mut indicator = MockIndicator(world.clone());
+                let mut input_lock = MockInputLock(world.clone());
+                let ex = Executor {
+                    policy: p,
+                    sink: &mut sink,
+                    desktop: &desktop,
+                    clock: &mut clock,
+                    stops: &mut stops,
+                    images: &mut images,
+                    indicator: &mut indicator,
+                    input_lock: &mut input_lock,
+                };
+                let ctx = Ctx {
+                    screen: world.borrow().screen,
+                    start_ms: 0,
+                    self_elevated: false,
+                    self_hwnd: None,
+                    host_pids,
+                    surface: Surface::Cli,
+                    executed: 0,
+                    partial: false,
+                    batches_sent: 0,
+                    shots: Vec::new(),
+                    focused: focused.to_vec(),
+                    closed: Vec::new(),
+                    waited: Vec::new(),
+                    resized: Vec::new(),
+                    clipboard: Vec::new(),
+                    trace_chars_left: MAX_TRACE_CHARS,
+                    trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
+                };
+                let target = Target::Mouse { points: vec![at] };
+                ex.batch_guard(&target, events, false, &ctx).unwrap_err()
+            };
+        let base = || {
+            let mut w = World::new();
+            w.foreground = Some(np.clone());
+            w.default_window = Some(np.clone());
+            w
+        };
+        let p = notepad_policy();
+        let click = [InputEvent::Button {
+            button: Button::Left,
+            down: true,
+        }];
+        let at = Point::new(300, 300);
+        let mut cases: Vec<(&str, AppError, bool)> = Vec::new();
+        // 画面の外
+        cases.push((
+            "画面の外",
+            guard_err(base(), &p, &[], Point::new(5000, 100), &click),
+            false,
+        ));
+        // モニターの隙間
+        let mut w = base();
+        two_monitors(&mut w);
+        cases.push((
+            "モニターの隙間",
+            guard_err(w, &p, &[], Point::new(2000, 100), &click),
+            false,
+        ));
+        // ClipCursor の外
+        let mut w = base();
+        w.clip = Some(Rect::new(0, 0, 200, 200));
+        cases.push(("ClipCursor の外", guard_err(w, &p, &[], at, &click), false));
+        // 設定の点 (deny.regions の 4)
+        let denied_region = policy(&format!(
+            "{ENABLED}[allow]\nprocesses=[\"notepad\"]\n[deny]\nregions=[\"200,200,200,200\"]\n"
+        ));
+        cases.push((
+            "deny.regions",
+            guard_err(base(), &denied_region, &[], at, &click),
+            false,
+        ));
+        // 点の下に窓が無い
+        let mut w = base();
+        w.default_window = None;
+        cases.push(("窓が無い", guard_err(w, &p, &[], at, &click), false));
+        // 点の下の窓の check_window: 設定の外 (chrome)
+        let mut w = base();
+        w.windows_at = vec![(NOTEPAD_RECT, chrome())];
+        cases.push(("設定の外の窓", guard_err(w, &p, &[], at, &click), true));
+        // 点の下の窓の check_window: 起動した側の窓
+        let mut w = base();
+        w.windows_at = vec![(NOTEPAD_RECT, terminal())];
+        let allow_zed = policy(&format!(
+            "{ENABLED}[allow]\nprocesses=[\"notepad\", \"zed\"]\n"
+        ));
+        cases.push((
+            "起動した側の窓",
+            guard_err(w, &allow_zed, &[terminal().pid], at, &click),
+            true,
+        ));
+        // 修飾キーつきのクリックの前面のガード (前面が設定の外。点の下はメモ帳)
+        let mut w = base();
+        w.foreground = Some(chrome());
+        let ctrl_click = [
+            InputEvent::Key {
+                vk: 0x11,
+                down: true,
+                extended: false,
+            },
+            InputEvent::Button {
+                button: Button::Left,
+                down: true,
+            },
+        ];
+        cases.push((
+            "修飾キーの前面のガード",
+            guard_err(w, &p, &[], at, &ctrl_click),
+            false,
+        ));
+        for (why, e, want) in &cases {
+            assert_eq!(
+                focus_transient(e, Some(&np), &focused, false),
+                *want,
+                "{why}: {e} {:?}",
+                e.detail
+            );
+        }
+        // 断りの枝の種類を取り違えていないこと (偽の行が狙いと別の枝で断られても表は通るので、枝ごとに確かめる)
+        let (_, off_screen, _) = &cases[0];
+        assert!(
+            off_screen.message.starts_with("座標 (5000, 100)")
+                && off_screen.message.contains("の外"),
+            "{off_screen}"
+        );
+        assert_eq!(off_screen.reason, None, "{off_screen}");
+        assert!(
+            detail(off_screen)["window"].is_null(),
+            "{:?}",
+            off_screen.detail
+        );
+        assert_eq!(
+            cases[1].1.reason,
+            Some(reason::OFF_MONITOR),
+            "{}",
+            cases[1].1
+        );
+        assert_eq!(
+            cases[2].1.reason,
+            Some(reason::CURSOR_CLIPPED),
+            "{}",
+            cases[2].1
+        );
+        assert_eq!(cases[3].1.kind, ErrorKind::PolicyDenied, "{}", cases[3].1);
+        let (_, no_window, _) = &cases[4];
+        assert!(
+            no_window.message.ends_with("の下にウィンドウが無い"),
+            "{no_window}"
+        );
+        assert!(
+            detail(no_window)["window"].is_null(),
+            "{:?}",
+            no_window.detail
+        );
+        assert_eq!(
+            cases[6].1.hint.as_deref(),
+            Some(hint(Hint::HostWindow, Surface::Cli))
+        );
+        assert!(
+            detail(&cases[7].1).get("point").is_none(),
+            "{:?}",
+            cases[7].1.detail
+        );
+    }
+
+    /// 純粋な関数の表: 条件が 1 つでも欠ければ偽、全部そろって真
+    #[test]
+    fn focus_transient_requires_focused_foreground_and_window_detail() {
+        let np = top(0x20, "Notepad.exe", "a.txt - メモ帳").info;
+        let focused = [FocusInfo::new(0, &np, None, false)];
+        let full = || {
+            AppError::new(ErrorKind::ForegroundGuard, "座標の下").with_detail(serde_json::json!({
+                "point": {"x": 300, "y": 300},
+                "window": window_detail(&chrome()),
+            }))
+        };
+        assert!(focus_transient(&full(), Some(&np), &focused, false));
+        assert!(
+            !focus_transient(&full(), Some(&np), &focused, true),
+            "押している最中"
+        );
+        let mut e = full();
+        e.kind = ErrorKind::PolicyDenied;
+        assert!(
+            !focus_transient(&e, Some(&np), &focused, false),
+            "PolicyDenied"
+        );
+        let mut e = full();
+        e.kind = ErrorKind::OsError;
+        assert!(!focus_transient(&e, Some(&np), &focused, false), "OsError");
+        let e = AppError::new(ErrorKind::ForegroundGuard, "detail 無し");
+        assert!(
+            !focus_transient(&e, Some(&np), &focused, false),
+            "detail 無し"
+        );
+        let e = AppError::new(ErrorKind::ForegroundGuard, "前面")
+            .with_detail(serde_json::json!({ "window": window_detail(&chrome()) }));
+        assert!(
+            !focus_transient(&e, Some(&np), &focused, false),
+            "point 無し"
+        );
+        let e = AppError::new(ErrorKind::ForegroundGuard, "窓無し")
+            .with_detail(serde_json::json!({ "point": {"x": 1, "y": 1}, "window": null }));
+        assert!(
+            !focus_transient(&e, Some(&np), &focused, false),
+            "window が null"
+        );
+        assert!(
+            !focus_transient(&full(), None, &focused, false),
+            "前面が読めない"
+        );
+        assert!(
+            !focus_transient(&full(), Some(&chrome()), &focused, false),
+            "前面が focus の窓でない"
+        );
+        assert!(
+            !focus_transient(&full(), Some(&np), &[], false),
+            "focus が無い"
+        );
+        let e =
+            AppError::new(ErrorKind::ForegroundGuard, "同じ窓").with_detail(serde_json::json!({
+                "point": {"x": 300, "y": 300},
+                "window": window_detail(&np),
+            }));
+        assert!(
+            !focus_transient(&e, Some(&np), &focused, false),
+            "断られた窓が前面と同じ"
+        );
     }
 
     // --- 隠れの 7 の error.detail (D-135) ---
