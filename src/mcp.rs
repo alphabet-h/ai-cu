@@ -479,6 +479,16 @@ fn schema_window_title() -> Value {
     json!({ "type": "string", "description": "対象の題名に含む文字列 (大文字小文字を無視)" })
 }
 
+/// 窓の名指しの hwnd (focus / close / resize / wait_for の道具と run の操作、撮る対象の window。D-180)
+fn schema_hwnd() -> Value {
+    json!({ "type": "integer", "minimum": 1, "description": "windows が返した hwnd (10 進の整数)。process (と title) にも合う窓だけを対象にする。同じ題名の窓が複数あるときに狙いを選ぶ" })
+}
+
+/// 道具の window_hwnd (shot / find / tree / text の道具と shot オブジェクト。D-180)
+fn schema_window_hwnd() -> Value {
+    json!({ "type": "integer", "minimum": 1, "description": "window の窓の hwnd (windows が返した 10 進の整数)。window (と window_title) にも合う窓だけ。同じ題名の窓が複数あるときに狙いを選ぶ。window が要る" })
+}
+
 /// focus と resize の title (D-152)。`schema_window_title` は shot / find / text / tree / wait_for と共有なので変えない
 fn schema_named_title() -> Value {
     json!({ "type": "string", "description": "対象の題名に含む文字列 (大文字小文字を無視)。撮影の許可 (general.capture_enabled と actions の screenshot) が要り、無いと policy_denied (4)。そのときは省いて process だけで名指しする (結果の title は null)" })
@@ -520,6 +530,7 @@ fn schema_shot() -> Value {
         "properties": {
             "window": schema_window(),
             "window_title": schema_window_title(),
+            "window_hwnd": schema_window_hwnd(),
             "region": schema_region(),
             "scale": schema_scale(),
             "max_edge": schema_max_edge(),
@@ -647,7 +658,7 @@ fn schema_settle() -> Value {
 
 /// 画面の待ちの撮る対象の window (screenshot と同じ形)
 fn schema_capture_window() -> Value {
-    json!({ "type": "object", "additionalProperties": false, "properties": { "process": schema_window(), "title": schema_window_title() }, "required": ["process"] })
+    json!({ "type": "object", "additionalProperties": false, "properties": { "process": schema_window(), "title": schema_window_title(), "hwnd": schema_hwnd() }, "required": ["process"] })
 }
 
 /// screenshot の項目 (操作列の screenshot と run の on_error.screenshot が共有する。D-158)。
@@ -703,12 +714,12 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "properties": { "type": t("key"), "keys": { "type": "string", "description": format!("例 ctrl+s、alt+tab、enter、f5、kanji (半角/全角) (反応は IME とアプリに依る)。{KEY_SYMBOL_NOTE}。未知のキーの失敗の issues の message に使える名前が出る") }, "repeat": schema_key_repeat(), "interval_ms": schema_key_interval() }, "required": ["type", "keys"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("wait"), "ms": { "type": "integer", "minimum": 0, "maximum": 600000 } }, "required": ["type", "ms"] },
             { "type": "object", "additionalProperties": false, "properties": screenshot_props(Some(t("screenshot"))), "required": ["type", "path"] },
-            { "type": "object", "additionalProperties": false, "properties": { "type": t("focus"), "process": schema_window(), "title": schema_named_title() }, "required": ["type", "process"] },
-            { "type": "object", "additionalProperties": false, "properties": { "type": t("close"), "process": schema_window(), "title": schema_close_title() }, "required": ["type", "process", "title"] },
-            { "type": "object", "additionalProperties": false, "properties": { "type": t("wait_for"), "process": schema_window(), "title": schema_window_title(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "trace": schema_wait_trace(), "timeout_ms": schema_wait_timeout() }, "required": ["type", "process"] },
+            { "type": "object", "additionalProperties": false, "properties": { "type": t("focus"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
+            { "type": "object", "additionalProperties": false, "properties": { "type": t("close"), "process": schema_window(), "title": schema_close_title(), "hwnd": schema_hwnd() }, "required": ["type", "process", "title"] },
+            { "type": "object", "additionalProperties": false, "properties": { "type": t("wait_for"), "process": schema_window(), "title": schema_window_title(), "hwnd": schema_hwnd(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "trace": schema_wait_trace(), "timeout_ms": schema_wait_timeout() }, "required": ["type", "process"] },
             { "type": "object", "additionalProperties": false, "description": "画面が落ち着くまで待つ (直前のフレームとの差が threshold 以下の比較が stable_ms 続けば満たす)", "properties": { "type": t("wait_stable"), "region": schema_region(), "window": schema_capture_window(), "stable_ms": schema_stable_ms(), "threshold": schema_threshold("直前のフレームとの差 (変わった点の割合) の許容 (既定 0)"), "timeout_ms": schema_screen_timeout(MIN_STABLE_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS) }, "required": ["type"] },
             { "type": "object", "additionalProperties": false, "description": "画面が変わるまで待つ (待ち始めの画像との差が threshold を超えれば満たす)", "properties": { "type": t("wait_change"), "region": schema_region(), "window": schema_capture_window(), "threshold": schema_threshold("待ち始めの画像 (基準) との差 (変わった点の割合) の下限 (既定 0.001)。狭い region ではキャレットの点滅でも超えうる"), "timeout_ms": schema_screen_timeout(1, DEFAULT_WAIT_FOR_TIMEOUT_MS) }, "required": ["type"] },
-            { "type": "object", "additionalProperties": false, "description": "窓の大きさを変える (左上は動かさない。前面は変えず入力も送らない。最小化・最大化の窓は断る)。結果の resized[] に実際の frame と client、exact (狙いに届いたか)", "properties": { "type": t("resize"), "process": schema_window(), "title": schema_named_title(), "width": schema_resize_size("幅"), "height": schema_resize_size("高さ"), "logical": schema_resize_logical(), "area": schema_resize_area() }, "required": ["type", "process", "width", "height"] },
+            { "type": "object", "additionalProperties": false, "description": "窓の大きさを変える (左上は動かさない。前面は変えず入力も送らない。最小化・最大化の窓は断る)。結果の resized[] に実際の frame と client、exact (狙いに届いたか)", "properties": { "type": t("resize"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd(), "width": schema_resize_size("幅"), "height": schema_resize_size("高さ"), "logical": schema_resize_logical(), "area": schema_resize_area() }, "required": ["type", "process", "width", "height"] },
             { "type": "object", "additionalProperties": false, "description": "クリップボードに文字を置く (CF_UNICODETEXT。改行は CRLF にそろえる。Win+V の履歴とクラウドの同期から外す。元の中身は戻さない。入力は送らない)。貼るのは key の ctrl+v。入力の前に置く ([clipboard, click 欄, key ctrl+v])。人が操作中なら user_active (ai-cu 自身の入力の直後も含む)。結果の clipboard[] に chars と lines (置いた文は出さない)。秘密を置かない", "properties": { "type": t("clipboard"), "text": schema_clipboard_text() }, "required": ["type", "text"] }
         ]
     })
@@ -800,7 +811,7 @@ pub fn tools() -> Vec<Value> {
                 crate::image::MAX_UPSCALE,
                 crate::image::UPSCALE_EDGE_LIMIT
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "region": schema_region(), "scale": schema_scale(), "max_edge": schema_max_edge(), "path": { "type": "string", "description": "png の保存先 (省略可。.png に限る)" }, "inline": schema_inline() } }),
+            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "region": schema_region(), "scale": schema_scale(), "max_edge": schema_max_edge(), "path": { "type": "string", "description": "png の保存先 (省略可。.png に限る)" }, "inline": schema_inline() } }),
             read_only(),
         ),
         tool(
@@ -818,7 +829,7 @@ pub fn tools() -> Vec<Value> {
             &format!(
                 "対象のウィンドウの要素 (UI Automation) を名前 (部分一致)・種類・automation_id (完全一致)・フォーカスで探し、矩形と中心点 (center。そのまま click に渡せる) を返す。画像から座標を測る代わりに使う。絞らないと多いので name、type、automation_id のどれかで絞る (limit 既定 50、超えると truncated)。撮影の許可が要る。読むだけ。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (0 件でも成功)。要素には focused と password (パスワードの要素。UIA の IsPassword) と、持つものだけ toggle / selected / expanded が出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる)。{CLIPPED_NOTE} (clipped は真のときだけ出る)。親の矩形の外に描かれるが見えている要素 (引き出し、持ち主の窓の下に付け替えられたダイアログ) にも付きうる。矩形を出さない入れ物の下では付かない。offscreen はアプリが出す値"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "name": { "type": "string", "description": "要素の名前に含む文字列 (大文字小文字を無視)" }, "type": schema_element_type(), "automation_id": { "type": "string", "minLength": 1, "description": "要素の automation_id (完全一致。大文字小文字を区別)" }, "focused": { "type": "boolean", "description": "キーボードのフォーカスを持つ要素だけ (窓の中のフォーカス。前面でない窓でも当たり、複数ありうる。既定 false)" }, "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "返す要素の上限 (既定 50)" } }, "required": ["window"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "name": { "type": "string", "description": "要素の名前に含む文字列 (大文字小文字を無視)" }, "type": schema_element_type(), "automation_id": { "type": "string", "minLength": 1, "description": "要素の automation_id (完全一致。大文字小文字を区別)" }, "focused": { "type": "boolean", "description": "キーボードのフォーカスを持つ要素だけ (窓の中のフォーカス。前面でない窓でも当たり、複数ありうる。既定 false)" }, "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "返す要素の上限 (既定 50)" } }, "required": ["window"] }),
             read_only(),
         ),
         tool(
@@ -827,14 +838,14 @@ pub fn tools() -> Vec<Value> {
             &format!(
                 "対象のウィンドウの要素 (UI Automation) の木を、深さで切って 1 行 1 要素の字下げの文字列 (結果の tree) で返す。行は `種類 \"名前\" @x,y` (@x,y は要素の中心 center。そのまま click に渡せる)。行の @x,y の後の {CLIPPED_NOTE}。名前の無い pane / group / custom と画面外の要素は畳む (all で全部)。何があるか分からないときに、撮影の前に使う。truncated は行 (limit) か要素の上限で切ったこと。depth_cut が 0 でなければ depth を上げる。skipped が 0 でなければ木の一部が欠けている。矩形や automation_id は find で引く。撮影の許可が要る。読むだけ"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "depth": { "type": "integer", "minimum": 1, "maximum": TREE_DEPTH_MAX, "description": format!("たどる深さ (根が 0。既定 {TREE_DEPTH_DEFAULT})") }, "limit": { "type": "integer", "minimum": 1, "maximum": TREE_LIMIT_MAX, "description": format!("出す行の上限 (既定 {TREE_LIMIT_DEFAULT}。超えると truncated)") }, "all": { "type": "boolean", "description": "畳まずに全部の要素を出す (既定 false)" } }, "required": ["window"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "depth": { "type": "integer", "minimum": 1, "maximum": TREE_DEPTH_MAX, "description": format!("たどる深さ (根が 0。既定 {TREE_DEPTH_DEFAULT})") }, "limit": { "type": "integer", "minimum": 1, "maximum": TREE_LIMIT_MAX, "description": format!("出す行の上限 (既定 {TREE_LIMIT_DEFAULT}。超えると truncated)") }, "all": { "type": "boolean", "description": "畳まずに全部の要素を出す (既定 false)" } }, "required": ["window"] }),
             read_only(),
         ),
         tool(
             "text",
             "文字列を読む",
             "対象のウィンドウの要素のうち、名前と種類に一致して最初に文字列 (文書の本文、入力欄の値) を持つものを読む。入力した内容の確認は撮るよりこれが確実。パスワードの要素 (UIA の IsPassword) は読まずに飛ばす。値を持たない要素は読まない (名前は find で読む)。無ければ element_not_found (find で名前と種類を確かめる)。撮影の許可が要る。読むだけ。本文は既定で切り、切ったら truncated が真で total_chars に元の字数が出る (max_chars で広げる)",
-            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "name": { "type": "string", "description": "要素の名前に含む文字列" }, "type": schema_element_type(), "max_chars": { "type": "integer", "minimum": 1, "maximum": TEXT_MAX_CHARS_MAX, "description": format!("本文の上限 (字。既定 {TEXT_MAX_CHARS_DEFAULT})。truncated が真なら上げて読み直す") } }, "required": ["window"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "name": { "type": "string", "description": "要素の名前に含む文字列" }, "type": schema_element_type(), "max_chars": { "type": "integer", "minimum": 1, "maximum": TEXT_MAX_CHARS_MAX, "description": format!("本文の上限 (字。既定 {TEXT_MAX_CHARS_DEFAULT})。truncated が真なら上げて読み直す") } }, "required": ["window"] }),
             read_only(),
         ),
         tool(
@@ -843,7 +854,7 @@ pub fn tools() -> Vec<Value> {
             &format!(
                 "対象のウィンドウ (process、title)、その要素 (element の name / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。{CLIPPED_NOTE} (clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground)。trace で待つ間の名前の移り変わりを返す。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_window_title(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "trace": schema_wait_trace(), "timeout_ms": schema_wait_timeout() })), "required": ["process"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_window_title(), "hwnd": schema_hwnd(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "trace": schema_wait_trace(), "timeout_ms": schema_wait_timeout() })), "required": ["process"] }),
             read_only(),
         ),
         tool(
@@ -852,7 +863,7 @@ pub fn tools() -> Vec<Value> {
             &format!(
                 "許可されたアプリのウィンドウを前面にする (キーと文字は前面のウィンドウに届く)。SetForegroundWindow を 1 回呼ぶだけで、最小化は復元しない。常駐の MCP サーバーは人の入力で前面化の権利を失うので、断られて前面があなたの端末なら、使い捨ての補助プロセスに 1 回だけ頼む。それでも断られたら focus_failed (error.reason=refused_host_front)。前面 (キーの届く窓) が別のアプリなら OS が断り focus_failed (refused_other_app。対象が一番手前に見えていても前面とは限らない。前面が別のアプリなら補助は起動しない。補助を使ったかは error.detail の helper。前面が端末なら対象のコンソールのアプリ自身の窓のことがあり、起こし直しの手を hint が言う)。どちらも繰り返さず hint の手を取る (人間に頼むなら対象の窓のクリックでよい。wait_for の foreground: true で待ってから続ける)。人が操作中なら user_active。{STEP_NOTE}。{LEAD_NOTE}"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_named_title() })), "required": ["process"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() })), "required": ["process"] }),
             input_tool(true),
         ),
         tool(
@@ -918,7 +929,7 @@ pub fn tools() -> Vec<Value> {
             &format!(
                 "許可されたアプリのウィンドウに WM_CLOSE を 1 回置いて閉じる (× ボタンと同じ。Alt+F4 は使えない)。前面は変えず、前面でなくても届くので、あなたの端末が前面のままでよい。title は必須 (windows で題名を確かめる) で、撮影の許可 (general.capture_enabled と actions の screenshot) も要る (無いと policy_denied)。見つからなければ window_not_found。対象が前面で人が操作中なら user_active。閉じるか (保存の確認を出すか) はアプリが決める。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理される。run の操作列で自分の入力の後に置いた close は、送り終えてから 200 ms 空けて置く (待つ間も停止を見る。dry_run の計画には出ない) が、別の呼び出し (type の直後のこの道具など) の直後や応答の遅いアプリでは、打った字が届く前に閉じうる。打った字が残るかを確かめるなら × の位置を click するか、前に wait を置く。結果の closed[].gone は見える窓から消えたか (破棄とは限らない)。closed[].hidden が true なら窓は隠れただけでプロセスは動いている (トレイに入るアプリ)。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら確認が出ていることが多いので撮って確かめ、保存するかは人間に聞く。{STEP_NOTE}。{LEAD_NOTE}"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_close_title() })), "required": ["process", "title"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_close_title(), "hwnd": schema_hwnd() })), "required": ["process", "title"] }),
             input_tool(false),
         ),
         tool(
@@ -927,7 +938,7 @@ pub fn tools() -> Vec<Value> {
             &format!(
                 "許可されたアプリのウィンドウの大きさを変える (D-150)。大きさだけで、左上は動かさない。前面も Z 順も変えず入力も送らないので、あなたの端末が前面のままでよい。既定は物理ピクセルで中身 (client area) の大きさ。logical: true なら論理の大きさ (窓が載っている画面の有効 DPI / 96 で物理に換算。換算後が上限を超えれば invalid_script、DPI を読めなければ os_error)。area: frame なら見えている枠の大きさ。title を省くとそのプロセスの最前の窓 (結果の hwnd と title で取り違えを確かめる。撮影の許可が無ければ title は null なので hwnd で確かめる)。結果の resized[] に frame と client (実際の矩形、物理)、requested (物理の狙い)、dpi、exact が入る。exact が false ならアプリの最小・最大の大きさなどで狙いに届いていないので、frame と client の実際の大きさを見る (失敗ではない)。最小化・最大化の窓は foreground_guard (reason minimized / maximized。ai-cu は元に戻さないので人間に頼む)。見つからなければ window_not_found。対象が前面で人が操作中なら user_active。{STEP_NOTE}。{LEAD_NOTE}"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_named_title(), "width": schema_resize_size("幅"), "height": schema_resize_size("高さ"), "logical": schema_resize_logical(), "area": schema_resize_area() })), "required": ["process", "width", "height"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd(), "width": schema_resize_size("幅"), "height": schema_resize_size("高さ"), "logical": schema_resize_logical(), "area": schema_resize_area() })), "required": ["process", "width", "height"] }),
             input_tool(true),
         ),
         tool(
@@ -984,6 +995,8 @@ fn default_true() -> bool {
 struct ShotArgs {
     window: Option<String>,
     window_title: Option<String>,
+    /// window の窓の hwnd (D-180)。0 と、window の無い指定は `window_target` が usage にする
+    window_hwnd: Option<u64>,
     region: Option<Region>,
     #[serde(default = "default_scale")]
     scale: f64,
@@ -1001,9 +1014,7 @@ impl ShotArgs {
     fn spec(self) -> Result<ShotSpec, AppError> {
         check_scale(self.scale)?;
         check_max_edge(self.max_edge)?;
-        if self.window_title.is_some() && self.window.is_none() {
-            return Err(usage("shot の window_title には window が要る"));
-        }
+        let window = window_target("shot の ", self.window, self.window_title, self.window_hwnd)?;
         if !self.inline && self.path.is_none() {
             return Err(usage("shot の inline を false にするなら path が要る"));
         }
@@ -1019,11 +1030,7 @@ impl ShotArgs {
         Ok(ShotSpec {
             path: self.path.unwrap_or_else(|| INLINE_PATH.to_string()),
             region: self.region,
-            window: self.window.map(|process| WindowTarget {
-                process,
-                title: self.window_title,
-                hwnd: None,
-            }),
+            window,
             scale: self.scale,
             max_edge: mcp_max_edge(self.max_edge),
             settle_ms,
@@ -1037,6 +1044,7 @@ impl ShotArgs {
 struct CaptureArgs {
     window: Option<String>,
     window_title: Option<String>,
+    window_hwnd: Option<u64>,
     region: Option<Region>,
     #[serde(default = "default_scale")]
     scale: f64,
@@ -1128,6 +1136,8 @@ struct KeyArgs {
 struct FocusArgs {
     process: String,
     title: Option<String>,
+    /// 窓の名指しの hwnd (D-180)。0 は形の検査 (invalid_script) が断る
+    hwnd: Option<u64>,
     shot: Option<ShotArgs>,
     #[serde(default)]
     dry_run: bool,
@@ -1138,6 +1148,7 @@ struct FocusArgs {
 struct CloseArgs {
     process: String,
     title: String,
+    hwnd: Option<u64>,
     shot: Option<ShotArgs>,
     #[serde(default)]
     dry_run: bool,
@@ -1149,6 +1160,7 @@ struct CloseArgs {
 struct ResizeArgs {
     process: String,
     title: Option<String>,
+    hwnd: Option<u64>,
     width: u32,
     height: u32,
     #[serde(default)]
@@ -1187,6 +1199,7 @@ struct RunArgs {
 struct FindArgs {
     window: String,
     window_title: Option<String>,
+    window_hwnd: Option<u64>,
     name: Option<String>,
     #[serde(rename = "type")]
     control_type: Option<String>,
@@ -1202,6 +1215,7 @@ struct FindArgs {
 struct TreeArgs {
     window: String,
     window_title: Option<String>,
+    window_hwnd: Option<u64>,
     depth: Option<u32>,
     limit: Option<u32>,
     all: Option<bool>,
@@ -1227,6 +1241,7 @@ struct PixelPoint {
 struct TextArgs {
     window: String,
     window_title: Option<String>,
+    window_hwnd: Option<u64>,
     name: Option<String>,
     #[serde(rename = "type")]
     control_type: Option<String>,
@@ -1239,6 +1254,7 @@ struct TextArgs {
 struct WaitForArgs {
     process: String,
     title: Option<String>,
+    hwnd: Option<u64>,
     element: Option<ElementFilter>,
     text: Option<String>,
     #[serde(default)]
@@ -1278,6 +1294,45 @@ struct WindowsArgs {
 fn usage(m: impl Into<String>) -> AppError {
     AppError::new(ErrorKind::Usage, m)
         .with_hint("引数を tools/list の inputSchema に合わせて直す (未知のフィールドは拒否される)")
+}
+
+/// 道具の引数の window / window_title / window_hwnd から撮る・読む対象の窓を組む (D-180)。window_title か
+/// window_hwnd があって window が無いのと、window_hwnd が 0 なのは usage。`prefix` は文の頭
+/// (shot オブジェクトは "shot の "、道具は "")
+fn window_target(
+    prefix: &str,
+    window: Option<String>,
+    title: Option<String>,
+    hwnd: Option<u64>,
+) -> Result<Option<WindowTarget>, AppError> {
+    if hwnd == Some(0) {
+        return Err(usage(format!(
+            "{prefix}window_hwnd は 1 以上 (windows が返した hwnd)"
+        )));
+    }
+    let Some(process) = window else {
+        if title.is_some() {
+            return Err(usage(format!("{prefix}window_title には window が要る")));
+        }
+        if hwnd.is_some() {
+            return Err(usage(format!("{prefix}window_hwnd には window が要る")));
+        }
+        return Ok(None);
+    };
+    Ok(Some(WindowTarget {
+        process,
+        title,
+        hwnd,
+    }))
+}
+
+/// window が必須の道具 (find / tree / text) の対象の窓 (D-180)
+fn required_window_target(
+    window: String,
+    title: Option<String>,
+    hwnd: Option<u64>,
+) -> Result<WindowTarget, AppError> {
+    window_target("", Some(window), title, hwnd)?.ok_or_else(|| usage("window が要る"))
 }
 
 fn parse_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T, AppError> {
@@ -2109,19 +2164,12 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 let a: CaptureArgs = parse_args(args)?;
                 check_scale(a.scale)?;
                 check_max_edge(a.max_edge)?;
-                if a.window_title.is_some() && a.window.is_none() {
-                    return Err(usage("window_title には window が要る"));
-                }
+                let window = window_target("", a.window, a.window_title, a.window_hwnd)?;
                 if !a.inline && a.path.is_none() {
                     return Err(usage("inline を false にするなら path が要る"));
                 }
                 let path = a.path.unwrap_or_else(|| INLINE_PATH.to_string());
                 let region: Option<Rect> = a.region.map(Rect::from);
-                let window = a.window.map(|process| WindowTarget {
-                    process,
-                    title: a.window_title,
-                    hwnd: None,
-                });
                 with_policy(paths, |policy| {
                     require_dpi(&ctx.dpi)?;
                     shot(
@@ -2149,11 +2197,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 if !(1..=1000).contains(&limit) {
                     return Err(usage("limit は 1 から 1000"));
                 }
-                let target = WindowTarget {
-                    process: a.window,
-                    title: a.window_title,
-                    hwnd: None,
-                };
+                let target = required_window_target(a.window, a.window_title, a.window_hwnd)?;
                 let query = ElementQuery {
                     name: a.name,
                     control_type: element_type(a.control_type)?,
@@ -2179,11 +2223,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 if !(1..=TREE_LIMIT_MAX).contains(&limit) {
                     return Err(usage(format!("limit は 1 から {TREE_LIMIT_MAX}")));
                 }
-                let target = WindowTarget {
-                    process: a.window,
-                    title: a.window_title,
-                    hwnd: None,
-                };
+                let target = required_window_target(a.window, a.window_title, a.window_hwnd)?;
                 let all = a.all.unwrap_or(false);
                 with_policy(paths, |policy| {
                     require_dpi(&ctx.dpi)?;
@@ -2192,11 +2232,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
             }
             "text" => {
                 let a: TextArgs = parse_args(args)?;
-                let target = WindowTarget {
-                    process: a.window,
-                    title: a.window_title,
-                    hwnd: None,
-                };
+                let target = required_window_target(a.window, a.window_title, a.window_hwnd)?;
                 let control_type = element_type(a.control_type)?;
                 with_policy(paths, |policy| {
                     require_dpi(&ctx.dpi)?;
@@ -2216,7 +2252,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         foreground: a.foreground,
                         trace: a.trace,
                         timeout_ms: a.timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
-                        hwnd: None,
+                        hwnd: a.hwnd,
                     },
                     a.shot,
                     a.dry_run,
@@ -2229,7 +2265,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                     Action::Focus {
                         process: a.process,
                         title: a.title,
-                        hwnd: None,
+                        hwnd: a.hwnd,
                     },
                     a.shot,
                     a.dry_run,
@@ -2242,7 +2278,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                     Action::Close {
                         process: a.process,
                         title: a.title,
-                        hwnd: None,
+                        hwnd: a.hwnd,
                     },
                     a.shot,
                     a.dry_run,
@@ -2259,7 +2295,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         height: a.height,
                         logical: a.logical,
                         area: a.area,
-                        hwnd: None,
+                        hwnd: a.hwnd,
                     },
                     a.shot,
                     a.dry_run,
@@ -8509,5 +8545,253 @@ mod tests {
         assert_eq!(lines[0]["error"]["code"], PARSE_ERROR);
         assert_eq!(lines[0]["id"], Value::Null);
         assert_eq!(lines[1]["id"], 2);
+    }
+
+    /// 同じ process・同じ題名の窓が 2 つ (前面に近い 0x20 と後ろの 0x30) ある世界。前面は端末 (ホスト) (D-180)
+    fn twin_fixture(name: &str) -> (Fixture, PathBuf, WindowInfo) {
+        let dir = unique_temp_dir(name);
+        let floor = floor_file(&dir, ENABLED);
+        let f = Fixture::new(MapEnv::default());
+        let host = window("Zed.exe", "Zed::Window");
+        let mk = |hwnd: usize, x: i32| {
+            let mut info = window("notepad.exe", "Notepad");
+            info.hwnd = hwnd;
+            info.pid = 7;
+            info.title = "a.txt - メモ帳".into();
+            crate::device::TopWindow {
+                info,
+                rect: Some(Rect::new(x, 100, 600, 400)),
+                minimized: false,
+            }
+        };
+        {
+            let mut w = f.world.borrow_mut();
+            w.foreground = Some(host.clone());
+            w.top = vec![mk(0x20, 100), mk(0x30, 800)];
+        }
+        (f, floor, host)
+    }
+
+    /// close の道具の hwnd は後ろの窓 (0x30) を閉じる。比べる側として、hwnd なしは前面に近い 0x20 (D-180)
+    #[test]
+    fn close_tool_with_hwnd_closes_named_window() {
+        let (mut f, floor, host) = twin_fixture("mcp-close-hwnd");
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        s.host_pids = vec![host.pid];
+        let v = text_json(&reply(
+            &mut s,
+            &call(
+                1,
+                "close",
+                json!({ "process": "notepad.exe", "title": "a.txt", "hwnd": 0x30 }),
+            ),
+        ));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["closed"][0]["hwnd"], 0x30, "{v}");
+        let v = text_json(&reply(
+            &mut s,
+            &call(
+                2,
+                "close",
+                json!({ "process": "notepad.exe", "title": "a.txt" }),
+            ),
+        ));
+        assert_eq!(v["closed"][0]["hwnd"], 0x20, "{v}");
+        drop(s);
+        assert_eq!(world.borrow().close_calls, vec![0x30, 0x20]);
+    }
+
+    /// run の操作列の focus の hwnd が効き、後ろの窓 (0x30) が前面になる (D-180)
+    #[test]
+    fn run_tool_accepts_hwnd_in_script() {
+        let (mut f, floor, host) = twin_fixture("mcp-run-hwnd");
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        s.host_pids = vec![host.pid];
+        let v = text_json(&reply(
+            &mut s,
+            &call(
+                1,
+                "run",
+                json!({ "actions": [{ "type": "focus", "process": "notepad.exe", "hwnd": 0x30 }] }),
+            ),
+        ));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["focused"][0]["hwnd"], 0x30, "{v}");
+        drop(s);
+        let w = world.borrow();
+        assert_eq!(w.focus_calls, vec![0x30]);
+        assert_eq!(w.foreground.as_ref().unwrap().hwnd, 0x30);
+    }
+
+    fn assert_usage(r: &Value, needle: &str) {
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let v = text_json(r);
+        assert_eq!(v["error"]["exit_code"], 2, "{v}");
+        assert_eq!(v["error"]["code"], "usage", "{v}");
+        let m = v["error"]["message"].as_str().unwrap();
+        assert!(m.contains(needle), "{m}");
+        assert!(v.get("executed").is_none(), "何も送る前の失敗: {v}");
+    }
+
+    /// window_hwnd は window なしでは usage (shot の道具と、一手の道具の shot オブジェクト)。
+    /// 比べる側として、window を足すと通る (D-180)
+    #[test]
+    fn shot_tool_window_hwnd_requires_window() {
+        let (mut f, floor, host) = twin_fixture("mcp-shot-hwnd-window");
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        s.host_pids = vec![host.pid];
+        let r = reply(&mut s, &call(1, "shot", json!({ "window_hwnd": 5 })));
+        assert_usage(&r, "window_hwnd には window が要る");
+        let r = reply(
+            &mut s,
+            &call(
+                2,
+                "click",
+                json!({ "x": 1, "y": 1, "shot": { "window_hwnd": 5 } }),
+            ),
+        );
+        assert_usage(&r, "shot の window_hwnd には window が要る");
+        let r = reply(
+            &mut s,
+            &call(
+                3,
+                "click",
+                json!({ "x": 1, "y": 1, "dry_run": true, "shot": { "window": "notepad.exe", "window_hwnd": 48 } }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        drop(s);
+        let w = world.borrow();
+        assert!(w.sent.is_empty() && w.capture_calls == 0);
+    }
+
+    /// hwnd の 0 は、focus・resize・wait_for の道具では形の検査の invalid_script (3)、window_hwnd では引数の検査の usage (2) (D-180)
+    #[test]
+    fn hwnd_zero_rejected() {
+        let (mut f, floor, host) = twin_fixture("mcp-hwnd-zero");
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        s.host_pids = vec![host.pid];
+        // focus・resize・wait_for の道具は hwnd を Action へ写す。写し損ねれば 0 は形の検査に届かない
+        let script_cases = [
+            ("focus", json!({ "process": "notepad.exe", "hwnd": 0 })),
+            (
+                "resize",
+                json!({ "process": "notepad.exe", "hwnd": 0, "width": 100, "height": 100 }),
+            ),
+            ("wait_for", json!({ "process": "notepad.exe", "hwnd": 0 })),
+        ];
+        for (i, (tool, args)) in script_cases.into_iter().enumerate() {
+            let v = text_json(&reply(&mut s, &call(1 + i as i64, tool, args)));
+            assert_eq!(v["error"]["exit_code"], 3, "{tool}: {v}");
+            assert_eq!(v["error"]["code"], "invalid_script", "{tool}: {v}");
+        }
+        let cases = [
+            ("shot", json!({ "window": "notepad.exe", "window_hwnd": 0 })),
+            (
+                "click",
+                json!({ "x": 1, "y": 1, "shot": { "window": "notepad.exe", "window_hwnd": 0 } }),
+            ),
+            ("find", json!({ "window": "notepad.exe", "window_hwnd": 0 })),
+            ("tree", json!({ "window": "notepad.exe", "window_hwnd": 0 })),
+            ("text", json!({ "window": "notepad.exe", "window_hwnd": 0 })),
+        ];
+        for (i, (tool, args)) in cases.into_iter().enumerate() {
+            let r = reply(&mut s, &call(10 + i as i64, tool, args));
+            assert_usage(&r, "window_hwnd は 1 以上");
+        }
+        drop(s);
+        let w = world.borrow();
+        assert!(w.sent.is_empty() && w.focus_calls.is_empty() && w.capture_calls == 0);
+        assert!(w.resize_calls.is_empty());
+    }
+
+    /// `window_target` の単体 (D-180)
+    #[test]
+    fn window_target_builds_and_rejects() {
+        let p = || Some("notepad.exe".to_string());
+        assert_eq!(window_target("", None, None, None).unwrap(), None);
+        assert_eq!(
+            window_target("", p(), None, None).unwrap(),
+            Some(WindowTarget {
+                process: "notepad.exe".into(),
+                title: None,
+                hwnd: None,
+            })
+        );
+        assert_eq!(
+            window_target("", p(), Some("a".into()), Some(48)).unwrap(),
+            Some(WindowTarget {
+                process: "notepad.exe".into(),
+                title: Some("a".into()),
+                hwnd: Some(48),
+            })
+        );
+        let msg = |r: Result<Option<WindowTarget>, AppError>| {
+            let e = r.unwrap_err();
+            assert_eq!(e.kind.exit_code(), 2);
+            e.to_json()["error"]["message"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            msg(window_target("shot の ", None, None, Some(5))),
+            "shot の window_hwnd には window が要る"
+        );
+        assert_eq!(
+            msg(window_target("", None, Some("a".into()), None)),
+            "window_title には window が要る"
+        );
+        assert!(msg(window_target("", p(), None, Some(0))).contains("window_hwnd は 1 以上"));
+        assert!(msg(window_target("", None, None, Some(0))).contains("window_hwnd は 1 以上"));
+    }
+
+    /// inputSchema に hwnd と window_hwnd が入る (D-180): 道具の properties、run の操作の focus / close /
+    /// wait_for / resize と撮る対象の window (screenshot、on_error.screenshot、wait_stable、wait_change)、shot オブジェクト
+    #[test]
+    fn tools_list_has_hwnd_fields() {
+        let all = tools();
+        let tool = |n: &str| all.iter().find(|t| t["name"] == n).unwrap().clone();
+        let int_min1 = |v: &Value, what: &str| {
+            assert_eq!(v["type"], "integer", "{what}: {v}");
+            assert_eq!(v["minimum"], 1, "{what}: {v}");
+        };
+        for n in ["focus", "close", "resize", "wait_for"] {
+            int_min1(&tool(n)["inputSchema"]["properties"]["hwnd"], n);
+        }
+        for n in ["shot", "find", "tree", "text"] {
+            int_min1(&tool(n)["inputSchema"]["properties"]["window_hwnd"], n);
+        }
+        for n in ["click", "focus", "close", "wait_for"] {
+            int_min1(
+                &tool(n)["inputSchema"]["properties"]["shot"]["properties"]["window_hwnd"],
+                n,
+            );
+        }
+        let run = tool("run");
+        let action = |kind: &str| {
+            run["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["properties"]["type"]["const"] == kind)
+                .unwrap()
+                .clone()
+        };
+        for k in ["focus", "close", "wait_for", "resize"] {
+            int_min1(&action(k)["properties"]["hwnd"], k);
+        }
+        for k in ["screenshot", "wait_stable", "wait_change"] {
+            int_min1(&action(k)["properties"]["window"]["properties"]["hwnd"], k);
+        }
+        int_min1(
+            &run["inputSchema"]["properties"]["on_error"]["properties"]["screenshot"]["properties"]
+                ["window"]["properties"]["hwnd"],
+            "on_error",
+        );
     }
 }
