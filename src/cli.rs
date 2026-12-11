@@ -33,9 +33,9 @@ use crate::script::{
     Action, ActionKind, Button, CLIPBOARD_MAX_CHARS, ClickModifier, DEFAULT_DRAG_MS,
     DEFAULT_DRAG_STEPS, DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE,
     DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter,
-    ErrorShot, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS,
-    MIN_STABLE_MS, OnError, Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION, Script, Settle,
-    WindowTarget,
+    ErrorShot, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS,
+    MAX_STABLE_MS, MIN_STABLE_MS, OnError, Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION,
+    Script, Settle, WindowTarget,
 };
 use crate::validate::{Validation, validate};
 
@@ -700,6 +700,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             y: *y,
             button: *button,
             modifiers: modifiers.clone(),
+            hold_ms: 0,
         },
         Command::DoubleClick {
             x,
@@ -2224,7 +2225,7 @@ pub fn schema() -> Value {
         "coordinates": "物理ピクセルのスクリーン座標 (仮想デスクトップ。スクリーンショットと同じ)",
         "unknown_fields": "拒否する",
         "actions": {
-            "click": { "x": "整数", "y": "整数", "button": "left | right | middle (既定 left)", "modifiers": modifiers },
+            "click": { "x": "整数", "y": "整数", "button": "left | right | middle (既定 left)", "modifiers": modifiers, "hold_ms": format!("押してから離すまで待つミリ秒 (既定 0、最大 {MAX_CLICK_HOLD_MS})。0 は押してすぐ離す (1 回で送る)。1 以上は押下と離しを分けて送り、間は押したまま (修飾キーも)。押した瞬間に描き直すアプリで人の押下に近づける") },
             "double_click": { "x": "整数", "y": "整数", "button": "left | right | middle (既定 left)", "modifiers": modifiers },
             "drag": { "from": point, "to": point, "button": "既定 left", "steps": "補間の回数 1..=1000 (既定 20)", "duration_ms": "全体の時間 (既定 300、最大 60000)" },
             "move": { "x": "整数", "y": "整数" },
@@ -3028,6 +3029,7 @@ mod tests {
             y: 2,
             button: Button::Left,
             modifiers: vec![],
+            hold_ms: 0,
         };
         let s = step_with_shot(click.clone(), None);
         assert_eq!(s.version, SCRIPT_VERSION);
@@ -3081,6 +3083,7 @@ mod tests {
             y: 2,
             button: Button::Left,
             modifiers: vec![],
+            hold_ms: 0,
         };
         let spec = ShotSpec {
             path: "a.png".into(),
@@ -4845,6 +4848,19 @@ mod tests {
             }
             assert!(text.contains(CLICK_MODIFIERS_NOTE), "{action}: {text}");
         }
+    }
+
+    /// `schema()` の click に hold_ms があり、上限は script の定数と合う。double_click には無い (D-181)
+    #[test]
+    fn schema_click_lists_hold_ms_from_constant() {
+        let s = schema();
+        let hold = s["actions"]["click"]["hold_ms"].as_str().unwrap();
+        assert!(hold.contains("既定 0"), "{hold}");
+        assert!(
+            hold.contains(&format!("最大 {MAX_CLICK_HOLD_MS}")),
+            "{hold}"
+        );
+        assert!(s["actions"]["double_click"].get("hold_ms").is_none());
     }
 
     #[test]

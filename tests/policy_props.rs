@@ -967,6 +967,7 @@ fn arb_action() -> BoxedStrategy<Action> {
             y: p.y,
             button: Button::Left,
             modifiers,
+            hold_ms: 0,
         }),
         (arb_point(), mods()).prop_map(|(p, modifiers)| Action::DoubleClick {
             x: p.x,

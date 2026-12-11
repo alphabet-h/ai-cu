@@ -10,6 +10,9 @@ pub const MAX_DRAG_STEPS: u32 = 1000;
 pub const MAX_SINGLE_WAIT_MS: u64 = 600_000;
 pub const MAX_DRAG_DURATION_MS: u64 = 60_000;
 pub const MAX_SCROLL_CLICKS: i32 = 100;
+/// `click` の `hold_ms` の上限 (D-181)。人の長押しと、押してから描き直しを待つ用途に足り、押したまま長く
+/// 止まる誤用を抑える。形の検査、`ai-cu schema`、MCP の inputSchema はこの定数から作る (1 か所)
+pub const MAX_CLICK_HOLD_MS: u64 = 10_000;
 /// MCP で `path` の無い撮影に使う仮のパス。ディスクには書かず、結果の `image` にだけ入れる。
 /// 保存先の規則 (D-075) は判定しない。検証 (`validate`) が `mcp` に依らないよう、ここに置く
 pub const INLINE_PATH: &str = "mcp:inline";
@@ -225,6 +228,11 @@ fn is_default_key_interval(ms: &u64) -> bool {
     *ms == DEFAULT_KEY_INTERVAL_MS
 }
 
+/// `click` の `hold_ms` が既定 (0) か (D-181。0 なら出力に出さない)
+fn is_zero_ms(ms: &u64) -> bool {
+    *ms == 0
+}
+
 /// `wait_for` の `timeout_ms` の既定 (D-068)。起動や描画の待ちに足り、MCP のクライアントの制限時間にも収まる
 pub const DEFAULT_WAIT_FOR_TIMEOUT_MS: u64 = 10_000;
 /// `wait_for` の `trace` の語の個数の上限 (D-169)
@@ -308,6 +316,10 @@ pub enum Action {
         /// 押したままクリックする修飾キー (D-137)。空なら修飾なし
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         modifiers: Vec<ClickModifier>,
+        /// 押してから離すまで待つミリ秒 (D-181。0〜`MAX_CLICK_HOLD_MS`)。0 は押して離すまでを 1 つの束で
+        /// 送る (今までどおり)。0 なら出力に出さない
+        #[serde(default, skip_serializing_if = "is_zero_ms")]
+        hold_ms: u64,
     },
     DoubleClick {
         x: i32,
@@ -680,6 +692,9 @@ impl Script {
 /// 設定に依存しない、個々の操作の形の検査。問題があれば説明を返す。
 pub fn shape_issue(action: &Action) -> Option<String> {
     match action {
+        Action::Click { hold_ms, .. } if *hold_ms > MAX_CLICK_HOLD_MS => {
+            Some(format!("click の hold_ms は {MAX_CLICK_HOLD_MS} 以下"))
+        }
         Action::Click { modifiers, .. } | Action::DoubleClick { modifiers, .. } => {
             click_modifiers_issue(action.kind().name(), modifiers)
         }
@@ -1181,6 +1196,7 @@ mod tests {
                 y: 2,
                 button: Button::Left,
                 modifiers: vec![ClickModifier::Ctrl, ClickModifier::Shift],
+                hold_ms: 0,
             }
         );
         let plain = one_action(r#"{"type":"click","x":1,"y":2}"#).unwrap();
@@ -1195,6 +1211,63 @@ mod tests {
         let d = one_action(r#"{"type":"double_click","x":1,"y":2,"modifiers":["alt"]}"#).unwrap();
         assert!(
             matches!(d, Action::DoubleClick { ref modifiers, .. } if modifiers == &[ClickModifier::Alt])
+        );
+    }
+
+    /// click の hold_ms (D-181): 読めて、省略は 0、0 は直列化で出さず、1 以上は出す
+    #[test]
+    fn click_hold_ms_parses_defaults_zero_and_serializes_only_when_set() {
+        let plain = one_action(r#"{"type":"click","x":1,"y":2}"#).unwrap();
+        assert!(
+            matches!(plain, Action::Click { hold_ms: 0, .. }),
+            "省略は 0: {plain:?}"
+        );
+        let v = serde_json::to_value(&plain).unwrap();
+        assert!(v.get("hold_ms").is_none(), "0 なら出さない: {v}");
+        let zero = one_action(r#"{"type":"click","x":1,"y":2,"hold_ms":0}"#).unwrap();
+        assert_eq!(zero, plain, "0 を書いても省略と同じ");
+        let held = one_action(r#"{"type":"click","x":1,"y":2,"hold_ms":400}"#).unwrap();
+        assert_eq!(
+            held,
+            Action::Click {
+                x: 1,
+                y: 2,
+                button: Button::Left,
+                modifiers: vec![],
+                hold_ms: 400,
+            }
+        );
+        let v = serde_json::to_value(&held).unwrap();
+        assert_eq!(v["hold_ms"], 400, "1 以上は出す: {v}");
+        let back: Action = serde_json::from_value(v).unwrap();
+        assert_eq!(back, held, "往復で変わらない");
+    }
+
+    /// double_click に hold_ms は無い (D-181)。未知のフィールドとして断る
+    #[test]
+    fn double_click_rejects_hold_ms_as_unknown_field() {
+        let e = one_action(r#"{"type":"double_click","x":1,"y":2,"hold_ms":300}"#).unwrap_err();
+        assert!(e.to_string().contains("hold_ms"), "{e}");
+    }
+
+    /// click の hold_ms の上限 (D-181): MAX_CLICK_HOLD_MS は通り、1 つ上は形の検査で断る (文言は定数から)
+    #[test]
+    fn click_hold_ms_over_max_is_shape_issue() {
+        let click = |hold_ms: u64| Action::Click {
+            x: 1,
+            y: 2,
+            button: Button::Left,
+            modifiers: vec![],
+            hold_ms,
+        };
+        for ok in [0, 1, MAX_CLICK_HOLD_MS] {
+            assert!(shape_issue(&click(ok)).is_none(), "{ok}");
+        }
+        let issue = shape_issue(&click(MAX_CLICK_HOLD_MS + 1)).expect("上限を超えると断る");
+        assert!(issue.contains("hold_ms"), "{issue}");
+        assert!(
+            issue.contains(&MAX_CLICK_HOLD_MS.to_string()),
+            "文言に上限の値: {issue}"
         );
     }
 

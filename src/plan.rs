@@ -209,15 +209,32 @@ pub const MENU_MASK_VK: u16 = 0xE8;
 /// 修飾キー (`mod_vks` の順) を押し、`inner` を挟んで、逆順に離す列。`key_events` と修飾つきのクリック (D-137)
 /// が共有する
 fn hold_modifiers(mod_vks: &[u16], inner: impl IntoIterator<Item = InputEvent>) -> Vec<InputEvent> {
-    let key = |vk: u16, down: bool| InputEvent::Key {
+    let mut ev = modifiers_down(mod_vks);
+    ev.extend(inner);
+    ev.extend(modifiers_up(mod_vks));
+    ev
+}
+
+fn modifier_key(vk: u16, down: bool) -> InputEvent {
+    InputEvent::Key {
         vk,
         down,
         extended: false,
-    };
-    let mut ev: Vec<InputEvent> = mod_vks.iter().map(|vk| key(*vk, true)).collect();
-    ev.extend(inner);
-    ev.extend(mod_vks.iter().rev().map(|vk| key(*vk, false)));
-    ev
+    }
+}
+
+/// 修飾キーを `mod_vks` の順に押す列 (`hold_modifiers` の前半。押して保つクリックの押下の束も使う。D-181)
+fn modifiers_down(mod_vks: &[u16]) -> Vec<InputEvent> {
+    mod_vks.iter().map(|vk| modifier_key(*vk, true)).collect()
+}
+
+/// 修飾キーを `mod_vks` の逆順に離す列 (`hold_modifiers` の後半。押して保つクリックの離しの束も使う。D-181)
+fn modifiers_up(mod_vks: &[u16]) -> Vec<InputEvent> {
+    mod_vks
+        .iter()
+        .rev()
+        .map(|vk| modifier_key(*vk, false))
+        .collect()
 }
 
 /// キーの組み合わせを、押す・離すの列にする。修飾キーは先に押して後で逆順に離す。1 回で送る (D-019)。
@@ -261,10 +278,7 @@ fn click_events(
     clicks: usize,
     modifiers: &[ClickModifier],
 ) -> Vec<InputEvent> {
-    let mod_vks: Vec<u16> = ClickModifier::canonical(modifiers)
-        .iter()
-        .map(|m| m.modifier().vk())
-        .collect();
+    let mod_vks = click_modifier_vks(modifiers);
     let mut inner = Vec::with_capacity(clicks * 2 + 2);
     for _ in 0..clicks {
         inner.push(button(b, true));
@@ -275,6 +289,35 @@ fn click_events(
     }
     let mut ev = vec![InputEvent::move_to(p)];
     ev.extend(hold_modifiers(&mod_vks, inner));
+    ev
+}
+
+/// クリックの修飾キーの仮想キーを正規の順 (ctrl、alt、shift) で (D-137)
+fn click_modifier_vks(modifiers: &[ClickModifier]) -> Vec<u16> {
+    ClickModifier::canonical(modifiers)
+        .iter()
+        .map(|m| m.modifier().vk())
+        .collect()
+}
+
+/// 押して保つクリック (D-181) の押下の束のイベント列: 移動、修飾キーの押下 (正規の順)、ボタンの押下。
+/// `click_hold_release_events` と連結すると、同じ修飾の 1 回の `click_events` と同じ列になる
+fn click_hold_press_events(p: Point, b: Button, modifiers: &[ClickModifier]) -> Vec<InputEvent> {
+    let mut ev = vec![InputEvent::move_to(p)];
+    ev.extend(modifiers_down(&click_modifier_vks(modifiers)));
+    ev.push(button(b, true));
+    ev
+}
+
+/// 押して保つクリック (D-181) の離しの束のイベント列: ボタンの離し、(修飾があれば) 抑えのキーの押して離し、
+/// 修飾キーの逆順の離し。修飾キーは保つ間も押したまま (D-137 の順を束をまたいで保つ)
+fn click_hold_release_events(b: Button, modifiers: &[ClickModifier]) -> Vec<InputEvent> {
+    let mod_vks = click_modifier_vks(modifiers);
+    let mut ev = vec![button(b, false)];
+    if !mod_vks.is_empty() {
+        ev.extend(menu_mask_events());
+    }
+    ev.extend(modifiers_up(&mod_vks));
     ev
 }
 
@@ -336,9 +379,19 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             y,
             button: b,
             modifiers,
+            hold_ms,
         } => {
             let p = Point::new(*x, *y);
-            vec![mouse(vec![p], click_events(p, *b, 1, modifiers))]
+            if *hold_ms == 0 {
+                vec![mouse(vec![p], click_events(p, *b, 1, modifiers))]
+            } else {
+                // 押下の束 → 待ち → 離しの束 (D-181)。束の間は drag と同じく停止を見て、止まれば後始末で離す
+                vec![
+                    mouse(vec![p], click_hold_press_events(p, *b, modifiers)),
+                    Step::Sleep { ms: *hold_ms },
+                    mouse(vec![p], click_hold_release_events(*b, modifiers)),
+                ]
+            }
         }
         Action::DoubleClick {
             x,
@@ -619,6 +672,7 @@ mod tests {
             y: 6,
             button: Button::Left,
             modifiers: vec![],
+            hold_ms: 0,
         })
         .unwrap();
         assert_eq!(steps.len(), 1);
@@ -653,6 +707,94 @@ mod tests {
         button(Button::Left, down)
     }
 
+    /// 押して保つ click (D-181) を計画し、「束・待ち・束」の 3 手順であることを確かめて、押下側と離し側の
+    /// イベント列を返す。どちらの束も届く先の点はクリックの点 1 つ
+    fn hold_click_halves(
+        modifiers: Vec<ClickModifier>,
+        hold_ms: u64,
+    ) -> (Vec<InputEvent>, Vec<InputEvent>) {
+        let p = Point::new(7, 8);
+        let steps = plan(&Action::Click {
+            x: p.x,
+            y: p.y,
+            button: Button::Left,
+            modifiers,
+            hold_ms,
+        })
+        .unwrap();
+        assert_eq!(steps.len(), 3, "押下の束・待ち・離しの束: {steps:?}");
+        assert_eq!(steps[1], Step::Sleep { ms: hold_ms });
+        let events = |s: &Step| match s {
+            Step::Batch { target, events } => {
+                assert_eq!(target, &Target::Mouse { points: vec![p] }, "点は 1 つ");
+                events.clone()
+            }
+            other => panic!("{other:?}"),
+        };
+        (events(&steps[0]), events(&steps[2]))
+    }
+
+    /// hold_ms が 1 以上の click は、押下の束 → 待ち → 離しの束に分ける。時間の予算に保つ時間が入る (D-181)
+    #[test]
+    fn plan_click_hold_splits_press_sleep_release() {
+        let (press, release) = hold_click_halves(vec![], 300);
+        assert_eq!(press, vec![InputEvent::move_to(Point::new(7, 8)), l(true)]);
+        assert_eq!(release, vec![l(false)]);
+        let steps = plan(&Action::Click {
+            x: 7,
+            y: 8,
+            button: Button::Left,
+            modifiers: vec![],
+            hold_ms: 300,
+        })
+        .unwrap();
+        assert!(time_budget_ms(&steps) >= 300, "{steps:?}");
+        assert_eq!(total_sleep_ms(&steps), 300);
+    }
+
+    /// 修飾つきで保つ click: 押下の束で修飾 → 押下、離しの束で離し → 抑え → 修飾の逆順の離し (D-137、D-181)
+    #[test]
+    fn plan_click_hold_with_modifiers_keeps_d137_order_across_batches() {
+        let (press, release) =
+            hold_click_halves(vec![ClickModifier::Shift, ClickModifier::Ctrl], 300);
+        assert_eq!(
+            press,
+            vec![
+                InputEvent::move_to(Point::new(7, 8)),
+                k(VK_CTRL, true),
+                k(VK_SHIFT, true),
+                l(true),
+            ]
+        );
+        assert_eq!(
+            release,
+            vec![
+                l(false),
+                k(MENU_MASK_VK, true),
+                k(MENU_MASK_VK, false),
+                k(VK_SHIFT, false),
+                k(VK_CTRL, false),
+            ]
+        );
+        assert!(has_key_events(&press) && has_key_events(&release));
+    }
+
+    /// 保つ click の押下側と離し側を連結すると、同じ修飾の hold 0 の 1 束と同じ列になる (D-181)
+    #[test]
+    fn plan_click_hold_halves_concat_to_unheld_batch() {
+        let mods = [
+            vec![],
+            vec![ClickModifier::Alt],
+            vec![ClickModifier::Shift, ClickModifier::Ctrl],
+            vec![ClickModifier::Alt, ClickModifier::Shift],
+        ];
+        for m in mods {
+            let (mut press, release) = hold_click_halves(m.clone(), 1);
+            press.extend(release);
+            assert_eq!(press, modifier_click_events(false, m.clone()), "{m:?}");
+        }
+    }
+
     /// 修飾つきの click / double_click を 1 つの束に計画し、その束のイベント列を返す
     fn modifier_click_events(double: bool, modifiers: Vec<ClickModifier>) -> Vec<InputEvent> {
         let (x, y, button) = (7, 8, Button::Left);
@@ -669,6 +811,7 @@ mod tests {
                 y,
                 button,
                 modifiers,
+                hold_ms: 0,
             }
         };
         let steps = plan(&a).unwrap();
@@ -944,6 +1087,7 @@ mod tests {
             y: 2,
             button: Button::Left,
             modifiers: vec![],
+            hold_ms: 0,
         };
         let double = Action::DoubleClick {
             x: 1,

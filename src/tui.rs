@@ -2374,6 +2374,7 @@ pub fn action_summary(a: &Action) -> String {
             y,
             button,
             modifiers,
+            ..
         }
         | Action::DoubleClick {
             x,
@@ -6628,6 +6629,7 @@ mod tests {
             y: 2,
             button: Button::Left,
             modifiers,
+            hold_ms: 0,
         };
         assert_eq!(
             action_summary(&click(vec![ClickModifier::Shift, ClickModifier::Ctrl])),

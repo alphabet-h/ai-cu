@@ -2314,6 +2314,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         y: a.y,
                         button: a.button,
                         modifiers: a.modifiers,
+                        hold_ms: 0,
                     }
                 } else {
                     Action::DoubleClick {
