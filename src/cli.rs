@@ -95,7 +95,7 @@ pub fn guide_summary() -> String {
     name = "ai-cu",
     version = crate::build_info::VERSION,
     about = "AI が Windows のデスクトップを操作するための CLI (一手ずつのサブコマンド、または JSON の操作列)",
-    after_help = "初めて使う AI は、まず `ai-cu guide` を読む (要点版。座標の注意、前面化、終了コードごとの次の手)。全文は `ai-cu guide --full` (使い方の流れ、一手ずつの操作、操作列 JSON)。\n一手ずつ操作するなら、click / double-click / drag / move / scroll / type / key / focus / close / resize / wait-for の各サブコマンド (`--shot PATH --window PROCESS` か `--shot PATH --region X,Y,W,H` で操作の後に撮る。出力は run と同じ)。focus / close / resize / wait-for の対象は位置引数で、`--window` は撮る対象 (`--shot` と組む)。\n`clipboard TEXT` (`-` なら標準入力) はクリップボードに文字を置く (Win+V の履歴と同期から外す。元の中身は戻らない。秘密を置かない)。貼るのは続く `key ctrl+v` で、入力の前に置く。\n要素の位置は `find --window PROCESS [--name TEXT] [--type TYPE]` (UI Automation) で取れ、`center` をそのまま click に渡せる。何があるか分からないときは、先に `tree --window PROCESS` で要素の木 (1 行 1 要素の字下げ、`@x,y` は center) を見る。文字列は `text`。\n引数なしで、標準入力と標準出力の両方が端末のときは、設定を編集する TUI を起動する。\n`mcp` は MCP サーバー (stdio) として待ち受ける。クライアントの設定に `ai-cu mcp` を登録する (README の「MCP サーバーモード」)。\n終了コード: 0 成功 / 1 内部 / 2 使い方 / 3 操作列 / 4 ポリシー / 5 設定 / 6 緊急停止 / 7 フォアグラウンドガード / 8 OS / 9 開発シェルでの実入力の拒否 / 10 人が操作中 (shot、pixel、focus を行わない) / 11 前面にできない (focus) / 12 対象のウィンドウが無い (window) / 13 文字列を持つ要素が無い (text) / 14 画面がロックかセーバー (何も送らない) / 15 条件が時間内に満たされない (wait_for、run の wait_stable と wait_change。何も送らない) / 16 別の ai-cu が画面を操作中か、人が TUI を開いていて待ちきれない (何も送らない)"
+    after_help = "初めて使う AI は、まず `ai-cu guide` を読む (要点版。座標の注意、前面化、終了コードごとの次の手)。全文は `ai-cu guide --full` (使い方の流れ、一手ずつの操作、操作列 JSON)。\n一手ずつ操作するなら、click / double-click / drag / move / scroll / type / key / focus / close / resize / wait-for の各サブコマンド (`--shot PATH --window PROCESS` か `--shot PATH --region X,Y,W,H` で操作の後に撮る。両方なら窓の中の region を撮る。出力は run と同じ)。focus / close / resize / wait-for の対象は位置引数で、`--window` は撮る対象 (`--shot` と組む)。\n`clipboard TEXT` (`-` なら標準入力) はクリップボードに文字を置く (Win+V の履歴と同期から外す。元の中身は戻らない。秘密を置かない)。貼るのは続く `key ctrl+v` で、入力の前に置く。\n要素の位置は `find --window PROCESS [--name TEXT] [--type TYPE]` (UI Automation) で取れ、`center` をそのまま click に渡せる。何があるか分からないときは、先に `tree --window PROCESS` で要素の木 (1 行 1 要素の字下げ、`@x,y` は center) を見る。文字列は `text`。\n引数なしで、標準入力と標準出力の両方が端末のときは、設定を編集する TUI を起動する。\n`mcp` は MCP サーバー (stdio) として待ち受ける。クライアントの設定に `ai-cu mcp` を登録する (README の「MCP サーバーモード」)。\n終了コード: 0 成功 / 1 内部 / 2 使い方 / 3 操作列 / 4 ポリシー / 5 設定 / 6 緊急停止 / 7 フォアグラウンドガード / 8 OS / 9 開発シェルでの実入力の拒否 / 10 人が操作中 (shot、pixel、focus を行わない) / 11 前面にできない (focus) / 12 対象のウィンドウが無い (window) / 13 文字列を持つ要素が無い (text) / 14 画面がロックかセーバー (何も送らない) / 15 条件が時間内に満たされない (wait_for、run の wait_stable と wait_change。何も送らない) / 16 別の ai-cu が画面を操作中か、人が TUI を開いていて待ちきれない (何も送らない)"
 )]
 pub struct Cli {
     /// 追加の設定ファイル。deny を足せるが allow は広げられない (人間の設定が基本の層)
@@ -136,8 +136,8 @@ pub enum Command {
         /// 保存先の png (.png に限る)
         #[arg(long, value_name = "PATH")]
         out: PathBuf,
-        /// 撮る矩形 (物理ピクセル)。--window と排他。どちらも省略すると仮想デスクトップ全体
-        #[arg(long, value_name = "X,Y,W,H", conflicts_with = "window")]
+        /// 撮る矩形 (物理ピクセルの画面の座標)。--window と一緒なら窓の中の撮る範囲で、窓に収まらなければ終了コード 12 (reason region_outside_window)。窓の一部は --region だけより --window と一緒に渡す (隠れの確かめと許可が掛かる)。どちらも省略すると仮想デスクトップ全体
+        #[arg(long, value_name = "X,Y,W,H")]
         region: Option<String>,
         /// 撮る対象のウィンドウの実行ファイル名 (例 notepad.exe)。矩形は windows に出る窓から撮る直前に解く (ツールチップなどのポップアップは後に回す)
         #[arg(long, value_name = "PROCESS")]
@@ -453,13 +453,8 @@ pub struct StepOpts {
     /// 操作の後に撮る png の保存先 (.png に限る。出力の screenshots に入る)
     #[arg(long, value_name = "PATH")]
     pub shot: Option<PathBuf>,
-    /// 撮る矩形 (物理ピクセル)。--window と排他。どちらも省略すると全画面 (既定の設定では拒否)
-    #[arg(
-        long,
-        value_name = "X,Y,W,H",
-        requires = "shot",
-        conflicts_with = "window"
-    )]
+    /// 撮る矩形 (物理ピクセルの画面の座標)。--window と一緒なら窓の中の撮る範囲で、窓に収まらなければ終了コード 12 (reason region_outside_window)。どちらも省略すると全画面 (既定の設定では拒否)
+    #[arg(long, value_name = "X,Y,W,H", requires = "shot")]
     pub region: Option<String>,
     /// 撮る対象のウィンドウの実行ファイル名 (例 notepad.exe)。矩形は撮る直前に解く
     #[arg(long, value_name = "PROCESS", requires = "shot")]
@@ -1742,13 +1737,18 @@ pub(crate) fn shot(
     let (rect, shot_window) = match &window {
         // 対象をウィンドウで指定 (D-053): 探し方と判定は操作列の screenshot と同じ
         Some(t) => {
-            // 名前だけの判定は上で済んでいる。CLI と MCP の shot は TUI から呼ばれないので自分の端末 (self_hwnd) は無い
+            // 名前だけの判定は上で済んでいる。CLI と MCP の shot は TUI から呼ばれないので自分の端末 (self_hwnd) は無い。
+            // region (画面の座標) は窓の中の撮る範囲 (D-178)。画面の外へはみ出す region は、窓を探す前に
+            // region だけのときと同じく 2 で断る (12 は画面の内側だが窓の外のときだけ)
+            if let Some(r) = &region {
+                check_capture_region(policy, screen, r)?;
+            }
             let (r, w) = resolve_capture_window(
                 desktop.as_ref(),
                 policy,
                 screen,
                 t,
-                None,
+                region,
                 &ctx.host_pids,
                 None,
                 ctx.surface,
@@ -5379,7 +5379,7 @@ mod tests {
     }
 
     /// 撮影の対象をウィンドウで指定する (D-053): --window と --window-title は screenshot の window になり、
-    /// --scale は scale になる。--window は --region と排他で、--shot と組
+    /// --scale は scale になる。--window は --shot と組
     #[test]
     fn step_shot_window_and_scale_build_screenshot_fields() {
         let cli = parse(&[
@@ -5412,16 +5412,49 @@ mod tests {
             }
         );
         assert!(
-            Cli::try_parse_from([
-                "ai-cu", "key", "enter", "--shot", "a.png", "--window", "n", "--region", "0,0,1,1"
-            ])
-            .is_err(),
-            "--window と --region は排他"
-        );
-        assert!(
             Cli::try_parse_from(["ai-cu", "key", "enter", "--window", "n"]).is_err(),
             "--window は --shot と組"
         );
+    }
+
+    /// 一手ずつの --window と --region は一緒に渡せ (D-178)、両方が screenshot の window と region に入る
+    /// (region は窓の中の撮る範囲。窓に収まるかは実行器が撮る直前に見る)
+    #[test]
+    fn step_shot_window_and_region_build_screenshot_fields() {
+        let cli = parse(&[
+            "key",
+            "enter",
+            "--shot",
+            "a.png",
+            "--window",
+            "notepad.exe",
+            "--region",
+            "110,60,200,100",
+            "--settle-ms",
+            "0",
+        ]);
+        let s = step_script(&cli.command.unwrap(), &mut "".as_bytes()).unwrap();
+        assert_eq!(
+            s.actions[1],
+            Action::Screenshot {
+                path: "a.png".into(),
+                region: Some(Region {
+                    x: 110,
+                    y: 60,
+                    w: 200,
+                    h: 100,
+                }),
+                window: Some(WindowTarget {
+                    process: "notepad.exe".into(),
+                    title: None,
+                }),
+                scale: 1.0,
+                max_edge: None,
+                settle: None,
+            }
+        );
+        // 形の検査も通る (排他で断らない)
+        assert_eq!(crate::script::shape_issue(&s.actions[1]), None);
     }
 
     /// 一手ずつの --max-edge (D-072): --shot と組で screenshot の max_edge になる。--shot なしは誤り
@@ -5469,7 +5502,7 @@ mod tests {
     }
 
     /// shot --window (D-053): 矩形は windows に出る窓から名指しで解き、出力に window が入る。
-    /// 見つからなければ 12。--region とは排他
+    /// 見つからなければ 12
     #[test]
     fn shot_cli_window_resolves_rect_and_reports_window() {
         let dir = unique_temp_dir("cli-shot-win");
@@ -5506,12 +5539,141 @@ mod tests {
             (false, false),
         );
         assert_eq!(o.code(), Some(12), "{o:?}");
-        assert!(
-            Cli::try_parse_from([
-                "ai-cu", "shot", "--out", "a.png", "--window", "n", "--region", "0,0,1,1"
-            ])
-            .is_err()
+    }
+
+    /// shot --window と --region の併用 (D-178) のモックの世界: 窓 (100,50,640,480) が 1 つ
+    fn shot_window_region_world() -> std::rc::Rc<std::cell::RefCell<World>> {
+        let np = top(0x20, "Notepad.exe", Rect::new(100, 50, 640, 480));
+        let mut w = World::new();
+        w.default_window = Some(np.info.clone());
+        w.top = vec![np];
+        w.shared()
+    }
+
+    /// shot --window と --region (D-178): region は窓の中の撮る範囲。出力の x / y / width / height は region、
+    /// window は撮った窓で、撮った矩形も region
+    #[test]
+    fn shot_cli_window_region_captures_region() {
+        let dir = unique_temp_dir("cli-shot-win-region");
+        let env = MapEnv::new(&[
+            (ENV_DEV_FORBID, "1"),
+            (ENV_DEV_FLOOR, &floor_file(&dir, ENABLED)),
+        ]);
+        let world = shot_window_region_world();
+        let args = [
+            "shot",
+            "--out",
+            "a.png",
+            "--window",
+            "notepad",
+            "--region",
+            "110,60,200,100",
+        ];
+        match go(
+            &args,
+            &env,
+            "",
+            &mut MockDevices(world.clone()),
+            (false, false),
+        ) {
+            Outcome::Json { code: 0, value, .. } => {
+                assert_eq!(value["x"], 110, "{value}");
+                assert_eq!(value["y"], 60, "{value}");
+                assert_eq!(value["width"], 200, "{value}");
+                assert_eq!(value["height"], 100, "{value}");
+                assert_eq!(value["window"]["process"], "Notepad.exe", "{value}");
+                assert_eq!(value["window"]["hwnd"], 0x20, "{value}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            world.borrow().capture_rects,
+            vec![Rect::new(110, 60, 200, 100)]
         );
+    }
+
+    /// shot --window と --region (D-178): 画面の内側だが窓の外の region は撮らずに 12 (reason region_outside_window、
+    /// detail に窓の矩形と region、hint は CLI の文)
+    #[test]
+    fn shot_cli_window_region_outside_is_12() {
+        let dir = unique_temp_dir("cli-shot-win-region-out");
+        let env = MapEnv::new(&[
+            (ENV_DEV_FORBID, "1"),
+            (ENV_DEV_FLOOR, &floor_file(&dir, ENABLED)),
+        ]);
+        let world = shot_window_region_world();
+        let args = [
+            "shot",
+            "--out",
+            "a.png",
+            "--window",
+            "notepad",
+            "--region",
+            "700,50,100,100",
+        ];
+        match go(
+            &args,
+            &env,
+            "",
+            &mut MockDevices(world.clone()),
+            (false, false),
+        ) {
+            Outcome::Json {
+                code: 12, value, ..
+            } => {
+                let e = &value["error"];
+                assert_eq!(e["reason"], "region_outside_window", "{value}");
+                assert_eq!(
+                    e["detail"]["window"]["rect"],
+                    serde_json::json!({"x":100,"y":50,"w":640,"h":480}),
+                    "{value}"
+                );
+                assert_eq!(e["detail"]["window"]["process"], "Notepad.exe", "{value}");
+                assert_eq!(
+                    e["detail"]["region"],
+                    serde_json::json!({"x":700,"y":50,"w":100,"h":100}),
+                    "{value}"
+                );
+                assert_eq!(
+                    e["hint"],
+                    crate::hint::hint(crate::hint::Hint::RegionOutsideWindow, Surface::Cli)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(world.borrow().capture_calls, 0, "何も撮らない");
+    }
+
+    /// shot --window と、画面の外へはみ出す --region (D-178): 窓の外の 12 ではなく、region だけのときと同じく
+    /// 窓を探す前に 2 (使い方の誤り)。何も撮らない
+    #[test]
+    fn shot_cli_window_region_off_screen_is_usage() {
+        let dir = unique_temp_dir("cli-shot-win-region-off");
+        let env = MapEnv::new(&[
+            (ENV_DEV_FORBID, "1"),
+            (ENV_DEV_FLOOR, &floor_file(&dir, ENABLED)),
+        ]);
+        let world = shot_window_region_world();
+        let args = [
+            "shot",
+            "--out",
+            "a.png",
+            "--window",
+            "notepad",
+            "--region",
+            "3800,2100,100,100",
+        ];
+        let o = go(
+            &args,
+            &env,
+            "",
+            &mut MockDevices(world.clone()),
+            (false, false),
+        );
+        assert_eq!(o.code(), Some(2), "{o:?}");
+        let w = world.borrow();
+        assert_eq!(w.capture_calls, 0, "何も撮らない");
+        assert_eq!(w.find_window_calls, 0, "窓を探す前に断る");
     }
 
     /// shot --window の隠れは、操作列と違って猶予を置かず (解き直さず) 即 7 (D-082)。message は今までの文のまま
