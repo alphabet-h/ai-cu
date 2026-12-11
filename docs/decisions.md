@@ -1004,6 +1004,7 @@
 - 追記 (2026-10-21、実装のステップ 2、まとめ): 変えた所は、src/device.rs (`WindowOwner` と `Desktop::window_owners`)、src/win32/window.rs (見えるかで絞らない `top_level_hwnds`、`window_owners`、名前だけを読む `process_name`。`process_info` は `open_limited` と `image_name` を使う)、src/win32/fixture_window.rs (実機テスト用の `hide` (`ShowWindowAsync(SW_HIDE)`) と `is_visible`)、src/backend.rs (`top_windows` と `window_owners` の同じ門を `listing_allowed` にくくり出した)、src/testing.rs (`World::window_owners`)、src/policy.rs (`named_allowed_processes`)、src/hint.rs (`Hint::WindowsHiddenAllowed` と `Hint::WindowsEmpty`、CLI の文の `WINDOWS_HIDDEN_ALLOWED_HINT` と `WINDOWS_EMPTY_HINT`)、src/cli.rs (`windows_cmd` の `hidden_allowed` と空のときの `hint`。判定は `hidden_allowed_processes`)、src/mcp.rs (`windows` の道具の説明)、README (`windows` の `hidden_allowed` と `hint`)、src/guide.md (「最初に確かめること」に `hidden_allowed` の行。30000 バイトの上限は上げず、他の言い回しを詰めた)、docs/manual-check/CHECKLIST.md (手順 22)。テストは src/cli.rs の `windows_cli_reports_allowed_process_without_visible_window_as_hidden_allowed`、`windows_cli_hidden_allowed_skips_visible_and_host`、`windows_cli_class_filtered_only_window_gives_empty_hint`、`windows_cli_hint_says_not_allowed_or_not_running_when_nothing_hidden`、`windows_cli_hidden_allowed_is_empty_without_process_allow_list`、src/mcp.rs の `mcp_windows_empty_hint_uses_tool_names`、src/policy.rs の `named_allowed_processes_intersects_layers_and_drops_denied`、src/backend.rs の `window_owners_refused_by_fixture_desktop_like_top_windows`、src/hint.rs の総当たり (`hint_all_lists_every_variant_once` など)、実機 (`#[ignore]`) の tests/fixture_real.rs の `fixture_real_window_owners_include_own_hidden_window`。手動確認は要る (CHECKLIST の手順 22: 仮想デスクトップに置いたメモ帳、トレイに隠れるアプリ、任意で電卓 (ストアのアプリは見える枠の持ち主が ApplicationFrameHost.exe なので、許可した名前が hidden_allowed に出る恐れ。win32-reviewer の推定、未確認))
 - 追記 (2026-10-22、手動確認): CHECKLIST の手順 22 を 15ef59c の release で行い、NG 無し。利用者のアプリ (close-to-tray) はトレイに隠すと `hidden_allowed` に出て、主ウィンドウを出すと一覧に移って消えた。「トレイに隠れるアプリは見えない窓を持つ」の推定は利用者のアプリで成り立った。仮想デスクトップは、人が移ると端末を見られなくなるので、メモ帳だけを別のデスクトップへ送る手順に直した。ストアのアプリ (電卓) の恐れは未確認のまま
 - 追記 (2026-11-03): 一覧が空のときの hint は、`windows` の `include_hidden` で隠れた窓が出て `hidden_allowed` が空なら出さない (D-099 で狭めた)
+- 追記 (2026-12-11): 空のときの 2 つの hint に、持ち主の実行ファイル名が allow.processes の名前と違う窓は一覧に出ず other_windows に数えられることの 1 文を足した (D-179)
 
 ### D-075 撮影の保存先を `.png` に限り、PNG でない既存ファイルを上書きせず、`[capture] save_dirs` を書いた層ではそのフォルダの下だけに保存させる
 - 日付: 2026-10-22
@@ -2923,4 +2924,20 @@
   - 実機のテストを足す (フィクスチャ A の一部を B で覆い、A の覆われていない所の `region` は撮れ、覆われた所は 7、A の外にはみ出す `region` は 12)。間引きの位置と窓の矩形の比べ方が画面の実の矩形と合うかは、モックだけでは分からないため
 - 根拠: 報告の事故は「窓が動いたのに古い座標で撮った」。A は窓の守り (追従、隠れ、許可) を保ったまま窓の一部を撮れ、窓が動いて `region` が外れたら何も撮らずに知らせ、`rect` で作り直せる。B は古い画面の座標を黙って別の場所と読み、他の道具の座標系とずれる。C は窓が動いたときに別の場所を黙って撮る。D は窓の一部だけを撮る用途 (窓の一部が隠れていても見えている部分を撮る、大きい窓の一部を小さく撮る) を満たさず、呼び手は `region` だけに戻る
 - 覆る条件: 呼び手が窓の相対の座標を欲しがる事例 (別のキーで足す)。窓の縁の数ピクセルのはみ出しで断られる事例が多いとき (許容の幅を足す)。縁の細い `region` が角で断られる事例 (間引きの規則を見直す)。画面の待ちで併用が誤解を生む事例 (待ちの側の併用を見直す)
+- 状態: 採用
+
+### D-179 `windows` が空のときの hint に、持ち主の実行ファイル名が許可の名前と違う窓は `other_windows` に数えられることの 1 文を足す
+- 日付: 2026-12-11
+- 場面: 別のプロジェクトの受け入れで、許可の名前の exe を別名に写して起こした。`windows` は `windows: []` と `other_windows` が 1 以上を返し、hint は `WindowsHiddenAllowed` の文 (隠れている、起動直後なら待つ) だった (元の名前のプロセスが隠れて動いていた見込み)。本当の原因は、見えている窓の持ち主の実行ファイル名が `allow.processes` に無いこと。hint が隠れと起動直後の線へ誘い、名前の違いに気づくのが遅れた
+- 本人 (利用者) が決めたこと: この案に着手する
+- 選択肢: A 空のときの 2 つの hint (`WindowsHiddenAllowed`・`WindowsEmpty`) の CLI と MCP の 4 つの文に、同じ 1 文を足す。表面 (欄) は変えない / B `other_windows > 0` のときだけ 1 文を足す / C 実行ファイルの版の情報 (OriginalFilename) や題名で「名前の違う同じアプリ」を見つけ、数を欄で返す
+- 判断: A (◎)。細部は次のとおり (自分で決めた)
+  - 足す文は「見えている窓の持ち主の実行ファイル名が allow.processes の名前と違う (exe を写して名前を変えた、など) と、その窓は一覧に出ず other_windows に数えられる。」。コマンド名を含まないので CLI と MCP で同じ。独立した 1 文として置き、既存の文の途中に挟まない
+  - `WindowsHiddenAllowed` では「(タスクトレイ、非表示、別の仮想デスクトップ)。」の直後に、「ただし hidden_allowed に出るのは allow.processes の名前のプロセスだけで、」を前に付けて置く。`WindowsEmpty` では「まだ起動していない (…)。」の直後、「ウィンドウを持たないプロセスは…」の前に置く
+  - 文は `other_windows` を名指しし、条件で出し分けない。`other_windows` は起動した側の端末の窓も数えるのでほぼ常に 1 以上で、0 のときだけ省いても文が変わる場面がほとんど無い
+  - 文は「allow.processes の名前」と書き、プロセスの制限が無い設定でも出す。制限が無ければ名前で弾かれないが、文は「違うと」の条件つきの言い方なので誤りにならない
+  - 許可の外の名前も題名も出さない (D-074。`other_windows` は数だけ)
+  - 文書は docs/reference/cli.md の `hidden_allowed` の段落に 1 文足す。手引き (guide.md) は上限 (D-097、D-114) があり、hint の中身を写していないので変えない
+- 根拠: 困りごとは「hint が隠れと起動直後の線へ誘い、名前の違いを思いつけなかった」こと。A は 1 文で手がかりになり、外に見える表面 (欄) を変えない。B は端末の窓で常に 1 以上になり、分岐の値が無い。C は FFI と欄の追加 (表面の変更) が要り、Rust などの exe は版の情報を持たないことが多く (推定)、題名の比べは許可の外の題名を読むことになる
+- 覆る条件: 文を足しても同じ迷いが別の事例で繰り返されたとき (C を考え直す)。端末の窓を `other_windows` から外す変更が入ったとき (B を考え直す)。制限の無い設定で、文に引かれて改名を疑う取り違えが報告されたとき
 - 状態: 採用
