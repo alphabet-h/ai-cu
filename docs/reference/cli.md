@@ -31,6 +31,7 @@ ai-cu                         引数なし: 設定を編集する TUI (端末の
 一手ずつの操作 (D-052)。各サブコマンドは 1 操作の操作列として run と同じ経路 (検証、ポリシー、ガード、緊急停止) を通り、出力も run と同じ (`--shot` を付けると、操作、待ち、撮影の 3 操作になり、`executed` は 3。`--settle-ms 0` と `--settle-ms auto` なら 2):
 ai-cu click X Y [--button right]           クリック          ai-cu double-click X Y     ダブルクリック
   click と double-click は [--modifiers ctrl,shift,alt] で修飾キーを押したままクリックする (カンマ区切り、繰り返しも可。前面の窓も許可された窓であること。D-137)
+  click は [--hold-ms N] で押してから N ミリ秒保って離す (既定 0、最大 10000。超えれば 3。double-click には無い。D-181)
 ai-cu drag X1 Y1 X2 Y2 [--steps N]         ドラッグ          ai-cu move X Y             マウスを動かす
 ai-cu scroll CLICKS [--at X,Y]             スクロール        ai-cu type TEXT|-          文字を入れる (- で標準入力)
 ai-cu key ctrl+s                           キーの組み合わせ  ai-cu focus notepad.exe    ウィンドウを前面にする

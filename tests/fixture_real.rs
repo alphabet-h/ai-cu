@@ -559,6 +559,112 @@ fn fixture_real_click_double_click_and_right_click() {
     println!("FIXTURE click x=100 y=80 (left), dblclick x=400 y=300, right x=500 y=120");
 }
 
+/// 押して保つ click の保つ時間 (`hold_ms` 400)
+const CLICK_HOLD_MS: u64 = 400;
+/// 押下と離しの観測の間の下限。観測の刻み (5 ms) と窓のメッセージの遅れの分を `CLICK_HOLD_MS` から引く
+const CLICK_HOLD_MIN_GAP_MS: u128 = 300;
+
+/// 押して保つ click (D-181): 実行器が `hold_ms` 400 の click を送っている間に、別のスレッドでフィクスチャの記録を
+/// 読み直し、左の押下が届いた時点で離しがまだ無いこと、離しが届くまでの間が `CLICK_HOLD_MIN_GAP_MS` 以上で
+/// あることを確かめる (実行の所要時間では測らない。待ちの位置を誤っても通るため)。終わった後に、押下と離しが
+/// ちょうど 1 つずつ・押下 → 離しの順・同じ点であることを確かめる。計画を 1 束に戻すと、押下と離しが同じ読みに
+/// 並んで落ちる (対照)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_click_hold_keeps_button_down() {
+    let f = Fixture::open("click-hold");
+    let p = f.at(200, 150);
+    let action = format!(
+        r#"{{"type":"click","x":{},"y":{},"hold_ms":{CLICK_HOLD_MS}}}"#,
+        p.x, p.y
+    );
+    let is_left_down = |e: &FixtureEvent| {
+        matches!(
+            e,
+            FixtureEvent::ButtonDown {
+                button: Button::Left,
+                ..
+            }
+        )
+    };
+    let is_left_up = |e: &FixtureEvent| {
+        matches!(
+            e,
+            FixtureEvent::ButtonUp {
+                button: Button::Left,
+                ..
+            }
+        )
+    };
+    f.win.clear_events();
+    let win = &f.win;
+    let (tx, rx) = mpsc::channel::<()>();
+    let (r, observed) = std::thread::scope(|s| {
+        // 押下が見えた時刻とその読みに離しがあったか、離しが見えた時刻を記録する (フィクスチャは借りるだけ)
+        let observer = s.spawn(move || {
+            if rx.recv().is_err() {
+                return Err("合図が来ない".to_string());
+            }
+            let start = Instant::now();
+            let mut down: Option<(Instant, bool)> = None;
+            while start.elapsed() < Duration::from_secs(5) {
+                let ev = win.events();
+                let now = Instant::now();
+                if down.is_none() && ev.iter().any(is_left_down) {
+                    down = Some((now, ev.iter().any(is_left_up)));
+                }
+                if let Some((at, up_with_down)) = down
+                    && ev.iter().any(is_left_up)
+                {
+                    return Ok((up_with_down, now.duration_since(at)));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(format!("5 秒のうちに押下と離しがそろわない: {down:?}"))
+        });
+        tx.send(()).expect("合図を送れない");
+        let r = f.execute(&action);
+        (r, observer.join().expect("観測のスレッドが落ちた"))
+    });
+    let r = r.expect("押して保つ click");
+    assert_eq!(r.executed, 1);
+    let (up_with_down, gap) = observed.expect("押下と離しの観測");
+    assert!(
+        !up_with_down,
+        "押下が届いた時点で離しも届いていた (保っていない)"
+    );
+    assert!(
+        gap.as_millis() >= CLICK_HOLD_MIN_GAP_MS,
+        "押下から離しまでが短い: {gap:?}"
+    );
+    let ev = f.events_until(|e| e.iter().any(is_left_up));
+    println!("events: {ev:?}");
+    let buttons: Vec<&FixtureEvent> = ev
+        .iter()
+        .filter(|e| is_left_down(e) || is_left_up(e))
+        .collect();
+    assert_eq!(
+        buttons,
+        vec![
+            &FixtureEvent::ButtonDown {
+                button: Button::Left,
+                x: 200,
+                y: 150
+            },
+            &FixtureEvent::ButtonUp {
+                button: Button::Left,
+                x: 200,
+                y: 150
+            },
+        ],
+        "{ev:?}"
+    );
+    println!(
+        "FIXTURE click_hold hold_ms={CLICK_HOLD_MS} observed_gap_ms={} down_then_up=1",
+        gap.as_millis()
+    );
+}
+
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_drag_interpolates_between_endpoints() {

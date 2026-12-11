@@ -2433,6 +2433,26 @@ mod tests {
         );
     }
 
+    /// 手引きの全文の操作列の節に、click は押してすぐ離し、押した後に描き直す UI では `hold_ms` で保つ、の 1 句がある。
+    /// 要点版は上限 (21000 バイト) のほぼ上限なので、その行は要点版には入れない (D-181)
+    #[test]
+    fn guide_full_mentions_click_hold_ms() {
+        let line = GUIDE
+            .lines()
+            .find(|l| l.contains("`hold_ms`") && l.contains("押して保つ"))
+            .expect("全文に hold_ms と「押して保つ」の行がある");
+        assert!(line.contains("`click` は押してすぐ離す"), "{line}");
+        let section = GUIDE.split("\n## ").find(|s| s.starts_with("操作列 JSON"));
+        assert!(
+            section.is_some_and(|s| s.lines().any(|l| l == line)),
+            "操作列 JSON の節に無い: {line}"
+        );
+        assert!(
+            !guide_summary().lines().any(|l| l == line),
+            "要点版に入っている: {line}"
+        );
+    }
+
     /// 要点版の `focus` の最小化の行は、復元しない理由と次の手 (`windows` で確かめて `focus` し直す) を書き、
     /// 人のマウスの移動で止まる `wait_for` を勧めない (D-134)
     #[test]
