@@ -1531,7 +1531,8 @@ pub fn find_points(
 
 /// ウィンドウを AI に見せてよいか: 設定のウィンドウの許可 (`check_window`) を通り、ai-cu を起動した側 (D-055) でない。
 /// `windows` の一覧と前面、MCP の `status` の前面 (D-073) が共有する。名指しの候補の述語
-/// (`run::named_window_admitted`。D-139) と同じものを `self_hwnd` なしで呼ぶ (一覧と名指しの述語を 1 か所に)
+/// (`run::named_window_admitted`。D-139) と同じものを `self_hwnd` なしで呼ぶ (一覧と名指しの述語を 1 か所に)。
+/// 名指しはこれに hwnd の一致を足した `run::named_target_admitted` で探す (D-180)。一覧はこのまま
 pub(crate) fn window_allowed(policy: &Policy, info: &WindowInfo, host_pids: &[u32]) -> bool {
     crate::run::named_window_admitted(policy, info, host_pids, None)
 }
@@ -1898,7 +1899,8 @@ pub(crate) fn pixel(
 
 /// `find` と `text` の対象のウィンドウ (D-054): 要素の名前と文字列は画面上の情報なので撮影と同じ許可を求め、
 /// ウィンドウは `shot --window` と同じく、名前だけの判定 (`check_named_process`) の後に、`windows` に出る窓
-/// (`named_window_admitted`) だけから探す (許可の外と起動した側の窓は無いものとして 12。D-139)
+/// (`named_target_admitted`。hwnd の指定があればそれに合う窓。D-180) だけから探す (許可の外と起動した側の窓は
+/// 無いものとして 12。D-139)
 fn require_ui_permission(policy: &Policy) -> Result<(), AppError> {
     policy
         .check_action_kind(ActionKind::Screenshot)
@@ -1915,15 +1917,13 @@ fn resolve_ui_window(
     target: &WindowTarget,
     host_pids: &[u32],
 ) -> Result<TopWindow, AppError> {
-    let shown = match &target.title {
-        Some(t) => format!("process={:?}, title={t:?}", target.process),
-        None => format!("process={:?}", target.process),
-    };
+    // 対象の表示は撮影と同じ組み立て (hwnd の指定があれば添える。D-180)
+    let shown = crate::run::capture_target_shown(target);
     // 名前だけの判定は窓の有無に依らないので、探す前に掛ける (許可の外の名前は窓が無くても 4。D-139)
     crate::run::check_named_process(policy, &target.process)?;
     let w = desktop
         .find_window(&target.process, target.title.as_deref(), &|w| {
-            crate::run::named_window_admitted(policy, w, host_pids, None)
+            crate::run::named_target_admitted(policy, w, host_pids, None, target.hwnd)
         })
         .map_err(backend_error)?
         .ok_or_else(|| {
