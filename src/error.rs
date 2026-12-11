@@ -222,6 +222,8 @@ pub mod reason {
     pub const CURSOR_CLIPPED: &str = "cursor_clipped";
     /// 8: clipboard で、他のアプリがクリップボードを開いていて、試し直しの上限まで開けなかった。中身は変わらない (D-157)
     pub const CLIPBOARD_BUSY: &str = "clipboard_busy";
+    /// 12: 撮影の window と一緒の region が、画面で切り詰めた窓の矩形に収まらない。何も撮っていない (D-178)
+    pub const REGION_OUTSIDE_WINDOW: &str = "region_outside_window";
 }
 
 /// JSON にした失敗の error オブジェクト (`to_json()` の `error`) が、人か停止要因に止められた実行のものか (D-093)。
