@@ -77,7 +77,7 @@ ai-cu text --window notepad.exe --type document    # 文書の本文を読む
 - 何があるか分からないときは、先に `tree` で木を見る。行は `種類 "名前" @x,y` で `@x,y` は center。名前の無い入れ物と画面外は畳む (`--all` で全部)。数の読み方は出力の `note`
 - 要素の名前は表示言語に依る (「保存」/ "Save")。`find` で実際の名前を見てから使う
 - 対象のウィンドウが見つからない / 最小化なら 12。別のウィンドウに隠れていても読める (撮影と違う)
-- 窓の名指し (`--window`、`focus` / `close` / `resize` / `wait_for` の対象) は、`windows` に出る窓だけから探す。一致する窓のうち、ツールチップなどのポップアップらしい窓は後に回す (D-143)。ポップアップの中身 (メニューやフライアウトの項目) を読むときと、狙いを確かにしたいときは `--window-title` (focus / close / resize / wait-for では `--title`、操作列では `title`。例 PopupHost) で絞る。許可の外と ai-cu を起動した側の窓は、あっても見つからないときと同じ 12 (`focus` は 11 の `not_found`) で、`wait_for` では無いと数える (待つと 15)。12 が続くなら `windows` に対象が出ているかを確かめ、出ていなければ人間に許可を頼む。実行ファイル名が許可の外なら、窓が無くても 4
+- 窓の名指し (`--window`、`focus` / `close` / `resize` / `wait_for` の対象) は、`windows` に出る窓だけから探す。一致する窓のうち、ツールチップなどのポップアップらしい窓は後に回す (D-143)。ポップアップの中身 (メニューなどの項目) を読むときと、狙いを確かにするときは `--window-title` (focus / close / resize / wait-for では `--title`、操作列では `title`。例 PopupHost) で絞り、同じ題名の窓が複数なら `windows` の hwnd を `hwnd` / `window_hwnd` (CLI は `--hwnd` / `--window-hwnd`) で渡す。許可の外と ai-cu を起動した側の窓は、あっても無いときと同じ 12 (`focus` は 11 の `not_found`) で、`wait_for` では無いと数える (待つと 15)。12 が続くなら `windows` に対象が出ているか確かめ、無ければ人間に許可を頼む。実行ファイル名が許可の外なら、窓が無くても 4
 - 起動の直後の窓では、`find` が `ok: true` の空の結果を返し、2 回目で取れた事例がある。空を「無い」と決めず、`wait_for` の `element` で待つか、1 回読み直す
 
 条件がそろうまで待つなら `wait_for` (読むだけ。許可は `find` と同じ撮影の許可に加え、`allow.actions` を書いた設定では `wait_for` も要る。D-153)。
@@ -158,10 +158,10 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 
 ### 窓の大きさを変える (resize)
 
-`ai-cu resize PROCESS [--title TEXT] --width W --height H [--logical] [--frame]` (操作列では `resize`、MCP では道具 `resize`) は、許可されたアプリの窓の大きさだけを変える。左上は動かさず、前面も Z 順も変えず、入力も送らないので、前面が端末のままでよい。
+`ai-cu resize PROCESS [--title TEXT] [--hwnd N] --width W --height H [--logical] [--frame]` (操作列では `resize`、MCP では道具 `resize`) は、許可されたアプリの窓の大きさだけを変える。左上は動かさず、前面も Z 順も変えず、入力も送らないので、前面が端末のままでよい。
 
 - 既定は物理ピクセルで、中身 (client area) の大きさ。`--logical` (`logical: true`) なら論理の大きさで、窓が載っている画面の有効 DPI / 96 で物理に換算する (125% の画面で 1280x720 は 1600x900)。`--frame` (`area: "frame"`) なら見えている枠の大きさ
-- `--title` を省くと、そのプロセスの最前の窓に効く。出力の `resized[]` の `hwnd` と `title` で、狙いの窓かを確かめる (撮影の許可が無いと `title` は null で、`--title` の指定も 4。`hwnd` で確かめる)
+- `--title` を省くと、そのプロセスの最前の窓に効く。出力の `resized[]` の `hwnd` と `title` で、狙いの窓かを確かめる (撮影の許可が無いと `title` は null、`--title` も 4)
 - 出力の `resized[]` に、実際の `frame` と `client` (物理の矩形)、物理の狙いの `requested`、`dpi`、`exact` が入る。`exact` が false ならアプリの最小・最大の大きさなどで狙いに届いていない (失敗ではない。実際の大きさを見る)
 - 最小化・最大化の窓は 7 (`reason` が `minimized` / `maximized`) で、ai-cu は元に戻さない。人間に戻してもらう。応答しない窓は 7 (`not_responding`。要求が後から効いて重なるので送らない。数秒待って `windows` と撮影で確かめてから 1 回だけやり直す)。対象がダイアログを開いていれば 7 (`target_disabled`)、対象が前面で人が操作中なら 10、見つからなければ 12
 - `--logical` で換算後が 16384 を超えたときの 3 (値を下げるか物理で書く) と、DPI を読めないときと窓の大きさの読みが壊れているとき (中身か枠が外側より大きい) の 8 (何も送っていない) は、窓を見つけた後に分かるので `validate` と `--dry-run` では見えない
@@ -235,7 +235,7 @@ ai-cu は MCP サーバー (`ai-cu mcp`) としても動く。そのときは、
 
 ## ほかのコマンド
 
-- `ai-cu wait-for PROCESS [--title TEXT] [--name TEXT] [--type TYPE] [--text TEXT] [--absent] [--foreground] [--trace NAME] [--timeout-ms MS]`: 条件がそろうまで待つ (撮影の許可が要る)
+- `ai-cu wait-for PROCESS [--title TEXT] [--hwnd N] [--name TEXT] [--type TYPE] [--text TEXT] [--absent] [--foreground] [--trace NAME] [--timeout-ms MS]`: 条件がそろうまで待つ (撮影の許可が要る)
 - `ai-cu pixel X,Y [X,Y ...]`: 画面の点の色を `#RRGGBB` で読む (撮影の許可が要る。上の「要素を探す (find) と文字列を読む (text)」)
 - `ai-cu config show`: いま有効な許可と拒否
 - `ai-cu validate <file>`: 実行せずに検証する
