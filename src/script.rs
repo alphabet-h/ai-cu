@@ -166,7 +166,13 @@ pub struct WindowTarget {
     /// 題名に含む文字列 (大文字小文字を無視)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// `windows` の hwnd。process (と title) にも合う窓だけに解く (D-180)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwnd: Option<u64>,
 }
+
+/// `hwnd` が 0 のときの形の検査の文 (D-180)。操作の名前 (と `window.`) を頭に付けて使う
+const HWND_ZERO_ISSUE: &str = "hwnd は 1 以上 (windows の hwnd)";
 
 /// `resize` の幅と高さの上限 (D-150)。論理の指定は物理に換算した後もこれ以下。SetWindowPos の int で桁あふれしない
 pub const RESIZE_MAX: u32 = 16384;
@@ -393,6 +399,9 @@ pub enum Action {
         /// 題名に含む文字列 (大文字小文字を無視)。省略すると、そのプロセスの最前のウィンドウ
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// `windows` の hwnd。process (と title) にも合う窓だけに解く (D-180)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
     },
     /// 許可されたアプリのウィンドウに `WM_CLOSE` を置いて閉じる (D-062)。前面は変えず、入力も送らない。
     /// 閉じるか (保存の確認を出すか) は相手のアプリが決める
@@ -401,6 +410,9 @@ pub enum Action {
         process: String,
         /// 題名に含む文字列 (大文字小文字を無視)。取り違えを防ぐため必須
         title: String,
+        /// `windows` の hwnd。process と title にも合う窓だけに解く (D-180)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
     },
     /// 対象のウィンドウ、その要素、要素の文字列が出る (`absent` なら消える) まで待つ (D-068)。読むだけで何も送らない。
     /// 条件は一番細かい指定で決まる (text > element > window)。`absent` はその否定。
@@ -411,6 +423,9 @@ pub enum Action {
         /// 題名に含む文字列 (大文字小文字を無視)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// `windows` の hwnd。process (と title) にも合う窓だけに解く (D-180)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
         /// 要素の絞り込み。`text` があればその絞り込みの中で文字列を読む
         #[serde(default, skip_serializing_if = "Option::is_none")]
         element: Option<ElementFilter>,
@@ -471,6 +486,9 @@ pub enum Action {
         /// 題名に含む文字列 (大文字小文字を無視)。省略すると、そのプロセスの最前のウィンドウ
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// `windows` の hwnd。process (と title) にも合う窓だけに解く (D-180)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
         /// 幅 (1 以上 16384 以下)。`logical` なら論理の値
         width: u32,
         /// 高さ (1 以上 16384 以下)。`logical` なら論理の値
@@ -745,16 +763,24 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                 )
             })
         }
-        Action::Focus { process, title } => {
+        Action::Focus {
+            process,
+            title,
+            hwnd,
+        } => {
             if process.trim().is_empty() {
                 return Some("focus の process が空".into());
             }
             if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
                 return Some("focus の title は省略するか、空でない文字列にする".into());
             }
-            None
+            hwnd_issue("focus", *hwnd)
         }
-        Action::Close { process, title } => {
+        Action::Close {
+            process,
+            title,
+            hwnd,
+        } => {
             if process.trim().is_empty() {
                 return Some("close の process が空".into());
             }
@@ -763,11 +789,12 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                     "close の title が空 (取り違えを防ぐため必須。windows で題名を確かめる)".into(),
                 );
             }
-            None
+            hwnd_issue("close", *hwnd)
         }
         Action::WaitFor {
             process,
             title,
+            hwnd,
             element,
             text,
             foreground,
@@ -786,6 +813,9 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             }
             if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
                 return Some("wait_for の title は省略するか、空でない文字列にする".into());
+            }
+            if let Some(m) = hwnd_issue("wait_for", *hwnd) {
+                return Some(m);
             }
             if let Some(f) = element {
                 if f.name.is_none() && f.control_type.is_none() {
@@ -852,6 +882,7 @@ pub fn shape_issue(action: &Action) -> Option<String> {
         Action::Resize {
             process,
             title,
+            hwnd,
             width,
             height,
             ..
@@ -861,6 +892,9 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             }
             if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
                 return Some("resize の title は省略するか、空でない文字列にする".into());
+            }
+            if let Some(m) = hwnd_issue("resize", *hwnd) {
+                return Some(m);
             }
             if !(1..=RESIZE_MAX).contains(width) || !(1..=RESIZE_MAX).contains(height) {
                 return Some(format!(
@@ -928,8 +962,16 @@ fn capture_target_issue(
                 "{name} の window.title は省略するか、空でない文字列にする"
             ));
         }
+        if w.hwnd == Some(0) {
+            return Some(format!("{name} の window.{HWND_ZERO_ISSUE}"));
+        }
     }
     None
+}
+
+/// 窓の名指しの `hwnd` の形の検査 (D-180)。0 は窓のハンドルにならないので断る。`name` は文の主語にする操作の名前
+fn hwnd_issue(name: &str, hwnd: Option<u64>) -> Option<String> {
+    (hwnd == Some(0)).then(|| format!("{name} の {HWND_ZERO_ISSUE}"))
 }
 
 /// 画面の待ち (D-081) の値の範囲の検査。`wait_stable` と screenshot の settle は `stable_ms` に Some を、
@@ -1030,6 +1072,7 @@ mod tests {
                 window: Some(WindowTarget {
                     process: "notepad.exe".into(),
                     title: None,
+                    hwnd: None,
                 }),
                 scale: 0.5,
                 max_edge: Some(800),
@@ -1243,7 +1286,8 @@ mod tests {
             s.actions[0],
             Action::Focus {
                 process: "notepad.exe".into(),
-                title: None
+                title: None,
+                hwnd: None
             }
         );
         assert_eq!(s.actions[0].kind(), ActionKind::Focus);
@@ -1258,17 +1302,19 @@ mod tests {
             Action::Focus {
                 process: " ".into(),
                 title: None,
+                hwnd: None,
             },
             Action::Focus {
                 process: "notepad".into(),
                 title: Some("".into()),
+                hwnd: None,
             },
         ] {
             assert!(shape_issue(&a).is_some(), "{a:?}");
         }
         assert!(
             Script::from_json(
-                r#"{"version":1,"actions":[{"type":"focus","process":"a","hwnd":1}]}"#
+                r#"{"version":1,"actions":[{"type":"focus","process":"a","pid":1}]}"#
             )
             .is_err(),
             "未知のフィールドは拒否"
@@ -1291,6 +1337,7 @@ mod tests {
                 height: 720,
                 logical: false,
                 area: ResizeArea::Client,
+                hwnd: None,
             }
         );
         assert!(shape_issue(&a).is_none());
@@ -1323,6 +1370,7 @@ mod tests {
             height: 100,
             logical: false,
             area: ResizeArea::Client,
+            hwnd: None,
         };
         let with = |f: &dyn Fn(&mut Action)| {
             let mut a = base.clone();
@@ -1369,7 +1417,7 @@ mod tests {
             assert!(shape_issue(&bad).is_some(), "{bad:?}");
         }
         for json in [
-            r#"{"type":"resize","process":"a","width":1,"height":1,"hwnd":3}"#,
+            r#"{"type":"resize","process":"a","width":1,"height":1,"pid":3}"#,
             r#"{"type":"resize","process":"a","width":1,"height":1,"area":"outer"}"#,
             r#"{"type":"resize","process":"a","height":1}"#,
             r#"{"type":"resize","process":"a","width":-1,"height":1}"#,
@@ -1451,7 +1499,8 @@ mod tests {
                 region: None,
                 window: Some(WindowTarget {
                     process: "notepad.exe".into(),
-                    title: None
+                    title: None,
+                    hwnd: None
                 }),
                 scale: 1.0,
                 max_edge: None,
@@ -1482,6 +1531,7 @@ mod tests {
         let target = |p: &str, t: Option<&str>| WindowTarget {
             process: p.into(),
             title: t.map(Into::into),
+            hwnd: None,
         };
         let both = shot(
             Some(Region {
@@ -1521,7 +1571,7 @@ mod tests {
         }
         assert!(
             Script::from_json(
-                r#"{"version":1,"actions":[{"type":"screenshot","path":"a.png","window":{"process":"n","hwnd":1}}]}"#
+                r#"{"version":1,"actions":[{"type":"screenshot","path":"a.png","window":{"process":"n","pid":1}}]}"#
             )
             .is_err(),
             "未知のフィールドは拒否"
@@ -1593,6 +1643,7 @@ mod tests {
                 foreground: false,
                 trace: None,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
+                hwnd: None,
             }
         );
         assert_eq!(DEFAULT_WAIT_FOR_TIMEOUT_MS, 10_000);
@@ -1610,6 +1661,7 @@ mod tests {
                 foreground: false,
                 trace: None,
                 timeout_ms: 500,
+                hwnd: None,
             }
         );
         for a in &s.actions {
@@ -1648,6 +1700,7 @@ mod tests {
             foreground: false,
             trace: None,
             timeout_ms: 100,
+            hwnd: None,
         };
         let with = |f: &dyn Fn(&mut Action)| {
             let mut a = base.clone();
@@ -1743,7 +1796,7 @@ mod tests {
             );
         }
         for json in [
-            r#"{"version":1,"actions":[{"type":"wait_for","process":"a","hwnd":1}]}"#,
+            r#"{"version":1,"actions":[{"type":"wait_for","process":"a","pid":1}]}"#,
             r#"{"version":1,"actions":[{"type":"wait_for","process":"a","element":{"id":"x"}}]}"#,
             r#"{"version":1,"actions":[{"type":"wait_for"}]}"#,
         ] {
@@ -1839,6 +1892,7 @@ mod tests {
                 foreground: true,
                 trace: None,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
+                hwnd: None,
             }
         );
         assert!(shape_issue(&s.actions[0]).is_none());
@@ -1890,6 +1944,7 @@ mod tests {
                 foreground: false,
                 trace: Some(vec!["生成中".into(), "エンジン".into()]),
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
+                hwnd: None,
             }
         );
         assert!(shape_issue(&s.actions[0]).is_none());
@@ -1916,6 +1971,7 @@ mod tests {
             foreground,
             trace: Some(trace),
             timeout_ms: 100,
+            hwnd: None,
         };
         let names = |n: usize| (0..n).map(|i| format!("語{i}")).collect::<Vec<_>>();
         let bad = [
@@ -1971,6 +2027,7 @@ mod tests {
                 window: Some(WindowTarget {
                     process: "app.exe".into(),
                     title: Some("メモ".into()),
+                    hwnd: None,
                 }),
                 stable_ms: 500,
                 threshold: 0.01,
@@ -2065,6 +2122,7 @@ mod tests {
             Some(WindowTarget {
                 process: p.into(),
                 title: t.map(Into::into),
+                hwnd: None,
             })
         };
         // region と window の併用は形の誤りではない (region は窓の中の撮る範囲。D-178)
@@ -2159,7 +2217,7 @@ mod tests {
         for json in [
             r#"{"version":1,"actions":[{"type":"wait_stable","hwnd":1}]}"#,
             r#"{"version":1,"actions":[{"type":"wait_change","stable_ms":300}]}"#,
-            r#"{"version":1,"actions":[{"type":"wait_stable","window":{"process":"a","hwnd":1}}]}"#,
+            r#"{"version":1,"actions":[{"type":"wait_stable","window":{"process":"a","pid":1}}]}"#,
         ] {
             assert!(
                 matches!(Script::from_json(json), Err(ScriptError::Parse(_))),
@@ -2376,5 +2434,117 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    /// 撮る対象の window の hwnd (D-180): 読めて書き戻しにも出る。無ければ書き出しにキーが無い
+    #[test]
+    fn window_target_accepts_hwnd_and_round_trips() {
+        let w: WindowTarget = serde_json::from_str(r#"{"process":"a.exe","hwnd":132456}"#).unwrap();
+        assert_eq!(w.hwnd, Some(132456));
+        assert_eq!(w.title, None);
+        let out = serde_json::to_value(&w).unwrap();
+        assert_eq!(out["hwnd"], 132456, "{out}");
+        let plain: WindowTarget = serde_json::from_str(r#"{"process":"a.exe"}"#).unwrap();
+        assert_eq!(plain.hwnd, None);
+        let out = serde_json::to_value(&plain).unwrap();
+        assert!(out.get("hwnd").is_none(), "{out}");
+        // 操作列の screenshot の window からも読める
+        match one_action(
+            r#"{"type":"screenshot","path":"a.png","window":{"process":"a","hwnd":48}}"#,
+        )
+        .unwrap()
+        {
+            Action::Screenshot { window, .. } => assert_eq!(window.unwrap().hwnd, Some(48)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// focus / close / resize / wait_for は hwnd を読める (D-180)。省略は None で、書き出しにキーが出ない
+    #[test]
+    fn focus_close_resize_wait_for_accept_hwnd() {
+        for json in [
+            r#"{"type":"focus","process":"a","hwnd":48}"#,
+            r#"{"type":"close","process":"a","title":"t","hwnd":48}"#,
+            r#"{"type":"resize","process":"a","width":1,"height":1,"hwnd":48}"#,
+            r#"{"type":"wait_for","process":"a","hwnd":48}"#,
+        ] {
+            let a = one_action(json).unwrap();
+            let got = match &a {
+                Action::Focus { hwnd, .. }
+                | Action::Close { hwnd, .. }
+                | Action::Resize { hwnd, .. }
+                | Action::WaitFor { hwnd, .. } => *hwnd,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(got, Some(48), "{json}");
+            assert_eq!(serde_json::to_value(&a).unwrap()["hwnd"], 48, "{json}");
+            assert!(shape_issue(&a).is_none(), "{json}");
+            let without = one_action(&json.replace(r#","hwnd":48"#, "")).unwrap();
+            assert!(
+                serde_json::to_value(&without)
+                    .unwrap()
+                    .get("hwnd")
+                    .is_none(),
+                "{json}"
+            );
+        }
+    }
+
+    /// hwnd の 0 は形の誤り (D-180)。4 つの操作と、screenshot・wait_stable・wait_change の window と
+    /// on_error.screenshot.window (to_action で同じ検査を通る) で断り、1 なら通る
+    #[test]
+    fn shape_rejects_zero_hwnd() {
+        let actions = [
+            (
+                r#"{"type":"focus","process":"a","hwnd":H}"#,
+                "focus の hwnd",
+            ),
+            (
+                r#"{"type":"close","process":"a","title":"t","hwnd":H}"#,
+                "close の hwnd",
+            ),
+            (
+                r#"{"type":"resize","process":"a","width":1,"height":1,"hwnd":H}"#,
+                "resize の hwnd",
+            ),
+            (
+                r#"{"type":"wait_for","process":"a","hwnd":H}"#,
+                "wait_for の hwnd",
+            ),
+            (
+                r#"{"type":"screenshot","path":"a.png","window":{"process":"a","hwnd":H}}"#,
+                "screenshot の window.hwnd",
+            ),
+            (
+                r#"{"type":"wait_stable","window":{"process":"a","hwnd":H}}"#,
+                "wait_stable の window.hwnd",
+            ),
+            (
+                r#"{"type":"wait_change","window":{"process":"a","hwnd":H}}"#,
+                "wait_change の window.hwnd",
+            ),
+        ];
+        for (json, head) in actions {
+            let zero = one_action(&json.replace('H', "0")).unwrap();
+            let m = shape_issue(&zero).unwrap_or_else(|| panic!("{json} の 0 が通った"));
+            assert_eq!(m, format!("{head} は 1 以上 (windows の hwnd)"), "{json}");
+            let one = one_action(&json.replace('H', "1")).unwrap();
+            assert_eq!(shape_issue(&one), None, "{json}");
+        }
+        let on_error = |h: u32| {
+            Script::from_json(&format!(
+                r#"{{"version":1,"actions":[],"on_error":{{"screenshot":{{"path":"a.png","window":{{"process":"a","hwnd":{h}}}}}}}}}"#
+            ))
+            .unwrap()
+            .on_error
+            .unwrap()
+            .screenshot
+            .to_action()
+        };
+        assert_eq!(
+            shape_issue(&on_error(0)).as_deref(),
+            Some("screenshot の window.hwnd は 1 以上 (windows の hwnd)")
+        );
+        assert_eq!(shape_issue(&on_error(1)), None);
     }
 }

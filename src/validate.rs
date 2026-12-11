@@ -843,6 +843,7 @@ mod tests {
         let target = |process: &str| WindowTarget {
             process: process.to_string(),
             title: None,
+            hwnd: None,
         };
         let issues_for = |p: &Policy, process: &str, region: Region| {
             let mut issues = Vec::new();
@@ -1272,6 +1273,44 @@ mod tests {
         assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript));
         assert!(only_on_error_issue(&v).message.contains("scale"));
         assert_eq!(v.on_error, None);
+    }
+
+    /// 名指しの hwnd の 0 は、操作列の操作でも on_error の撮影の window でも invalid_script (3。D-180)
+    #[test]
+    fn validate_zero_hwnd_is_invalid_script() {
+        let p = policy(&format!(
+            "{ENABLED}[allow]\nprocesses = [\"notepad.exe\"]\n"
+        ));
+        for action in [
+            r#"{"type":"focus","process":"notepad.exe","hwnd":0}"#,
+            r#"{"type":"close","process":"notepad.exe","title":"t","hwnd":0}"#,
+            r#"{"type":"wait_for","process":"notepad.exe","hwnd":0}"#,
+            r#"{"type":"screenshot","path":"a.png","window":{"process":"notepad.exe","hwnd":0}}"#,
+        ] {
+            let v = validate(&script(action), &p, None);
+            assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript), "{action}");
+            assert!(
+                v.issues
+                    .iter()
+                    .any(|i| i.message.contains("hwnd は 1 以上")),
+                "{action}: {:?}",
+                v.issues
+            );
+        }
+        let v = validate(
+            &script_on_error(
+                r#"{"type":"wait","ms":1}"#,
+                r#"{"path":"a.png","window":{"process":"notepad.exe","hwnd":0}}"#,
+            ),
+            &p,
+            None,
+        );
+        assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript));
+        assert!(
+            only_on_error_issue(&v)
+                .message
+                .contains("window.hwnd は 1 以上")
+        );
     }
 
     /// on_error の撮影にも全画面の禁止 (D-049) が効く

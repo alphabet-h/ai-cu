@@ -2409,14 +2409,24 @@ pub fn action_summary(a: &Action) -> String {
         Action::Key { keys, .. } => format!("{kind} {keys}"),
         Action::Wait { ms } => format!("{kind} {ms} ms"),
         Action::Screenshot { path, .. } => format!("{kind} → {path}"),
-        Action::Focus { process, title } => match title {
-            Some(t) => format!("{kind} {process} \"{t}\""),
-            None => format!("{kind} {process}"),
+        // 名指しの hwnd があれば添える (実行の確認で狙いが見える。D-180)
+        Action::Focus {
+            process,
+            title,
+            hwnd,
+        } => match title {
+            Some(t) => format!("{kind} {process} \"{t}\"{}", hwnd_label(*hwnd)),
+            None => format!("{kind} {process}{}", hwnd_label(*hwnd)),
         },
-        Action::Close { process, title } => format!("{kind} {process} \"{title}\""),
+        Action::Close {
+            process,
+            title,
+            hwnd,
+        } => format!("{kind} {process} \"{title}\"{}", hwnd_label(*hwnd)),
         Action::WaitFor {
             process,
             title,
+            hwnd,
             element,
             text,
             absent,
@@ -2428,6 +2438,7 @@ pub fn action_summary(a: &Action) -> String {
             if let Some(t) = title {
                 s.push_str(&format!(" \"{t}\""));
             }
+            s.push_str(&hwnd_label(*hwnd));
             if let Some(f) = element {
                 let parts: Vec<&str> = [f.name.as_deref(), f.control_type.as_deref()]
                     .into_iter()
@@ -2473,6 +2484,7 @@ pub fn action_summary(a: &Action) -> String {
         Action::Resize {
             process,
             title,
+            hwnd,
             width,
             height,
             logical,
@@ -2484,9 +2496,10 @@ pub fn action_summary(a: &Action) -> String {
                 crate::script::ResizeArea::Client => "",
                 crate::script::ResizeArea::Frame => " frame",
             };
+            let h = hwnd_label(*hwnd);
             match title {
-                Some(t) => format!("{kind} {process} \"{t}\" {width}x{height}{unit}{basis}"),
-                None => format!("{kind} {process} {width}x{height}{unit}{basis}"),
+                Some(t) => format!("{kind} {process} \"{t}\"{h} {width}x{height}{unit}{basis}"),
+                None => format!("{kind} {process}{h} {width}x{height}{unit}{basis}"),
             }
         }
         // 文そのものは出さない (D-157)。数えるのは CRLF にそろえる前の文字数 (検証の max_text_len と同じ)
@@ -2501,8 +2514,8 @@ fn capture_target_summary(
     window: Option<&crate::script::WindowTarget>,
 ) -> String {
     let window_label = |w: &crate::script::WindowTarget| match &w.title {
-        Some(t) => format!("{} \"{t}\"", w.process),
-        None => w.process.clone(),
+        Some(t) => format!("{} \"{t}\"{}", w.process, hwnd_label(w.hwnd)),
+        None => format!("{}{}", w.process, hwnd_label(w.hwnd)),
     };
     match (region, window) {
         // window と一緒の region は窓の中の撮る範囲 (D-178)
@@ -2511,6 +2524,11 @@ fn capture_target_summary(
         (None, Some(w)) => window_label(w),
         (None, None) => "全画面".to_string(),
     }
+}
+
+/// 要約に添える名指しの hwnd (D-180)。Some なら ` hwnd=0x..` (実行器の文と同じ 16 進)、None なら空
+fn hwnd_label(hwnd: Option<u64>) -> String {
+    hwnd.map(|h| format!(" hwnd={h:#x}")).unwrap_or_default()
 }
 
 /// 結果の行に出す窓の題名 (close と resize)。撮影の許可が無く実行器が伏せた (None) なら「(題名は伏せた)」(D-152)
@@ -5881,7 +5899,8 @@ mod tests {
         assert_eq!(
             action_summary(&crate::script::Action::Focus {
                 process: "notepad.exe".into(),
-                title: Some("メモ".into())
+                title: Some("メモ".into()),
+                hwnd: None
             }),
             "focus notepad.exe \"メモ\""
         );
@@ -6584,6 +6603,7 @@ mod tests {
             height: 720,
             logical,
             area,
+            hwnd: None,
         };
         assert_eq!(
             action_summary(&resize(None, false, ResizeArea::Client)),
@@ -6650,6 +6670,7 @@ mod tests {
         let window = |title: Option<&str>| WindowTarget {
             process: "notepad.exe".to_string(),
             title: title.map(str::to_string),
+            hwnd: None,
         };
         assert_eq!(
             capture_target_summary(Some(&region), Some(&window(None))),
@@ -6665,6 +6686,69 @@ mod tests {
             "notepad.exe"
         );
         assert_eq!(capture_target_summary(None, None), "全画面");
+    }
+
+    /// 名指しの hwnd (D-180) は、close などの要約と撮影の対象の要約に 16 進で添え、無ければ出さない
+    #[test]
+    fn summary_shows_hwnd() {
+        use crate::script::WindowTarget;
+        let close = |hwnd| Action::Close {
+            process: "notepad.exe".into(),
+            title: "メモ".into(),
+            hwnd,
+        };
+        assert_eq!(
+            action_summary(&close(Some(0x30))),
+            "close notepad.exe \"メモ\" hwnd=0x30"
+        );
+        assert_eq!(action_summary(&close(None)), "close notepad.exe \"メモ\"");
+        let focus = Action::Focus {
+            process: "notepad.exe".into(),
+            title: None,
+            hwnd: Some(0x30),
+        };
+        assert_eq!(action_summary(&focus), "focus notepad.exe hwnd=0x30");
+        let resize = Action::Resize {
+            process: "notepad.exe".into(),
+            title: None,
+            hwnd: Some(0x30),
+            width: 10,
+            height: 20,
+            logical: false,
+            area: crate::script::ResizeArea::Client,
+        };
+        assert_eq!(
+            action_summary(&resize),
+            "resize notepad.exe hwnd=0x30 10x20"
+        );
+        let wait_for = Action::WaitFor {
+            process: "notepad.exe".into(),
+            title: Some("メモ".into()),
+            hwnd: Some(0x30),
+            element: None,
+            text: None,
+            absent: true,
+            foreground: false,
+            trace: None,
+            timeout_ms: 0,
+        };
+        assert_eq!(
+            action_summary(&wait_for),
+            "wait_for notepad.exe \"メモ\" hwnd=0x30 absent"
+        );
+        let window = |hwnd| WindowTarget {
+            process: "notepad.exe".into(),
+            title: Some("メモ".into()),
+            hwnd,
+        };
+        assert_eq!(
+            capture_target_summary(None, Some(&window(Some(0x30)))),
+            "notepad.exe \"メモ\" hwnd=0x30"
+        );
+        assert_eq!(
+            capture_target_summary(None, Some(&window(None))),
+            "notepad.exe \"メモ\""
+        );
     }
 
     #[test]

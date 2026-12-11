@@ -1022,6 +1022,7 @@ impl ShotArgs {
             window: self.window.map(|process| WindowTarget {
                 process,
                 title: self.window_title,
+                hwnd: None,
             }),
             scale: self.scale,
             max_edge: mcp_max_edge(self.max_edge),
@@ -2119,6 +2120,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 let window = a.window.map(|process| WindowTarget {
                     process,
                     title: a.window_title,
+                    hwnd: None,
                 });
                 with_policy(paths, |policy| {
                     require_dpi(&ctx.dpi)?;
@@ -2150,6 +2152,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 let target = WindowTarget {
                     process: a.window,
                     title: a.window_title,
+                    hwnd: None,
                 };
                 let query = ElementQuery {
                     name: a.name,
@@ -2179,6 +2182,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 let target = WindowTarget {
                     process: a.window,
                     title: a.window_title,
+                    hwnd: None,
                 };
                 let all = a.all.unwrap_or(false);
                 with_policy(paths, |policy| {
@@ -2191,6 +2195,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 let target = WindowTarget {
                     process: a.window,
                     title: a.window_title,
+                    hwnd: None,
                 };
                 let control_type = element_type(a.control_type)?;
                 with_policy(paths, |policy| {
@@ -2211,6 +2216,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         foreground: a.foreground,
                         trace: a.trace,
                         timeout_ms: a.timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
+                        hwnd: None,
                     },
                     a.shot,
                     a.dry_run,
@@ -2223,6 +2229,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                     Action::Focus {
                         process: a.process,
                         title: a.title,
+                        hwnd: None,
                     },
                     a.shot,
                     a.dry_run,
@@ -2235,6 +2242,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                     Action::Close {
                         process: a.process,
                         title: a.title,
+                        hwnd: None,
                     },
                     a.shot,
                     a.dry_run,
@@ -2251,6 +2259,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         height: a.height,
                         logical: a.logical,
                         area: a.area,
+                        hwnd: None,
                     },
                     a.shot,
                     a.dry_run,
@@ -4541,7 +4550,7 @@ mod tests {
             &call(
                 3,
                 "run",
-                json!({ "actions": [{ "type": "wait_for", "process": "notepad.exe", "hwnd": 1 }] }),
+                json!({ "actions": [{ "type": "wait_for", "process": "notepad.exe", "pid": 1 }] }),
             ),
         );
         assert_eq!(text_json(&r)["error"]["code"], "usage");
@@ -4682,11 +4691,7 @@ mod tests {
         // 未知のフィールド (入れ子も)
         let r = reply(
             &mut s,
-            &call(
-                5,
-                "wait_for",
-                json!({ "process": "notepad.exe", "hwnd": 1 }),
-            ),
+            &call(5, "wait_for", json!({ "process": "notepad.exe", "pid": 1 })),
         );
         assert_eq!(text_json(&r)["error"]["code"], "usage", "{r}");
         let r = reply(

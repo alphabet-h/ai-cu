@@ -2226,19 +2226,29 @@ impl Executor<'_> {
                         let shot = self.capture(i, &spec, state, ctx).map_err(|e| e.at(i))?;
                         ctx.shots.push(shot);
                     }
-                    Step::Focus { process, title } => {
+                    // hwnd は窓の名指しに使う (D-180。述語に渡すのは後の段)
+                    Step::Focus {
+                        process,
+                        title,
+                        hwnd: _,
+                    } => {
                         // ロックの幕の間の focus が 11 (前面化の失敗) にならないよう、直前にも判定を通す (D-067)
                         self.check_input_desktop().map_err(|e| e.at(i))?;
                         self.focus(i, process, title.as_deref(), state, ctx)
                             .map_err(|e| e.at(i))?
                     }
-                    Step::Close { process, title } => self
+                    Step::Close {
+                        process,
+                        title,
+                        hwnd: _,
+                    } => self
                         .close(i, process, title, state, ctx)
                         .map_err(|e| e.at(i))?,
                     // close と同じく入力を送らないので、入力デスクトップの判定は通さない (D-150)
                     Step::Resize {
                         process,
                         title,
+                        hwnd: _,
                         width,
                         height,
                         logical,
@@ -2262,6 +2272,7 @@ impl Executor<'_> {
                     Step::WaitFor {
                         process,
                         title,
+                        hwnd: _,
                         element,
                         text,
                         absent,
@@ -8602,6 +8613,7 @@ mod tests {
         let target = WindowTarget {
             process: process.into(),
             title: None,
+            hwnd: None,
         };
         resolve_capture_window(
             &desktop,

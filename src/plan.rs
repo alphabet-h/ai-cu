@@ -91,17 +91,26 @@ pub enum Step {
     Focus {
         process: String,
         title: Option<String>,
+        /// 名指しの hwnd (D-180)。指定したときだけ出力に出す
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
     },
     /// 許可されたアプリのウィンドウに `WM_CLOSE` を置く (D-062)。入力は送らず、前面も変えない
     Close {
         process: String,
         title: String,
+        /// 名指しの hwnd (D-180)。指定したときだけ出力に出す
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
     },
     /// 対象のウィンドウ、要素、文字列が出る (`absent` なら消える) まで待つ (D-068)。読むだけで何も送らない
     WaitFor {
         process: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// 名指しの hwnd (D-180)。指定したときだけ出力に出す
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         element: Option<ElementFilter>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -131,6 +140,9 @@ pub enum Step {
         process: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        /// 名指しの hwnd (D-180)。指定したときだけ出力に出す
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
         width: u32,
         height: u32,
         logical: bool,
@@ -447,17 +459,28 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             path: path.clone(),
             settle: *settle,
         }],
-        Action::Focus { process, title } => vec![Step::Focus {
+        Action::Focus {
+            process,
+            title,
+            hwnd,
+        } => vec![Step::Focus {
             process: process.clone(),
             title: title.clone(),
+            hwnd: *hwnd,
         }],
-        Action::Close { process, title } => vec![Step::Close {
+        Action::Close {
+            process,
+            title,
+            hwnd,
+        } => vec![Step::Close {
             process: process.clone(),
             title: title.clone(),
+            hwnd: *hwnd,
         }],
         Action::WaitFor {
             process,
             title,
+            hwnd,
             element,
             text,
             absent,
@@ -467,6 +490,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
         } => vec![Step::WaitFor {
             process: process.clone(),
             title: title.clone(),
+            hwnd: *hwnd,
             element: element.clone(),
             text: text.clone(),
             absent: *absent,
@@ -504,6 +528,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
         Action::Resize {
             process,
             title,
+            hwnd,
             width,
             height,
             logical,
@@ -511,6 +536,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
         } => vec![Step::Resize {
             process: process.clone(),
             title: title.clone(),
+            hwnd: *hwnd,
             width: *width,
             height: *height,
             logical: *logical,
@@ -1016,12 +1042,68 @@ mod tests {
         assert_eq!(total_sleep_ms(&s), 99 * SCROLL_NOTCH_INTERVAL_MS);
     }
 
+    /// 名指しの hwnd (D-180) は計画の段に運ばれ、指定したときだけ段の JSON に出る (指定の無い出力の形は変えない)
+    #[test]
+    fn plan_step_hwnd_serialized_only_when_set() {
+        let focus = |hwnd| Action::Focus {
+            process: "notepad.exe".into(),
+            title: None,
+            hwnd,
+        };
+        let without = serde_json::to_value(plan(&focus(None)).unwrap()).unwrap();
+        assert!(without[0].get("hwnd").is_none(), "{without}");
+        let with = serde_json::to_value(plan(&focus(Some(48))).unwrap()).unwrap();
+        assert_eq!(with[0]["hwnd"], 48, "{with}");
+        // close / resize / wait_for も同じく運ぶ
+        for (action, want) in [
+            (
+                Action::Close {
+                    process: "a".into(),
+                    title: "t".into(),
+                    hwnd: Some(48),
+                },
+                "close",
+            ),
+            (
+                Action::Resize {
+                    process: "a".into(),
+                    title: None,
+                    hwnd: Some(48),
+                    width: 1,
+                    height: 1,
+                    logical: false,
+                    area: ResizeArea::Client,
+                },
+                "resize",
+            ),
+            (
+                Action::WaitFor {
+                    process: "a".into(),
+                    title: None,
+                    hwnd: Some(48),
+                    element: None,
+                    text: None,
+                    absent: false,
+                    foreground: false,
+                    trace: None,
+                    timeout_ms: 0,
+                },
+                "wait_for",
+            ),
+        ] {
+            let v = serde_json::to_value(plan(&action).unwrap()).unwrap();
+            assert_eq!(v[0]["step"], want, "{v}");
+            assert_eq!(v[0]["hwnd"], 48, "{v}");
+        }
+    }
+
     /// focus は入力のバッチにならず、点も待ちも持たない (D-050)
     #[test]
     fn plan_focus_is_single_step_without_input() {
         let steps = plan(&Action::Focus {
             process: "notepad.exe".into(),
             title: Some("メモ".into()),
+            hwnd: None,
         })
         .unwrap();
         assert_eq!(
@@ -1029,6 +1111,7 @@ mod tests {
             vec![Step::Focus {
                 process: "notepad.exe".into(),
                 title: Some("メモ".into()),
+                hwnd: None,
             }]
         );
         assert!(mouse_points(&steps).is_empty());
@@ -1046,6 +1129,7 @@ mod tests {
         let steps = plan(&Action::Close {
             process: "notepad.exe".into(),
             title: "メモ".into(),
+            hwnd: None,
         })
         .unwrap();
         assert_eq!(
@@ -1053,6 +1137,7 @@ mod tests {
             vec![Step::Close {
                 process: "notepad.exe".into(),
                 title: "メモ".into(),
+                hwnd: None,
             }]
         );
         assert!(mouse_points(&steps).is_empty());
@@ -1121,6 +1206,7 @@ mod tests {
             height: 720,
             logical: true,
             area: ResizeArea::Frame,
+            hwnd: None,
         })
         .unwrap();
         assert_eq!(
@@ -1132,6 +1218,7 @@ mod tests {
                 height: 720,
                 logical: true,
                 area: ResizeArea::Frame,
+                hwnd: None,
             }]
         );
         assert!(mouse_points(&steps).is_empty());
@@ -1156,6 +1243,7 @@ mod tests {
             foreground: false,
             trace: None,
             timeout_ms: 1234,
+            hwnd: None,
         })
         .unwrap();
         assert_eq!(
@@ -1169,6 +1257,7 @@ mod tests {
                 foreground: false,
                 trace: None,
                 timeout_ms: 1234,
+                hwnd: None,
             }]
         );
         assert!(mouse_points(&steps).is_empty());
@@ -1192,6 +1281,7 @@ mod tests {
             foreground: false,
             trace: None,
             timeout_ms: 0,
+            hwnd: None,
         })
         .unwrap();
         let v = serde_json::to_value(&minimal[0]).unwrap();
@@ -1214,6 +1304,7 @@ mod tests {
             foreground,
             trace: None,
             timeout_ms: 0,
+            hwnd: None,
         };
         let on = plan(&action(true)).unwrap();
         assert!(matches!(
@@ -1242,6 +1333,7 @@ mod tests {
             foreground: false,
             trace,
             timeout_ms: 0,
+            hwnd: None,
         };
         let names = vec!["生成中".to_string(), "エンジン".to_string()];
         let on = plan(&action(Some(names.clone()))).unwrap();
@@ -1263,6 +1355,7 @@ mod tests {
         let target = WindowTarget {
             process: "notepad.exe".into(),
             title: Some("メモ".into()),
+            hwnd: None,
         };
         let a = Action::Screenshot {
             path: "a.png".into(),
@@ -1322,6 +1415,7 @@ mod tests {
         let target = WindowTarget {
             process: "app.exe".into(),
             title: None,
+            hwnd: None,
         };
         let stable = plan(&Action::WaitStable {
             region: None,
