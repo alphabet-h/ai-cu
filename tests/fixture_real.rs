@@ -1755,6 +1755,106 @@ fn fixture_real_resize_dpi_unaware_fixture_client() {
     );
 }
 
+/// `minimize` の操作 1 つの JSON (D-182)。題名の一部 `fixture {name}` で名指しする
+fn minimize_action(name: &str) -> String {
+    let exe_name = test_exe_name();
+    format!(r#"{{"type":"minimize","process":"{exe_name}","title":"fixture {name}"}}"#)
+}
+
+/// フィクスチャの窓が最小化されているか (`IsIconic` の直接の読み。`windows` はフィクスチャ専用の装置では出ない)
+fn fixture_minimized(f: &Fixture) -> bool {
+    window::geometry(f.win.hwnd())
+        .expect("窓の読み")
+        .expect("窓がある")
+        .minimized
+}
+
+/// 実装置の `show_window` (D-182) の配線を通す: 前面でない窓の最小化は `SW_SHOWMINNOACTIVE` で、前面を動かさない。
+/// フィクスチャ A と B を開いて B を前面にし、A を `minimize` する。A が最小化され (`IsIconic` の読み)、前面が B のまま
+/// であることを見る。もう一度 `minimize` すると何も送らず `changed: false`。入力は送らない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_minimize_background_keeps_foreground() {
+    let a = Fixture::open("minimize-bg-a");
+    let b = Fixture::open_at("minimize-bg-b", 700);
+    b.activate();
+    assert!(
+        b.is_foreground() && !a.is_foreground(),
+        "B が前面で A は前面でない"
+    );
+    a.win.clear_events();
+    let r = a
+        .execute(&minimize_action("minimize-bg-a"))
+        .expect("前面でない窓の minimize");
+    assert_eq!(r.executed, 1);
+    assert_eq!(r.minimized.len(), 1, "{:?}", r.minimized);
+    let info = &r.minimized[0];
+    assert_eq!(info.hwnd, a.win.hwnd());
+    let minimized = fixture_minimized(&a);
+    let fg_same = b.is_foreground();
+    println!(
+        "FIXTURE minimize-bg changed={} reached={} minimized={minimized} fg_same={fg_same}",
+        info.changed, info.reached
+    );
+    assert!(info.changed && info.reached, "{info:?}");
+    assert!(minimized, "A は最小化された (IsIconic)");
+    assert!(
+        fg_same,
+        "前面は B のまま (SW_SHOWMINNOACTIVE は前面を動かさない)"
+    );
+    assert!(
+        a.win.events().is_empty(),
+        "入力は送らない: {:?}",
+        a.win.events()
+    );
+    // 既に最小化なら何も送らない
+    let r = a
+        .execute(&minimize_action("minimize-bg-a"))
+        .expect("既に最小化の窓の minimize");
+    assert_eq!(r.minimized.len(), 1, "{:?}", r.minimized);
+    let info = &r.minimized[0];
+    assert!(!info.changed && info.reached, "{info:?}");
+    assert!(b.is_foreground(), "前面は B のまま");
+    println!(
+        "FIXTURE minimize-bg again changed={} reached={}",
+        info.changed, info.reached
+    );
+}
+
+/// 前面の窓の最小化は `SW_MINIMIZE` で、人の最小化のボタンと同じく前面が次の窓へ移る (D-182)。
+/// フィクスチャ A を前面にして `minimize` すると、A が最小化され、前面が A でなくなる
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_minimize_front_minimizes() {
+    let a = Fixture::open("minimize-front");
+    a.activate();
+    assert!(a.is_foreground(), "A が前面");
+    let r = a
+        .execute(&minimize_action("minimize-front"))
+        .expect("前面の窓の minimize");
+    assert_eq!(r.executed, 1);
+    assert_eq!(r.minimized.len(), 1, "{:?}", r.minimized);
+    let info = &r.minimized[0];
+    assert_eq!(info.hwnd, a.win.hwnd());
+    let minimized = fixture_minimized(&a);
+    // 前面の移りは非同期でありうるので、少し待って読む
+    let start = Instant::now();
+    while a.is_foreground() && start.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let fg_moved = !a.is_foreground();
+    println!(
+        "FIXTURE minimize-front changed={} reached={} minimized={minimized} fg_moved={fg_moved}",
+        info.changed, info.reached
+    );
+    assert!(info.changed && info.reached, "{info:?}");
+    assert!(minimized, "A は最小化された (IsIconic)");
+    assert!(
+        fg_moved,
+        "前面は A でなくなる (SW_MINIMIZE は次の窓を前面にする)"
+    );
+}
+
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_screenshot_of_fixture_region_only() {
