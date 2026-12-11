@@ -2244,6 +2244,7 @@ pub fn schema() -> Value {
             "wait_stable": { "region": "省略可。撮る矩形 (screenshot と同じ。window と一緒なら window の中の撮る範囲 (画面の座標)。窓に収まらなければ 12。両方省略は全画面で、既定の設定では拒否)", "window": { "process": "省略可。撮る対象のウィンドウ (screenshot と同じ探し方。撮るたびに矩形を解く)", "title": "省略可", "hwnd": HWND_NOTE }, "stable_ms": "静けさが続く長さ (既定 300、100 以上 60000 以下)", "threshold": "直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": "上限 (既定 10000、stable_ms 以上 600000 以下)。超えたら終了コード 15 (unmet: stable。何も送らない)", "備考": "100 ms ごとに撮り、長辺 256 に縮めて比べる。window だけのときは、窓が動けば変わったと数える。window と region の併用で窓が動いて region が窓から外れたら 12 で止まる。撮るたびに screenshot と同じ判定 (撮影の許可、deny の窓、ロック) を通す。満たされると結果の waited[] に rect が入る" },
             "wait_change": { "region": "省略可 (wait_stable と同じ)", "window": "省略可 (wait_stable と同じ)", "threshold": "待ち始めの画像 (基準) との差がこれを超えたら変わった (0 以上 1 未満。既定 0.001)", "timeout_ms": "上限 (既定 10000、1 以上 600000 以下)。超えたら終了コード 15 (unmet: change。何も送らない)", "備考": "100 ms ごとに撮り、基準と比べる (直前ではない)。狭い region ではキャレットの点滅でも満たしうる。満たされると結果の waited[] に rect と changed_ratio が入る" },
             "resize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、resized の title は null", "hwnd": HWND_NOTE, "width": format!("幅 (1 以上 {RESIZE_MAX} 以下)"), "height": format!("高さ (1 以上 {RESIZE_MAX} 以下)"), "logical": "真偽 (既定 false = 物理ピクセル)。true なら論理の大きさで、窓が載っている画面の有効 DPI / 96 で物理に換算する (四捨五入)。換算後が上限を超えれば実行時に 3 (validate と dry_run では見えない)。DPI を読めなければ 8", "area": "client | frame (既定 client = 中身。frame は見えている枠)", "備考": "左上は動かさず、前面も Z 順も変えず、入力も送らない。最小化・最大化の窓は 7 (reason minimized / maximized。元に戻さない)、無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding。要求が後から効いて重なるので送らない)、対象が前面で人が操作中なら 10、見つからなければ 12、大きさの読みが壊れていれば (中身か枠が外側より大きい) 8。成功の出力の resized[] に frame と client (物理の矩形)、requested (物理の狙い)、dpi、exact (1 秒のうちに基準が狙いに届いたか。false なら frame と client が実際の大きさ) が入る", "例": { "type": "resize", "process": "notepad.exe", "width": 1280, "height": 720, "logical": true } },
+            "minimize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、minimized の title は null", "hwnd": HWND_NOTE, "備考": "窓を最小化する (入力は送らない)。対象 (か対象が開いたダイアログ) が前面なら、人の最小化のボタンと同じく前面は次の窓に移る (許可の外の窓に移れば、続く入力は 7。そのときは focus する)。前面でなければ前面は変えない。もう最小化なら何も送らず成功 (changed: false)。最大化の窓も最小化する。無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding)、対象が前面で人が操作中なら 10、見つからなければ 12。成功の出力の minimized[] に changed、reached (1 秒のうちに最小化に届いたか)、maximized が入る", "例": { "type": "minimize", "process": "notepad.exe" } },
             "clipboard": { "text": format!("置く文 (1 以上 {CLIPBOARD_MAX_CHARS} 以下の文字。数えるのは文字 (char) で UTF-16 の単位ではない。設定の limits.max_text_len も掛かり、超えれば 4。改行とタブ以外の制御文字は 3。改行 (LF・CR) を含めば enter、タブを含めば tab のキーの規則も掛かる (断られれば 4))"), "備考": "クリップボードに CF_UNICODETEXT で置く。単独の LF と CR は CRLF にそろえる。Win+V の履歴とクラウドの同期から外す印を付ける。元の中身は戻さない (失われる)。入力は送らず、前面も変えない。貼るのは続く key ctrl+v (届く先の判定とパスワード欄の判定は key が通す)。入力の前に置く ([clipboard, click 欄, key ctrl+v])。人が操作中 (capture.min_idle_ms。ai-cu 自身の入力の直後も含む) なら 10 で何も置かない。別のアプリがクリップボードを開いていて 1 秒試し直しても開けなければ 8 (reason clipboard_busy。中身は変わらない)。空にした後に置けなければ 8 (partial。クリップボードは空)。成功の出力の clipboard[] に chars (CRLF にそろえた後の文字数)、lines、history_excluded が入る (置いた文は出さない)。置いた文は他のアプリから読めるので、秘密を置かない", "例": { "type": "clipboard", "text": "1 行目\n2 行目" } }
         },
         "key_names": format!("{}。修飾: {}", usable_key_names(), usable_modifier_names()),
@@ -4640,6 +4641,12 @@ mod tests {
         // resize の項目の例も 1 操作として読める (D-150)
         let resize = json!({ "version": 1, "actions": [s["actions"]["resize"]["例"].clone()] });
         assert!(Script::from_json(&resize.to_string()).is_ok(), "{resize}");
+        // minimize の項目の例も 1 操作として読める (D-182)
+        let minimize = json!({ "version": 1, "actions": [s["actions"]["minimize"]["例"].clone()] });
+        assert!(
+            Script::from_json(&minimize.to_string()).is_ok(),
+            "{minimize}"
+        );
     }
 
     /// 一手ずつの操作 (D-052): 操作ごとのサブコマンドは、1 操作の操作列に組み立てられる (JSON の書式と同じ意味)
@@ -5144,6 +5151,7 @@ mod tests {
             &a["focus"],
             &a["close"],
             &a["resize"],
+            &a["minimize"],
             &a["wait_for"],
             &a["screenshot"]["window"],
             &a["wait_stable"]["window"],
@@ -5490,11 +5498,11 @@ mod tests {
         assert!(title.contains("届く前に閉じうる"), "{title}");
     }
 
-    /// `schema()` の focus / close / resize の title は撮影の許可が要ることを書き、wait_for には書かない (D-152)
+    /// `schema()` の focus / close / resize / minimize の title は撮影の許可が要ることを書き、wait_for には書かない (D-152)
     #[test]
     fn schema_title_mentions_capture_permission() {
         let s = schema();
-        for kind in ["focus", "close", "resize"] {
+        for kind in ["focus", "close", "resize", "minimize"] {
             let title = s["actions"][kind]["title"].as_str().unwrap();
             assert!(title.contains("general.capture_enabled"), "{kind}: {title}");
         }

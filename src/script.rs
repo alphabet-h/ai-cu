@@ -518,6 +518,18 @@ pub enum Action {
         /// 置く文 (1 以上 `CLIPBOARD_MAX_CHARS` 以下の文字。改行とタブ以外の制御文字は使えない)
         text: String,
     },
+    /// 許可されたアプリのウィンドウを最小化する (D-182)。入力は送らない。対象 (か対象が開いたダイアログ) が前面なら
+    /// 人の最小化のボタンと同じく次の窓が前面になり、そうでなければ前面を動かさない。もう最小化なら何もしない
+    Minimize {
+        /// 実行ファイル名 (`focus` と同じ探し方)
+        process: String,
+        /// 題名に含む文字列 (大文字小文字を無視)。省略すると、そのプロセスの最前のウィンドウ
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// `windows` の hwnd。process (と title) にも合う窓だけに解く (D-180)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
+    },
 }
 
 /// 操作の種類。設定の `actions` リストで使う名前 (D-028)。
@@ -539,10 +551,11 @@ pub enum ActionKind {
     WaitChange,
     Resize,
     Clipboard,
+    Minimize,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 16] = [
+    pub const ALL: [ActionKind; 17] = [
         ActionKind::Click,
         ActionKind::DoubleClick,
         ActionKind::Drag,
@@ -559,6 +572,7 @@ impl ActionKind {
         ActionKind::WaitChange,
         ActionKind::Resize,
         ActionKind::Clipboard,
+        ActionKind::Minimize,
     ];
 
     pub fn name(self) -> &'static str {
@@ -579,6 +593,7 @@ impl ActionKind {
             ActionKind::WaitChange => "wait_change",
             ActionKind::Resize => "resize",
             ActionKind::Clipboard => "clipboard",
+            ActionKind::Minimize => "minimize",
         }
     }
 
@@ -594,8 +609,8 @@ impl ActionKind {
     }
 
     /// 本物のマウスかキーボードを動かすか (`focus` は前面を変え、`close` はウィンドウを閉じ、`resize` は窓の大きさを
-    /// 変え、`clipboard` はクリップボードを書き換えるが、入力は送らない。`wait_for` は読むだけ。`wait_stable` と
-    /// `wait_change` は撮るだけ)。
+    /// 変え、`minimize` は窓を最小化し、`clipboard` はクリップボードを書き換えるが、入力は送らない。`wait_for` は
+    /// 読むだけ。`wait_stable` と `wait_change` は撮るだけ)。
     pub fn is_input(self) -> bool {
         !matches!(
             self,
@@ -604,6 +619,7 @@ impl ActionKind {
                 | ActionKind::Focus
                 | ActionKind::Close
                 | ActionKind::Resize
+                | ActionKind::Minimize
                 | ActionKind::Clipboard
                 | ActionKind::WaitFor
                 | ActionKind::WaitStable
@@ -631,6 +647,7 @@ impl Action {
             Action::WaitChange { .. } => ActionKind::WaitChange,
             Action::Resize { .. } => ActionKind::Resize,
             Action::Clipboard { .. } => ActionKind::Clipboard,
+            Action::Minimize { .. } => ActionKind::Minimize,
         }
     }
 
@@ -931,6 +948,19 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                 return Some("clipboard の text に改行とタブ以外の制御文字は使えない".into());
             }
             None
+        }
+        Action::Minimize {
+            process,
+            title,
+            hwnd,
+        } => {
+            if process.trim().is_empty() {
+                return Some("minimize の process が空".into());
+            }
+            if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                return Some("minimize の title は省略するか、空でない文字列にする".into());
+            }
+            hwnd_issue("minimize", *hwnd)
         }
         _ => None,
     }
@@ -1419,7 +1449,7 @@ mod tests {
         assert_eq!(ActionKind::Resize.name(), "resize");
         assert_eq!(ActionKind::parse("Resize"), Some(ActionKind::Resize));
         assert!(!ActionKind::Resize.is_input(), "入力は送らない");
-        assert_eq!(ActionKind::ALL.len(), 16);
+        assert_eq!(ActionKind::ALL.len(), 17);
         assert_eq!(ActionKind::ALL[14], ActionKind::Resize);
         let full = one_action(
             r#"{"type":"resize","process":"a","title":"メモ","width":1,"height":16384,"logical":true,"area":"frame"}"#,
@@ -1499,6 +1529,65 @@ mod tests {
         }
     }
 
+    /// minimize (D-182): process・任意の title・任意の hwnd だけを読む。process と title は空にできず、
+    /// 大きさの欄などの未知のフィールドは読めない。入力は送らず、ALL の末尾に置く
+    #[test]
+    fn script_parses_minimize_and_rejects_bad_shapes() {
+        let a = one_action(r#"{"type":"minimize","process":"notepad.exe"}"#).unwrap();
+        assert_eq!(
+            a,
+            Action::Minimize {
+                process: "notepad.exe".into(),
+                title: None,
+                hwnd: None,
+            }
+        );
+        assert!(shape_issue(&a).is_none());
+        assert_eq!(a.kind(), ActionKind::Minimize);
+        assert!(a.mouse_points().is_empty());
+        assert_eq!(ActionKind::Minimize.name(), "minimize");
+        assert_eq!(ActionKind::parse("Minimize"), Some(ActionKind::Minimize));
+        assert!(!ActionKind::Minimize.is_input(), "入力は送らない");
+        assert_eq!(ActionKind::ALL[16], ActionKind::Minimize);
+        let full =
+            one_action(r#"{"type":"minimize","process":"a","title":"メモ","hwnd":48}"#).unwrap();
+        assert!(shape_issue(&full).is_none(), "{full:?}");
+        assert_eq!(serde_json::to_value(&full).unwrap()["hwnd"], 48);
+        assert!(
+            serde_json::to_value(&a).unwrap().get("title").is_none(),
+            "省いた title は書き出さない"
+        );
+        for (bad, head) in [
+            (
+                r#"{"type":"minimize","process":" "}"#,
+                "minimize の process が空",
+            ),
+            (
+                r#"{"type":"minimize","process":"a","title":""}"#,
+                "minimize の title",
+            ),
+            (
+                r#"{"type":"minimize","process":"a","title":" "}"#,
+                "minimize の title",
+            ),
+            (
+                r#"{"type":"minimize","process":"a","hwnd":0}"#,
+                "minimize の hwnd",
+            ),
+        ] {
+            let a = one_action(bad).unwrap();
+            let m = shape_issue(&a).unwrap_or_default();
+            assert!(m.starts_with(head), "{bad}: {m}");
+        }
+        for json in [
+            r#"{"type":"minimize","process":"a","width":1}"#,
+            r#"{"type":"minimize"}"#,
+            r#"{"type":"minimize","process":"a","hwnd":-1}"#,
+        ] {
+            assert!(one_action(json).is_err(), "{json}");
+        }
+    }
+
     /// clipboard (D-157): 文字数は `char` の数で数える (絵文字 1 つは 1。UTF-16 では 2)。65536 個の絵文字は通り、
     /// 65537 個の ASCII は形の誤り
     #[test]
@@ -1534,7 +1623,7 @@ mod tests {
         assert_eq!(ActionKind::parse("clipboard"), Some(ActionKind::Clipboard));
         assert_eq!(ActionKind::parse("Clipboard"), Some(ActionKind::Clipboard));
         assert!(!ActionKind::Clipboard.is_input(), "入力は送らない");
-        assert_eq!(ActionKind::ALL.last(), Some(&ActionKind::Clipboard));
+        assert_eq!(ActionKind::ALL[15], ActionKind::Clipboard);
         for ok in ["a\nb", "a\r\nb", "a\rb", "a\tb", "日本語"] {
             assert_eq!(
                 shape_issue(&Action::Clipboard { text: ok.into() }),
@@ -1746,7 +1835,7 @@ mod tests {
         assert_eq!(ActionKind::parse("wait-for"), Some(ActionKind::WaitFor));
         assert_eq!(ActionKind::parse("WAIT_FOR"), Some(ActionKind::WaitFor));
         assert!(!ActionKind::WaitFor.is_input(), "読むだけで何も送らない");
-        assert_eq!(ActionKind::ALL.len(), 16);
+        assert_eq!(ActionKind::ALL.len(), 17);
         // 出力 (serialize) では省いた項目を出さず、名前が type に戻る
         let v = serde_json::to_value(&s.actions[0]).unwrap();
         assert_eq!(

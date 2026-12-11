@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::device::{
     BackendError, ClipboardSet, Clock, CoverTraits, Desktop, HelperOutcome, Image, Indicator,
-    InputDesktop, InputEvent, InputLock, InputSink, StackWindow, TopWindow, WindowInfo,
+    InputDesktop, InputEvent, InputLock, InputSink, ShowCmd, StackWindow, TopWindow, WindowInfo,
     WindowPresence,
 };
 use crate::elements::{
@@ -18,7 +18,7 @@ use crate::geometry::{Point, Rect, bounding, visible_parts};
 use crate::hint::{Hint, Surface, hint};
 use crate::plan::{
     CLIPBOARD_OPEN_MS, CLOSE_AFTER_OWN_INPUT_MS, CLOSE_SETTLE_MS, FOCUS_SETTLE_MS,
-    OCCLUDED_GRACE_MS, RESIZE_SETTLE_MS, Step, Target, Until, WAIT_FOR_POLL_MS,
+    OCCLUDED_GRACE_MS, RESIZE_SETTLE_MS, SHOW_SETTLE_MS, Step, Target, Until, WAIT_FOR_POLL_MS,
     WAIT_SCREEN_POLL_MS,
 };
 use crate::policy::Policy;
@@ -434,13 +434,14 @@ pub fn check_named_process(policy: &Policy, process: &str) -> Result<(), AppErro
         .map_err(|d| d.into_error(ErrorKind::PolicyDenied))
 }
 
-/// focus / close / resize の結果に出す窓の題名 (D-152)。撮影の許可 (`windows` と同じ) が無ければ None
-/// (JSON の null) にし、許可された窓の題名を読ませない。3 つの結果 (`FocusInfo`、`CloseInfo`、`ResizeInfo`) が通る
+/// focus / close / resize / minimize の結果に出す窓の題名 (D-152)。撮影の許可 (`windows` と同じ) が無ければ None
+/// (JSON の null) にし、許可された窓の題名を読ませない。4 つの結果 (`FocusInfo`、`CloseInfo`、`ResizeInfo`、
+/// `ShowInfo`) が通る
 fn shown_title(policy: &Policy, w: &WindowInfo) -> Option<String> {
     policy.titles_readable().then(|| w.title.clone())
 }
 
-/// focus / close / resize の失敗の message に書く対象の表示 (D-152)。撮影の許可が無ければ題名を外し、
+/// focus / close / resize / minimize の失敗の message に書く対象の表示 (D-152)。撮影の許可が無ければ題名を外し、
 /// process と hwnd だけにする
 fn target_label(policy: &Policy, w: &WindowInfo) -> String {
     if policy.titles_readable() {
@@ -919,6 +920,9 @@ pub struct RunReport {
     /// `resize` で大きさを変えたウィンドウ (操作の順。D-150)。無ければ出力に出さない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resized: Vec<ResizeInfo>,
+    /// `minimize` で最小化したウィンドウ (操作の順。D-182)。無ければ出力に出さない
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub minimized: Vec<ShowInfo>,
     /// `clipboard` で文字を置いた記録 (操作の順。D-157)。無ければ出力に出さない。置いた文は入れない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub clipboard: Vec<ClipboardInfo>,
@@ -1015,6 +1019,22 @@ pub struct ResizeInfo {
     pub client: Rect,
     /// 基準の大きさが狙いと一致したか。偽なら `frame` / `client` が実際の大きさ (アプリの最小の大きさなど)
     pub exact: bool,
+}
+
+/// `minimize` (と `restore`) で表示の状態を変えたウィンドウ (D-182)。`reached` と `maximized` は読み直しの最後の読み
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShowInfo {
+    pub action_index: usize,
+    pub hwnd: usize,
+    pub process: String,
+    /// 窓の題名。撮影の許可が無ければ null (キーは残す。D-152)
+    pub title: Option<String>,
+    /// 要求を送ったか。偽なら、もう目的の状態だったので何も送っていない
+    pub changed: bool,
+    /// 最後の読みで目的の状態 (minimize なら最小化) か。偽ならアプリが拒んだか、上限 (1000 ms) までに届かなかった
+    pub reached: bool,
+    /// 最後の読みで最大化されているか (`IsZoomed`)
+    pub maximized: bool,
 }
 
 /// 検証の問題を 1 つのエラーにまとめる (問題が無ければ None)。種類は形の誤りを優先し、添字と次の手は最初の問題のもの。
@@ -1715,6 +1735,7 @@ struct Ctx<'h> {
     closed: Vec<CloseInfo>,
     waited: Vec<WaitInfo>,
     resized: Vec<ResizeInfo>,
+    minimized: Vec<ShowInfo>,
     clipboard: Vec<ClipboardInfo>,
     /// run の残りの `trace` の名前の文字数 (始めは `MAX_TRACE_CHARS`)。trace つきの wait_for が記録を返すたびに、
     /// 残した件の名前の文字数を引く (D-169)
@@ -1733,6 +1754,7 @@ impl Ctx<'_> {
             closed: std::mem::take(&mut self.closed),
             waited: std::mem::take(&mut self.waited),
             resized: std::mem::take(&mut self.resized),
+            minimized: std::mem::take(&mut self.minimized),
             clipboard: std::mem::take(&mut self.clipboard),
             elapsed_ms: now_ms.saturating_sub(self.start_ms),
             error_shot: None,
@@ -1750,6 +1772,14 @@ struct ResizeSpec<'a> {
     height: u32,
     logical: bool,
     area: ResizeArea,
+}
+
+/// `minimize` (と `restore`) の名指し (`Step::Minimize` のフィールドの借用。D-182)
+struct NamedTarget<'a> {
+    process: &'a str,
+    title: Option<&'a str>,
+    /// `windows` の hwnd での名指し (D-180)
+    hwnd: Option<u64>,
 }
 
 /// 論理の大きさを物理に換算する (D-150)。四捨五入 `(v * dpi + 48) / 96`。u64 で計算するので溢れない
@@ -1909,7 +1939,7 @@ impl Executor<'_> {
     /// `execute_with` に加えて、失敗の次の手 (hint) の文を `opts.surface` (CLI か MCP か) で選び (D-056)、
     /// 画面を変える操作の前に枠と予告の間を入れる (D-093。残す時間と予告の省略は `opts`)。
     /// 判定と送るものは `surface` に依らない。
-    /// 画面を変える操作 (入力のバッチ、focus、close、resize、clipboard) を含む実行は、検証の後で入力の錠 (別の ai-cu との排他) を取ってから
+    /// 画面を変える操作 (入力のバッチ、focus、close、resize、minimize、clipboard) を含む実行は、検証の後で入力の錠 (別の ai-cu との排他) を取ってから
     /// 操作の前の判定に進み、成否によらず終わりに解く (D-113)
     pub fn execute_on(
         &mut self,
@@ -1930,6 +1960,7 @@ impl Executor<'_> {
                     | Step::Focus { .. }
                     | Step::Close { .. }
                     | Step::Resize { .. }
+                    | Step::Minimize { .. }
                     | Step::Clipboard { .. }
             )
         });
@@ -2096,6 +2127,7 @@ impl Executor<'_> {
             closed: Vec::new(),
             waited: Vec::new(),
             resized: Vec::new(),
+            minimized: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -2347,6 +2379,19 @@ impl Executor<'_> {
                             area: *area,
                         };
                         self.resize(i, &spec, state, ctx).map_err(|e| e.at(i))?
+                    }
+                    // resize と同じく入力を送らないので、入力デスクトップの判定は通さない (D-182)
+                    Step::Minimize {
+                        process,
+                        title,
+                        hwnd,
+                    } => {
+                        let target = NamedTarget {
+                            process,
+                            title: title.as_deref(),
+                            hwnd: *hwnd,
+                        };
+                        self.minimize(i, &target, state, ctx).map_err(|e| e.at(i))?
                     }
                     // close と同じく入力を送らないので、入力デスクトップの判定は通さない (D-157)
                     Step::Clipboard { text, chars, lines } => self
@@ -3225,7 +3270,9 @@ impl Executor<'_> {
     /// 人も閉じるボタンや縁を押せない) は 7 (`target_disabled`)。対象か、対象に所有されたダイアログが前面で、人が
     /// 操作中 (`capture.min_idle_ms`) なら 10。`refusal` は文の結び (「閉じない」など)、`hints` は (無効, 操作中) の次の手。
     /// `own_input_end_ms` は同じ実行で自分の入力の束を送り終えた時刻 (人の入力を見た実行では None。
-    /// `State::own_input_exemption`)。その後に入力が無ければ (`own_input_is_last`) 操作中に数えない (D-172)
+    /// `State::own_input_exemption`)。その後に入力が無ければ (`own_input_is_last`) 操作中に数えない (D-172)。
+    /// 2 つの判定は `refuse_if_disabled` と `refuse_if_user_active` で、minimize は前面の読みを自分で持つので
+    /// それらを直に呼ぶ (D-182)
     fn refuse_if_disabled_or_active(
         &self,
         w: &WindowInfo,
@@ -3236,16 +3283,9 @@ impl Executor<'_> {
         own_input_end_ms: Option<u64>,
     ) -> Result<(), AppError> {
         let (disabled, active) = hints;
-        if !self.desktop.window_enabled(w.hwnd).map_err(backend_error)? {
-            return Err(AppError::new(
-                ErrorKind::ForegroundGuard,
-                format!("対象 ({describe}) は無効 (多くはダイアログを開いている) なので{refusal}"),
-            )
-            .with_reason(reason::TARGET_DISABLED)
-            .with_hint(hint(disabled, surface)));
-        }
-        let min_idle = self.policy.capture_min_idle_ms();
-        if min_idle == 0 {
+        self.refuse_if_disabled(w, describe, refusal, disabled, surface)?;
+        // 無操作を求めない設定では前面を読まない
+        if self.policy.capture_min_idle_ms() == 0 {
             return Ok(());
         }
         let in_front = self
@@ -3254,21 +3294,66 @@ impl Executor<'_> {
             .map_err(backend_error)?
             .is_some_and(|fg| self.front_is(&fg, w));
         if in_front {
-            let idle = self.desktop.idle_ms().map_err(backend_error)?;
-            // 最後の入力が同じ実行の自分の入力の束なら、人の操作に数えない (D-172)
-            let own_last = own_input_end_ms.is_some_and(|end| {
-                own_input_is_last(idle, self.clock.now_ms().saturating_sub(end))
-            });
-            if user_active(idle, min_idle) && !own_last {
-                return Err(AppError::new(
-                    ErrorKind::UserActive,
-                    format!(
-                        "対象 ({describe}) が前面にあり、人が操作中なので{refusal} (最後の入力から {idle} ms。{min_idle} ms 以上の無操作が要る: capture.min_idle_ms)"
-                    ),
-                )
-                .with_detail(idle_detail(idle, min_idle))
-                .with_hint(hint(active, surface)));
-            }
+            self.refuse_if_user_active(describe, refusal, active, surface, own_input_end_ms, true)?;
+        }
+        Ok(())
+    }
+
+    /// 無効な窓 (モーダルのダイアログを開いている) は 7 (`target_disabled`。D-062、D-150、D-182)。
+    /// `refusal` は文の結び、`disabled` は次の手
+    fn refuse_if_disabled(
+        &self,
+        w: &WindowInfo,
+        describe: &str,
+        refusal: &str,
+        disabled: Hint,
+        surface: Surface,
+    ) -> Result<(), AppError> {
+        if !self.desktop.window_enabled(w.hwnd).map_err(backend_error)? {
+            return Err(AppError::new(
+                ErrorKind::ForegroundGuard,
+                format!("対象 ({describe}) は無効 (多くはダイアログを開いている) なので{refusal}"),
+            )
+            .with_reason(reason::TARGET_DISABLED)
+            .with_hint(hint(disabled, surface)));
+        }
+        Ok(())
+    }
+
+    /// 人が操作中 (`capture.min_idle_ms`) なら 10 (D-062、D-150、D-182)。前面かどうかは見ない (掛けるかは呼ぶ側が
+    /// 決める)。`in_front` が真なら文に「対象 (…) が前面にあり、」と書く (close と resize の今の文)。
+    /// `own_input_end_ms` の免除は `refuse_if_disabled_or_active` と同じ (D-172)
+    fn refuse_if_user_active(
+        &self,
+        describe: &str,
+        refusal: &str,
+        active: Hint,
+        surface: Surface,
+        own_input_end_ms: Option<u64>,
+        in_front: bool,
+    ) -> Result<(), AppError> {
+        let min_idle = self.policy.capture_min_idle_ms();
+        if min_idle == 0 {
+            return Ok(());
+        }
+        let idle = self.desktop.idle_ms().map_err(backend_error)?;
+        // 最後の入力が同じ実行の自分の入力の束なら、人の操作に数えない (D-172)
+        let own_last = own_input_end_ms
+            .is_some_and(|end| own_input_is_last(idle, self.clock.now_ms().saturating_sub(end)));
+        if user_active(idle, min_idle) && !own_last {
+            let front = if in_front {
+                format!("対象 ({describe}) が前面にあり、")
+            } else {
+                String::new()
+            };
+            return Err(AppError::new(
+                ErrorKind::UserActive,
+                format!(
+                    "{front}人が操作中なので{refusal} (最後の入力から {idle} ms。{min_idle} ms 以上の無操作が要る: capture.min_idle_ms)"
+                ),
+            )
+            .with_detail(idle_detail(idle, min_idle))
+            .with_hint(hint(active, surface)));
         }
         Ok(())
     }
@@ -3464,8 +3549,148 @@ impl Executor<'_> {
         Ok(())
     }
 
+    /// 許可されたウィンドウを最小化する (D-182)。入力は送らない。resize と同じ順で探して判定し (名指しの候補、
+    /// `check_window`)、状態を読む。もう最小化なら何も送らず成功 (`changed: false`)。最大化の窓も最小化する。
+    /// 応答しない窓は 7 (`not_responding`)、無効な窓は 7 (`target_disabled`)。前面を 1 回だけ読み、対象 (か対象が
+    /// 開いたダイアログ) が前面なら、人が操作中は 10 で断り、送るのは `SW_MINIMIZE` (人の最小化のボタンと同じく次の窓が
+    /// 前面になる)。前面でなければ無操作の判定は掛けず、`SW_SHOWMINNOACTIVE` (前面を動かさない)。要求を置いた後は
+    /// `SHOW_SETTLE_MS` まで `STOP_POLL_MS` ごとに読み直し、最小化に届けば抜ける。届かなくても成功のまま `reached: false`
+    fn minimize(
+        &mut self,
+        i: usize,
+        target: &NamedTarget<'_>,
+        state: &mut State,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), AppError> {
+        let surface = ctx.surface;
+        let not_found = |message: String| {
+            AppError::new(ErrorKind::WindowNotFound, message)
+                .with_hint(hint(Hint::MinimizeNotFound, surface))
+        };
+        let (process, title, hwnd) = (target.process, target.title, target.hwnd);
+        // 題名での名指しは撮影の許可が要る (検証の守りの重ね。探す前に断る。D-152)
+        refuse_title_naming(self.policy, title.is_some())?;
+        // 名指しの候補は resize と同じ (D-139、D-180)
+        let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
+        let Some(w) = self
+            .desktop
+            .find_window(process, title, &|w| {
+                named_target_admitted(policy, w, host_pids, self_hwnd, hwnd)
+            })
+            .map_err(backend_error)?
+        else {
+            return Err(not_found(format!(
+                "最小化する対象が見つからない (process={process:?}, title={title:?}{})。{NAMED_WINDOW_SCOPE_NOTE}",
+                hwnd_shown(hwnd)
+            )));
+        };
+        // 最小化してよい相手か。resize と同じ判定 (設定、自分の端末、起動した側、管理者権限)
+        self.check_window(&w.info, ctx, "最小化する対象", Hint::MinimizeDenied)?;
+        // 撮影の許可が無ければ題名を外す (D-152)
+        let describe = target_label(policy, &w.info);
+        let Some(g) = self
+            .desktop
+            .window_geometry(w.info.hwnd)
+            .map_err(backend_error)?
+        else {
+            return Err(not_found(format!(
+                "対象 ({describe}) の状態を読む前に窓が消えた"
+            )));
+        };
+        let info = |changed: bool, reached: bool, maximized: bool| ShowInfo {
+            action_index: i,
+            hwnd: w.info.hwnd,
+            process: w.info.process.clone(),
+            title: shown_title(policy, &w.info),
+            changed,
+            reached,
+            maximized,
+        };
+        // もう最小化なら何も送らない (べき等)
+        if g.minimized {
+            ctx.minimized.push(info(false, true, g.maximized));
+            return Ok(());
+        }
+        // 応答しない窓へ置いた要求は列に残り、後から効いて送り直しと重なるので送らない (resize と同じ)
+        if g.hung {
+            return Err(AppError::new(
+                ErrorKind::ForegroundGuard,
+                format!("対象 ({describe}) は応答していない。最小化の要求を送っていない"),
+            )
+            .with_reason(reason::NOT_RESPONDING)
+            .with_hint(hint(Hint::MinimizeNotResponding, surface)));
+        }
+        // モーダルのダイアログを開いている窓は、人も最小化のボタンを押せない
+        self.refuse_if_disabled(
+            &w.info,
+            &describe,
+            "最小化しない",
+            Hint::MinimizeDisabled,
+            surface,
+        )?;
+        // 前面は 1 回だけ読み、無操作の判定と送る種類の両方に使う
+        let in_front = self
+            .desktop
+            .foreground_window()
+            .map_err(backend_error)?
+            .is_some_and(|fg| self.front_is(&fg, &w.info));
+        if in_front {
+            self.refuse_if_user_active(
+                &describe,
+                "最小化しない",
+                Hint::MinimizeUserActive,
+                surface,
+                state.own_input_exemption(),
+                true,
+            )?;
+        }
+        // Microsoft Learn の ShowWindow: SW_MINIMIZE は「activates the next top-level window in the Z order」、
+        // SW_SHOWMINNOACTIVE は「the window is not activated」。前面でない窓の最小化で前面を動かさない
+        let cmd = if in_front {
+            ShowCmd::Minimize
+        } else {
+            ShowCmd::MinimizeNoActivate
+        };
+        if !self
+            .desktop
+            .show_window(w.info.hwnd, cmd)
+            .map_err(backend_error)?
+        {
+            return Err(not_found(format!(
+                "対象 ({describe}) に最小化の要求を置けなかった (窓が閉じられた)"
+            )));
+        }
+        // 要求を置いた (この後の待ちで止まっても、最小化の要求は届いている。D-065)
+        ctx.partial = true;
+        let mut waited = 0;
+        let last = loop {
+            let Some(now) = self
+                .desktop
+                .window_geometry(w.info.hwnd)
+                .map_err(backend_error)?
+            else {
+                // 要求は置いてあるので、「最小化していない」で始まる MinimizeNotFound の文は使わない
+                return Err(AppError::new(
+                    ErrorKind::WindowNotFound,
+                    format!("対象 ({describe}) は、最小化の要求を置いた後に窓が消えた"),
+                )
+                .with_hint(hint(Hint::MinimizeGoneAfterRequest, surface)));
+            };
+            if now.minimized || waited >= SHOW_SETTLE_MS {
+                break now;
+            }
+            self.clock.sleep_ms(STOP_POLL_MS);
+            waited += STOP_POLL_MS;
+            self.check_stop(state, ctx)?;
+        };
+        ctx.minimized
+            .push(info(true, last.minimized, last.maximized));
+        Ok(())
+    }
+
     /// 前面の窓 `fg` が対象 `target` か、対象に所有された窓 (対象が開いたダイアログ) か (D-062、D-167)。
-    /// pid が 0 でなく対象と同じで、hwnd が同じか、所有者の根が対象。close / resize の無操作の判定と
+    /// pid が 0 でなく対象と同じで、hwnd が同じか、所有者の根が対象。close / resize の無操作の判定、
+    /// minimize の無操作の判定と送る種類 (SW_MINIMIZE か SW_SHOWMINNOACTIVE か) の選択、
     /// wait_for の前面の段が共有する (focus の `reached` は副作用があるので寄せない)
     fn front_is(&self, fg: &WindowInfo, target: &WindowInfo) -> bool {
         fg.pid != 0
@@ -6613,6 +6838,461 @@ mod tests {
         assert_eq!(world.borrow().resize_calls.len(), 1);
     }
 
+    // --- minimize (D-182) ---
+
+    /// 最小化する対象のメモ帳 (0x20) がある world。前面は端末 (resize_world と同じ)
+    fn minimize_world() -> World {
+        resize_world(Some(96))
+    }
+
+    fn minimize_json(extra: &str) -> Script {
+        script(&format!(
+            r#"{{"type":"minimize","process":"notepad.exe","title":"a.txt"{extra}}}"#
+        ))
+    }
+
+    fn minimize_hint(h: Hint) -> Option<&'static str> {
+        Some(hint(h, Surface::Cli))
+    }
+
+    /// 前面が対象でなければ (端末)、前面を動かさない SW_SHOWMINNOACTIVE を送り、無操作の判定は掛けない
+    #[test]
+    fn minimize_uses_no_activate_when_target_not_front() {
+        let mut w = minimize_world();
+        w.idle_ms = 0;
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        let report = r.unwrap();
+        assert!(report.minimized[0].changed && report.minimized[0].reached);
+        let w = world.borrow();
+        assert_eq!(w.show_calls, vec![(0x20, ShowCmd::MinimizeNoActivate)]);
+        assert_eq!(
+            w.foreground.as_ref().unwrap().hwnd,
+            0x10,
+            "前面は端末のまま"
+        );
+    }
+
+    /// 対象が前面なら、人が操作中は 10 で何も送らない。無操作が足りれば SW_MINIMIZE (人の最小化のボタンと同じ)。
+    /// 前面は 1 回だけ読む (もう最小化で読まずに終わる実行との差が 1)
+    #[test]
+    fn minimize_front_target_requires_idle_and_uses_minimize() {
+        let front_world = |idle_ms: u64| {
+            let mut w = minimize_world();
+            w.foreground = Some(w.top[0].info.clone());
+            w.idle_ms = idle_ms;
+            w.shared()
+        };
+        let world = front_world(1000);
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive);
+        assert_eq!(e.hint.as_deref(), minimize_hint(Hint::MinimizeUserActive));
+        assert!(
+            e.message
+                .contains("が前面にあり、人が操作中なので最小化しない"),
+            "{}",
+            e.message
+        );
+        assert!(world.borrow().show_calls.is_empty());
+        let world = front_world(60_000);
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        assert!(r.unwrap().minimized[0].reached);
+        let reads = world.borrow().foreground_calls;
+        assert_eq!(world.borrow().show_calls, vec![(0x20, ShowCmd::Minimize)]);
+        // もう最小化の窓では前面を読まずに終わる。その差が minimize の前面の読みの回数
+        let world = front_world(60_000);
+        world
+            .borrow_mut()
+            .geometry
+            .get_mut(&0x20)
+            .unwrap()
+            .minimized = true;
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        assert!(!r.unwrap().minimized[0].changed);
+        assert_eq!(
+            reads,
+            world.borrow().foreground_calls + 1,
+            "前面は 1 回だけ読む"
+        );
+    }
+
+    /// D-172: minimize も resize と同じ。前面の対象へ type した直後は最小化する
+    #[test]
+    fn minimize_right_after_own_input_in_same_run_minimizes() {
+        let mut w = minimize_world();
+        w.foreground = Some(w.top[0].info.clone());
+        w.input_resets_idle = true;
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(
+                r#"{"type":"type","text":"ab"},{"type":"minimize","process":"notepad.exe","title":"a.txt"}"#,
+            ),
+        );
+        assert!(r.unwrap().minimized[0].reached);
+        assert_eq!(world.borrow().show_calls, vec![(0x20, ShowCmd::Minimize)]);
+    }
+
+    /// D-172: minimize で、自分の入力の後の wait の間に人が触れたら 10。要求を置かない
+    #[test]
+    fn minimize_after_own_input_then_human_input_is_10() {
+        let mut w = minimize_world();
+        w.foreground = Some(w.top[0].info.clone());
+        w.input_resets_idle = true;
+        let world = w.shared();
+        human_input_after_send(&world, 1, 200);
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(
+                r#"{"type":"type","text":"ab"},{"type":"wait","ms":500},{"type":"minimize","process":"notepad.exe","title":"a.txt"}"#,
+            ),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.action_index, Some(2));
+        assert!(
+            e.hint
+                .as_deref()
+                .unwrap()
+                .ends_with(minimize_hint(Hint::MinimizeUserActive).unwrap()),
+            "{:?}",
+            e.hint
+        );
+        assert!(world.borrow().show_calls.is_empty());
+    }
+
+    /// 対象が前面: 呼びは (hwnd, Minimize) の 1 つ。入力は送らず、届けば待たない。結果に changed と reached
+    #[test]
+    fn minimize_minimizes_allowed_window_without_input() {
+        let mut w = minimize_world();
+        w.foreground = Some(w.top[0].info.clone());
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        let report = r.unwrap();
+        assert_eq!(
+            report.minimized,
+            vec![ShowInfo {
+                action_index: 0,
+                hwnd: 0x20,
+                process: "notepad.exe".into(),
+                title: Some("a.txt - メモ帳".into()),
+                changed: true,
+                reached: true,
+                maximized: false,
+            }]
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["minimized"][0]["changed"], true);
+        assert_eq!(json["minimized"][0]["reached"], true);
+        let w = world.borrow();
+        assert_eq!(w.show_calls, vec![(0x20, ShowCmd::Minimize)]);
+        assert!(w.sent.is_empty(), "入力を送らない: {:?}", w.sent);
+        assert!(w.focus_calls.is_empty());
+        assert!(w.now_ms < SHOW_SETTLE_MS, "届けば待たない: {}", w.now_ms);
+        drop(w);
+        // minimize の無い操作列の出力には minimized を出さない
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"wait","ms":1}"#),
+        );
+        assert!(
+            serde_json::to_value(r.unwrap())
+                .unwrap()
+                .get("minimized")
+                .is_none()
+        );
+    }
+
+    /// もう最小化の窓には何も送らず成功 (changed: false、reached: true)
+    #[test]
+    fn minimize_already_minimized_sends_nothing() {
+        let mut w = minimize_world();
+        w.geometry.get_mut(&0x20).unwrap().minimized = true;
+        w.top[0].minimized = true;
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        let report = r.unwrap();
+        let info = &report.minimized[0];
+        assert!(!info.changed);
+        assert!(info.reached);
+        assert!(world.borrow().show_calls.is_empty(), "送った呼びが 0 回");
+        assert_eq!(world.borrow().now_ms, 0);
+    }
+
+    /// 最大化の窓も断らずに最小化する。最後の読みの maximized は偽
+    #[test]
+    fn minimize_maximized_window_is_allowed() {
+        let mut w = minimize_world();
+        w.geometry.get_mut(&0x20).unwrap().maximized = true;
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        let report = r.unwrap();
+        assert!(report.minimized[0].changed && report.minimized[0].reached);
+        assert!(!report.minimized[0].maximized);
+        assert_eq!(world.borrow().show_calls.len(), 1);
+    }
+
+    /// 応答しない窓には要求を置かず 7 (`not_responding`)
+    #[test]
+    fn minimize_refuses_hung_window_without_sending() {
+        let mut w = minimize_world();
+        w.geometry.get_mut(&0x20).unwrap().hung = true;
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard);
+        assert_eq!(e.reason, Some(reason::NOT_RESPONDING));
+        assert_eq!(
+            e.hint.as_deref(),
+            minimize_hint(Hint::MinimizeNotResponding)
+        );
+        assert_eq!(progress(&e)["executed"], 0);
+        assert_eq!(progress(&e)["partial"], false);
+        assert!(world.borrow().show_calls.is_empty());
+    }
+
+    /// resize と同じ守り: 見つからない・設定の deny・自分の端末・起動した側は 12、管理者権限は 7、無効な窓は 7
+    /// (target_disabled)、前面で人が操作中は 10。どれも要求を置かない
+    #[test]
+    fn minimize_refuses_missing_denied_disabled_and_active_targets() {
+        let s = minimize_json("");
+        let world = minimize_world().shared();
+        let not_found = |e: AppError| {
+            assert_eq!(e.kind, ErrorKind::WindowNotFound, "{e}");
+            assert_eq!(e.hint.as_deref(), minimize_hint(Hint::MinimizeNotFound));
+            assert!(
+                e.message.ends_with(NAMED_WINDOW_SCOPE_NOTE),
+                "{}",
+                e.message
+            );
+        };
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"minimize","process":"notepad.exe","title":"b.txt"}"#),
+        );
+        not_found(r.unwrap_err());
+        let p = policy(&format!("{ENABLED}[deny]\nclasses=[\"TargetClass\"]\n"));
+        let (r, _) = exec(&world, &p, &mut StopSet::new(), &s);
+        not_found(r.unwrap_err());
+        let me = world.borrow().top[0].info.clone();
+        let (r, _) = exec_excluding(&world, &policy(ENABLED), &mut StopSet::new(), &s, Some(&me));
+        not_found(r.unwrap_err());
+        let (r, _) = exec_with(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &s,
+            None,
+            &[me.pid],
+        );
+        not_found(r.unwrap_err());
+        world.borrow_mut().disabled = vec![0x20];
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard);
+        assert_eq!(e.reason, Some(reason::TARGET_DISABLED));
+        assert_eq!(e.hint.as_deref(), minimize_hint(Hint::MinimizeDisabled));
+        assert!(e.message.ends_with("なので最小化しない"), "{}", e.message);
+        world.borrow_mut().disabled.clear();
+        world.borrow_mut().foreground = Some(me.clone());
+        world.borrow_mut().idle_ms = 1000;
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive);
+        assert_eq!(
+            e.detail.as_deref(),
+            Some(&serde_json::json!({"idle_ms": 1000, "min_idle_ms": 3000}))
+        );
+        world.borrow_mut().foreground = Some(terminal());
+        world.borrow_mut().top[0].info.elevated = Some(true);
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind.exit_code(), 7);
+        assert_eq!(e.hint.as_deref(), Some(ELEVATED_HINT));
+        assert!(
+            world.borrow().show_calls.is_empty(),
+            "どの拒否でも要求を置かない"
+        );
+    }
+
+    /// 要求を置いた後の読み直しで窓が消えたら、partial を立てたまま 12。要求を置けなければ partial なしの 12
+    #[test]
+    fn minimize_window_gone_after_request_is_12_with_partial() {
+        let mut w = minimize_world();
+        w.show_gone = true;
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WindowNotFound);
+        assert_eq!(
+            e.hint
+                .as_deref()
+                .map(|h| h.ends_with(hint(Hint::MinimizeGoneAfterRequest, Surface::Cli))),
+            Some(true)
+        );
+        let h = e.hint.as_deref().unwrap_or_default();
+        assert!(!h.contains("最小化していない"), "{h}");
+        assert!(
+            e.message.contains("要求を置いた後に窓が消えた"),
+            "{}",
+            e.message
+        );
+        assert_eq!(progress(&e)["partial"], true);
+        assert_eq!(world.borrow().show_calls.len(), 1);
+        let mut w = minimize_world();
+        w.show_fails = true;
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WindowNotFound);
+        assert_eq!(e.hint.as_deref(), minimize_hint(Hint::MinimizeNotFound));
+        assert_eq!(progress(&e)["partial"], false);
+    }
+
+    /// アプリが拒んだら、上限まで読み直して成功のまま reached: false
+    #[test]
+    fn minimize_reports_not_reached_when_app_ignores() {
+        let mut w = minimize_world();
+        w.show_ignored = true;
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        let report = r.unwrap();
+        assert!(report.minimized[0].changed);
+        assert!(!report.minimized[0].reached);
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["minimized"][0]["reached"],
+            false
+        );
+        let waited = world.borrow().now_ms;
+        assert!(
+            (SHOW_SETTLE_MS..SHOW_SETTLE_MS + 200).contains(&waited),
+            "上限まで読み直す: {waited}"
+        );
+    }
+
+    /// 届くのを待つ間も停止要因を見る。要求は置いてあるので partial
+    #[test]
+    fn minimize_wait_honors_stop_sources() {
+        let mut w = minimize_world();
+        w.show_ignored = true;
+        let world = w.shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterPolls(3)));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &minimize_json(""));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped);
+        assert_eq!(world.borrow().show_calls.len(), 1);
+        assert_eq!(progress(&e)["partial"], true);
+        assert!(world.borrow().now_ms < SHOW_SETTLE_MS, "上限より前に止まる");
+    }
+
+    /// D-152: 撮影の許可が無ければ、process だけの minimize は成功し、結果の title は null
+    #[test]
+    fn minimize_hides_title_without_capture() {
+        let s = script(r#"{"type":"minimize","process":"notepad.exe"}"#);
+        let world = minimize_world().shared();
+        let (r, _) = exec(&world, &policy(NO_CAPTURE), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        assert_eq!(report.minimized[0].hwnd, 0x20);
+        assert_eq!(report.minimized[0].title, None);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["minimized"][0].get("title"),
+            Some(&serde_json::Value::Null),
+            "{json}"
+        );
+        assert!(!json.to_string().contains("メモ帳"), "{json}");
+        let world = minimize_world().shared();
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        assert_eq!(
+            r.unwrap().minimized[0].title.as_deref(),
+            Some("a.txt - メモ帳")
+        );
+    }
+
+    /// minimize だけの操作列でも入力の錠と予告の枠を取る (D-093、D-113。`changes_screen`)
+    #[test]
+    fn input_lock_and_overlay_taken_for_minimize_only() {
+        let world = minimize_world().shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        assert_eq!(r.unwrap().minimized.len(), 1);
+        let w = world.borrow();
+        assert_eq!(w.lock_try_calls, 1, "minimize だけ");
+        assert_eq!(lock_releases(&w), 1);
+        assert_eq!(w.shows.len(), 1, "枠を出す");
+        assert_eq!(w.releases, vec![0]);
+        assert!(w.sent.is_empty());
+    }
+
     fn exec_on(
         world: &Rc<RefCell<World>>,
         stops: &mut StopSet,
@@ -8219,6 +8899,7 @@ mod tests {
                     closed: Vec::new(),
                     waited: Vec::new(),
                     resized: Vec::new(),
+                    minimized: Vec::new(),
                     clipboard: Vec::new(),
                     trace_chars_left: MAX_TRACE_CHARS,
                     trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -11439,6 +12120,7 @@ mod tests {
             closed: Vec::new(),
             waited: Vec::new(),
             resized: Vec::new(),
+            minimized: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -13763,6 +14445,7 @@ mod tests {
             closed: Vec::new(),
             waited: Vec::new(),
             resized: Vec::new(),
+            minimized: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: chars_left,
             trace_entries_left: entries_left,

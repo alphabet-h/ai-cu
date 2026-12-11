@@ -336,7 +336,7 @@ impl Field {
                 "道具の名前を , で区切る。",
             ],
             Field::IndicatorEnabled => vec![
-                "有効にすると、画面を変える操作 (マウス、キー、文字入力、focus、close、resize、clipboard) の前に、画面の縁に青い枠と案内の札を出す。",
+                "有効にすると、画面を変える操作 (マウス、キー、文字入力、focus、close、resize、minimize、clipboard) の前に、画面の縁に青い枠と案内の札を出す。",
                 "枠が出ていなければ予告の間を待ってから動かす。無効なら予告の間も音も無い。",
                 "どれかの層で有効なら出す (追加の層 (--config など) に [indicator] が無ければ、その層は既定の有効で加わる)。",
             ],
@@ -1362,6 +1362,25 @@ impl App {
                         lines.push(format!(
                             "⚠ actions[{}]: 狙い {}x{} ({}) に届かなかった (アプリの最小・最大の大きさなど。上の行が実際の大きさ)",
                             z.action_index, z.requested.width, z.requested.height, z.area
+                        ));
+                    }
+                }
+                for m in &r.minimized {
+                    lines.push(format!(
+                        "最小化した actions[{}]: {} {}{}",
+                        m.action_index,
+                        m.process,
+                        result_title(m.title.as_deref()),
+                        if m.changed {
+                            ""
+                        } else {
+                            " (もう最小化だった)"
+                        }
+                    ));
+                    if !m.reached {
+                        lines.push(format!(
+                            "⚠ actions[{}]: 最小化に届かなかった (アプリが拒んだなど。windows で minimized を確かめる)",
+                            m.action_index
                         ));
                     }
                 }
@@ -2511,6 +2530,17 @@ pub fn action_summary(a: &Action) -> String {
         }
         // 文そのものは出さない (D-157)。数えるのは CRLF にそろえる前の文字数 (検証の max_text_len と同じ)
         Action::Clipboard { text } => format!("{kind} {} 文字", text.chars().count()),
+        Action::Minimize {
+            process,
+            title,
+            hwnd,
+        } => {
+            let h = hwnd_label(*hwnd);
+            match title {
+                Some(t) => format!("{kind} {process} \"{t}\"{h}"),
+                None => format!("{kind} {process}{h}"),
+            }
+        }
     }
 }
 
@@ -2538,7 +2568,7 @@ fn hwnd_label(hwnd: Option<u64>) -> String {
     hwnd.map(|h| format!(" hwnd={h:#x}")).unwrap_or_default()
 }
 
-/// 結果の行に出す窓の題名 (close と resize)。撮影の許可が無く実行器が伏せた (None) なら「(題名は伏せた)」(D-152)
+/// 結果の行に出す窓の題名 (close、resize、minimize)。撮影の許可が無く実行器が伏せた (None) なら「(題名は伏せた)」(D-152)
 fn result_title(title: Option<&str>) -> String {
     match title {
         Some(t) => format!("\"{t}\""),
@@ -2662,6 +2692,9 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
         Some(FirstBatch::Resize) => {
             "最初の操作は resize: 前面は変えず、対象の窓の大きさを変える (最小化・最大化なら 7、前面で人が使っていれば 10、見つからなければ 12 で止まる)".into()
         }
+        Some(FirstBatch::Minimize) => {
+            "最初の操作は minimize: 対象の窓を最小化する (対象が前面なら前面は次の窓に移る。無効か応答しなければ 7、前面で人が使っていれば 10、見つからなければ 12 で止まる)".into()
+        }
         // clipboard はバッチを作らない (D-157)。clipboard を含むなら「待ちと撮影だけ」と書かない
         None if r.clipboards > 0 => "入力のバッチは無い (待ち、撮影、clipboard だけ)".into(),
         None => "入力のバッチは無い (待ちと撮影だけ)".into(),
@@ -2676,6 +2709,12 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
         lines.push(format!(
             "⚠ resize が {} 件: 窓の大きさを変える (前面は変えない)",
             r.resizes
+        ));
+    }
+    if r.minimizes > 0 {
+        lines.push(format!(
+            "⚠ minimize が {} 件: 窓を最小化する (対象が前面なら前面が移る)",
+            r.minimizes
         ));
     }
     if r.clipboards > 0 {
@@ -6175,6 +6214,7 @@ mod tests {
                 closed: Vec::new(),
                 waited: Vec::new(),
                 resized: Vec::new(),
+                minimized: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1,
                 error_shot: None,
@@ -6250,6 +6290,7 @@ mod tests {
                 closed: vec![c],
                 waited: Vec::new(),
                 resized: Vec::new(),
+                minimized: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -6325,6 +6366,7 @@ mod tests {
                 closed: Vec::new(),
                 waited: Vec::new(),
                 resized: vec![z],
+                minimized: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -6353,6 +6395,91 @@ mod tests {
         assert!(has(&text, "(題名は伏せた)"), "{text}");
         assert!(!has(&text, "None"), "{text}");
         assert!(!has(&text, "メモ帳"), "{text}");
+    }
+
+    /// minimize (D-182): 確認の画面は最小化することと前面が移りうることを言い、結果の画面は最小化した窓と、
+    /// もう最小化だったこと、届かなかったことを出す
+    #[test]
+    fn tui_confirm_and_result_describe_minimize() {
+        let r = report(
+            r#"{"type":"minimize","process":"notepad.exe","title":"a.txt"}"#,
+            ENABLED,
+        );
+        assert_eq!(r.first_batch, Some(FirstBatch::Minimize));
+        assert_eq!(r.minimizes, 1);
+        let lines = confirm_lines(&r).join("\n");
+        assert!(lines.contains("最初の操作は minimize"), "{lines}");
+        assert!(lines.contains("前面は次の窓に移る"), "{lines}");
+        assert!(lines.contains("minimize が 1 件"), "{lines}");
+        assert!(!lines.contains("待ちと撮影だけ"), "{lines}");
+        let mut a = app();
+        a.on_preflight(Ok(r));
+        a.update(&press(KeyCode::Char('y')));
+        a.set_self_window(Some(me()));
+        a.tick(RUN_COUNTDOWN_MS);
+        let info = |changed, reached| crate::run::ShowInfo {
+            action_index: 0,
+            hwnd: 0x20,
+            process: "notepad.exe".into(),
+            title: Some("a.txt - メモ帳".into()),
+            changed,
+            reached,
+            maximized: false,
+        };
+        let finish = |a: &mut App, m: crate::run::ShowInfo| {
+            a.on_run_finished(Ok(crate::run::RunReport {
+                executed: 1,
+                screenshots: Vec::new(),
+                focused: Vec::new(),
+                closed: Vec::new(),
+                waited: Vec::new(),
+                resized: Vec::new(),
+                minimized: vec![m],
+                clipboard: Vec::new(),
+                elapsed_ms: 1000,
+                error_shot: None,
+            }));
+            draw(a, 160, 32)
+        };
+        let text = finish(&mut a, info(true, true));
+        assert!(has(&text, "最小化した actions[0]"), "{text}");
+        assert!(has(&text, "\"a.txt - メモ帳\""), "{text}");
+        assert!(!has(&text, "届かなかった"), "{text}");
+        assert!(!has(&text, "もう最小化だった"), "{text}");
+        let text = finish(&mut a, info(false, true));
+        assert!(has(&text, "もう最小化だった"), "{text}");
+        // アプリが拒んだ: 成功のまま、届かなかったことを出す
+        let text = finish(&mut a, info(true, false));
+        assert!(has(&text, "最小化した actions[0]"), "{text}");
+        assert!(has(&text, "届かなかった"), "{text}");
+        // 題名を伏せた (None。D-152)
+        let text = finish(
+            &mut a,
+            crate::run::ShowInfo {
+                title: None,
+                ..info(true, true)
+            },
+        );
+        assert!(has(&text, "(題名は伏せた)"), "{text}");
+        assert!(!has(&text, "メモ帳"), "{text}");
+    }
+
+    /// minimize の 1 行要約は process と、あれば題名と hwnd を出す (D-182)
+    #[test]
+    fn action_summary_describes_minimize() {
+        let minimize = |title: Option<&str>, hwnd: Option<u64>| Action::Minimize {
+            process: "notepad.exe".to_string(),
+            title: title.map(str::to_string),
+            hwnd,
+        };
+        assert_eq!(
+            action_summary(&minimize(None, None)),
+            "minimize notepad.exe"
+        );
+        assert_eq!(
+            action_summary(&minimize(Some("メモ帳"), Some(0x30))),
+            "minimize notepad.exe \"メモ帳\" hwnd=0x30"
+        );
     }
 
     /// clipboard (D-157): 確認の画面は上書きを警告し、要約にも結果にも置く文そのものを出さない。
@@ -6402,6 +6529,7 @@ mod tests {
             closed: Vec::new(),
             waited: Vec::new(),
             resized: Vec::new(),
+            minimized: Vec::new(),
             clipboard: vec![crate::run::ClipboardInfo {
                 action_index: 0,
                 chars: 8,
@@ -6550,6 +6678,7 @@ mod tests {
             closed: Vec::new(),
             waited: Vec::new(),
             resized: Vec::new(),
+            minimized: Vec::new(),
             clipboard: Vec::new(),
             elapsed_ms: 1234,
             error_shot: None,

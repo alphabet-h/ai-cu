@@ -30,6 +30,9 @@ pub const CLOSE_SETTLE_MS: u64 = 1000;
 pub const CLOSE_AFTER_OWN_INPUT_MS: u64 = 200;
 /// `resize` で大きさの要求を置いた後、狙いの大きさに届くのを読み直して待つ上限 (D-150)。時間の予算にも数える
 pub const RESIZE_SETTLE_MS: u64 = 1000;
+/// `minimize` (と `restore`) で表示の状態の要求を置いた後、目的の状態に届くのを読み直して待つ上限 (D-182)。
+/// 時間の予算にも数える
+pub const SHOW_SETTLE_MS: u64 = 1000;
 /// `clipboard` で他のアプリが開いているとき、開き直す上限 (D-157)。間隔は実行器の `STOP_POLL_MS`。時間の予算にも数える
 pub const CLIPBOARD_OPEN_MS: u64 = 1000;
 /// `wait_for` が条件を確かめる間隔 (D-068)。UIA の FindAll は重いので 50 ms では回さない。
@@ -156,6 +159,16 @@ pub enum Step {
         text: String,
         chars: usize,
         lines: usize,
+    },
+    /// 許可されたアプリのウィンドウを最小化する (D-182)。入力は送らない。対象 (か対象が開いたダイアログ) が前面の
+    /// ときだけ前面が次の窓に移る
+    Minimize {
+        process: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// 名指しの hwnd (D-180)。指定したときだけ出力に出す
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
     },
 }
 
@@ -601,6 +614,15 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             let lines = text.matches("\r\n").count() + 1;
             vec![Step::Clipboard { text, chars, lines }]
         }
+        Action::Minimize {
+            process,
+            title,
+            hwnd,
+        } => vec![Step::Minimize {
+            process: process.clone(),
+            title: title.clone(),
+            hwnd: *hwnd,
+        }],
     })
 }
 
@@ -640,7 +662,8 @@ pub fn total_sleep_ms(steps: &[Step]) -> u64 {
 }
 
 /// 時間の予算 (ミリ秒): 待ちの合計に、`focus` が前面になるのを待つ上限、`close` で消えるのを待つ上限と
-/// 自分の入力の後に置く前の間 (`CLOSE_AFTER_OWN_INPUT_MS`。前に入力があるかによらず常に。D-174)、`resize` で狙いの大きさに届くのを待つ上限、`clipboard` を開き直す上限、
+/// 自分の入力の後に置く前の間 (`CLOSE_AFTER_OWN_INPUT_MS`。前に入力があるかによらず常に。D-174)、`resize` で狙いの大きさに届くのを待つ上限、
+/// `minimize` で最小化に届くのを待つ上限 (D-182)、`clipboard` を開き直す上限、
 /// `wait_for`、`wait_stable`、`wait_change` と screenshot の `settle` の `timeout_ms` (全額) を足したもの。実行時の期限の検証に使う。
 pub fn time_budget_ms(steps: &[Step]) -> u64 {
     steps
@@ -650,6 +673,7 @@ pub fn time_budget_ms(steps: &[Step]) -> u64 {
             Step::Focus { .. } => FOCUS_SETTLE_MS,
             Step::Close { .. } => CLOSE_SETTLE_MS + CLOSE_AFTER_OWN_INPUT_MS,
             Step::Resize { .. } => RESIZE_SETTLE_MS,
+            Step::Minimize { .. } => SHOW_SETTLE_MS,
             Step::Clipboard { .. } => CLIPBOARD_OPEN_MS,
             Step::WaitFor { timeout_ms, .. } | Step::WaitScreen { timeout_ms, .. } => *timeout_ms,
             Step::Capture {
@@ -1198,7 +1222,7 @@ mod tests {
         assert!(without[0].get("hwnd").is_none(), "{without}");
         let with = serde_json::to_value(plan(&focus(Some(48))).unwrap()).unwrap();
         assert_eq!(with[0]["hwnd"], 48, "{with}");
-        // close / resize / wait_for も同じく運ぶ
+        // close / resize / minimize / wait_for も同じく運ぶ
         for (action, want) in [
             (
                 Action::Close {
@@ -1219,6 +1243,14 @@ mod tests {
                     area: ResizeArea::Client,
                 },
                 "resize",
+            ),
+            (
+                Action::Minimize {
+                    process: "a".into(),
+                    title: None,
+                    hwnd: Some(48),
+                },
+                "minimize",
             ),
             (
                 Action::WaitFor {
@@ -1368,6 +1400,28 @@ mod tests {
         assert!(mouse_points(&steps).is_empty());
         assert_eq!(total_sleep_ms(&steps), 0, "待ちではない");
         assert_eq!(time_budget_ms(&steps), RESIZE_SETTLE_MS);
+    }
+
+    /// minimize は入力のバッチにならず、点も待ちも持たない。予算には読み直しの上限を数える (D-182)
+    #[test]
+    fn plan_minimize_is_single_step_without_input() {
+        let steps = plan(&Action::Minimize {
+            process: "notepad.exe".into(),
+            title: Some("メモ".into()),
+            hwnd: None,
+        })
+        .unwrap();
+        assert_eq!(
+            steps,
+            vec![Step::Minimize {
+                process: "notepad.exe".into(),
+                title: Some("メモ".into()),
+                hwnd: None,
+            }]
+        );
+        assert!(mouse_points(&steps).is_empty());
+        assert_eq!(total_sleep_ms(&steps), 0, "待ちではない");
+        assert_eq!(time_budget_ms(&steps), SHOW_SETTLE_MS);
     }
 
     /// wait_for (D-068) は 1 ステップで、入力のバッチにならず、点も固定の待ちも持たない。
