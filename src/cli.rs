@@ -279,6 +279,9 @@ pub enum Command {
         /// 押したままクリックする修飾キー: ctrl, alt, shift (カンマ区切り)
         #[arg(long, value_name = "MODS", value_delimiter = ',', value_parser = parse_click_modifier)]
         modifiers: Vec<ClickModifier>,
+        /// 押してから離すまで待つミリ秒 (既定 0。範囲は操作列の形の検査で見る。D-181)
+        #[arg(long, value_name = "MS")]
+        hold_ms: Option<u64>,
         #[command(flatten)]
         step: StepOpts,
     },
@@ -694,13 +697,14 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             y,
             button,
             modifiers,
+            hold_ms,
             ..
         } => Action::Click {
             x: *x,
             y: *y,
             button: *button,
             modifiers: modifiers.clone(),
-            hold_ms: 0,
+            hold_ms: hold_ms.unwrap_or(0),
         },
         Command::DoubleClick {
             x,
@@ -4651,6 +4655,11 @@ mod tests {
                 &["click", "1", "2", "--modifiers", "CTRL"],
                 r#"{"type":"click","x":1,"y":2,"modifiers":["ctrl"]}"#,
             ),
+            // hold_ms (D-181): 無ければ 0 (上の click の行)
+            (
+                &["click", "1", "2", "--hold-ms", "400"],
+                r#"{"type":"click","x":1,"y":2,"hold_ms":400}"#,
+            ),
             (
                 &[
                     "drag",
@@ -4807,6 +4816,64 @@ mod tests {
                 Script::from_json(&format!(r#"{{"version":1,"actions":[{want}]}}"#)).unwrap();
             assert_eq!(s, want, "{args:?}");
         }
+    }
+
+    /// `click --hold-ms` は Action の hold_ms に写り、無ければ 0。double-click には無く使い方の誤り (2) (D-181)
+    #[test]
+    fn click_hold_ms_cli_maps_to_action() {
+        let hold_of = |args: &[&str]| {
+            let s = step_script(&parse(args).command.unwrap(), &mut "".as_bytes()).unwrap();
+            match &s.actions[0] {
+                Action::Click { hold_ms, .. } => *hold_ms,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(hold_of(&["click", "1", "2", "--hold-ms", "400"]), 400);
+        assert_eq!(hold_of(&["click", "1", "2"]), 0);
+        let e = Cli::try_parse_from(["ai-cu", "double-click", "1", "2", "--hold-ms", "400"])
+            .unwrap_err();
+        assert_eq!(e.kind(), clap::error::ErrorKind::UnknownArgument);
+        // 使い方の誤りは終了コード 2
+        let err = usage_error_for(&["double-click", "1", "2", "--hold-ms", "400"]);
+        assert_eq!(err.kind.exit_code(), 2);
+    }
+
+    /// `click --hold-ms` の dry-run の計画は束・待ち・束の 3 手順。上限の外は clap ではなく形の検査で 3 (D-181)
+    #[test]
+    fn click_hold_ms_cli_dry_run_plans_press_sleep_release() {
+        let dir = unique_temp_dir("cli-click-hold-dry");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let o = go(
+            &["click", "10", "10", "--hold-ms", "400", "--dry-run"],
+            &env,
+            "",
+            &mut NoDevices,
+            (false, false),
+        );
+        match o {
+            Outcome::Json { code, value, .. } => {
+                assert_eq!(code, 0, "{value}");
+                assert_eq!(value["batches"], 2, "{value}");
+                let steps = value["plan"][0]["steps"].as_array().unwrap();
+                let kinds: Vec<&str> = steps.iter().map(|s| s["step"].as_str().unwrap()).collect();
+                assert_eq!(kinds, ["batch", "sleep", "batch"], "{value}");
+                assert_eq!(steps[1]["ms"], 400, "{value}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let over = (MAX_CLICK_HOLD_MS + 1).to_string();
+        assert_eq!(
+            go(
+                &["click", "10", "10", "--hold-ms", &over, "--dry-run"],
+                &env,
+                "",
+                &mut NoDevices,
+                (false, false)
+            )
+            .code(),
+            Some(3)
+        );
     }
 
     /// `--modifiers win` は使い方の誤り (2)。win は使えない修飾キー (D-137)
