@@ -452,7 +452,7 @@ fn schema_region() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "description": "矩形 (物理ピクセル)",
+        "description": "矩形 (物理ピクセルの画面の座標)。window と一緒なら window の中の撮る範囲で、窓に収まらなければ window_not_found (reason region_outside_window)",
         "properties": {
             "x": schema_int("左上の X"),
             "y": schema_int("左上の Y"),
@@ -796,7 +796,7 @@ pub fn tools() -> Vec<Value> {
             "shot",
             "画面を撮る",
             &format!(
-                "画面の矩形 (region) または対象のウィンドウ (window) を png に撮り、結果の image に入れる (path を書けばファイルにも保存)。どちらも省くと全画面 (既定の設定では拒否)。人が操作中 (最後の入力から min_idle_ms 未満) なら撮らずに user_active。対象の一部が別のウィンドウに隠れていれば foreground_guard (先に focus)。設定で拒否されたウィンドウが矩形に見えていれば撮らずに foreground_guard。既定で長辺を {DEFAULT_MCP_MAX_EDGE} に縮める (max_edge。scale と小さい方)。scale が 2〜{} の整数なら最近傍で拡大し、長辺が max_edge (大きい値も {} まで) を超えない整数倍に落ちる (元の長辺が既に超えるなら拡大しない)",
+                "画面の矩形 (region) か対象のウィンドウ (window) を png に撮り、結果の image に入れる (path を書けばファイルにも保存)。どちらも省くと全画面 (既定の設定では拒否)。両方なら region (画面の座標) は窓の中の撮る範囲で、窓に収まらなければ window_not_found (reason region_outside_window)。窓の一部だけを撮るときは region だけより、window と一緒に渡す (隠れの確かめと許可が掛かる)。人が操作中 (最後の入力から min_idle_ms 未満) なら撮らずに user_active。対象の一部が別のウィンドウに隠れていれば foreground_guard (先に focus)。設定で拒否されたウィンドウが矩形に見えていれば撮らずに foreground_guard。既定で長辺を {DEFAULT_MCP_MAX_EDGE} に縮める (max_edge。scale と小さい方)。scale が 2〜{} の整数なら最近傍で拡大し、長辺が max_edge (大きい値も {} まで) を超えない整数倍に落ちる (元の長辺が既に超えるなら拡大しない)",
                 crate::image::MAX_UPSCALE,
                 crate::image::UPSCALE_EDGE_LIMIT
             ),
@@ -2110,9 +2110,6 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 check_max_edge(a.max_edge)?;
                 if a.window_title.is_some() && a.window.is_none() {
                     return Err(usage("window_title には window が要る"));
-                }
-                if a.region.is_some() && a.window.is_some() {
-                    return Err(usage("region と window は排他"));
                 }
                 if !a.inline && a.path.is_none() {
                     return Err(usage("inline を false にするなら path が要る"));
@@ -5491,6 +5488,105 @@ mod tests {
             .to_string();
         assert!(m.ends_with(crate::run::NAMED_WINDOW_SCOPE_NOTE), "{m}");
         assert_eq!(world.borrow().capture_calls, 0);
+    }
+
+    /// window と region の併用 (D-178) の世界: 窓 (100,50,640,480) のメモ帳が 1 つ
+    fn window_region_fixture(name: &str) -> (Fixture, std::path::PathBuf) {
+        let dir = unique_temp_dir(name);
+        let floor = floor_file(&dir, ENABLED);
+        let f = Fixture::new(MapEnv::default());
+        let mut info = window("Notepad.exe", "Notepad");
+        info.hwnd = 0x20;
+        let mut w = f.world.borrow_mut();
+        w.default_window = Some(info.clone());
+        w.top = vec![crate::device::TopWindow {
+            info,
+            rect: Some(Rect::new(100, 50, 640, 480)),
+            minimized: false,
+        }];
+        drop(w);
+        (f, floor)
+    }
+
+    /// shot の道具の window と region (D-178): 排他で断らず、region を窓の中の撮る範囲として撮る。
+    /// 窓に収まらない region は window_not_found (reason region_outside_window) で撮らない
+    #[test]
+    fn shot_tool_window_and_region_captures_region() {
+        let (mut f, floor) = window_region_fixture("mcp-shot-win-region");
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        let region = json!({ "x": 110, "y": 60, "w": 200, "h": 100 });
+        let r = reply(
+            &mut s,
+            &call(
+                1,
+                "shot",
+                json!({ "window": "notepad.exe", "region": region }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        assert_eq!(
+            (v["x"].clone(), v["y"].clone()),
+            (json!(110), json!(60)),
+            "{v}"
+        );
+        assert_eq!(v["width"], 200, "{v}");
+        assert_eq!(v["height"], 100, "{v}");
+        assert_eq!(v["window"]["process"], "Notepad.exe", "{v}");
+        assert_eq!(
+            world.borrow().capture_rects,
+            vec![Rect::new(110, 60, 200, 100)]
+        );
+        let outside = json!({ "x": 700, "y": 50, "w": 100, "h": 100 });
+        let r = reply(
+            &mut s,
+            &call(
+                2,
+                "shot",
+                json!({ "window": "notepad.exe", "region": outside }),
+            ),
+        );
+        assert_eq!(exit_code(&r), 12, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["error"]["code"], "window_not_found", "{v}");
+        assert_eq!(v["error"]["reason"], "region_outside_window", "{v}");
+        assert_eq!(v["error"]["detail"]["region"], outside, "{v}");
+        assert_eq!(
+            v["error"]["hint"],
+            crate::hint::hint(crate::hint::Hint::RegionOutsideWindow, Surface::Mcp)
+        );
+        assert_eq!(world.borrow().capture_calls, 1, "2 回目は撮らない");
+    }
+
+    /// 操作の道具の shot オブジェクトの window と region (D-178): 両方が後ろの screenshot に渡り、
+    /// 撮る矩形は region、結果の screenshots[0].window は撮った窓
+    #[test]
+    fn shot_object_window_and_region_passes_both() {
+        let (mut f, floor) = window_region_fixture("mcp-shot-obj-win-region");
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        let region = json!({ "x": 110, "y": 60, "w": 200, "h": 100 });
+        let r = reply(
+            &mut s,
+            &call(
+                1,
+                "click",
+                json!({ "x": 10, "y": 10, "shot": { "window": "notepad.exe", "region": region, "settle_ms": 0 } }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["executed"], 2, "{v}");
+        let shot = &v["screenshots"][0];
+        assert_eq!(shot["x"], 110, "{v}");
+        assert_eq!(shot["y"], 60, "{v}");
+        assert_eq!(shot["width"], 200, "{v}");
+        assert_eq!(shot["window"]["process"], "Notepad.exe", "{v}");
+        assert_eq!(
+            world.borrow().capture_rects,
+            vec![Rect::new(110, 60, 200, 100)]
+        );
     }
 
     /// run の道具の screenshot (D-077): 同じく 7 で MCP の文

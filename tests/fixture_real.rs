@@ -31,7 +31,7 @@ use ai_cu::elements::{
     ElementQuery, Elements, ReadError, TREE_DEPTH_DEFAULT, TREE_LIMIT_DEFAULT, TREE_MAX_NODES,
     UiElement, UiTree, first_text, normalize_newlines, render_tree,
 };
-use ai_cu::error::{AppError, ErrorKind};
+use ai_cu::error::{AppError, ErrorKind, reason};
 use ai_cu::estop::StopSet;
 use ai_cu::foreground_log::{ForegroundLog, WatchState};
 use ai_cu::geometry::{Point, Rect};
@@ -2523,6 +2523,122 @@ fn fixture_real_cover_traits_of_tool_window() {
     println!(
         "FIXTURE cover_traits point={},{} a={ha:#x} b={hb:#x} pid={} traits={traits:?} thread_a={ta} thread_b={tb}",
         p.x, p.y, at.pid
+    );
+}
+
+/// `screenshot` の `window` と `region` の併用の 1 回の JSON (D-178)。対象はフィクスチャ A を題名で名指しする
+/// (A と B は同じ実行ファイル)。`path` は target/test-tmp の下
+fn window_region_shot(title: &str, region: Rect, tag: &str) -> String {
+    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("test-tmp")
+        .join(format!(
+            "fixture-window-region-{tag}-{}.png",
+            std::process::id()
+        ));
+    format!(
+        r#"{{"type":"screenshot","path":{},"window":{{"process":{},"title":{}}},"region":{{"x":{},"y":{},"w":{},"h":{}}}}}"#,
+        serde_json::to_string(&out.display().to_string()).unwrap(),
+        serde_json::to_string(&test_exe_name()).unwrap(),
+        serde_json::to_string(title).unwrap(),
+        region.x,
+        region.y,
+        region.w,
+        region.h
+    )
+}
+
+/// 撮影の window と region の併用 (D-178): フィクスチャ A の右側に B を重ねる (B は別スレッドの窓なので、同じ pid でも
+/// `same_app_popup` に当たらず覆いに数える。`fixture_real_cover_traits_of_tool_window` が確かめている)。
+/// (a) A の左の覆われていない所の region は撮れて、結果の window が A、矩形が region (窓の他の所の覆いで断らない)
+/// (b) B に覆われた所の region は 7 (隠れ。間引きが region の中を見ている)
+/// (c) A の外へはみ出す (画面の内側の) region は 12 で reason が `region_outside_window` (撮らない)。
+/// (c) の回だけ、方針の allow.regions を A とはみ出し分を含む矩形に広げる (A だけだと矩形の規則の 4 で止まり 12 に届かない)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_capture_window_region_judges_only_region() {
+    let a = Fixture::open("wr-a");
+    let b = Fixture::open_at("wr-b", 320);
+    let title_a = format!("ai-cu fixture wr-a {}", std::process::id());
+    let hb = b.win.hwnd();
+    let frame_b = window::describe(hb)
+        .and_then(|d| d.rect)
+        .expect("B の枠の矩形");
+    let c = a.client;
+    // (a) A の左寄り。B の枠に掛からない
+    let left = Rect::new(c.x + 20, c.y + 20, 200, 200);
+    assert!(
+        left.intersection(&frame_b).is_none(),
+        "左の region は B の外: {left} {frame_b}"
+    );
+    // (b) B の左端の少し内側から。A のクライアント領域の中で、B の枠の中
+    let right = Rect::new(frame_b.x + 20, c.y + 20, 100, 100);
+    assert!(
+        c.contains_rect(&right) && frame_b.contains_rect(&right),
+        "右の region は A の中で B に覆われる: {right} A={c} B={frame_b}"
+    );
+    // (c) A の右端から 50 px はみ出す
+    let outside = Rect::new(c.x + c.w as i32 - 50, c.y + 20, 100, 100);
+    let primary = screen::primary_screen().expect("主モニタ");
+    let wide = Rect::new(c.x, c.y, c.w + 50, c.h);
+    assert!(
+        primary.contains_rect(&wide) && wide.contains_rect(&outside) && !c.contains_rect(&outside),
+        "はみ出す region は画面の内側で A の外: {outside} A={c} wide={wide}"
+    );
+
+    let ra = a.execute(&window_region_shot(&title_a, left, "a"));
+    let rb = a.execute(&window_region_shot(&title_a, right, "b"));
+    let rc = a.execute_with(
+        &fixture_policy(wide, |_| {}),
+        &window_region_shot(&title_a, outside, "c"),
+    );
+    let show = |r: &Result<RunReport, AppError>| match r {
+        Ok(_) => "ok".to_string(),
+        Err(e) => format!("exit={} reason={:?}", e.kind.exit_code(), e.reason),
+    };
+    println!(
+        "FIXTURE window_region a={} left={left} b={} right={right} cover={hb:#x} c={} outside={outside} window_a={c}",
+        show(&ra),
+        show(&rb),
+        show(&rc)
+    );
+
+    let report = ra.expect("(a) 覆われていない region は撮れる");
+    let shot = &report.screenshots[0];
+    assert_eq!(
+        (shot.x, shot.y, shot.width, shot.height),
+        (left.x, left.y, left.w, left.h),
+        "(a) 撮った矩形は region"
+    );
+    assert_eq!(
+        shot.window.as_ref().map(|w| w.hwnd),
+        Some(a.win.hwnd()),
+        "(a) 撮った窓は A"
+    );
+
+    let e = rb.expect_err("(b) B に覆われた region は撮らない");
+    assert_eq!(e.kind, ErrorKind::ForegroundGuard, "(b) 隠れは 7: {e}");
+    let d = e.detail.as_deref().expect("(b) detail");
+    assert_eq!(
+        d["window"]["hwnd"].as_u64(),
+        Some(hb as u64),
+        "(b) 覆う窓は B: {d}"
+    );
+    let (px, py) = (
+        d["point"]["x"].as_i64().expect("point.x") as i32,
+        d["point"]["y"].as_i64().expect("point.y") as i32,
+    );
+    assert!(
+        right.contains(Point::new(px, py)),
+        "(b) 隠れを見つけた点は region の中: ({px},{py}) {right}"
+    );
+
+    let e = rc.expect_err("(c) A の外へはみ出す region は撮らない");
+    assert_eq!(e.kind, ErrorKind::WindowNotFound, "(c) 12: {e}");
+    assert_eq!(
+        e.reason,
+        Some(reason::REGION_OUTSIDE_WINDOW),
+        "(c) reason: {e}"
     );
 }
 

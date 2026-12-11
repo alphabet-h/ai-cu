@@ -425,10 +425,17 @@ Start-Sleep -Seconds 4; & $cu run (Join-Path $dir sample-focus.json); $LASTEXITC
 
 ```powershell
 & $cu shot --out "$env:TEMP\win.png" --window notepad.exe --window-title zzz; $LASTEXITCODE
-& $cu shot --out "$env:TEMP\win.png" --window notepad.exe --region 0,0,1,1; $LASTEXITCODE
 ```
 - [ ] 題名が一致しなければ終了コード `12`、`"code":"window_not_found"`、メッセージに process と title。png は更新されない
-- [ ] `--window` と `--region` の併用は使い方の誤り (終了コード `2`)
+
+`--window` と `--region` の併用 (D-178)。`windows` のメモ帳の `rect` を `x y w h` として、メモ帳の右端が画面の右端から 100 ピクセル以上離れた置き場で行う。1 つ目の region は窓の中 (`x+10,y+10,200,100`)、2 つ目は窓の右端をまたぐ (画面の内側。`x+w-50,y+10,100,100`):
+
+```powershell
+& $cu shot --out "$env:TEMP\win.png" --window notepad.exe --region <x+10>,<y+10>,200,100; $LASTEXITCODE
+& $cu shot --out "$env:TEMP\win.png" --window notepad.exe --region <x+w-50>,<y+10>,100,100; $LASTEXITCODE
+```
+- [ ] 1 つ目: 終了コード `0`。`window` にメモ帳の `process` と `title`、`x` `y` `width` `height` が渡した region と一致。png にメモ帳の左上の一部だけが写る
+- [ ] 2 つ目: 終了コード `12`、`"code":"window_not_found"`、`"reason":"region_outside_window"`。`error.detail.window.rect` がメモ帳の `rect`、`error.detail.region` が渡した region。png は更新されない
 
 端末 (Windows Terminal か Zed) をメモ帳の上に重ねて、端末を前面のまま:
 

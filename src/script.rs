@@ -366,7 +366,8 @@ pub enum Action {
     },
     Screenshot {
         path: String,
-        /// 撮る矩形。`window` と排他。両方省略すると仮想デスクトップ全体
+        /// 撮る矩形 (画面の座標)。`window` と一緒なら窓の中の撮る範囲で、窓に収まらなければ 12 (D-178)。
+        /// 両方省略すると仮想デスクトップ全体
         #[serde(default, skip_serializing_if = "Option::is_none")]
         region: Option<Region>,
         /// 撮る対象のウィンドウ (D-053)。矩形は撮る直前に `focus` と同じ探し方で解く
@@ -917,9 +918,7 @@ fn capture_target_issue(
     {
         return Some(format!("{name} の region の幅と高さは 1 以上"));
     }
-    if region.is_some() && window.is_some() {
-        return Some(format!("{name} の region と window はどちらか一方だけ"));
-    }
+    // region と window の併用は、region を窓の中の撮る範囲 (画面の座標) として受ける (D-178)
     if let Some(w) = window {
         if w.process.trim().is_empty() {
             return Some(format!("{name} の window.process が空"));
@@ -1054,6 +1053,24 @@ mod tests {
             defaulted.on_error.unwrap().screenshot.scale,
             DEFAULT_SHOT_SCALE
         );
+        // region と window の併用も読め、写した screenshot は形の誤りにならない (D-178)
+        let both = Script::from_json(
+            r#"{"version":1,"actions":[],"on_error":{"screenshot":{"path":"a.png","region":{"x":0,"y":0,"w":2,"h":2},"window":{"process":"notepad.exe"}}}}"#,
+        )
+        .unwrap();
+        let action = both.on_error.unwrap().screenshot.to_action();
+        assert!(
+            matches!(
+                &action,
+                Action::Screenshot {
+                    region: Some(_),
+                    window: Some(_),
+                    ..
+                }
+            ),
+            "{action:?}"
+        );
+        assert_eq!(shape_issue(&action), None);
     }
 
     /// on_error の未知の項目と、screenshot 以外の名前は書式の誤り (終了コード 3 の側)
@@ -1419,7 +1436,7 @@ mod tests {
         }
     }
 
-    /// screenshot の window (D-053): region と排他。process は必須、title は省略可。
+    /// screenshot の window (D-053): region と一緒に読める (region は窓の中の撮る範囲。D-178)。process は必須、title は省略可。
     /// scale は 0 より大きく 1 以下、または 2 以上 16 以下の整数 (D-170)
     #[test]
     fn script_parses_screenshot_window_and_scale_and_rejects_bad_shapes() {
@@ -1476,7 +1493,23 @@ mod tests {
             Some(target("n", None)),
             1.0,
         );
-        assert!(shape_issue(&both).unwrap().contains("window"));
+        assert_eq!(shape_issue(&both), None, "併用は形の誤りではない (D-178)");
+        let both_json = Script::from_json(
+            r#"{"version":1,"actions":[{"type":"screenshot","path":"a.png","region":{"x":10,"y":20,"w":30,"h":40},"window":{"process":"notepad.exe"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(shape_issue(&both_json.actions[0]), None);
+        match &both_json.actions[0] {
+            Action::Screenshot {
+                region: Some(r),
+                window: Some(w),
+                ..
+            } => {
+                assert_eq!((r.x, r.y, r.w, r.h), (10, 20, 30, 40));
+                assert_eq!(w.process, "notepad.exe");
+            }
+            other => panic!("{other:?}"),
+        }
         for bad in [
             shot(None, Some(target(" ", None)), 1.0),
             shot(None, Some(target("n", Some(""))), 1.0),
@@ -1995,7 +2028,7 @@ mod tests {
         );
     }
 
-    /// 画面の待ちの形の誤り (D-081): region と window の両方、空の region と window、threshold の 1 と負と NaN、
+    /// 画面の待ちの形の誤り (D-081): 空の region と window、threshold の 1 と負と NaN、
     /// stable_ms の 99 と 60001、timeout_ms の上限超え、wait_stable の timeout_ms < stable_ms、wait_change の
     /// timeout_ms 0。範囲の文は主語のほかは 2 つの操作で同じ。未知のフィールドは読めない
     #[test]
@@ -2034,15 +2067,13 @@ mod tests {
                 title: t.map(Into::into),
             })
         };
+        // region と window の併用は形の誤りではない (region は窓の中の撮る範囲。D-178)
+        assert_eq!(
+            shape_issue(&stable(r(10), win("a", None), 300, 0.0, 1000)),
+            None
+        );
+        assert_eq!(shape_issue(&change(r(10), win("a", None), 0.1, 1000)), None);
         let bad: Vec<(Action, &str)> = vec![
-            (
-                stable(r(10), win("a", None), 300, 0.0, 1000),
-                "wait_stable の region と window はどちらか一方だけ",
-            ),
-            (
-                change(r(10), win("a", None), 0.1, 1000),
-                "wait_change の region と window はどちらか一方だけ",
-            ),
             (
                 stable(r(0), None, 300, 0.0, 1000),
                 "wait_stable の region の幅と高さは 1 以上",

@@ -65,23 +65,23 @@ pub const SCREEN_WAIT_HINT: &str = "画面が時間内に落ち着かなかっ�
 
 /// 矩形の中を間引いて見て、対象 (と対象に所有されたウィンドウ) 以外のウィンドウが上にあれば、それを返す (D-053 の追記)。
 /// 画面の矩形の撮影は、そこに見えているものを撮る (ウィンドウ自身の中身ではない) ので、隠れている部分には
-/// 別のアプリ (deny の端末など) の中身が写り込む。角の丸み (Windows 11) を避けて内側から見る。
+/// 別のアプリ (deny の端末など) の中身が写り込む。`sample` は間引く矩形で、その中を `STEP` ごとと両端の点で見る
+/// (角の丸み (Windows 11) を避けて内側に縮めるのは呼び手。`occlusion_sample`。D-178)。
 /// 見つけた点も返す (隠れの 7 の `error.detail.point`。D-135)。
 /// 対象と同じアプリが対象の窓と同じスレッドで出した付属の窓 (`same_app_popup`。ツールチップ、メニューなど) も
 /// 数えず、その点を飛ばして次の点を見る (D-142)
 fn occluding_window(
     desktop: &dyn Desktop,
-    rect: &Rect,
+    sample: &Rect,
     target: &WindowInfo,
 ) -> Result<Option<(WindowInfo, Point)>, BackendError> {
-    const INSET: i64 = 8;
     const STEP: usize = 64;
-    let (x0, y0) = (i64::from(rect.x) + INSET, i64::from(rect.y) + INSET);
-    let x1 = i64::from(rect.x) + i64::from(rect.w) - 1 - INSET;
-    let y1 = i64::from(rect.y) + i64::from(rect.h) - 1 - INSET;
-    if x1 < x0 || y1 < y0 {
+    if sample.is_empty() {
         return Ok(None);
     }
+    let (x0, y0) = (i64::from(sample.x), i64::from(sample.y));
+    let x1 = i64::from(sample.x) + i64::from(sample.w) - 1;
+    let y1 = i64::from(sample.y) + i64::from(sample.h) - 1;
     let axis = |a: i64, b: i64| -> Vec<i64> {
         let mut v: Vec<i64> = (a..=b).step_by(STEP).collect();
         if v.last() != Some(&b) {
@@ -102,6 +102,29 @@ fn occluding_window(
         }
     }
     Ok(None)
+}
+
+/// 窓の角の丸み (Windows 11) の外は後ろの窓が見えるので、隠れの間引きは窓の矩形をこの幅だけ内側に縮めて見る (D-053 の追記)
+const OCCLUSION_INSET: u32 = 8;
+
+/// 隠れの間引きに使う矩形 (D-178)。`rect` は画面で切り詰めた窓の矩形、`region` は窓の中の撮る範囲。
+/// region が無ければ、窓の矩形を `OCCLUSION_INSET` だけ内側に縮めたもの (空なら None で、見ない)。
+/// region があれば、region とその縮めた矩形の重なり。重なりが空 (region が縁の帯の中だけ) なら region 自身
+/// (小さい region でも最低 1 点は見る。帯の中は後ろが見えて断る向きに倒れる)
+fn occlusion_sample(rect: &Rect, region: Option<&Rect>) -> Option<Rect> {
+    let inset = 2 * OCCLUSION_INSET;
+    let inner = (rect.w > inset && rect.h > inset).then(|| {
+        Rect::new(
+            rect.x.saturating_add(OCCLUSION_INSET as i32),
+            rect.y.saturating_add(OCCLUSION_INSET as i32),
+            rect.w - inset,
+            rect.h - inset,
+        )
+    });
+    match region {
+        None => inner,
+        Some(r) => Some(inner.and_then(|i| i.intersection(r)).unwrap_or(*r)),
+    }
 }
 
 /// 点の下の窓 `w` が、対象 `target` と同じ pid で、対象の窓と同じスレッドが作った、題名が無いかツールウィンドウの
@@ -462,18 +485,21 @@ pub fn check_ui_window(
 /// 見つけた窓をフォアグラウンドガードと同じ判定 (権限など) と撮影の規則 (領域、全画面) に通し、画面からはみ出す
 /// 分は切り詰める。見つからない、最小化、画面の外は 12 (何もしていない)。CLI の `shot --window` も使う
 /// (`self_hwnd` は None)。次の手の文は `surface` (CLI か MCP か) で選ぶ (D-056)。
+/// `region` (画面の座標) があれば窓の中の撮る範囲で、返す矩形は region。窓に収まらなければ 12 (D-178)。
 /// 隠れは即 7。猶予は操作列の `grab` の側 (D-082)
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_capture_window(
     desktop: &dyn Desktop,
     policy: &Policy,
     screen: Rect,
     target: &WindowTarget,
+    region: Option<Rect>,
     host_pids: &[u32],
     self_hwnd: Option<usize>,
     surface: Surface,
 ) -> Result<(Rect, ShotWindow), AppError> {
     match resolve_capture_window_parts(
-        desktop, policy, screen, target, host_pids, self_hwnd, surface,
+        desktop, policy, screen, target, region, host_pids, self_hwnd, surface,
     )? {
         Resolved::Clear(rect, w) => Ok((rect, ShotWindow::of(&w))),
         Resolved::Occluded { cover, point, rect } => Err(occluded_error(
@@ -546,12 +572,16 @@ fn occluded_error(
 }
 
 /// `resolve_capture_window` の本体。隠れの判定までを行い、隠れていれば `Resolved::Occluded` を返す (D-082)。
-/// 撮影の矩形の規則 (`check_capture_rect` と `check_full_screen`) は、隠れていないときだけ通す
+/// 撮影の矩形の規則 (`check_capture_rect` と `check_full_screen`) は、隠れていないときだけ通す。
+/// `region` があれば、画面で切り詰めた窓の矩形に収まるかを見て (収まらなければ 12、`reason: region_outside_window`)、
+/// 隠れの間引き (`occlusion_sample`) と撮る矩形と矩形の規則を region に掛ける (D-178)
+#[allow(clippy::too_many_arguments)]
 fn resolve_capture_window_parts(
     desktop: &dyn Desktop,
     policy: &Policy,
     screen: Rect,
     target: &WindowTarget,
+    region: Option<Rect>,
     host_pids: &[u32],
     self_hwnd: Option<usize>,
     surface: Surface,
@@ -607,19 +637,42 @@ fn resolve_capture_window_parts(
         )
         .with_detail(found())
     })?;
-    // 隠れている部分には別のウィンドウの中身が写り込むので、撮らない (前面にしてから撮る)
-    if let Some((cover, point)) =
-        occluding_window(desktop, &rect, &w.info).map_err(backend_error)?
+    // region は窓の中の撮る範囲。窓が動いたか縮んで外れたなら、切り詰めて別の場所を撮らずに 12 (D-178)
+    if let Some(region) = region
+        && !rect.contains_rect(&region)
     {
-        return Ok(Resolved::Occluded { cover, point, rect });
+        let mut window = window_detail(&w.info);
+        window["rect"] = serde_json::json!(rect);
+        return Err(AppError::new(
+            ErrorKind::WindowNotFound,
+            format!(
+                "撮る範囲 region {region} が対象のウィンドウ {rect} の中に収まらない ({shown})"
+            ),
+        )
+        .with_reason(reason::REGION_OUTSIDE_WINDOW)
+        .with_detail(serde_json::json!({ "window": window, "region": region }))
+        .with_hint(hint(Hint::RegionOutsideWindow, surface)));
+    }
+    let shot_rect = region.unwrap_or(rect);
+    // 隠れている部分には別のウィンドウの中身が写り込むので、撮らない (前面にしてから撮る)。
+    // region があれば、写りうるのは region の中だけなので、そこだけを見る (D-178)
+    if let Some(sample) = occlusion_sample(&rect, region.as_ref())
+        && let Some((cover, point)) =
+            occluding_window(desktop, &sample, &w.info).map_err(backend_error)?
+    {
+        return Ok(Resolved::Occluded {
+            cover,
+            point,
+            rect: shot_rect,
+        });
     }
     policy
-        .check_capture_rect(&rect)
+        .check_capture_rect(&shot_rect)
         .map_err(|d| d.into_error(ErrorKind::PolicyDenied))?;
     policy
-        .check_full_screen(Some(&rect), Some(&screen))
+        .check_full_screen(Some(&shot_rect), Some(&screen))
         .map_err(|d| d.into_error(ErrorKind::PolicyDenied))?;
-    Ok(Resolved::Clear(rect, w.info))
+    Ok(Resolved::Clear(shot_rect, w.info))
 }
 
 /// 撮る矩形 `rect` に見えている、設定で拒否されたウィンドウ (D-077)。`stack` は前面から奥への Z 順。
@@ -3800,7 +3853,8 @@ impl Executor<'_> {
 
     /// 1 回の撮影 (D-081。screenshot と画面の待ちが共有する)。撮影と同じ判定を順に通す: 入力デスクトップ
     /// (撮影は前面のガードを通らないので、途中でロックやセーバーになった画面を成功として返さない。D-067) →
-    /// `window` なら撮る直前に矩形を解く (D-053。撮影の矩形の規則もその中で通す。`window` が隠れていれば
+    /// `window` なら撮る直前に矩形を解く (D-053。`rect` (region) も一緒なら窓の中の撮る範囲。D-178。
+    /// 撮影の矩形の規則もその中で通す。`window` が隠れていれば
     /// `OCCLUDED_GRACE_MS` まで 50 ms ごとに入力デスクトップの判定から解き直す。D-082)、region と全画面なら撮影の
     /// 矩形の規則 → deny の窓が見えていないか (D-077。window の経路も通す。隠れの確認の間引きが見ない所を拾う) →
     /// 撮る。返すのは撮った矩形、ウィンドウ、縮尺を掛ける前の画像と、使った隠れの猶予の長さ (ms。使わなければ 0)
@@ -3822,11 +3876,13 @@ impl Executor<'_> {
                     .map_err(|d| d.into_error(ErrorKind::PolicyDenied))?;
                 break (r, None);
             };
+            // window と一緒の region は窓の中の撮る範囲 (捨てずに渡す。D-178)
             match resolve_capture_window_parts(
                 self.desktop,
                 self.policy,
                 ctx.screen,
                 t,
+                rect,
                 ctx.host_pids,
                 ctx.self_hwnd,
                 ctx.surface,
@@ -4009,6 +4065,7 @@ mod tests {
     use super::*;
     use crate::config::{Config, Layer};
     use crate::estop::StopSource;
+    use crate::hint::REGION_OUTSIDE_WINDOW_HINT;
 
     use crate::testing::{
         LockEvent, MemoryImages, MockClock, MockDesktop, MockIndicator, MockInputLock, MockSink,
@@ -7385,6 +7442,352 @@ mod tests {
         assert!(w.now_ms >= OCCLUDED_GRACE_MS, "{}", w.now_ms);
     }
 
+    // --- 撮影の window と region の併用 (D-178) ---
+
+    const REGION_WINDOW_RECT: Rect = Rect::new(100, 50, 640, 480);
+
+    /// メモ帳 (0x20) の窓が `rect` にあり、矩形の中はどこも対象自身 (隠れていない) の世界
+    fn region_window_world(rect: Rect) -> World {
+        let mut np = top(0x20, "Notepad.exe", "a.txt - メモ帳");
+        np.rect = Some(rect);
+        let mut w = World::new();
+        w.default_window = Some(np.info.clone());
+        w.top = vec![np];
+        w
+    }
+
+    /// window と region の screenshot の操作列 (region は画面の座標)
+    fn region_window_shot(r: Rect) -> Script {
+        script(&format!(
+            r#"{{"type":"screenshot","path":"a.png","region":{{"x":{},"y":{},"w":{},"h":{}}},"window":{{"process":"notepad.exe"}}}}"#,
+            r.x, r.y, r.w, r.h
+        ))
+    }
+
+    /// 窓の中の region を撮る: 結果の矩形と撮った矩形は region、window に撮った窓が入る
+    #[test]
+    fn screenshot_window_region_captures_region_inside_window() {
+        let world = region_window_world(REGION_WINDOW_RECT).shared();
+        let region = Rect::new(200, 150, 300, 200);
+        let (r, images) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &region_window_shot(region),
+        );
+        let report = r.unwrap();
+        let shot = &report.screenshots[0];
+        assert_eq!(
+            (shot.x, shot.y, shot.width, shot.height),
+            (200, 150, 300, 200)
+        );
+        assert_eq!(
+            shot.window.as_ref().map(|w| (w.hwnd, w.process.as_str())),
+            Some((0x20, "Notepad.exe"))
+        );
+        assert_eq!(images.written.len(), 1);
+        assert_eq!(world.borrow().capture_rects, vec![region]);
+    }
+
+    /// region が窓の矩形とちょうど同じ (右下の端が一致) なら撮る (12 にしない)
+    #[test]
+    fn screenshot_window_region_equal_to_window_rect_is_captured() {
+        let world = region_window_world(REGION_WINDOW_RECT).shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &region_window_shot(REGION_WINDOW_RECT),
+        );
+        let report = r.unwrap();
+        assert_eq!(report.screenshots.len(), 1);
+        assert_eq!(world.borrow().capture_rects, vec![REGION_WINDOW_RECT]);
+    }
+
+    /// region が窓の外 (画面の内側) にはみ出せば、撮らずに 12。reason は region_outside_window、detail に窓
+    /// (window_detail の 4 キーと画面で切り詰めた rect) と渡した region、hint は作り直しの文
+    #[test]
+    fn screenshot_window_region_outside_window_is_12_with_reason() {
+        let world = region_window_world(REGION_WINDOW_RECT).shared();
+        let (r, images) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &region_window_shot(Rect::new(700, 50, 100, 100)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WindowNotFound, "{e}");
+        assert_eq!(e.kind.exit_code(), 12);
+        assert_eq!(e.reason, Some(reason::REGION_OUTSIDE_WINDOW));
+        assert_eq!(e.reason, Some("region_outside_window"));
+        let d = detail(&e);
+        assert_eq!(
+            d["window"]["rect"],
+            serde_json::json!({"x":100,"y":50,"w":640,"h":480})
+        );
+        assert_eq!(d["window"]["process"], "Notepad.exe");
+        assert_eq!(d["window"]["class"], "TargetClass");
+        assert_eq!(d["window"]["hwnd"], 0x20);
+        assert!(d["window"].get("pid").is_some(), "{d}");
+        assert!(d["window"].get("title").is_none(), "{d}");
+        assert_eq!(
+            d["region"],
+            serde_json::json!({"x":700,"y":50,"w":100,"h":100})
+        );
+        assert_eq!(e.hint.as_deref(), Some(REGION_OUTSIDE_WINDOW_HINT));
+        assert!(images.written.is_empty(), "何も撮らない");
+        assert_eq!(world.borrow().capture_calls, 0);
+    }
+
+    /// 窓が画面の右端から一部はみ出し、region がその画面の外の部分にかかる: 実行器の解き方を直に呼ぶと 12
+    /// (画面で切り詰めた窓の矩形に収まらない)。操作列の経路では検証が先に形の誤りで断る (どちらも撮らない)
+    #[test]
+    fn resolve_capture_window_region_on_offscreen_part_is_12() {
+        let world = region_window_world(Rect::new(3500, 100, 640, 480)).shared();
+        let region = Rect::new(3800, 200, 100, 100);
+        let e = resolve_capture_in(&world, &notepad_policy(), "notepad.exe", Some(region), &[])
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WindowNotFound, "{e}");
+        assert_eq!(e.reason, Some(reason::REGION_OUTSIDE_WINDOW));
+        assert_eq!(
+            detail(&e)["window"]["rect"],
+            serde_json::json!({"x":3500,"y":100,"w":340,"h":480})
+        );
+        // 画面の内側の部分だけの region は撮れる
+        let (rect, w) = resolve_capture_in(
+            &world,
+            &notepad_policy(),
+            "notepad.exe",
+            Some(Rect::new(3700, 200, 100, 100)),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rect, Rect::new(3700, 200, 100, 100));
+        assert_eq!(w.hwnd, 0x20);
+        // 操作列では、画面からはみ出す region は検証の形の誤り (12 より先)
+        let (r, images) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &region_window_shot(region),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::InvalidScript, "{e}");
+        assert!(images.written.is_empty());
+        assert_eq!(world.borrow().capture_calls, 0);
+    }
+
+    /// 窓の region の外に別の窓が重なっていても撮る (写りうるのは region の中だけ)
+    #[test]
+    fn screenshot_window_region_ignores_cover_outside_region() {
+        let mut w = region_window_world(REGION_WINDOW_RECT);
+        // 窓の左上の一角に Chrome が重なっている (region の外)
+        w.windows_at = vec![(Rect::new(100, 50, 200, 200), chrome())];
+        let world = w.shared();
+        let region = Rect::new(400, 300, 200, 100);
+        let (r, images) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &region_window_shot(region),
+        );
+        let report = r.unwrap();
+        assert_eq!(report.screenshots.len(), 1);
+        assert_eq!(images.written.len(), 1);
+        assert_eq!(world.borrow().capture_rects, vec![region]);
+        // 同じ覆いで、window だけなら隠れの 7 (覆いは間引きの点に掛かる)
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(NOTEPAD_SHOT),
+        );
+        assert_eq!(r.unwrap_err().kind, ErrorKind::ForegroundGuard);
+    }
+
+    /// region の中に別の窓が重なっていれば、猶予 (D-082) の後に隠れの 7。撮らない。
+    /// detail.visible は覆う窓のうち撮る矩形 (region) に見えている部分で、窓全体の部分ではない
+    #[test]
+    fn screenshot_window_region_refuses_cover_inside_region() {
+        let mut w = region_window_world(REGION_WINDOW_RECT);
+        // 覆いは region の中から region の外 (窓の中) へはみ出す
+        let cover = Rect::new(450, 320, 200, 200);
+        w.windows_at = vec![(cover, chrome())];
+        w.stack = vec![
+            stacked(chrome(), cover, false),
+            stacked(w.top[0].info.clone(), REGION_WINDOW_RECT, false),
+        ];
+        let world = w.shared();
+        let region = Rect::new(400, 300, 200, 100);
+        let (r, images) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &region_window_shot(region),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.hint.as_deref(), Some(CAPTURE_OCCLUDED_HINT));
+        assert!(e.message.contains("ms 待っても隠れたまま"), "{}", e.message);
+        // 窓全体なら (450,320,200,200)。region で切ると (450,320,150,80)
+        assert_eq!(
+            detail(&e)["visible"],
+            serde_json::json!({"x":450,"y":320,"w":150,"h":80})
+        );
+        assert!(images.written.is_empty());
+        let w = world.borrow();
+        assert_eq!(w.capture_calls, 0);
+        assert!(w.now_ms >= OCCLUDED_GRACE_MS, "{}", w.now_ms);
+    }
+
+    /// 小さい region でも隠れを見る (最低 1 点): 覆いは窓全体の間引きの格子の点を含まない位置にあり、
+    /// 窓全体の間引きでは見逃すが、region の上で間引くと当たって 7
+    #[test]
+    fn screenshot_window_region_tiny_region_still_checks_cover() {
+        let cover = Rect::new(299, 299, 8, 8);
+        // 窓全体の間引きの格子 (x は 108 から 64 ごと、y は 58 から 64 ごと、と両端) の点を含まない
+        let whole = occlusion_sample(&REGION_WINDOW_RECT, None).unwrap();
+        assert_eq!((whole.x, whole.y), (108, 58));
+        let axis = |a: i64, b: i64| -> Vec<i64> {
+            let mut v: Vec<i64> = (a..=b).step_by(64).collect();
+            if v.last() != Some(&b) {
+                v.push(b);
+            }
+            v
+        };
+        let xs = axis(108, i64::from(whole.x) + i64::from(whole.w) - 1);
+        let ys = axis(58, i64::from(whole.y) + i64::from(whole.h) - 1);
+        for &y in &ys {
+            for &x in &xs {
+                assert!(
+                    !cover.contains(Point::new(x as i32, y as i32)),
+                    "格子の点 ({x}, {y}) が覆いに入っている"
+                );
+            }
+        }
+        let mut w = region_window_world(REGION_WINDOW_RECT);
+        w.windows_at = vec![(cover, chrome())];
+        let world = w.shared();
+        // 窓全体 (window だけ) なら覆いを見逃して撮る
+        let s = script(NOTEPAD_SHOT);
+        let (r, _) = exec(&world, &notepad_policy(), &mut StopSet::new(), &s);
+        assert!(r.is_ok(), "{r:?}");
+        let (r, images) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &region_window_shot(Rect::new(300, 300, 4, 4)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.hint.as_deref(), Some(CAPTURE_OCCLUDED_HINT));
+        assert!(images.written.is_empty());
+    }
+
+    /// region の中に deny の窓が見えていれば 7 (機密。D-077)。deny の窓は「region と窓の 8 px 内側の重なり」の
+    /// 外 (縁の帯) にあり、隠れの間引きの点に掛からない
+    #[test]
+    fn screenshot_window_region_refuses_visible_denied_window() {
+        let small = Rect::new(103, 53, 4, 4);
+        let region = Rect::new(102, 52, 100, 100);
+        let sample = occlusion_sample(&REGION_WINDOW_RECT, Some(&region)).unwrap();
+        assert_eq!(sample, Rect::new(108, 58, 94, 94));
+        assert!(sample.intersection(&small).is_none());
+        let mut w = region_window_world(REGION_WINDOW_RECT);
+        w.windows_at = vec![(small, terminal())];
+        w.stack = vec![
+            stacked(terminal(), small, false),
+            stacked(w.top[0].info.clone(), REGION_WINDOW_RECT, false),
+        ];
+        let world = w.shared();
+        let p = policy(&format!(
+            "{ENABLED}[allow]\nprocesses=[\"notepad\"]\n[deny]\nprocesses=[\"zed.exe\"]\n"
+        ));
+        let (r, images) = exec(&world, &p, &mut StopSet::new(), &region_window_shot(region));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.hint.as_deref(), Some(CAPTURE_SENSITIVE_HINT));
+        assert!(images.written.is_empty());
+        assert_eq!(world.borrow().capture_calls, 0);
+    }
+
+    /// wait_stable の window と region: 撮るたびに region を撮り、waited[0].rect は region
+    #[test]
+    fn wait_stable_window_region_watches_region() {
+        let world = region_window_world(REGION_WINDOW_RECT).shared();
+        let s = script(
+            r#"{"type":"wait_stable","region":{"x":200,"y":150,"w":300,"h":200},"window":{"process":"notepad.exe"}}"#,
+        );
+        let (r, _) = exec(&world, &notepad_policy(), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let region = Rect::new(200, 150, 300, 200);
+        assert_eq!(report.waited[0].rect, Some(region));
+        assert_eq!(report.waited[0].window.as_ref().map(|w| w.hwnd), Some(0x20));
+        let w = world.borrow();
+        assert!(!w.capture_rects.is_empty());
+        assert!(
+            w.capture_rects.iter().all(|r| *r == region),
+            "{:?}",
+            w.capture_rects
+        );
+    }
+
+    /// 撮る矩形の規則 (allow.regions、全画面) と deny の窓の判定は、窓ではなく region に掛ける
+    #[test]
+    fn screenshot_window_region_rules_apply_to_region_not_window() {
+        let region = Rect::new(200, 150, 300, 200);
+        // (1) allow.regions が region を含むが窓全体は含まない
+        let world = region_window_world(REGION_WINDOW_RECT).shared();
+        let p = policy(&format!(
+            "{ENABLED}[allow]\nprocesses=[\"notepad\"]\nregions=[\"150,100,400,300\"]\n"
+        ));
+        let (r, _) = exec(&world, &p, &mut StopSet::new(), &region_window_shot(region));
+        assert!(r.is_ok(), "allow.regions: {r:?}");
+        // (2) 画面全体を覆う窓 (全画面の許可なし) の中の小さい region
+        let screen = world.borrow().screen;
+        let world = region_window_world(screen).shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &region_window_shot(region),
+        );
+        assert!(r.is_ok(), "全画面の窓: {r:?}");
+        assert_eq!(world.borrow().capture_rects, vec![region]);
+        // 同じ世界で window だけなら全画面の 4 (この配置が全画面の規則に当たることの確かめ)
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(NOTEPAD_SHOT),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PolicyDenied, "{e}");
+        assert_eq!(
+            e.deny.as_ref().map(|d| d.rule),
+            Some("capture.full_screen"),
+            "{e}"
+        );
+        // (3) deny の窓が窓の中に見えているが、region の外
+        let small = Rect::new(600, 400, 20, 20);
+        let mut w = region_window_world(REGION_WINDOW_RECT);
+        w.stack = vec![
+            stacked(terminal(), small, false),
+            stacked(w.top[0].info.clone(), REGION_WINDOW_RECT, false),
+        ];
+        // 間引きの点の下は対象自身 (deny の窓は隠れとしては見えない所。機密の判定だけが見る)
+        let world = w.shared();
+        let p = policy(&format!(
+            "{ENABLED}[allow]\nprocesses=[\"notepad\"]\n[deny]\nprocesses=[\"zed.exe\"]\n"
+        ));
+        let (r, _) = exec(&world, &p, &mut StopSet::new(), &region_window_shot(region));
+        assert!(r.is_ok(), "region の外の deny の窓: {r:?}");
+        // 同じ世界で window だけなら機密の 7 (この配置が判定に当たることの確かめ)
+        let (r, _) = exec(&world, &p, &mut StopSet::new(), &script(NOTEPAD_SHOT));
+        let e = r.unwrap_err();
+        assert_eq!(e.hint.as_deref(), Some(CAPTURE_SENSITIVE_HINT), "{e}");
+    }
+
     /// 猶予の間も停止要因を見る: poll 1 は操作の前、poll 2 は猶予の 1 回目の待ち (通す)、poll 3 は 2 回目の待ちで
     /// 止まる。2 回解いた (解き直してから止まった) 後で、撮らない
     #[test]
@@ -8183,6 +8586,17 @@ mod tests {
         process: &str,
         host_pids: &[u32],
     ) -> Result<(Rect, ShotWindow), AppError> {
+        resolve_capture_in(world, policy, process, None, host_pids)
+    }
+
+    /// `resolve_capture` に region (窓の中の撮る範囲。D-178) を足したもの
+    fn resolve_capture_in(
+        world: &Rc<RefCell<World>>,
+        policy: &Policy,
+        process: &str,
+        region: Option<Rect>,
+        host_pids: &[u32],
+    ) -> Result<(Rect, ShotWindow), AppError> {
         let desktop = MockDesktop(world.clone());
         let screen = world.borrow().screen;
         let target = WindowTarget {
@@ -8194,6 +8608,7 @@ mod tests {
             policy,
             screen,
             &target,
+            region,
             host_pids,
             None,
             Surface::Cli,

@@ -128,10 +128,13 @@ pub enum Hint {
     ClipboardEmptied,
     /// wait_for の foreground: 時間切れ (15。D-167)。人に前面にしてもらう待ちの待ち直しを許す。CLI と MCP で同じ文
     ForegroundWait,
+    /// 撮影の window と一緒の region が窓の矩形に収まらない (12、`reason: region_outside_window`。D-178)。
+    /// CLI と MCP で同じ文
+    RegionOutsideWindow,
 }
 
 impl Hint {
-    pub const ALL: [Hint; 48] = [
+    pub const ALL: [Hint; 49] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -180,8 +183,13 @@ impl Hint {
         Hint::ClipboardBusy,
         Hint::ClipboardEmptied,
         Hint::ForegroundWait,
+        Hint::RegionOutsideWindow,
     ];
 }
+
+/// 撮影の window と一緒の region が、画面で切り詰めた窓の矩形に収まらない (12、`reason: region_outside_window`。
+/// D-178)。道具やサブコマンドの名前の書き方を含まない文なので、CLI と MCP で同じ
+pub const REGION_OUTSIDE_WINDOW_HINT: &str = "何も撮っていない。region は画面の座標で、対象の窓の中に収まる必要がある (窓が動いたか大きさが変わった)。今の窓の矩形 (error.detail.window.rect) の中に region を作り直す (要素の位置は find で取り直す)";
 
 /// wait_for の foreground の時間切れ (15。D-167)。CLI と MCP で同じ文。人の操作の待ちだけ、同じ条件での待ち直しを許す
 pub const FOREGROUND_WAIT_HINT: &str = "対象の窓が時間内に前面にならなかった (absent なら前面のままだった)。何も送っていない。人に対象の窓を前面にしてもらうのを待っているなら、同じ条件で待ち直してよい (人の操作の待ちは「同じ条件で繰り返し待たない」の例外)。待ち直す前に、人に頼んだかと、windows の foreground で今の前面を確かめる (対象が開いたダイアログが前面なら、windows ではダイアログが foreground になるが、この待ちは前面と数える)。前面にしようとして click、Alt+Tab、他のツールを使わない";
@@ -409,6 +417,8 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::ClipboardEmptied => CLIPBOARD_EMPTIED_HINT,
         // 道具やサブコマンドの名前を含まない文なので、CLI と MCP で同じ (D-167)
         Hint::ForegroundWait => FOREGROUND_WAIT_HINT,
+        // 道具やサブコマンドの名前の書き方を含まない文なので、CLI と MCP で同じ (D-178)
+        Hint::RegionOutsideWindow => REGION_OUTSIDE_WINDOW_HINT,
     }
 }
 
@@ -784,6 +794,7 @@ mod tests {
                 Hint::ClipboardEmptied => 45,
                 Hint::FocusRefusedConsole => 46,
                 Hint::ForegroundWait => 47,
+                Hint::RegionOutsideWindow => 48,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1081,7 +1092,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 48);
+        assert_eq!(Hint::ALL.len(), 49);
     }
 
     /// close と resize の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、前の wait を
@@ -1258,6 +1269,26 @@ mod tests {
             "windows",
             "foreground",
             "ダイアログ",
+        ] {
+            assert!(mcp.contains(word), "{word}: {mcp}");
+        }
+    }
+
+    /// 窓の外の region の 12 の文 (D-178): CLI と MCP で同じ文で、コマンドの書き方を含まない。何も撮っていないこと、
+    /// region が画面の座標で窓に収まる必要があること、作り直す元の error.detail.window.rect と find を書く
+    #[test]
+    fn region_outside_window_hint_is_same_on_both_surfaces() {
+        let mcp = hint(Hint::RegionOutsideWindow, Surface::Mcp);
+        assert_eq!(mcp, hint(Hint::RegionOutsideWindow, Surface::Cli));
+        assert_eq!(mcp, REGION_OUTSIDE_WINDOW_HINT);
+        assert_ne!(mcp, ErrorKind::WindowNotFound.hint());
+        assert!(!mcp.contains("ai-cu"), "{mcp}");
+        assert!(!mcp.contains("--"), "{mcp}");
+        for word in [
+            "何も撮っていない",
+            "画面の座標",
+            "error.detail.window.rect",
+            "find",
         ] {
             assert!(mcp.contains(word), "{word}: {mcp}");
         }
