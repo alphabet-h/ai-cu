@@ -436,9 +436,14 @@ impl Desktop for Win32Desktop {
         // 門を先に通す (resize と同じ形)。開発シェルとフィクスチャ以外の窓では Win32 を呼ばずに断る (D-182)
         show_window_allowed(self.fixture_hwnd, hwnd, &ProcessEnv)?;
         win32::window::show_window_async(hwnd, cmd).map_err(|e| {
-            BackendError::Os(format!(
-                "窓の表示の状態を変える要求 (ShowWindowAsync) が失敗した (GetLastError {e})"
-            ))
+            BackendError::Os(if e == 0 {
+                "窓の表示の状態を変える要求 (ShowWindowAsync) が失敗した (OS は理由を返さなかった)"
+                    .to_string()
+            } else {
+                format!(
+                    "窓の表示の状態を変える要求 (ShowWindowAsync) が失敗した (GetLastError {e})"
+                )
+            })
         })
     }
 

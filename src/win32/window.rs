@@ -952,9 +952,12 @@ pub fn set_size(hwnd: usize, w: i32, h: i32) -> Result<(), u32> {
 /// 見直し、無ければ (間に閉じられた) `Ok(false)`、あれば `Err(GetLastError の値)` (呼ぶ側は 8)。文書は失敗で最後の
 /// エラーを設定するとは書いていないので、呼ぶ前に 0 にしておき、0 のまま返ることもある (推定)。
 /// 応答しない窓へは要求が列に残って後から効くので、呼ぶ側が `geometry` の `hung` を見てから呼ぶ。入力は送らない。
+/// 呼ぶスレッドが作った窓には使わない (その場合は同期の ShowWindow と同じに動き、戻り値の意味が変わる。推定)。
+/// ai-cu の対象は別のプロセスの窓かフィクスチャのスレッドの窓なので、今は当たらない。
 pub fn show_window_async(hwnd: usize, cmd: ShowCmd) -> Result<bool, u32> {
     let h = hwnd as HWND;
-    // SAFETY: ハンドルの値を渡すだけ。無効なハンドルなら 0 が返り、メモリは参照しない。
+    // SAFETY: ハンドルの値を渡すだけ。無効なハンドルなら 0 が返り、メモリは参照しない。存在の目安で、直後の消滅や
+    // ハンドルの再利用の競合は残る (resize、close と同じ)。
     if unsafe { IsWindow(h) } == 0 {
         return Ok(false);
     }

@@ -67,6 +67,10 @@ class Denied(unittest.TestCase):
         "ai-cu clipboard hello",
         "& $exe clipboard -",
         "python tools/client.py $cu clipboard x",
+        # minimize は窓を最小化する (D-182)。resize と同じく、変数の形は ACTIONS に要る
+        "ai-cu minimize notepad.exe",
+        "& $exe minimize notepad.exe",
+        "python tools/client.py $cu minimize notepad.exe",
         # pixel は読み取り (D-162) だが、同じ行の実入力は止める
         "ai-cu pixel 1,2; ai-cu click 1,2",
         # python の客 (docs/manual-check/mcp_client.py) の引数に ai-cu があれば、その起動として見る
