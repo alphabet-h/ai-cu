@@ -484,10 +484,19 @@ impl Fixture {
 
     /// 条件を満たすまで (最大 2 秒) 記録を待つ
     fn events_until(&self, pred: impl Fn(&[FixtureEvent]) -> bool) -> Vec<FixtureEvent> {
+        self.events_within(Duration::from_secs(2), pred)
+    }
+
+    /// 条件を満たすまで (最大 `limit`) 記録を待つ。満たさずに `limit` を過ぎたら、その時点の記録を返す
+    fn events_within(
+        &self,
+        limit: Duration,
+        pred: impl Fn(&[FixtureEvent]) -> bool,
+    ) -> Vec<FixtureEvent> {
         let start = Instant::now();
         loop {
             let ev = self.win.events();
-            if pred(&ev) || start.elapsed() > Duration::from_secs(2) {
+            if pred(&ev) || start.elapsed() > limit {
                 return ev;
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -1055,6 +1064,123 @@ fn fixture_real_focus_brings_second_fixture_to_front_before_keys() {
         "FIXTURE focus: B foreground={} after focus, key reached B",
         b.is_foreground()
     );
+}
+
+/// [focus, click] を繰り返す回数 (D-177。報告の確かめ方の案の 20 回に合わせた)
+const FOCUS_CLICK_ROUNDS: usize = 20;
+/// 回ごとに、B の記録に左の離しが出るのを待つ上限 (D-177)
+const FOCUS_CLICK_WAIT: Duration = Duration::from_millis(300);
+
+/// focus の直後の click (D-177): A を前面にしてから、1 回の run の [focus B, click B の中] を 20 回繰り返し、
+/// 毎回 B に左の押下と離しがちょうど 1 つずつ届くこと、run が断らないことを確かめる。
+/// 点は回ごとに 24 px ずつ右へずらす (フィクスチャのクラスは `CS_DBLCLKS` で、同じ点を短い間で続けて押すと
+/// 2 回目が `DoubleClick` になり `ButtonDown` として記録されない。24 px は既定のダブルクリックの範囲より十分大きい)。
+/// A への漏れは検査しない: フィクスチャ限定の装置は点の下の根が B でなければ送らず (`check_fixture_scope`)、
+/// 2 つの窓も重ならないので構造上起きない。ループの後に click を外した対照の回を打ち、数える仕組みが
+/// 「届かない」を見分けることを確かめる。限界は D-177 (同じプロセスの中の前面化だけ、窓を重ねない)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_focus_then_click_reaches_fixture_each_time() {
+    let a = Fixture::open("focus-click-a");
+    a.activate();
+    let b = Fixture::open_at("focus-click-b", 700);
+    let exe = std::env::current_exe().unwrap();
+    let exe_name = exe.file_name().unwrap().to_string_lossy().into_owned();
+    let focus =
+        format!(r#"{{"type":"focus","process":"{exe_name}","title":"fixture focus-click-b"}}"#);
+    // 点 (px, py) での左の押下 (down = true) か離し (down = false) か
+    fn is_left_at(e: &FixtureEvent, down: bool, px: i32, py: i32) -> bool {
+        match e {
+            FixtureEvent::ButtonDown {
+                button: Button::Left,
+                x,
+                y,
+            } if down => *x == px && *y == py,
+            FixtureEvent::ButtonUp {
+                button: Button::Left,
+                x,
+                y,
+            } if !down => *x == px && *y == py,
+            _ => false,
+        }
+    }
+    let mut missing: Vec<usize> = Vec::new();
+    let mut run_bad: Vec<(usize, String)> = Vec::new();
+    for i in 0..FOCUS_CLICK_ROUNDS {
+        let (cx, cy) = (40 + 24 * i as i32, 90);
+        let p = b.at(cx, cy);
+        a.activate();
+        b.win.clear_events();
+        let outcome = b.execute(&format!(
+            r#"{focus},{{"type":"click","x":{},"y":{}}}"#,
+            p.x, p.y
+        ));
+        let run = match &outcome {
+            Ok(r) if r.executed == 2 && r.focused.first().map(|f| f.hwnd) == Some(b.win.hwnd()) => {
+                "ok".to_string()
+            }
+            Ok(r) => format!("executed={} focused={:?}", r.executed, r.focused),
+            Err(e) => format!("err exit={} {e}", e.kind.exit_code()),
+        };
+        if run != "ok" {
+            run_bad.push((i, run.clone()));
+        }
+        let ev = b.events_within(FOCUS_CLICK_WAIT, |e| {
+            e.iter().any(|x| is_left_at(x, false, cx, cy))
+        });
+        let down = ev.iter().filter(|e| is_left_at(e, true, cx, cy)).count();
+        let up = ev.iter().filter(|e| is_left_at(e, false, cx, cy)).count();
+        if down != 1 || up != 1 {
+            missing.push(i);
+        }
+        println!("FIXTURE focus_click round={i} down={down} up={up} run={run}");
+    }
+    // 対照: click を外した [focus] だけの回では、同じ待ち方の後、点を問わず B に左の押下も離しも無い
+    a.activate();
+    b.win.clear_events();
+    let r = b.execute(&focus).expect("対照の focus だけの操作列");
+    assert_eq!(r.executed, 1, "対照の回");
+    assert_eq!(
+        r.focused.first().map(|f| f.hwnd),
+        Some(b.win.hwnd()),
+        "{:?}",
+        r.focused
+    );
+    let ev = b.events_within(FOCUS_CLICK_WAIT, |e| {
+        e.iter().any(|x| {
+            matches!(
+                x,
+                FixtureEvent::ButtonUp {
+                    button: Button::Left,
+                    ..
+                }
+            )
+        })
+    });
+    assert!(
+        !ev.iter().any(|e| matches!(
+            e,
+            FixtureEvent::ButtonDown {
+                button: Button::Left,
+                ..
+            } | FixtureEvent::ButtonUp {
+                button: Button::Left,
+                ..
+            }
+        )),
+        "対照の回で B に左の押下か離しが記録された: {ev:?}"
+    );
+    let reached = (0..FOCUS_CLICK_ROUNDS)
+        .filter(|i| !missing.contains(i) && !run_bad.iter().any(|(j, _)| j == i))
+        .count();
+    println!(
+        "FIXTURE focus_click rounds={FOCUS_CLICK_ROUNDS} reached={reached} missing={missing:?} run_bad={run_bad:?}"
+    );
+    assert!(
+        missing.is_empty(),
+        "押下か離しが届かなかった回: {missing:?}"
+    );
+    assert!(run_bad.is_empty(), "run が ok でなかった回: {run_bad:?}");
 }
 
 /// 実装置の `post_close` と `window_presence` (D-062、D-096) の配線を通す。閉じるのはフィクスチャ B だけで、入力は送らず、
