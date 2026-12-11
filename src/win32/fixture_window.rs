@@ -60,13 +60,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GetClientRect,
     GetDlgItem, GetMessageW, GetWindowRect, GetWindowThreadProcessId, HMENU, HTCAPTION, IDC_ARROW,
     IsHungAppWindow, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SC_KEYMENU, SMTO_ABORTIFHUNG, SW_HIDE, SendMessageTimeoutW, SendMessageW,
-    SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, ShowWindowAsync, TranslateMessage,
-    WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETTEXT,
-    WM_GETTEXTLENGTH, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT, WM_SYSCOMMAND,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    RegisterClassExW, SC_KEYMENU, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SendMessageTimeoutW,
+    SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, ShowWindowAsync,
+    TranslateMessage, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_GETTEXT, WM_GETTEXTLENGTH, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
@@ -1200,6 +1200,27 @@ impl FixtureWindow {
         while self.is_visible() && start.elapsed() < Duration::from_secs(1) {
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// フィクスチャを SW_MAXIMIZE で最大化する (最大化から最小化された窓の `restore` の実機テスト用。D-182)。
+    /// `hide` と同じく持ち主のスレッドのキューに要求を置き、最大化の読み (`IsZoomed`) が真になるまで最大 1 秒待つ。
+    /// 戻り値は最大化に届いたか。フィクスチャは最前面のポップアップなので、最大化すると主画面を覆う
+    /// (呼んだテストは終わりに必ず閉じる)。入力は送らないが、SW_MAXIMIZE は窓を前面にしうる。
+    pub fn maximize(&self) -> bool {
+        // SAFETY: このフィクスチャのウィンドウのハンドルと表示の定数を渡すだけ。持ち主のスレッドのキューに
+        // 表示の変更を置いて待たずに戻る。既に無ければ失敗するだけで、メモリは参照しない。
+        unsafe { ShowWindowAsync(self.handle(), SW_MAXIMIZE) };
+        let zoomed = || {
+            matches!(
+                crate::win32::window::geometry(self.hwnd),
+                Ok(Some(g)) if g.maximized
+            )
+        };
+        let start = std::time::Instant::now();
+        while !zoomed() && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        zoomed()
     }
 
     /// `on` が真なら、WM_CLOSE を受けると窓を壊さず SW_HIDE で隠すだけにする (トレイに入るアプリを模す実機テスト用。
