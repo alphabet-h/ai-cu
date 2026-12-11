@@ -145,6 +145,9 @@ pub enum Command {
         /// 対象の題名に含む文字列 (大文字小文字を無視)
         #[arg(long, value_name = "TEXT", requires = "window")]
         window_title: Option<String>,
+        /// 対象の hwnd (windows が返した数、1 以上)。process (と題名) にも合う窓だけに限る。同じ題名の窓が複数あるときに狙いを選ぶ (D-180)
+        #[arg(long, value_name = "N", value_parser = hwnd_parser(), requires = "window")]
+        window_hwnd: Option<u64>,
         /// 保存する画像の縮尺 (0 より大きく 1 以下、または 2〜16 の整数で最近傍の拡大)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)
         #[arg(long, value_name = "F", default_value_t = DEFAULT_SHOT_SCALE, value_parser = parse_scale)]
         scale: f64,
@@ -182,6 +185,9 @@ pub enum Command {
         /// 対象の題名に含む文字列 (大文字小文字を無視)
         #[arg(long, value_name = "TEXT")]
         window_title: Option<String>,
+        /// 対象の hwnd (windows が返した数、1 以上)。process (と題名) にも合う窓だけに限る (D-180)
+        #[arg(long, value_name = "N", value_parser = hwnd_parser())]
+        window_hwnd: Option<u64>,
         /// 要素の名前に含む文字列 (大文字小文字を無視)
         #[arg(long, value_name = "TEXT")]
         name: Option<String>,
@@ -206,6 +212,9 @@ pub enum Command {
         /// 対象の題名に含む文字列 (大文字小文字を無視)
         #[arg(long, value_name = "TEXT")]
         window_title: Option<String>,
+        /// 対象の hwnd (windows が返した数、1 以上)。process (と題名) にも合う窓だけに限る (D-180)
+        #[arg(long, value_name = "N", value_parser = hwnd_parser())]
+        window_hwnd: Option<u64>,
         /// たどる深さ (根のウィンドウが 0。超えた子は depth_cut に数える)
         #[arg(
             long,
@@ -243,6 +252,9 @@ pub enum Command {
         /// 対象の題名に含む文字列 (大文字小文字を無視)
         #[arg(long, value_name = "TEXT")]
         window_title: Option<String>,
+        /// 対象の hwnd (windows が返した数、1 以上)。process (と題名) にも合う窓だけに限る (D-180)
+        #[arg(long, value_name = "N", value_parser = hwnd_parser())]
+        window_hwnd: Option<u64>,
         /// 要素の名前に含む文字列 (大文字小文字を無視)
         #[arg(long, value_name = "TEXT")]
         name: Option<String>,
@@ -368,6 +380,9 @@ pub enum Command {
         /// 題名に含む文字列 (大文字小文字を無視)。撮影の許可 (general.capture_enabled と actions の screenshot) が要り、無いと終了コード 4
         #[arg(long, value_name = "TEXT")]
         title: Option<String>,
+        /// 対象の hwnd (windows が返した数、1 以上)。process (と題名) にも合う窓だけに限る。同じ題名の窓が複数あるときに狙いを選ぶ。撮影の許可は要らない (D-180)
+        #[arg(long, value_name = "N", value_parser = hwnd_parser())]
+        hwnd: Option<u64>,
         #[command(flatten)]
         step: StepOpts,
     },
@@ -378,6 +393,9 @@ pub enum Command {
         /// 題名に含む文字列 (大文字小文字を無視)。取り違えを防ぐため必須。撮影の許可 (general.capture_enabled と actions の screenshot) が要り、無いと終了コード 4
         #[arg(long, value_name = "TEXT")]
         title: String,
+        /// 対象の hwnd (windows が返した数、1 以上)。process と題名にも合う窓だけに限る。同じ題名の窓が複数あるときに狙いを選ぶ (D-180)
+        #[arg(long, value_name = "N", value_parser = hwnd_parser())]
+        hwnd: Option<u64>,
         #[command(flatten)]
         step: StepOpts,
     },
@@ -388,6 +406,9 @@ pub enum Command {
         /// 題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が要り、無いと終了コード 4
         #[arg(long, value_name = "TEXT")]
         title: Option<String>,
+        /// 対象の hwnd (windows が返した数、1 以上)。process (と題名) にも合う窓だけに限る。同じ題名の窓が複数あるときに狙いを選ぶ。撮影の許可は要らない (D-180)
+        #[arg(long, value_name = "N", value_parser = hwnd_parser())]
+        hwnd: Option<u64>,
         /// 幅 (1 以上 16384 以下。既定は物理ピクセル)
         #[arg(long, value_name = "N")]
         width: u32,
@@ -419,6 +440,9 @@ pub enum Command {
         /// 題名に含む文字列 (大文字小文字を無視)
         #[arg(long, value_name = "TEXT")]
         title: Option<String>,
+        /// 対象の hwnd (windows が返した数、1 以上)。process (と題名) にも合う窓だけに限る。--absent ならその窓が無くなるまで (D-180)
+        #[arg(long, value_name = "N", value_parser = hwnd_parser())]
+        hwnd: Option<u64>,
         /// 要素の名前に含む文字列 (大文字小文字を無視)。--name か --type があれば要素を待つ
         #[arg(long, value_name = "TEXT")]
         name: Option<String>,
@@ -462,6 +486,9 @@ pub struct StepOpts {
     /// 対象の題名に含む文字列 (大文字小文字を無視)
     #[arg(long, value_name = "TEXT", requires = "window")]
     pub window_title: Option<String>,
+    /// 撮る対象の hwnd (windows が返した数、1 以上)。--window と組む。操作の対象の hwnd は --hwnd (D-180)
+    #[arg(long, value_name = "N", value_parser = hwnd_parser(), requires = "window")]
+    pub window_hwnd: Option<u64>,
     /// 保存する画像の縮尺 (0 より大きく 1 以下、または 2〜16 の整数で最近傍の拡大)
     #[arg(long, value_name = "F", default_value_t = DEFAULT_SHOT_SCALE, value_parser = parse_scale, requires = "shot")]
     pub scale: f64,
@@ -483,7 +510,13 @@ pub struct StepOpts {
 
 /// focus / close / resize / wait-for に `--window` を付けて clap の誤りになったときの hint (D-086)。
 /// 対象は位置引数で、`--window` は撮る画像の対象 (`StepOpts`) であることを伝える
-pub const STEP_WINDOW_HINT: &str = "focus / close / resize / wait-for は対象のプロセスを位置引数で取る (例 `ai-cu close notepad.exe --title メモ`)。--window と --window-title は操作の後に撮る画像の対象で、--shot と組む (find / tree / text の --window とは役目が違う)";
+pub const STEP_WINDOW_HINT: &str = "focus / close / resize / wait-for は対象のプロセスを位置引数で取る (例 `ai-cu close notepad.exe --title メモ`)。対象の窓の hwnd は --hwnd。--window と --window-title と --window-hwnd は操作の後に撮る画像の対象で、--shot と組む (find / tree / text の --window とは役目が違う)";
+
+/// `--hwnd` と `--window-hwnd` の値の解析 (D-180)。`windows` の hwnd と同じ 10 進の整数で、0 は窓のハンドルに
+/// ならないので usage (2) で断る。CLI の hwnd の引数はすべてこれを通す
+fn hwnd_parser() -> clap::builder::RangedU64ValueParser<u64> {
+    clap::value_parser!(u64).range(1..)
+}
 
 /// 対象のプロセスを位置引数で取り、`StepOpts` の `--window` も持つサブコマンド (D-086)。
 /// clap の定義との一致はテスト (`step_window_hint_targets_match_clap_definition`) で断言する
@@ -492,8 +525,8 @@ const STEP_WINDOW_TARGETS: [&str; 4] = ["focus", "close", "resize", "wait-for"];
 /// clap の解析の誤りを、終了コード 2 の usage の `AppError` にする (D-086)。
 ///
 /// `args` は先頭にプログラム名を含む生の引数。誤りの種類が `MissingRequiredArgument` で、
-/// サブコマンドが focus / close / resize / wait-for で、引数に `--window` か `--window-title`
-/// (`=` つきを含む) があるときだけ、対象は位置引数だと伝える hint を付ける。
+/// サブコマンドが focus / close / resize / wait-for で、引数に `--window` か `--window-title` か
+/// `--window-hwnd` (`=` つきを含む。D-180) があるときだけ、対象は位置引数だと伝える hint を付ける。
 /// clap の `Error` はどのサブコマンドで起きたかを返さないので、生の引数を見る。
 /// サブコマンドの名前は、先頭を除いて `-` で始まらない最初の引数 (値を取る大域のオプション
 /// `--config PATH` の値は飛ばす)
@@ -531,8 +564,10 @@ pub fn usage_error(
     let has_window = args.iter().any(|a| {
         a == "--window"
             || a == "--window-title"
+            || a == "--window-hwnd"
             || a.starts_with("--window=")
             || a.starts_with("--window-title=")
+            || a.starts_with("--window-hwnd=")
     });
     if is_target && has_window {
         err.with_hint(STEP_WINDOW_HINT)
@@ -736,17 +771,30 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             repeat: repeat.unwrap_or(1),
             interval_ms: interval_ms.unwrap_or(DEFAULT_KEY_INTERVAL_MS),
         },
-        Command::Focus { process, title, .. } => Action::Focus {
+        Command::Focus {
+            process,
+            title,
+            hwnd,
+            ..
+        } => Action::Focus {
             process: process.clone(),
             title: title.clone(),
+            hwnd: *hwnd,
         },
-        Command::Close { process, title, .. } => Action::Close {
+        Command::Close {
+            process,
+            title,
+            hwnd,
+            ..
+        } => Action::Close {
             process: process.clone(),
             title: title.clone(),
+            hwnd: *hwnd,
         },
         Command::Resize {
             process,
             title,
+            hwnd,
             width,
             height,
             logical,
@@ -763,10 +811,12 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             } else {
                 ResizeArea::Client
             },
+            hwnd: *hwnd,
         },
         Command::WaitFor {
             process,
             title,
+            hwnd,
             name,
             control_type,
             text,
@@ -790,6 +840,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             // 無ければ None (出力を今と変えない)。個数や文字数の形の誤りは script の検査が断る (D-169)
             trace: (!trace.is_empty()).then(|| trace.clone()),
             timeout_ms: timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
+            hwnd: *hwnd,
         },
         _ => {
             return Err(AppError::new(
@@ -809,6 +860,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             window: opts.window.clone().map(|process| WindowTarget {
                 process,
                 title: opts.window_title.clone(),
+                hwnd: opts.window_hwnd,
             }),
             scale: opts.scale,
             max_edge: opts.max_edge,
@@ -1211,6 +1263,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
             region,
             window,
             window_title,
+            window_hwnd,
             scale,
             max_edge,
         }) => with_policy(&paths, |policy| {
@@ -1225,6 +1278,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
             let window = window.map(|process| WindowTarget {
                 process,
                 title: window_title,
+                hwnd: window_hwnd,
             });
             shot(policy, &out, region, window, scale, max_edge, ctx)
         }),
@@ -1243,6 +1297,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
         Some(Command::Find {
             window,
             window_title,
+            window_hwnd,
             name,
             control_type,
             automation_id,
@@ -1253,6 +1308,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
             let target = WindowTarget {
                 process: window,
                 title: window_title,
+                hwnd: window_hwnd,
             };
             let query = ElementQuery {
                 name,
@@ -1269,6 +1325,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
         Some(Command::Tree {
             window,
             window_title,
+            window_hwnd,
             depth,
             limit,
             all,
@@ -1277,12 +1334,14 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
             let target = WindowTarget {
                 process: window,
                 title: window_title,
+                hwnd: window_hwnd,
             };
             tree_cmd(policy, &target, depth as usize, limit as usize, all, ctx)
         }),
         Some(Command::Text {
             window,
             window_title,
+            window_hwnd,
             name,
             control_type,
             max_chars,
@@ -1291,6 +1350,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
             let target = WindowTarget {
                 process: window,
                 title: window_title,
+                hwnd: window_hwnd,
             };
             text_cmd(policy, &target, name, control_type, max_chars, ctx)
         }),
@@ -1522,7 +1582,8 @@ pub fn find_points(
 
 /// ウィンドウを AI に見せてよいか: 設定のウィンドウの許可 (`check_window`) を通り、ai-cu を起動した側 (D-055) でない。
 /// `windows` の一覧と前面、MCP の `status` の前面 (D-073) が共有する。名指しの候補の述語
-/// (`run::named_window_admitted`。D-139) と同じものを `self_hwnd` なしで呼ぶ (一覧と名指しの述語を 1 か所に)
+/// (`run::named_window_admitted`。D-139) と同じものを `self_hwnd` なしで呼ぶ (一覧と名指しの述語を 1 か所に)。
+/// 名指しはこれに hwnd の一致を足した `run::named_target_admitted` で探す (D-180)。一覧はこのまま
 pub(crate) fn window_allowed(policy: &Policy, info: &WindowInfo, host_pids: &[u32]) -> bool {
     crate::run::named_window_admitted(policy, info, host_pids, None)
 }
@@ -1889,7 +1950,8 @@ pub(crate) fn pixel(
 
 /// `find` と `text` の対象のウィンドウ (D-054): 要素の名前と文字列は画面上の情報なので撮影と同じ許可を求め、
 /// ウィンドウは `shot --window` と同じく、名前だけの判定 (`check_named_process`) の後に、`windows` に出る窓
-/// (`named_window_admitted`) だけから探す (許可の外と起動した側の窓は無いものとして 12。D-139)
+/// (`named_target_admitted`。hwnd の指定があればそれに合う窓。D-180) だけから探す (許可の外と起動した側の窓は
+/// 無いものとして 12。D-139)
 fn require_ui_permission(policy: &Policy) -> Result<(), AppError> {
     policy
         .check_action_kind(ActionKind::Screenshot)
@@ -1906,15 +1968,13 @@ fn resolve_ui_window(
     target: &WindowTarget,
     host_pids: &[u32],
 ) -> Result<TopWindow, AppError> {
-    let shown = match &target.title {
-        Some(t) => format!("process={:?}, title={t:?}", target.process),
-        None => format!("process={:?}", target.process),
-    };
+    // 対象の表示は撮影と同じ組み立て (hwnd の指定があれば添える。D-180)
+    let shown = crate::run::capture_target_shown(target);
     // 名前だけの判定は窓の有無に依らないので、探す前に掛ける (許可の外の名前は窓が無くても 4。D-139)
     crate::run::check_named_process(policy, &target.process)?;
     let w = desktop
         .find_window(&target.process, target.title.as_deref(), &|w| {
-            crate::run::named_window_admitted(policy, w, host_pids, None)
+            crate::run::named_target_admitted(policy, w, host_pids, None, target.hwnd)
         })
         .map_err(backend_error)?
         .ok_or_else(|| {
@@ -2136,6 +2196,9 @@ pub(crate) fn config_cmd(action: ConfigCmd, paths: &ConfigPaths) -> Outcome {
 /// `type` の文字と IME の 1 句 (D-133)。`ai-cu schema` と MCP の `type` と `run` の `type` の説明が使う
 pub(crate) const TYPE_IME_NOTE: &str = "文字は Unicode で送る。IME がオンだと受け手によっては順が乱れたり変換の窓が出たりするので、先に key の imeoff で切り、打った後に text か shot で確かめる (改行とタブはキーとして送る)";
 
+/// 窓の名指しの `hwnd` の説明 (D-180)。`ai-cu schema` の focus / close / wait_for / resize と撮る対象の window が使う
+const HWND_NOTE: &str = "省略可。windows が返した hwnd (1 以上の整数。0 は 3)。process (と title) にも合う窓だけに解き、合わなければ見つからないときと同じ。同じ題名の窓が複数あるときに狙いを選ぶ";
+
 /// `key` の記号のキーの 1 句 (D-171)。`ai-cu schema` と MCP の `key` と `run` の `key` の説明が使う
 pub(crate) const KEY_SYMBOL_NOTE: &str = "記号のキーは仮想キーの名前で書く: plus、minus、comma、period (どの配列でもその記号の刻印のあるキー)、oem1〜oem8、oem102 (配列で字が変わる)、テンキーの add、subtract、multiply、divide。plus は Shift なしでは US で =、JIS で ; を打つので、字の + は shift+plus か type で入れる (組み合わせの + のキーは ctrl+plus のように書き、ctrl++ とは書けない)";
 
@@ -2169,13 +2232,13 @@ pub fn schema() -> Value {
             "type": { "text": format!("文字列 (改行は Enter、タブは Tab、その他は KEYEVENTF_UNICODE)。{TYPE_IME_NOTE}"), "interval_ms": "文字と文字の間の待ち (既定 20、最大 1000。1 文字ずつ送る。0 は受け手が文字を落としうる)" },
             "key": { "keys": format!("組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)。{KEY_SYMBOL_NOTE}"), "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS) },
             "wait": { "ms": "待つミリ秒 (最大 600000)" },
-            "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と一緒なら region はその窓の中の撮る範囲 (画面の座標)。窓に収まらなければ終了コード 12 (reason region_outside_window))", "title": "省略可。題名に含む文字列", "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": format!("保存する画像の縮尺 (0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数。既定 1)。2 以上は最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)"), "max_edge": format!("長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る。拡大 (scale が 2 以上) は、長辺が max_edge (無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない"), "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下)。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
-            "focus": { "process": "実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回す。権限で断られれば 7) を SetForegroundWindow で前面にする。既に前面なら何もしない。最小化は復元しない。人が操作中 (capture.min_idle_ms) なら 10。できなければ終了コード 11 (何も送らない)。成功の出力の focused に、前面にしたウィンドウが入る。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、focused の title は null" },
-            "close": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "必須。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回すので、title がポップアップと本体の両方に当たると本体に届く。権限で断られれば 7) に WM_CLOSE を 1 回置く。前面は変えず、前面でなくても届く。対象が前面で人が操作中 (capture.min_idle_ms) なら 10。見つからなければ 12 (何もしない)。閉じるか (保存の確認を出すか) はアプリが決める。同じ操作列で自分の入力の後に置いた close は、送り終えてから 200 ミリ秒空けて WM_CLOSE を置く (待つ間も停止を見る。--dry-run の計画には出ない)。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理されるので、別の呼び出しの直後や応答の遅いアプリでは打った字が届く前に閉じうる (確かめるなら × の位置を click するか、前に wait を置く)。成功の出力の closed に、閉じようとしたウィンドウと gone (1 秒のうちに見える窓から消えたか。破棄とは限らない) と hidden (破棄されず隠れただけ。トレイに入るアプリで、プロセスは動いている) が入る。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら撮って確かめる。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと close は 4" },
-            "wait_for": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "element": { "name": "省略可。要素の名前に含む文字列", "type": "省略可。要素の種類 (find --help の一覧)" }, "text": "省略可。要素の文字列に含む文字列 (改行は LF にそろえる。大文字小文字を区別。パスワードの要素は読まずに飛ばす。値を持たない要素は読まない (名前の変化を待つなら text を外し、待つ字を element.name に入れる))", "absent": "真偽 (既定 false)。true なら無くなるまで待つ", "foreground": "真偽 (既定 false)。true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。対象が開いたダイアログが前面でも前面と数える。element / text と一緒に使えない。待つ間は人のマウスで止めない。満たされない段は unmet の foreground", "trace": format!("省略可。文字列の配列 (1 以上 {} 個以下、各 1 以上 {} 文字以下、空白だけは不可)。待つ間、名前がどれかを含む要素 (大文字小文字を無視) を確かめるたびに読み (1 回 {} 要素まで)、名前の並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す (window_missing は窓が無い回、truncated は読みが上限で切れた回)。満たされると waited[].trace、時間切れ (15) なら error.detail.trace に入る。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方から捨て、捨てた数を trace_dropped に出す。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件 (element / text) は途中の名前で満たされない完了の印にする", crate::script::MAX_TRACE_NAMES, crate::script::MAX_TRACE_NAME_CHARS, crate::run::TRACE_READ_LIMIT, crate::run::MAX_TRACE_ENTRIES, crate::run::MAX_TRACE_ENTRIES_PER_RUN, crate::run::MAX_TRACE_CHARS), "timeout_ms": "上限 (既定 10000、最大 600000)。超えたら終了コード 15 (何も送らない)", "備考": format!("条件は一番細かい指定 (text > element > window)。foreground は窓の段の条件で element / text と使えない。250 ms ごとに確かめる。満たされると結果の waited[] に窓と要素 (center) が入る。{CLIPPED_NOTE} (waited[].element の clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note に注意が付く") },
-            "wait_stable": { "region": "省略可。撮る矩形 (screenshot と同じ。window と一緒なら window の中の撮る範囲 (画面の座標)。窓に収まらなければ 12。両方省略は全画面で、既定の設定では拒否)", "window": { "process": "省略可。撮る対象のウィンドウ (screenshot と同じ探し方。撮るたびに矩形を解く)", "title": "省略可" }, "stable_ms": "静けさが続く長さ (既定 300、100 以上 60000 以下)", "threshold": "直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": "上限 (既定 10000、stable_ms 以上 600000 以下)。超えたら終了コード 15 (unmet: stable。何も送らない)", "備考": "100 ms ごとに撮り、長辺 256 に縮めて比べる。window だけのときは、窓が動けば変わったと数える。window と region の併用で窓が動いて region が窓から外れたら 12 で止まる。撮るたびに screenshot と同じ判定 (撮影の許可、deny の窓、ロック) を通す。満たされると結果の waited[] に rect が入る" },
+            "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と一緒なら region はその窓の中の撮る範囲 (画面の座標)。窓に収まらなければ終了コード 12 (reason region_outside_window))", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": format!("保存する画像の縮尺 (0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数。既定 1)。2 以上は最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)"), "max_edge": format!("長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る。拡大 (scale が 2 以上) は、長辺が max_edge (無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない"), "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下)。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
+            "focus": { "process": "実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回す。権限で断られれば 7) を SetForegroundWindow で前面にする。既に前面なら何もしない。最小化は復元しない。人が操作中 (capture.min_idle_ms) なら 10。できなければ終了コード 11 (何も送らない)。成功の出力の focused に、前面にしたウィンドウが入る。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、focused の title は null", "hwnd": HWND_NOTE },
+            "close": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "必須。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回すので、title がポップアップと本体の両方に当たると本体に届く。権限で断られれば 7) に WM_CLOSE を 1 回置く。前面は変えず、前面でなくても届く。対象が前面で人が操作中 (capture.min_idle_ms) なら 10。見つからなければ 12 (何もしない)。閉じるか (保存の確認を出すか) はアプリが決める。同じ操作列で自分の入力の後に置いた close は、送り終えてから 200 ミリ秒空けて WM_CLOSE を置く (待つ間も停止を見る。--dry-run の計画には出ない)。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理されるので、別の呼び出しの直後や応答の遅いアプリでは打った字が届く前に閉じうる (確かめるなら × の位置を click するか、前に wait を置く)。成功の出力の closed に、閉じようとしたウィンドウと gone (1 秒のうちに見える窓から消えたか。破棄とは限らない) と hidden (破棄されず隠れただけ。トレイに入るアプリで、プロセスは動いている) が入る。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら撮って確かめる。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと close は 4", "hwnd": HWND_NOTE },
+            "wait_for": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "element": { "name": "省略可。要素の名前に含む文字列", "type": "省略可。要素の種類 (find --help の一覧)" }, "text": "省略可。要素の文字列に含む文字列 (改行は LF にそろえる。大文字小文字を区別。パスワードの要素は読まずに飛ばす。値を持たない要素は読まない (名前の変化を待つなら text を外し、待つ字を element.name に入れる))", "absent": "真偽 (既定 false)。true なら無くなるまで待つ", "foreground": "真偽 (既定 false)。true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。対象が開いたダイアログが前面でも前面と数える。element / text と一緒に使えない。待つ間は人のマウスで止めない。満たされない段は unmet の foreground", "trace": format!("省略可。文字列の配列 (1 以上 {} 個以下、各 1 以上 {} 文字以下、空白だけは不可)。待つ間、名前がどれかを含む要素 (大文字小文字を無視) を確かめるたびに読み (1 回 {} 要素まで)、名前の並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す (window_missing は窓が無い回、truncated は読みが上限で切れた回)。満たされると waited[].trace、時間切れ (15) なら error.detail.trace に入る。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方から捨て、捨てた数を trace_dropped に出す。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件 (element / text) は途中の名前で満たされない完了の印にする", crate::script::MAX_TRACE_NAMES, crate::script::MAX_TRACE_NAME_CHARS, crate::run::TRACE_READ_LIMIT, crate::run::MAX_TRACE_ENTRIES, crate::run::MAX_TRACE_ENTRIES_PER_RUN, crate::run::MAX_TRACE_CHARS), "timeout_ms": "上限 (既定 10000、最大 600000)。超えたら終了コード 15 (何も送らない)", "備考": format!("条件は一番細かい指定 (text > element > window)。foreground は窓の段の条件で element / text と使えない。250 ms ごとに確かめる。満たされると結果の waited[] に窓と要素 (center) が入る。{CLIPPED_NOTE} (waited[].element の clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note に注意が付く") },
+            "wait_stable": { "region": "省略可。撮る矩形 (screenshot と同じ。window と一緒なら window の中の撮る範囲 (画面の座標)。窓に収まらなければ 12。両方省略は全画面で、既定の設定では拒否)", "window": { "process": "省略可。撮る対象のウィンドウ (screenshot と同じ探し方。撮るたびに矩形を解く)", "title": "省略可", "hwnd": HWND_NOTE }, "stable_ms": "静けさが続く長さ (既定 300、100 以上 60000 以下)", "threshold": "直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": "上限 (既定 10000、stable_ms 以上 600000 以下)。超えたら終了コード 15 (unmet: stable。何も送らない)", "備考": "100 ms ごとに撮り、長辺 256 に縮めて比べる。window だけのときは、窓が動けば変わったと数える。window と region の併用で窓が動いて region が窓から外れたら 12 で止まる。撮るたびに screenshot と同じ判定 (撮影の許可、deny の窓、ロック) を通す。満たされると結果の waited[] に rect が入る" },
             "wait_change": { "region": "省略可 (wait_stable と同じ)", "window": "省略可 (wait_stable と同じ)", "threshold": "待ち始めの画像 (基準) との差がこれを超えたら変わった (0 以上 1 未満。既定 0.001)", "timeout_ms": "上限 (既定 10000、1 以上 600000 以下)。超えたら終了コード 15 (unmet: change。何も送らない)", "備考": "100 ms ごとに撮り、基準と比べる (直前ではない)。狭い region ではキャレットの点滅でも満たしうる。満たされると結果の waited[] に rect と changed_ratio が入る" },
-            "resize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、resized の title は null", "width": format!("幅 (1 以上 {RESIZE_MAX} 以下)"), "height": format!("高さ (1 以上 {RESIZE_MAX} 以下)"), "logical": "真偽 (既定 false = 物理ピクセル)。true なら論理の大きさで、窓が載っている画面の有効 DPI / 96 で物理に換算する (四捨五入)。換算後が上限を超えれば実行時に 3 (validate と dry_run では見えない)。DPI を読めなければ 8", "area": "client | frame (既定 client = 中身。frame は見えている枠)", "備考": "左上は動かさず、前面も Z 順も変えず、入力も送らない。最小化・最大化の窓は 7 (reason minimized / maximized。元に戻さない)、無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding。要求が後から効いて重なるので送らない)、対象が前面で人が操作中なら 10、見つからなければ 12、大きさの読みが壊れていれば (中身か枠が外側より大きい) 8。成功の出力の resized[] に frame と client (物理の矩形)、requested (物理の狙い)、dpi、exact (1 秒のうちに基準が狙いに届いたか。false なら frame と client が実際の大きさ) が入る", "例": { "type": "resize", "process": "notepad.exe", "width": 1280, "height": 720, "logical": true } },
+            "resize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、resized の title は null", "hwnd": HWND_NOTE, "width": format!("幅 (1 以上 {RESIZE_MAX} 以下)"), "height": format!("高さ (1 以上 {RESIZE_MAX} 以下)"), "logical": "真偽 (既定 false = 物理ピクセル)。true なら論理の大きさで、窓が載っている画面の有効 DPI / 96 で物理に換算する (四捨五入)。換算後が上限を超えれば実行時に 3 (validate と dry_run では見えない)。DPI を読めなければ 8", "area": "client | frame (既定 client = 中身。frame は見えている枠)", "備考": "左上は動かさず、前面も Z 順も変えず、入力も送らない。最小化・最大化の窓は 7 (reason minimized / maximized。元に戻さない)、無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding。要求が後から効いて重なるので送らない)、対象が前面で人が操作中なら 10、見つからなければ 12、大きさの読みが壊れていれば (中身か枠が外側より大きい) 8。成功の出力の resized[] に frame と client (物理の矩形)、requested (物理の狙い)、dpi、exact (1 秒のうちに基準が狙いに届いたか。false なら frame と client が実際の大きさ) が入る", "例": { "type": "resize", "process": "notepad.exe", "width": 1280, "height": 720, "logical": true } },
             "clipboard": { "text": format!("置く文 (1 以上 {CLIPBOARD_MAX_CHARS} 以下の文字。数えるのは文字 (char) で UTF-16 の単位ではない。設定の limits.max_text_len も掛かり、超えれば 4。改行とタブ以外の制御文字は 3。改行 (LF・CR) を含めば enter、タブを含めば tab のキーの規則も掛かる (断られれば 4))"), "備考": "クリップボードに CF_UNICODETEXT で置く。単独の LF と CR は CRLF にそろえる。Win+V の履歴とクラウドの同期から外す印を付ける。元の中身は戻さない (失われる)。入力は送らず、前面も変えない。貼るのは続く key ctrl+v (届く先の判定とパスワード欄の判定は key が通す)。入力の前に置く ([clipboard, click 欄, key ctrl+v])。人が操作中 (capture.min_idle_ms。ai-cu 自身の入力の直後も含む) なら 10 で何も置かない。別のアプリがクリップボードを開いていて 1 秒試し直しても開けなければ 8 (reason clipboard_busy。中身は変わらない)。空にした後に置けなければ 8 (partial。クリップボードは空)。成功の出力の clipboard[] に chars (CRLF にそろえた後の文字数)、lines、history_excluded が入る (置いた文は出さない)。置いた文は他のアプリから読めるので、秘密を置かない", "例": { "type": "clipboard", "text": "1 行目\n2 行目" } }
         },
         "key_names": format!("{}。修飾: {}", usable_key_names(), usable_modifier_names()),
@@ -2997,6 +3060,7 @@ mod tests {
                 window: Some(WindowTarget {
                     process: "notepad.exe".into(),
                     title: None,
+                    hwnd: None,
                 }),
                 region: None,
                 ..spec
@@ -3024,6 +3088,7 @@ mod tests {
             window: Some(WindowTarget {
                 process: "notepad.exe".into(),
                 title: Some("メモ".into()),
+                hwnd: None,
             }),
             scale: 0.5,
             max_edge: Some(800),
@@ -4729,6 +4794,7 @@ mod tests {
                 foreground: false,
                 trace: None,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
+                hwnd: None,
             }]
         );
         for (args, want) in cases {
@@ -4963,6 +5029,25 @@ mod tests {
         for k in ["stable_ms", "threshold", "timeout_ms"] {
             assert!(settle.get(k).is_some(), "{k}: {settle}");
         }
+    }
+
+    /// `schema()` の focus / close / resize / wait_for と、撮る対象の window (screenshot と wait_stable) に
+    /// 名指しの hwnd がある (D-180)
+    #[test]
+    fn schema_lists_hwnd() {
+        let s = schema();
+        let a = &s["actions"];
+        for v in [
+            &a["focus"],
+            &a["close"],
+            &a["resize"],
+            &a["wait_for"],
+            &a["screenshot"]["window"],
+            &a["wait_stable"]["window"],
+        ] {
+            assert_eq!(v["hwnd"].as_str(), Some(HWND_NOTE), "{v}");
+        }
+        assert!(HWND_NOTE.contains("windows"), "{HWND_NOTE}");
     }
 
     /// `schema()` の key に repeat と interval_ms があり、数は script の定数と合う (D-168)
@@ -5405,6 +5490,7 @@ mod tests {
                 window: Some(WindowTarget {
                     process: "notepad.exe".into(),
                     title: Some("メモ".into()),
+                    hwnd: None,
                 }),
                 scale: 0.5,
                 max_edge: None,
@@ -5447,6 +5533,7 @@ mod tests {
                 window: Some(WindowTarget {
                     process: "notepad.exe".into(),
                     title: None,
+                    hwnd: None,
                 }),
                 scale: 1.0,
                 max_edge: None,
@@ -7837,6 +7924,7 @@ mod tests {
                 window: Some(WindowTarget {
                     process: "notepad.exe".into(),
                     title: None,
+                    hwnd: None,
                 }),
                 scale: 1.0,
                 max_edge: None,
@@ -7964,5 +8052,305 @@ mod tests {
         }
         assert_eq!(world.borrow().sent.len(), 1, "クリックの 1 バッチ");
         assert_eq!(images.written.len(), 1);
+    }
+
+    /// 一手ずつの `--hwnd` の行の 1 つ: 解析から操作列の最初の操作まで
+    fn step_action(args: &[&str]) -> Action {
+        let cli = parse(args);
+        step_script(&cli.command.unwrap(), &mut "".as_bytes())
+            .unwrap()
+            .actions
+            .remove(0)
+    }
+
+    /// focus の `--hwnd` (D-180): 解析から Action の hwnd まで運ばれる。無ければ None
+    #[test]
+    fn focus_hwnd_flag_reaches_action() {
+        match step_action(&["focus", "notepad.exe", "--hwnd", "48"]) {
+            Action::Focus { hwnd, .. } => assert_eq!(hwnd, Some(48)),
+            other => panic!("{other:?}"),
+        }
+        match step_action(&["focus", "notepad.exe"]) {
+            Action::Focus { hwnd, .. } => assert_eq!(hwnd, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// close の `--hwnd` (D-180): `--title` は必須のまま
+    #[test]
+    fn close_hwnd_flag_reaches_action() {
+        match step_action(&["close", "notepad.exe", "--title", "a.txt", "--hwnd", "48"]) {
+            Action::Close { hwnd, title, .. } => {
+                assert_eq!(hwnd, Some(48));
+                assert_eq!(title, "a.txt");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from(["ai-cu", "close", "notepad.exe", "--hwnd", "48"]).is_err(),
+            "hwnd があっても --title は要る"
+        );
+    }
+
+    /// wait-for の `--hwnd` (D-180)
+    #[test]
+    fn wait_for_hwnd_flag_reaches_action() {
+        match step_action(&["wait-for", "notepad.exe", "--absent", "--hwnd", "48"]) {
+            Action::WaitFor { hwnd, absent, .. } => {
+                assert_eq!(hwnd, Some(48));
+                assert!(absent);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// resize の `--hwnd` (D-180)
+    #[test]
+    fn resize_hwnd_flag_reaches_action() {
+        match step_action(&[
+            "resize",
+            "notepad.exe",
+            "--width",
+            "10",
+            "--height",
+            "10",
+            "--hwnd",
+            "48",
+        ]) {
+            Action::Resize { hwnd, .. } => assert_eq!(hwnd, Some(48)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `--window-hwnd` は `--window` と組む (D-180): shot と一手ずつの撮影で、`--window` なしは usage。
+    /// 同じ形に `--window` を足すと解析が通る
+    #[test]
+    fn shot_window_hwnd_requires_window() {
+        let without: [&[&str]; 2] = [
+            &["shot", "--out", "p.png", "--window-hwnd", "5"],
+            &["click", "1", "2", "--shot", "p.png", "--window-hwnd", "5"],
+        ];
+        for args in without {
+            let argv = std::iter::once("ai-cu").chain(args.iter().copied());
+            let e = Cli::try_parse_from(argv).unwrap_err();
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{args:?}"
+            );
+            assert_eq!(usage_error_for(args).kind.exit_code(), 2, "{args:?}");
+        }
+        let with: [&[&str]; 2] = [
+            &[
+                "shot",
+                "--out",
+                "p.png",
+                "--window",
+                "notepad.exe",
+                "--window-hwnd",
+                "5",
+            ],
+            &[
+                "click",
+                "1",
+                "2",
+                "--shot",
+                "p.png",
+                "--window",
+                "notepad.exe",
+                "--window-hwnd",
+                "5",
+            ],
+        ];
+        for args in with {
+            let argv = std::iter::once("ai-cu").chain(args.iter().copied());
+            assert!(Cli::try_parse_from(argv).is_ok(), "{args:?}");
+        }
+    }
+
+    /// hwnd の引数の 0 は、どの面でも clap の範囲で usage (2) (D-180)。同じ形で値を 1 にすると通る
+    /// (必須の引数はそろえてあり、0 だけが理由で断られる)
+    #[test]
+    fn hwnd_flags_reject_zero() {
+        let cases: [&[&str]; 9] = [
+            &["focus", "notepad.exe", "--hwnd", "V"],
+            &["close", "notepad.exe", "--title", "x", "--hwnd", "V"],
+            &[
+                "resize",
+                "notepad.exe",
+                "--width",
+                "10",
+                "--height",
+                "10",
+                "--hwnd",
+                "V",
+            ],
+            &["wait-for", "notepad.exe", "--hwnd", "V"],
+            &["find", "--window", "notepad.exe", "--window-hwnd", "V"],
+            &["tree", "--window", "notepad.exe", "--window-hwnd", "V"],
+            &["text", "--window", "notepad.exe", "--window-hwnd", "V"],
+            &[
+                "shot",
+                "--out",
+                "p.png",
+                "--window",
+                "notepad.exe",
+                "--window-hwnd",
+                "V",
+            ],
+            &[
+                "click",
+                "1",
+                "2",
+                "--shot",
+                "p.png",
+                "--window",
+                "notepad.exe",
+                "--window-hwnd",
+                "V",
+            ],
+        ];
+        // 0 が通った行を全部集めてから断言する (どの行が守りを失ったかを 1 回で見せる)
+        let mut zero_passed = Vec::new();
+        for args in cases {
+            let with = |v: &'static str| -> Vec<&str> {
+                args.iter().map(|a| if *a == "V" { v } else { a }).collect()
+            };
+            let zero = with("0");
+            match Cli::try_parse_from(std::iter::once("ai-cu").chain(zero.iter().copied())) {
+                Ok(_) => zero_passed.push(args[0]),
+                Err(e) => {
+                    assert_eq!(
+                        e.kind(),
+                        clap::error::ErrorKind::ValueValidation,
+                        "{zero:?}"
+                    );
+                    assert_eq!(usage_error_for(&zero).kind.exit_code(), 2, "{zero:?}");
+                }
+            }
+            let one = with("1");
+            assert!(
+                Cli::try_parse_from(std::iter::once("ai-cu").chain(one.iter().copied())).is_ok(),
+                "{one:?}"
+            );
+        }
+        assert!(zero_passed.is_empty(), "0 が通った: {zero_passed:?}");
+    }
+
+    /// 同じ process・同じ題名の窓が 2 つ (0x20 が前面に近く、0x30 が後ろ。矩形は重ならない) のモックの世界 (D-180)
+    fn twin_cli_world() -> World {
+        let a = top(0x20, "Notepad.exe", Rect::new(100, 50, 640, 480));
+        let b = top(0x30, "Notepad.exe", Rect::new(800, 50, 640, 480));
+        let mut w = World::new();
+        w.windows_at = vec![
+            (Rect::new(100, 50, 640, 480), a.info.clone()),
+            (Rect::new(800, 50, 640, 480), b.info.clone()),
+        ];
+        let mut e = element("本文", "edit", Some(Rect::new(110, 60, 200, 20)));
+        e.text = Some("x".into());
+        w.elements = vec![(0x20, e.clone()), (0x30, e)];
+        w.tree = vec![
+            (0x20, 0, element("前", "window", Some(a.rect.unwrap()))),
+            (0x30, 0, element("後ろ", "window", Some(b.rect.unwrap()))),
+        ];
+        w.top = vec![a, b];
+        w
+    }
+
+    /// `--window-hwnd` は解析から `WindowTarget` の hwnd まで運ばれる (D-180): shot / find / tree / text は
+    /// 2 窓のモックで解析からの経路を通して結果の窓が 0x30 (指定なしなら前面に近い 0x20)、一手ずつの撮影は
+    /// `ShotSpec` の window の hwnd
+    #[test]
+    fn window_hwnd_flag_reaches_window_target() {
+        let dir = unique_temp_dir("cli-window-hwnd");
+        let env = MapEnv::new(&[
+            (ENV_DEV_FORBID, "1"),
+            (ENV_DEV_FLOOR, &floor_file(&dir, ENABLED)),
+        ]);
+        let cases: [&[&str]; 4] = [
+            &["shot", "--out", "a.png", "--window", "notepad"],
+            &["find", "--window", "notepad"],
+            &["tree", "--window", "notepad"],
+            &["text", "--window", "notepad"],
+        ];
+        for base in cases {
+            for (extra, want) in [(None, 0x20), (Some("48"), 0x30)] {
+                let mut args = base.to_vec();
+                if let Some(h) = extra {
+                    args.extend(["--window-hwnd", h]);
+                }
+                let world = twin_cli_world().shared();
+                match go(&args, &env, "", &mut MockDevices(world), (false, false)) {
+                    Outcome::Json { code: 0, value, .. } => {
+                        assert_eq!(value["window"]["hwnd"], want, "{args:?}: {value}");
+                    }
+                    other => panic!("{args:?}: {other:?}"),
+                }
+            }
+        }
+        let cli = parse(&[
+            "click",
+            "1",
+            "2",
+            "--shot",
+            "p.png",
+            "--window",
+            "a.exe",
+            "--window-hwnd",
+            "48",
+        ]);
+        match &step_script(&cli.command.unwrap(), &mut "".as_bytes())
+            .unwrap()
+            .actions[..]
+        {
+            [_, .., Action::Screenshot { window, .. }] => {
+                assert_eq!(window.as_ref().and_then(|w| w.hwnd), Some(48));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// find の `--window-hwnd` (D-180): 2 窓のモックで、名指しした後ろの窓 0x30 の要素を探す
+    #[test]
+    fn find_with_window_hwnd_picks_named_window() {
+        let dir = unique_temp_dir("cli-find-hwnd");
+        let env = MapEnv::new(&[
+            (ENV_DEV_FORBID, "1"),
+            (ENV_DEV_FLOOR, &floor_file(&dir, ENABLED)),
+        ]);
+        let mut w = twin_cli_world();
+        w.elements = vec![
+            (0x20, element("前の窓", "button", None)),
+            (0x30, element("後ろの窓", "button", None)),
+        ];
+        match go(
+            &["find", "--window", "notepad", "--window-hwnd", "48"],
+            &env,
+            "",
+            &mut MockDevices(w.shared()),
+            (false, false),
+        ) {
+            Outcome::Json { code: 0, value, .. } => {
+                assert_eq!(value["window"]["hwnd"], 0x30, "{value}");
+                let els = value["elements"].as_array().unwrap();
+                assert_eq!(els.len(), 1, "{value}");
+                assert_eq!(els[0]["name"], "後ろの窓");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `close notepad.exe --window-hwnd 5` (title なしで clap の必須の誤り) は、取り違えの hint が付く (D-086、D-180)
+    #[test]
+    fn close_with_window_hwnd_gets_step_window_hint() {
+        for args in [
+            &["close", "notepad.exe", "--window-hwnd", "5"][..],
+            &["close", "notepad.exe", "--window-hwnd=5"][..],
+        ] {
+            let v = usage_error_for(args).to_json();
+            assert_eq!(v["error"]["code"], "usage", "{args:?}");
+            assert_eq!(v["error"]["hint"], STEP_WINDOW_HINT, "{args:?}");
+        }
+        assert!(STEP_WINDOW_HINT.contains("対象の窓の hwnd は --hwnd"));
     }
 }

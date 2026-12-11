@@ -402,6 +402,30 @@ pub fn named_window_admitted(
     policy.check_window(w).is_ok() && !host_pids.contains(&w.pid) && self_hwnd != Some(w.hwnd)
 }
 
+/// 名指しの hwnd (`windows` の hwnd。D-180) に窓が合うか。指定が無ければ真
+pub fn hwnd_matches(want: Option<u64>, w: &WindowInfo) -> bool {
+    want.is_none_or(|h| w.hwnd as u64 == h)
+}
+
+/// 名指し (`find_window`) の述語 (D-139、D-180): `named_window_admitted` を通り、hwnd の指定があればそれにも合う窓。
+/// 通らない窓は無いものとして扱う (hwnd が許可の外の窓を指しても、窓が無いのと同じ)。`windows` の一覧の述語は
+/// `named_window_admitted` のまま
+pub fn named_target_admitted(
+    policy: &Policy,
+    w: &WindowInfo,
+    host_pids: &[u32],
+    self_hwnd: Option<usize>,
+    want_hwnd: Option<u64>,
+) -> bool {
+    named_window_admitted(policy, w, host_pids, self_hwnd) && hwnd_matches(want_hwnd, w)
+}
+
+/// 名指しの対象の表示に添える hwnd (D-180)。指定があれば `, hwnd=0x..` (16 進。`target_label` と同じ書き方)、
+/// 無ければ空
+pub(crate) fn hwnd_shown(hwnd: Option<u64>) -> String {
+    hwnd.map(|h| format!(", hwnd={h:#x}")).unwrap_or_default()
+}
+
 /// 名指しの前の、名前だけの判定 (D-139)。窓の有無に依らないので何も漏らさない。許可の外の名前は 4 で、
 /// 設定のキー (`rule`) と直し方 (`fix`) が付く (操作列の検証 (validate) の `check_process` と同じ扱い)
 pub fn check_named_process(policy: &Policy, process: &str) -> Result<(), AppError> {
@@ -480,7 +504,7 @@ pub fn check_ui_window(
     Ok(())
 }
 
-/// 撮る対象のウィンドウの矩形を解く (D-053)。述語 (`named_window_admitted`) を通る窓だけから探す (許可の外、
+/// 撮る対象のウィンドウの矩形を解く (D-053)。述語 (`named_target_admitted`。D-180) を通る窓だけから探す (許可の外、
 /// ai-cu を起動した側 (`host_pids`。D-055)、TUI の端末 (`self_hwnd`) の窓は無いものとして 12。D-139)。
 /// 見つけた窓をフォアグラウンドガードと同じ判定 (権限など) と撮影の規則 (領域、全画面) に通し、画面からはみ出す
 /// 分は切り詰める。見つからない、最小化、画面の外は 12 (何もしていない)。CLI の `shot --window` も使う
@@ -523,12 +547,19 @@ enum Resolved {
     },
 }
 
-/// 撮る対象の表示 (`process=..., title=...`)。message に使う
-fn capture_target_shown(target: &WindowTarget) -> String {
-    match &target.title {
-        Some(t) => format!("process={:?}, title={t:?}", target.process),
-        None => format!("process={:?}", target.process),
-    }
+/// 名指しの対象の表示 (`process=..., title=..., hwnd=0x..`。title と hwnd は指定があるときだけ)。撮影の message と、
+/// cli の `find` / `tree` / `text` の message が共有する (D-180)
+pub(crate) fn capture_target_shown(target: &WindowTarget) -> String {
+    target_shown(&target.process, target.title.as_deref(), target.hwnd)
+}
+
+/// 名指しの対象の表示の組み立て (`capture_target_shown` と `WaitSpec::shown` が共有する。D-180)
+fn target_shown(process: &str, title: Option<&str>, hwnd: Option<u64>) -> String {
+    let base = match title {
+        Some(t) => format!("process={process:?}, title={t:?}"),
+        None => format!("process={process:?}"),
+    };
+    format!("{base}{}", hwnd_shown(hwnd))
 }
 
 /// 対象が別のウィンドウ `cover` に隠れているときの 7 (D-053 の追記)。`waited` は操作列の `grab` が猶予を使い切った
@@ -590,7 +621,7 @@ fn resolve_capture_window_parts(
     // 述語を通る窓だけから探す (D-139)。通らない窓の有無と題名は、結果に表れない
     let w = desktop
         .find_window(&target.process, target.title.as_deref(), &|w| {
-            named_window_admitted(policy, w, host_pids, self_hwnd)
+            named_target_admitted(policy, w, host_pids, self_hwnd, target.hwnd)
         })
         .map_err(backend_error)?
         .ok_or_else(|| {
@@ -1665,6 +1696,8 @@ impl Ctx<'_> {
 struct ResizeSpec<'a> {
     process: &'a str,
     title: Option<&'a str>,
+    /// `windows` の hwnd での名指し (D-180)
+    hwnd: Option<u64>,
     width: u32,
     height: u32,
     logical: bool,
@@ -1688,6 +1721,8 @@ fn resize_basis(g: &crate::device::WindowGeometry, area: ResizeArea) -> Rect {
 struct WaitSpec<'a> {
     process: &'a str,
     title: Option<&'a str>,
+    /// `windows` の hwnd での名指し (D-180)。absent ならその窓が無くなるまで
+    hwnd: Option<u64>,
     element: Option<&'a ElementFilter>,
     text: Option<&'a str>,
     absent: bool,
@@ -1705,6 +1740,7 @@ impl WaitSpec<'_> {
         if let Some(t) = self.title {
             s.push_str(&format!(", title={t:?}"));
         }
+        s.push_str(&hwnd_shown(self.hwnd));
         if let Some(f) = self.element {
             let mut parts = Vec::new();
             if let Some(n) = &f.name {
@@ -1730,10 +1766,7 @@ impl WaitSpec<'_> {
 
     /// 対象のウィンドウの表示 (`find` / `text` と同じ形)
     fn shown(&self) -> String {
-        match self.title {
-            Some(t) => format!("process={:?}, title={t:?}", self.process),
-            None => format!("process={:?}", self.process),
-        }
+        target_shown(self.process, self.title, self.hwnd)
     }
 }
 
@@ -2226,19 +2259,29 @@ impl Executor<'_> {
                         let shot = self.capture(i, &spec, state, ctx).map_err(|e| e.at(i))?;
                         ctx.shots.push(shot);
                     }
-                    Step::Focus { process, title } => {
+                    // hwnd は窓の名指しの述語に渡す (D-180)
+                    Step::Focus {
+                        process,
+                        title,
+                        hwnd,
+                    } => {
                         // ロックの幕の間の focus が 11 (前面化の失敗) にならないよう、直前にも判定を通す (D-067)
                         self.check_input_desktop().map_err(|e| e.at(i))?;
-                        self.focus(i, process, title.as_deref(), state, ctx)
+                        self.focus(i, process, title.as_deref(), *hwnd, state, ctx)
                             .map_err(|e| e.at(i))?
                     }
-                    Step::Close { process, title } => self
-                        .close(i, process, title, state, ctx)
+                    Step::Close {
+                        process,
+                        title,
+                        hwnd,
+                    } => self
+                        .close(i, process, title, *hwnd, state, ctx)
                         .map_err(|e| e.at(i))?,
                     // close と同じく入力を送らないので、入力デスクトップの判定は通さない (D-150)
                     Step::Resize {
                         process,
                         title,
+                        hwnd,
                         width,
                         height,
                         logical,
@@ -2247,6 +2290,7 @@ impl Executor<'_> {
                         let spec = ResizeSpec {
                             process,
                             title: title.as_deref(),
+                            hwnd: *hwnd,
                             width: *width,
                             height: *height,
                             logical: *logical,
@@ -2262,6 +2306,7 @@ impl Executor<'_> {
                     Step::WaitFor {
                         process,
                         title,
+                        hwnd,
                         element,
                         text,
                         absent,
@@ -2272,6 +2317,7 @@ impl Executor<'_> {
                         let spec = WaitSpec {
                             process,
                             title: title.as_deref(),
+                            hwnd: *hwnd,
                             element: element.as_ref(),
                             text: text.as_deref(),
                             absent: *absent,
@@ -2774,15 +2820,17 @@ impl Executor<'_> {
         i: usize,
         process: &str,
         title: Option<&str>,
+        hwnd: Option<u64>,
         state: &mut State,
         ctx: &mut Ctx<'_>,
     ) -> Result<(), AppError> {
         // 題名での名指しは撮影の許可が要る (検証の守りの重ね。探す前に断る。D-152)
         refuse_title_naming(self.policy, title.is_some())?;
-        // 名指しの候補は `windows` に出る窓と TUI の端末を除いた窓だけ (D-139)。`check_stop` / `settle` が
+        // 名指しの候補は `windows` に出る窓と TUI の端末を除いた窓で、hwnd の指定があればそれに合う窓だけ
+        // (D-139、D-180)。探しと取り直し (`still_there`) が同じ `admit` を共有する。`check_stop` / `settle` が
         // `&mut self` を取るので、述語が使う値は先に写す (借用を重ねない)
         let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
-        let admit = |w: &WindowInfo| named_window_admitted(policy, w, host_pids, self_hwnd);
+        let admit = |w: &WindowInfo| named_target_admitted(policy, w, host_pids, self_hwnd, hwnd);
         let Some(w) = self
             .desktop
             .find_window(process, title, &admit)
@@ -2791,7 +2839,8 @@ impl Executor<'_> {
             return Err(AppError::new(
                 ErrorKind::FocusFailed,
                 format!(
-                    "前面にする対象が見つからない (process={process:?}, title={title:?})。{NAMED_WINDOW_SCOPE_NOTE}"
+                    "前面にする対象が見つからない (process={process:?}, title={title:?}{})。{NAMED_WINDOW_SCOPE_NOTE}",
+                    hwnd_shown(hwnd)
                 ),
             )
             .with_reason(reason::NOT_FOUND)
@@ -3030,6 +3079,7 @@ impl Executor<'_> {
         i: usize,
         process: &str,
         title: &str,
+        hwnd: Option<u64>,
         state: &mut State,
         ctx: &mut Ctx<'_>,
     ) -> Result<(), AppError> {
@@ -3039,17 +3089,19 @@ impl Executor<'_> {
         };
         // close は title が必須なので、撮影の許可が無ければ常に断る (検証の守りの重ね。探す前に。D-152)
         refuse_title_naming(self.policy, true)?;
-        // 名指しの候補は `windows` に出る窓と TUI の端末を除いた窓だけ (D-139)
+        // 名指しの候補は `windows` に出る窓と TUI の端末を除いた窓で、hwnd の指定があればそれに合う窓だけ
+        // (D-139、D-180)
         let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
         let Some(w) = self
             .desktop
             .find_window(process, Some(title), &|w| {
-                named_window_admitted(policy, w, host_pids, self_hwnd)
+                named_target_admitted(policy, w, host_pids, self_hwnd, hwnd)
             })
             .map_err(backend_error)?
         else {
             return Err(not_found(format!(
-                "閉じる対象が見つからない (process={process:?}, title={title:?})。{NAMED_WINDOW_SCOPE_NOTE}"
+                "閉じる対象が見つからない (process={process:?}, title={title:?}{})。{NAMED_WINDOW_SCOPE_NOTE}",
+                hwnd_shown(hwnd)
             )));
         };
         // 閉じてよい相手か。フォアグラウンドガードと同じ判定 (設定、自分の端末、起動した側、管理者権限)。権限の
@@ -3189,20 +3241,22 @@ impl Executor<'_> {
             AppError::new(ErrorKind::WindowNotFound, message)
                 .with_hint(hint(Hint::ResizeNotFound, surface))
         };
-        let (process, title) = (spec.process, spec.title);
+        let (process, title, hwnd) = (spec.process, spec.title, spec.hwnd);
         // 題名での名指しは撮影の許可が要る (検証の守りの重ね。探す前に断る。D-152)
         refuse_title_naming(self.policy, title.is_some())?;
-        // 名指しの候補は `windows` に出る窓と TUI の端末を除いた窓だけ (D-139)
+        // 名指しの候補は `windows` に出る窓と TUI の端末を除いた窓で、hwnd の指定があればそれに合う窓だけ
+        // (D-139、D-180)
         let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
         let Some(w) = self
             .desktop
             .find_window(process, title, &|w| {
-                named_window_admitted(policy, w, host_pids, self_hwnd)
+                named_target_admitted(policy, w, host_pids, self_hwnd, hwnd)
             })
             .map_err(backend_error)?
         else {
             return Err(not_found(format!(
-                "大きさを変える対象が見つからない (process={process:?}, title={title:?})。{NAMED_WINDOW_SCOPE_NOTE}"
+                "大きさを変える対象が見つからない (process={process:?}, title={title:?}{})。{NAMED_WINDOW_SCOPE_NOTE}",
+                hwnd_shown(hwnd)
             )));
         };
         // 大きさを変えてよい相手か。close と同じ判定 (設定、自分の端末、起動した側、管理者権限)
@@ -3509,7 +3563,8 @@ impl Executor<'_> {
     }
 
     /// `wait_for` の 1 回の判定 (D-068)。ウィンドウを毎回引き直す (待っている間に作り直されることがある)。
-    /// 窓は `named_window_admitted` を通る窓 (`windows` に出る窓から TUI の端末を除いたもの) だけから探す (D-139)。
+    /// 窓は `named_target_admitted` を通る窓 (`windows` に出る窓から TUI の端末を除いたもので、hwnd の指定があれば
+    /// それに合う窓。D-180) だけから探す (D-139)。
     /// 無い、許可の外か起動した側の窓しか無い、または最小化なら「ウィンドウが無い」。あれば、読んでよい相手か
     /// (`check_ui_window`。述語を通った窓には当たらない守りの重ね)。
     /// 条件が要素なら 1 つ以上あるか、文字列なら最初に文字列を持つ要素の文字列が含むか (要素の文字列と条件の
@@ -3613,7 +3668,8 @@ impl Executor<'_> {
         })
     }
 
-    /// `wait_for` の対象の窓を探す (D-068、D-139)。`named_window_admitted` を通る窓だけから探し、最小化は無いと数える
+    /// `wait_for` の対象の窓を探す (D-068、D-139)。`named_target_admitted` を通る窓 (hwnd の指定があればそれに
+    /// 合う窓。D-180) だけから探し、最小化は無いと数える
     fn find_wait_window(
         &self,
         spec: &WaitSpec<'_>,
@@ -3623,7 +3679,7 @@ impl Executor<'_> {
         Ok(self
             .desktop
             .find_window(spec.process, spec.title, &|w| {
-                named_window_admitted(policy, w, host_pids, self_hwnd)
+                named_target_admitted(policy, w, host_pids, self_hwnd, spec.hwnd)
             })
             .map_err(backend_error)?
             .filter(|w| !w.minimized))
@@ -8602,6 +8658,7 @@ mod tests {
         let target = WindowTarget {
             process: process.into(),
             title: None,
+            hwnd: None,
         };
         resolve_capture_window(
             &desktop,
@@ -10116,6 +10173,214 @@ mod tests {
         assert!(d["window"].is_null(), "{d}");
         assert_like_absent(&e, &absent_err(&p, &s));
         assert_eq!(world.borrow().now_ms, 300, "時間切れまで待つ");
+    }
+
+    // --- hwnd での名指し (D-180) ---
+
+    /// 同じ process・題名の窓が 2 つ (0x20 が前面に近く、0x30 が後ろ)。前面は端末
+    fn twin_world() -> World {
+        let mut w = World::new();
+        w.foreground = Some(terminal());
+        w.top = vec![
+            top(0x20, "notepad.exe", "a.txt - メモ帳"),
+            top(0x30, "notepad.exe", "a.txt - メモ帳"),
+        ];
+        w
+    }
+
+    #[test]
+    fn hwnd_matches_none_is_true() {
+        let mut w = window("notepad.exe", "TargetClass");
+        w.hwnd = 0x30;
+        assert!(hwnd_matches(None, &w));
+        assert!(hwnd_matches(Some(0x30), &w));
+        assert!(!hwnd_matches(Some(0x20), &w));
+        assert_eq!(hwnd_shown(None), "");
+        assert_eq!(hwnd_shown(Some(0x30)), ", hwnd=0x30");
+    }
+
+    /// focus の hwnd: 後ろの窓 (0x30) を名指しすればそれが前面になる。hwnd なしなら前面に近い 0x20
+    #[test]
+    fn focus_with_hwnd_picks_back_window() {
+        let world = twin_world().shared();
+        let s = script(r#"{"type":"focus","process":"notepad.exe","hwnd":48}"#);
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        assert_eq!(r.unwrap().focused[0].hwnd, 0x30);
+        assert_eq!(world.borrow().focus_calls, vec![0x30]);
+        let world = twin_world().shared();
+        let s = script(r#"{"type":"focus","process":"notepad.exe"}"#);
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        assert_eq!(r.unwrap().focused[0].hwnd, 0x20);
+    }
+
+    /// focus の取り直し (`still_there`) も hwnd の述語で探す: 断られた後、前面に近い同じ題名の 0x20 を拾って
+    /// 「閉じられた」(closed) と誤らず、前面のプロセスで分けた断られた側の理由になる
+    #[test]
+    fn focus_refused_with_hwnd_is_not_reported_closed() {
+        let mut w = twin_world();
+        w.foreground = Some(chrome());
+        w.focus_accepts = false;
+        let world = w.shared();
+        let s = script(r#"{"type":"focus","process":"notepad.exe","hwnd":48}"#);
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::FocusFailed, "{e}");
+        assert_ne!(e.reason, Some(reason::CLOSED), "{}", e.message);
+        assert_eq!(e.reason, Some(reason::REFUSED_OTHER_APP), "{}", e.message);
+        assert_eq!(e.hint.as_deref(), Some(FOCUS_REFUSED_HINT));
+        let w = world.borrow();
+        assert_eq!(w.focus_calls, vec![0x30]);
+        assert!(w.find_window_calls >= 2, "取り直しで探した");
+    }
+
+    /// close の hwnd: WM_CLOSE を受けるのは名指しした 0x30 だけ
+    #[test]
+    fn close_with_hwnd_closes_named_window() {
+        let world = twin_world().shared();
+        let s = script(r#"{"type":"close","process":"notepad.exe","title":"a.txt","hwnd":48}"#);
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        assert_eq!(r.unwrap().closed[0].hwnd, 0x30);
+        assert_eq!(world.borrow().close_calls, vec![0x30]);
+    }
+
+    /// resize の hwnd: 大きさを変えるのは名指しした 0x30 だけ
+    #[test]
+    fn resize_with_hwnd_resizes_named_window() {
+        let mut w = twin_world();
+        for h in [0x20, 0x30] {
+            w.geometry
+                .insert(h, geometry(Rect::new(100, 100, 1000, 700), Some(96)));
+        }
+        let world = w.shared();
+        let s = script(
+            r#"{"type":"resize","process":"notepad.exe","hwnd":48,"width":800,"height":600}"#,
+        );
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        assert_eq!(r.unwrap().resized[0].hwnd, 0x30);
+        let w = world.borrow();
+        assert!(!w.resize_calls.is_empty());
+        assert!(
+            w.resize_calls.iter().all(|c| c.0 == 0x30),
+            "{:?}",
+            w.resize_calls
+        );
+    }
+
+    /// screenshot の window の hwnd: 名指しした 0x30 の矩形を撮り、結果の window も 0x30
+    #[test]
+    fn screenshot_window_with_hwnd_captures_named_window() {
+        let mut w = twin_world();
+        w.top[1].rect = Some(Rect::new(300, 200, 400, 300));
+        // 隠れの判定 (座標の下の窓) が名指しした窓自身を返すようにする
+        w.default_window = Some(w.top[1].info.clone());
+        let world = w.shared();
+        let s = script(
+            r#"{"type":"screenshot","path":"a.png","window":{"process":"notepad.exe","hwnd":48}}"#,
+        );
+        let (r, _) = exec(&world, &notepad_policy(), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let shot = &report.screenshots[0];
+        assert_eq!(shot.window.as_ref().unwrap().hwnd, 0x30);
+        assert_eq!(
+            (shot.x, shot.y, shot.width, shot.height),
+            (300, 200, 400, 300)
+        );
+    }
+
+    /// wait_for の absent + hwnd: 名指しした 0x30 が無ければ、同じ題名の 0x20 が残っていても満たす
+    #[test]
+    fn wait_for_absent_with_hwnd_ignores_other_window() {
+        let world = wait_world().shared();
+        let s = script(&wait_json(r#","hwnd":48,"absent":true"#, 1000));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        assert_eq!(report.waited[0].checks, 1);
+        assert!(report.waited[0].window.is_none());
+        // 比べる側: hwnd なしなら 0x20 が残っているので時間切れ
+        let world = wait_world().shared();
+        let s = script(&wait_json(r#","absent":true"#, 300));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        assert_eq!(r.unwrap_err().kind, ErrorKind::WaitTimeout);
+    }
+
+    /// hwnd が名指しの範囲の外の窓 (deny のクラス、別の process、起動した側) を指すなら、同じ process の許可された
+    /// 0x20 があっても拾わず、窓が無いときと同じ (focus は 11 の not_found、screenshot は 12、wait_for は無いと数える)
+    #[test]
+    fn hwnd_naming_out_of_scope_is_not_found() {
+        let p = policy(&format!("{ENABLED}[deny]\nclasses=[\"SecretClass\"]\n"));
+        let mut denied = top(0x30, "notepad.exe", "a.txt - メモ帳");
+        denied.info.class = "SecretClass".into();
+        let mut host = top(0x30, "notepad.exe", "a.txt - メモ帳");
+        host.info.pid = 777;
+        let mut chrome_w = top(0x30, "chrome.exe", "a.txt - メモ帳");
+        chrome_w.info.pid = 2;
+        let cases: [(&str, TopWindow); 3] = [
+            ("deny", denied),
+            ("host", host),
+            ("other process", chrome_w),
+        ];
+        for (why, back) in cases {
+            let world_of = || {
+                let mut w = World::new();
+                w.foreground = Some(terminal());
+                let front = top(0x20, "notepad.exe", "a.txt - メモ帳");
+                w.default_window = Some(front.info.clone());
+                w.top = vec![front, back.clone()];
+                w.shared()
+            };
+            let run = |s: &Script| {
+                let world = world_of();
+                let (r, _) = exec_with(&world, &p, &mut StopSet::new(), s, None, &[777]);
+                (r, world)
+            };
+            let focus = script(r#"{"type":"focus","process":"notepad.exe","hwnd":48}"#);
+            let (r, world) = run(&focus);
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::FocusFailed, "{why}: {e}");
+            assert_eq!(e.reason, Some(reason::NOT_FOUND), "{why}");
+            assert_like_absent(&e, &absent_err(&p, &focus));
+            assert!(world.borrow().focus_calls.is_empty(), "{why}");
+            let shot = script(
+                r#"{"type":"screenshot","path":"a.png","window":{"process":"notepad.exe","hwnd":48}}"#,
+            );
+            let (r, world) = run(&shot);
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::WindowNotFound, "{why}: {e}");
+            assert!(e.detail.is_none(), "{why}: {:?}", e.detail);
+            assert_eq!(world.borrow().capture_calls, 0, "{why}");
+            let wait = script(&wait_json(r#","hwnd":48,"absent":true"#, 1000));
+            let (r, _) = run(&wait);
+            let report = r.unwrap();
+            assert_eq!(report.waited[0].checks, 1, "{why}");
+            assert!(report.waited[0].window.is_none(), "{why}");
+        }
+    }
+
+    /// 見つからないときの message に名指しの hwnd が 16 進で出る (撮影・focus・close・resize・wait_for の 15)
+    #[test]
+    fn not_found_messages_show_hwnd() {
+        let cases = [
+            r#"{"type":"screenshot","path":"a.png","window":{"process":"notepad.exe","hwnd":48}}"#
+                .to_string(),
+            r#"{"type":"focus","process":"notepad.exe","hwnd":48}"#.to_string(),
+            r#"{"type":"close","process":"notepad.exe","title":"a.txt","hwnd":48}"#.to_string(),
+            r#"{"type":"resize","process":"notepad.exe","hwnd":48,"width":800,"height":600}"#
+                .to_string(),
+            wait_json(r#","hwnd":48"#, 300),
+        ];
+        for a in cases {
+            let world = wait_world().shared();
+            let (r, _) = exec(&world, &notepad_policy(), &mut StopSet::new(), &script(&a));
+            let e = r.unwrap_err();
+            assert!(
+                matches!(
+                    e.kind,
+                    ErrorKind::WindowNotFound | ErrorKind::FocusFailed | ErrorKind::WaitTimeout
+                ),
+                "{a}: {e}"
+            );
+            assert!(e.message.contains("hwnd=0x30"), "{a}: {}", e.message);
+        }
     }
 
     /// 利用者のマウスでの停止 (6): 読んだカーソルと、直前の移動の線分
@@ -13111,6 +13376,7 @@ mod tests {
         let spec = WaitSpec {
             process: "notepad.exe",
             title: None,
+            hwnd: None,
             element: Some(&filter),
             text: None,
             absent: false,

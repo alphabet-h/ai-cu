@@ -905,7 +905,7 @@ fn region(r: Rect) -> Region {
 fn arb_capture_target() -> impl Strategy<Value = (Option<Region>, Option<WindowTarget>)> {
     prop_oneof![
         4 => Just((None, None)),
-        2 => arb_process().prop_map(|process| (None, Some(WindowTarget { process, title: None }))),
+        2 => arb_process().prop_map(|process| (None, Some(WindowTarget { process, title: None, hwnd: None }))),
         3 => prop_oneof![Just(SCREEN), Just(Rect::new(0, 0, 450, 450))]
             .prop_map(|r| (Some(region(r)), None)),
         3 => arb_grid_rect().prop_map(|r| (Some(region(r)), None)),
@@ -1002,11 +1002,13 @@ fn arb_action() -> BoxedStrategy<Action> {
         arb_screenshot(),
         arb_process().prop_map(|process| Action::Focus {
             process,
-            title: None
+            title: None,
+            hwnd: None
         }),
         arb_process().prop_map(|process| Action::Close {
             process,
-            title: "a".into()
+            title: "a".into(),
+            hwnd: None
         }),
         (arb_process(), 0u64..=500).prop_map(|(process, timeout_ms)| Action::WaitFor {
             process,
@@ -1017,6 +1019,7 @@ fn arb_action() -> BoxedStrategy<Action> {
             foreground: false,
             trace: None,
             timeout_ms,
+            hwnd: None,
         }),
         arb_wait_stable(),
         arb_wait_change(),
