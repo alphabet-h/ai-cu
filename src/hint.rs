@@ -69,9 +69,11 @@ pub enum Hint {
     CloseDisabled,
     /// 実行の前に、キーかマウスのボタンが押されたまま (10。`reason: keys_held`。D-066)
     KeysHeld,
-    /// windows: 一覧が空で、許可済みのプロセスが動いているが見える窓が無い (`hidden_allowed` が空でない。D-074)
+    /// windows: 一覧が空で、許可済みのプロセスが動いているが見える窓が無い (`hidden_allowed` が空でない。D-074)。
+    /// 持ち主の実行ファイル名が許可の名前と違う窓は `other_windows` に数えられることも言う (D-179)
     WindowsHiddenAllowed,
-    /// windows: 一覧が空で、`hidden_allowed` も空 (許可に無いか、まだ起動していない。D-074)
+    /// windows: 一覧が空で、`hidden_allowed` も空 (許可に無いか、まだ起動していない。D-074)。
+    /// 持ち主の実行ファイル名が許可の名前と違う窓は `other_windows` に数えられることも言う (D-179)
     WindowsEmpty,
     /// 画面の待ち (`wait_stable` / `wait_change`) の時間切れ (15。D-081)。CLI と MCP で同じ文
     ScreenWait,
@@ -292,10 +294,10 @@ pub const FOCUS_HOST_FRONT_HINT: &str = "何も送っていない。前面は ai
 pub const FOCUS_REFUSED_UNKNOWN_HINT: &str = "何も送っていない。Windows が前面の切り替えを断った (前面のウィンドウを確かめられない)。繰り返さず、人間に対象を前面に出してもらう。タスクバーや Alt+Tab、他のツールで前面にしようとしない";
 /// 起動した側を特定できない (CLI)
 pub const HOST_UNKNOWN_HINT: &str = "何も送っていない。ai-cu を起動した側のプロセスを特定できないので、実入力をすべて止めている。focus や再試行では変わらない。読むだけのコマンド (windows、shot、pixel、find、tree、text) は使える。人間に ai-cu の起動のしかたを確かめてもらう";
-/// windows: 一覧が空で、許可済みのプロセスの窓が隠れている (CLI。D-074)
-pub const WINDOWS_HIDDEN_ALLOWED_HINT: &str = "許可されたアプリの見えるウィンドウが無い。hidden_allowed のプロセスは動いているが、ウィンドウが隠れている (タスクトレイ、非表示、別の仮想デスクトップ)。起動した直後なら ai-cu wait-for で出るのを待ち、変わらなければ人間にウィンドウを出してもらう。隠れた窓 (見えないか cloaked) の題名とクラスは ai-cu windows --include-hidden で読める。見えているが題名の無い窓やツールウィンドウは出ない";
-/// windows: 一覧が空で、隠れた許可済みのプロセスも無い (CLI。D-074)
-pub const WINDOWS_EMPTY_HINT: &str = "許可されたアプリの見えるウィンドウが無い。対象が許可 (allow.processes、クラスの規則) に無い (ai-cu config show で確かめ、足すのは人間に頼む) か、まだ起動していない (ai-cu wait-for で出るのを待つ)。ウィンドウを持たないプロセスは hidden_allowed に出ない";
+/// windows: 一覧が空で、許可済みのプロセスの窓が隠れている (CLI。D-074。名前の違う窓の文は D-179)
+pub const WINDOWS_HIDDEN_ALLOWED_HINT: &str = "許可されたアプリの見えるウィンドウが無い。hidden_allowed のプロセスは動いているが、ウィンドウが隠れている (タスクトレイ、非表示、別の仮想デスクトップ)。ただし hidden_allowed に出るのは allow.processes の名前のプロセスだけで、見えている窓の持ち主の実行ファイル名が allow.processes の名前と違う (exe を写して名前を変えた、など) と、その窓は一覧に出ず other_windows に数えられる。起動した直後なら ai-cu wait-for で出るのを待ち、変わらなければ人間にウィンドウを出してもらう。隠れた窓 (見えないか cloaked) の題名とクラスは ai-cu windows --include-hidden で読める。見えているが題名の無い窓やツールウィンドウは出ない";
+/// windows: 一覧が空で、隠れた許可済みのプロセスも無い (CLI。D-074。名前の違う窓の文は D-179)
+pub const WINDOWS_EMPTY_HINT: &str = "許可されたアプリの見えるウィンドウが無い。対象が許可 (allow.processes、クラスの規則) に無い (ai-cu config show で確かめ、足すのは人間に頼む) か、まだ起動していない (ai-cu wait-for で出るのを待つ)。見えている窓の持ち主の実行ファイル名が allow.processes の名前と違う (exe を写して名前を変えた、など) と、その窓は一覧に出ず other_windows に数えられる。ウィンドウを持たないプロセスは hidden_allowed に出ない";
 
 const MCP_MOUSE_GUARD_HINT: &str = "何も送っていない。クリックする点の下に、許可されていないウィンドウ (タスクバーや別のアプリ) がある。先に focus の道具で対象を前面にし (run なら先頭に focus)、windows の道具の rect の中の点を使う。focus が focus_failed なら、繰り返さず人間に前面に出してもらう";
 const MCP_KEYBOARD_GUARD_HINT: &str = "何も送っていない。キーと文字は前面のウィンドウに届くが、前面が許可されたウィンドウではない。先に focus の道具で対象を前面にしてから送る (run なら先頭に focus)。focus が focus_failed なら、繰り返さず人間に前面に出してもらう";
@@ -366,11 +368,11 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::KeysHeld if mcp => MCP_KEYS_HELD_HINT,
         Hint::KeysHeld => KEYS_HELD_HINT,
         Hint::WindowsHiddenAllowed if mcp => {
-            "許可されたアプリの見えるウィンドウが無い。hidden_allowed のプロセスは動いているが、ウィンドウが隠れている (タスクトレイ、非表示、別の仮想デスクトップ)。起動した直後なら wait_for で出るのを待ち、変わらなければ人間にウィンドウを出してもらう。隠れた窓 (見えないか cloaked) の題名とクラスは windows の include_hidden: true で読める。見えているが題名の無い窓やツールウィンドウは出ない"
+            "許可されたアプリの見えるウィンドウが無い。hidden_allowed のプロセスは動いているが、ウィンドウが隠れている (タスクトレイ、非表示、別の仮想デスクトップ)。ただし hidden_allowed に出るのは allow.processes の名前のプロセスだけで、見えている窓の持ち主の実行ファイル名が allow.processes の名前と違う (exe を写して名前を変えた、など) と、その窓は一覧に出ず other_windows に数えられる。起動した直後なら wait_for で出るのを待ち、変わらなければ人間にウィンドウを出してもらう。隠れた窓 (見えないか cloaked) の題名とクラスは windows の include_hidden: true で読める。見えているが題名の無い窓やツールウィンドウは出ない"
         }
         Hint::WindowsHiddenAllowed => WINDOWS_HIDDEN_ALLOWED_HINT,
         Hint::WindowsEmpty if mcp => {
-            "許可されたアプリの見えるウィンドウが無い。対象が許可 (allow.processes、クラスの規則) に無い (config で確かめ、足すのは人間に頼む) か、まだ起動していない (wait_for で出るのを待つ)。ウィンドウを持たないプロセスは hidden_allowed に出ない"
+            "許可されたアプリの見えるウィンドウが無い。対象が許可 (allow.processes、クラスの規則) に無い (config で確かめ、足すのは人間に頼む) か、まだ起動していない (wait_for で出るのを待つ)。見えている窓の持ち主の実行ファイル名が allow.processes の名前と違う (exe を写して名前を変えた、など) と、その窓は一覧に出ず other_windows に数えられる。ウィンドウを持たないプロセスは hidden_allowed に出ない"
         }
         Hint::WindowsEmpty => WINDOWS_EMPTY_HINT,
         // コマンド名を含まない文なので、CLI と MCP で同じ (D-081)
@@ -628,6 +630,20 @@ mod tests {
         assert!(!mcp.contains("--include-hidden"), "{mcp}");
         for h in [cli, mcp] {
             assert!(h.contains("ツールウィンドウ"), "{h}");
+        }
+    }
+
+    /// 一覧が空のときの 2 つの hint は、CLI と MCP のどちらでも、持ち主の実行ファイル名が許可の名前と違う窓
+    /// (exe を写して名前を変えた、など) は一覧に出ず other_windows に数えられることを独立した 1 文で言う (D-179)
+    #[test]
+    fn windows_empty_hints_mention_renamed_exe() {
+        for kind in [Hint::WindowsHiddenAllowed, Hint::WindowsEmpty] {
+            for surface in [Surface::Cli, Surface::Mcp] {
+                let h = hint(kind, surface);
+                assert!(h.contains("other_windows に数えられる。"), "{h}");
+                assert!(h.contains("名前を変えた"), "{h}");
+                assert!(h.contains("allow.processes の名前と違う"), "{h}");
+            }
         }
     }
 
