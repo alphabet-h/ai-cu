@@ -2304,12 +2304,13 @@ mod tests {
         Cli::try_parse_from(std::iter::once("ai-cu").chain(args.iter().copied())).unwrap()
     }
 
-    /// 手引きの全文は上限 45000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す)
+    /// 手引きの全文は上限 48000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す。上限は
+    /// minimize と restore の小見出しを足すときに 45000 から 48000 にした。D-182)
     #[test]
     fn guide_full_keeps_summary_first_and_stays_within_size_budget() {
         assert!(
-            GUIDE.len() <= 45_000,
-            "手引きの全文が {} バイトになった。D-097 を見直す",
+            GUIDE.len() <= 48_000,
+            "手引きの全文が {} バイトになった。D-097 と D-182 を見直す",
             GUIDE.len()
         );
         let headings: Vec<&str> = GUIDE.lines().filter(|l| l.starts_with("## ")).collect();
@@ -2477,6 +2478,45 @@ mod tests {
         assert!(
             !guide_summary().lines().any(|l| l == line),
             "要点版に入っている: {line}"
+        );
+    }
+
+    /// 手引きの全文の操作列の節に minimize の小見出しがあり、前面が移ることと続く入力の前の `focus`、7・10・12 を
+    /// 書く。要点版には小見出しを入れず、MCP の道具の一覧にだけ `minimize` を足す (D-182)
+    #[test]
+    fn guide_mentions_minimize_in_full_and_tool_list_in_summary() {
+        let heading = "### 窓を最小化する (minimize)";
+        let section = GUIDE
+            .split("\n## ")
+            .find(|s| s.starts_with("操作列 JSON"))
+            .expect("操作列 JSON の節がある");
+        let sub = section
+            .split(&format!("{heading}\n"))
+            .nth(1)
+            .expect("操作列 JSON の節に minimize の小見出しがある");
+        let sub = sub.split("\n### ").next().unwrap();
+        for word in [
+            "`ai-cu minimize PROCESS",
+            "前面は次の窓に移る",
+            "先に `focus`",
+            "`not_responding`",
+            "`target_disabled`",
+            "10",
+            "12",
+            "`changed` が false",
+        ] {
+            assert!(sub.contains(word), "{word}: {sub}");
+        }
+        assert!(section.contains("`minimize` (`process`、省略可の `title`)"));
+        let summary = guide_summary();
+        assert!(!summary.contains(heading), "要点版に小見出しがある");
+        let tools = summary
+            .lines()
+            .find(|l| l.starts_with("ai-cu は MCP サーバー"))
+            .expect("要点版に MCP の道具の一覧がある");
+        assert!(
+            tools.contains("`resize`、`minimize`、`clipboard`"),
+            "{tools}"
         );
     }
 

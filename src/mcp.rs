@@ -953,6 +953,15 @@ pub fn tools() -> Vec<Value> {
             input_tool(true),
         ),
         tool(
+            "minimize",
+            "ウィンドウを最小化する",
+            &format!(
+                "許可されたアプリのウィンドウを最小化する (D-182)。入力は送らない。対象 (か対象が開いたダイアログ) が前面なら、人の最小化のボタンと同じく前面は次の窓に移る (続けて入力するなら先に focus)。前面でなければ前面は変えないので、あなたの端末が前面のままでよい。もう最小化なら何も送らず成功 (changed: false)。最大化の窓も最小化できる。title を省くとそのプロセスの最前の窓 (結果の hwnd と title で取り違えを確かめる。撮影の許可が無ければ title は null なので hwnd で確かめる)。結果の minimized[] に changed、reached (最小化に届いたか。false ならアプリが拒んだので windows の minimized で確かめる。失敗ではない)、maximized。応答しない窓は foreground_guard (reason not_responding。送らない)、ダイアログを開いていれば target_disabled。見つからなければ window_not_found。対象が前面で人が操作中なら user_active。{STEP_NOTE}。{LEAD_NOTE}"
+            ),
+            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() })), "required": ["process"] }),
+            input_tool(true),
+        ),
+        tool(
             "clipboard",
             "クリップボードに文字を置く",
             &format!(
@@ -1197,6 +1206,18 @@ struct ResizeArgs {
     logical: bool,
     #[serde(default)]
     area: ResizeArea,
+    shot: Option<ShotArgs>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// 道具 `minimize` の引数 (D-182)。操作列の `minimize` と同じ項目に、一手ずつの `shot` / `dry_run` が付く
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MinimizeArgs {
+    process: String,
+    title: Option<String>,
+    hwnd: Option<u64>,
     shot: Option<ShotArgs>,
     #[serde(default)]
     dry_run: bool,
@@ -2332,6 +2353,19 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                     ctx,
                 )
             }
+            "minimize" => {
+                let a: MinimizeArgs = parse_args(args)?;
+                step(
+                    Action::Minimize {
+                        process: a.process,
+                        title: a.title,
+                        hwnd: a.hwnd,
+                    },
+                    a.shot,
+                    a.dry_run,
+                    ctx,
+                )
+            }
             "clipboard" => {
                 let a: ClipboardArgs = parse_args(args)?;
                 step(Action::Clipboard { text: a.text }, a.shot, a.dry_run, ctx)
@@ -2942,7 +2976,7 @@ mod tests {
             .copied()
             .filter(|n| *n != "guide")
             .collect();
-        assert_eq!(all_but_guide.len(), 21);
+        assert_eq!(all_but_guide.len(), 22);
         assert_eq!(marked(&r), all_but_guide);
         let guide = &r["result"]["tools"][0];
         assert_eq!(guide["name"], "guide");
@@ -2981,7 +3015,7 @@ mod tests {
         assert_eq!(marked(&r), ["click"]);
         floor_file(&dir, "[mcp\n");
         let r = reply(&mut s, &modern(2, "tools/list", json!({})));
-        assert_eq!(marked(&r).len(), 21);
+        assert_eq!(marked(&r).len(), 22);
         assert!(!marked(&r).contains(&"guide".to_string()));
         floor_file(&dir, "[mcp]\nrequire_approval = [\"type\"]\n");
         let r = reply(&mut s, &modern(3, "tools/list", json!({})));
@@ -3187,6 +3221,7 @@ mod tests {
                 "key",
                 "close",
                 "resize",
+                "minimize",
                 "clipboard",
                 "run"
             ]
@@ -3234,7 +3269,7 @@ mod tests {
                 assert_eq!(t["annotations"]["destructiveHint"], true, "{name}");
                 assert_eq!(
                     t["annotations"]["idempotentHint"],
-                    matches!(name, "focus" | "move" | "resize" | "clipboard"),
+                    matches!(name, "focus" | "move" | "resize" | "minimize" | "clipboard"),
                     "{name}"
                 );
             }
@@ -7837,6 +7872,98 @@ mod tests {
         assert_eq!(w.foreground.as_ref().unwrap().hwnd, host.hwnd);
     }
 
+    /// minimize の道具 (D-182): 端末 (ホスト) が前面のままでも、前面でない許可の窓を前面を変えずに最小化し
+    /// (SW_SHOWMINNOACTIVE)、結果の minimized に出る。入力は送らない。process は必須で、未知のフィールドは断る。
+    /// dry_run は送らない。もう最小化なら何も送らず changed: false
+    #[test]
+    fn minimize_tool_minimizes_allowed_window() {
+        let dir = unique_temp_dir("mcp-minimize");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let world = f.world.clone();
+        let host = window("Zed.exe", "Zed::Window");
+        let mut target = window("notepad.exe", "Notepad");
+        target.hwnd = 0x20;
+        target.pid = 7;
+        target.title = "a.txt - メモ帳".into();
+        {
+            let mut w = world.borrow_mut();
+            w.foreground = Some(host.clone());
+            w.top = vec![crate::device::TopWindow {
+                info: target,
+                rect: Some(Rect::new(100, 100, 1000, 700)),
+                minimized: false,
+            }];
+            w.geometry.insert(
+                0x20,
+                crate::device::WindowGeometry {
+                    outer: Rect::new(100, 100, 1000, 700),
+                    frame: Rect::new(107, 100, 986, 693),
+                    client: Rect::new(108, 131, 984, 661),
+                    maximized: false,
+                    dpi: Some(120),
+                    minimized: false,
+                    hung: false,
+                },
+            );
+        }
+        let mut s = f.server(paths(&floor));
+        s.host_pids = vec![host.pid];
+        for (id, bad) in [
+            (1, json!({ "title": "a.txt" })),
+            (2, json!({ "process": "notepad.exe", "width": 1 })),
+        ] {
+            let r = reply(&mut s, &call(id, "minimize", bad));
+            assert!(
+                r.get("error").is_some() || r["result"]["isError"] == true,
+                "{r}"
+            );
+        }
+        let v = text_json(&reply(
+            &mut s,
+            &call(
+                3,
+                "minimize",
+                json!({ "process": "notepad.exe", "dry_run": true }),
+            ),
+        ));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["dry_run"], true, "{v}");
+        assert!(world.borrow().show_calls.is_empty());
+        let v = text_json(&reply(
+            &mut s,
+            &call(
+                4,
+                "minimize",
+                json!({ "process": "notepad.exe", "title": "a.txt" }),
+            ),
+        ));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["executed"], 1, "{v}");
+        let m0 = &v["minimized"][0];
+        assert_eq!(m0["action_index"], 0, "{v}");
+        assert_eq!(m0["hwnd"], 0x20, "{v}");
+        assert_eq!(m0["process"], "notepad.exe", "{v}");
+        assert_eq!(m0["changed"], true, "{v}");
+        assert_eq!(m0["reached"], true, "{v}");
+        assert_eq!(m0["maximized"], false, "{v}");
+        // もう最小化なら何も送らない
+        let v = text_json(&reply(
+            &mut s,
+            &call(5, "minimize", json!({ "process": "notepad.exe" })),
+        ));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["minimized"][0]["changed"], false, "{v}");
+        assert_eq!(v["minimized"][0]["reached"], true, "{v}");
+        let w = world.borrow();
+        assert_eq!(
+            w.show_calls,
+            vec![(0x20, crate::device::ShowCmd::MinimizeNoActivate)]
+        );
+        assert!(w.focus_calls.is_empty() && w.sent.is_empty());
+        assert_eq!(w.foreground.as_ref().unwrap().hwnd, host.hwnd);
+    }
+
     /// clipboard の道具 (D-157): 端末 (ホスト) が前面のままでも置き、結果の clipboard に数だけが出る (文は出さない)。
     /// dry_run は置かない。text は必須で、未知のフィールドは断る。入力も前面も変えない
     #[test]
@@ -8211,14 +8338,14 @@ mod tests {
         assert!(d.chars().count() <= 2048);
     }
 
-    /// focus / resize / close (と run の minimize) の title の説明は撮影の許可が要ることを書き、共有の `schema_window_title`
+    /// focus / resize / minimize / close の道具と run の操作の title の説明は撮影の許可が要ることを書き、共有の `schema_window_title`
     /// (shot / find / text / tree / wait_for) には書かない (D-152)
     #[test]
     fn title_descriptions_mention_capture_permission_only_where_needed() {
         let list = tools();
         let tool = |name: &str| list.iter().find(|t| t["name"] == name).unwrap().clone();
         let desc = |v: &Value| v["description"].as_str().unwrap().to_string();
-        for name in ["focus", "resize", "close"] {
+        for name in ["focus", "resize", "minimize", "close"] {
             let d = desc(&tool(name)["inputSchema"]["properties"]["title"]);
             assert!(d.contains("general.capture_enabled"), "{name}: {d}");
         }
@@ -8263,6 +8390,7 @@ mod tests {
             "focus",
             "close",
             "resize",
+            "minimize",
             "clipboard",
             "run",
         ] {
@@ -8830,20 +8958,21 @@ mod tests {
         assert!(w.sent.is_empty() && w.capture_calls == 0);
     }
 
-    /// hwnd の 0 は、focus・resize・wait_for の道具では形の検査の invalid_script (3)、window_hwnd では引数の検査の usage (2) (D-180)
+    /// hwnd の 0 は、focus・resize・minimize・wait_for の道具では形の検査の invalid_script (3)、window_hwnd では引数の検査の usage (2) (D-180)
     #[test]
     fn hwnd_zero_rejected() {
         let (mut f, floor, host) = twin_fixture("mcp-hwnd-zero");
         let world = f.world.clone();
         let mut s = f.server(paths(&floor));
         s.host_pids = vec![host.pid];
-        // focus・resize・wait_for の道具は hwnd を Action へ写す。写し損ねれば 0 は形の検査に届かない
+        // focus・resize・minimize・wait_for の道具は hwnd を Action へ写す。写し損ねれば 0 は形の検査に届かない
         let script_cases = [
             ("focus", json!({ "process": "notepad.exe", "hwnd": 0 })),
             (
                 "resize",
                 json!({ "process": "notepad.exe", "hwnd": 0, "width": 100, "height": 100 }),
             ),
+            ("minimize", json!({ "process": "notepad.exe", "hwnd": 0 })),
             ("wait_for", json!({ "process": "notepad.exe", "hwnd": 0 })),
         ];
         for (i, (tool, args)) in script_cases.into_iter().enumerate() {
@@ -8913,7 +9042,7 @@ mod tests {
     }
 
     /// inputSchema に hwnd と window_hwnd が入る (D-180): 道具の properties、run の操作の focus / close /
-    /// wait_for / resize と撮る対象の window (screenshot、on_error.screenshot、wait_stable、wait_change)、shot オブジェクト
+    /// wait_for / resize / minimize と撮る対象の window (screenshot、on_error.screenshot、wait_stable、wait_change)、shot オブジェクト
     #[test]
     fn tools_list_has_hwnd_fields() {
         let all = tools();
@@ -8922,7 +9051,7 @@ mod tests {
             assert_eq!(v["type"], "integer", "{what}: {v}");
             assert_eq!(v["minimum"], 1, "{what}: {v}");
         };
-        for n in ["focus", "close", "resize", "wait_for"] {
+        for n in ["focus", "close", "resize", "minimize", "wait_for"] {
             int_min1(&tool(n)["inputSchema"]["properties"]["hwnd"], n);
         }
         for n in ["shot", "find", "tree", "text"] {
@@ -8944,7 +9073,7 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        for k in ["focus", "close", "wait_for", "resize"] {
+        for k in ["focus", "close", "wait_for", "resize", "minimize"] {
             int_min1(&action(k)["properties"]["hwnd"], k);
         }
         for k in ["screenshot", "wait_stable", "wait_change"] {
