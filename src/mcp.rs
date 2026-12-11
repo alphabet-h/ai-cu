@@ -499,7 +499,7 @@ fn schema_window_hwnd() -> Value {
     json!({ "type": "integer", "minimum": 1, "description": "window の窓の hwnd (windows が返した 10 進の整数)。window (と window_title) にも合う窓だけ。同じ題名の窓が複数あるときに狙いを選ぶ。window が要る" })
 }
 
-/// focus、resize、minimize の title (D-152)。`schema_window_title` は shot / find / text / tree / wait_for と共有なので変えない
+/// focus、resize、minimize、restore の title (D-152)。`schema_window_title` は shot / find / text / tree / wait_for と共有なので変えない
 fn schema_named_title() -> Value {
     json!({ "type": "string", "description": "対象の題名に含む文字列 (大文字小文字を無視)。撮影の許可 (general.capture_enabled と actions の screenshot) が要り、無いと policy_denied (4)。そのときは省いて process だけで名指しする (結果の title は null)" })
 }
@@ -732,6 +732,7 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "description": "窓の大きさを変える (左上は動かさない。前面は変えず入力も送らない。最小化・最大化の窓は断る)。結果の resized[] に実際の frame と client、exact (狙いに届いたか)", "properties": { "type": t("resize"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd(), "width": schema_resize_size("幅"), "height": schema_resize_size("高さ"), "logical": schema_resize_logical(), "area": schema_resize_area() }, "required": ["type", "process", "width", "height"] },
             { "type": "object", "additionalProperties": false, "description": "クリップボードに文字を置く (CF_UNICODETEXT。改行は CRLF にそろえる。Win+V の履歴とクラウドの同期から外す。元の中身は戻さない。入力は送らない)。貼るのは key の ctrl+v。入力の前に置く ([clipboard, click 欄, key ctrl+v])。人が操作中なら user_active (ai-cu 自身の入力の直後も含む)。結果の clipboard[] に chars と lines (置いた文は出さない)。秘密を置かない", "properties": { "type": t("clipboard"), "text": schema_clipboard_text() }, "required": ["type", "text"] },
             { "type": "object", "additionalProperties": false, "description": "窓を最小化する (入力は送らない)。対象 (か対象が開いたダイアログ) が前面なら前面は次の窓に移り、前面でなければ前面は変えない。もう最小化なら何も送らず成功 (changed: false)。結果の minimized[] に changed、reached (最小化に届いたか)、maximized", "properties": { "type": t("minimize"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
+            { "type": "object", "additionalProperties": false, "description": "最小化の窓を前面を変えずに戻す (入力は送らない。前面にするのは続く focus)。合う窓のうち最小化の窓を先に選ぶ。前面があなたの端末か対象と同じアプリでなければ foreground_guard (reason front_elsewhere。人間に頼む)。人が操作中なら前面によらず user_active。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。結果の restored[] に changed、reached (最小化でなくなったか)、maximized", "properties": { "type": t("restore"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
         ]
     })
 }
@@ -974,7 +975,7 @@ pub fn tools() -> Vec<Value> {
             "run",
             "操作列を実行する",
             &format!(
-                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、wait、screenshot、focus、close、resize、minimize、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。gone が false なら撮って確かめる。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。{LEAD_NOTE}"
+                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、wait、screenshot、focus、close、resize、minimize、restore、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。gone が false なら撮って確かめる。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "actions": { "type": "array", "minItems": 1, "items": schema_action() }, "on_error": schema_on_error(), "dry_run": schema_dry_run(), "inline": schema_inline() }, "required": ["actions"] }),
             input_tool(false),
@@ -8338,7 +8339,7 @@ mod tests {
         assert!(d.chars().count() <= 2048);
     }
 
-    /// focus / resize / minimize / close の道具と run の操作の title の説明は撮影の許可が要ることを書き、共有の `schema_window_title`
+    /// focus / resize / minimize / close の道具と run の操作 (と restore) の title の説明は撮影の許可が要ることを書き、共有の `schema_window_title`
     /// (shot / find / text / tree / wait_for) には書かない (D-152)
     #[test]
     fn title_descriptions_mention_capture_permission_only_where_needed() {
@@ -8361,7 +8362,7 @@ mod tests {
             let has = desc(title).contains("general.capture_enabled");
             assert_eq!(
                 has,
-                matches!(kind, "focus" | "resize" | "close" | "minimize"),
+                matches!(kind, "focus" | "resize" | "close" | "minimize" | "restore"),
                 "{kind}"
             );
         }

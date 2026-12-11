@@ -788,6 +788,7 @@ impl Desktop for MockDesktop {
         process: &str,
         title: Option<&str>,
         admit: &dyn Fn(&WindowInfo) -> bool,
+        prefer_minimized: bool,
     ) -> Result<Option<TopWindow>, BackendError> {
         let mut w = self.0.borrow_mut();
         let n = w.find_window_calls;
@@ -805,6 +806,7 @@ impl Desktop for MockDesktop {
             title,
             admit,
             &|t| popup.contains(&t.info.hwnd),
+            prefer_minimized,
         ))
     }
 

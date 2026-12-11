@@ -375,12 +375,14 @@ pub trait Desktop {
     /// 実行ファイル名 (正規化して比べる) と、あれば題名の一部で、見えているトップレベルのウィンドウを
     /// 前面から探す (D-050)。ポップアップらしくない窓の中で最初に一致したもの、無ければポップアップらしい窓
     /// (ツールチップなど) の中で最初に一致したもの (D-143)。読み取りだけ。
-    /// `admit` を通らない窓は無いものとして扱う (探してから捨てるのではなく、通る窓の中で最初の一致。D-139)
+    /// `admit` を通らない窓は無いものとして扱う (探してから捨てるのではなく、通る窓の中で最初の一致。D-139)。
+    /// `prefer_minimized` が真なら、ポップアップらしくない窓の中で最小化の窓を先に選ぶ (restore だけ。D-182)
     fn find_window(
         &self,
         process: &str,
         title: Option<&str>,
         admit: &dyn Fn(&WindowInfo) -> bool,
+        prefer_minimized: bool,
     ) -> Result<Option<TopWindow>, BackendError>;
     /// `SetForegroundWindow` を 1 回呼ぶ (D-050)。戻り値は OS が受け付けたかで、前面になったかは
     /// `foreground_window` で別に確かめる。復元や回避策はしない
@@ -454,17 +456,22 @@ pub trait Desktop {
 /// `admit` を通る窓の中で一致するもの (通らない窓は無いものと同じ。D-139) のうち、`popup_like` が偽の Z 順で
 /// 最初のもの。無ければ `popup_like` が真の Z 順で最初のもの (ツールチップなどのポップアップを後に回す。外しは
 /// しない。D-143)。`popup_like` は一致した窓にだけ、各 1 回まで呼ぶ (走査は 1 回で、ポップアップらしくない一致が
-/// 出たところで止まる)
+/// 出たところで止まる)。
+/// `prefer_minimized` が真なら (restore の名指し。D-182)、順は「最小化でポップアップらしくない窓 → 見えていて
+/// ポップアップらしくない窓 → ポップアップらしい窓」(それぞれ Z 順で最初のもの)。走査は最小化でポップアップらしく
+/// ない一致が出たところで止まる (見つからなければ最後まで読む)
 pub fn match_window(
     top: &[TopWindow],
     process: &str,
     title: Option<&str>,
     admit: &dyn Fn(&WindowInfo) -> bool,
     popup_like: &dyn Fn(&TopWindow) -> bool,
+    prefer_minimized: bool,
 ) -> Option<TopWindow> {
     let want = crate::config::normalize_process(process);
     let want_title = title.map(str::to_lowercase);
     let mut first_popup: Option<&TopWindow> = None;
+    let mut first_shown: Option<&TopWindow> = None;
     for w in top.iter().filter(|w| {
         admit(&w.info)
             && crate::config::normalize_process(&w.info.process) == want
@@ -472,12 +479,15 @@ pub fn match_window(
                 .as_deref()
                 .is_none_or(|t| w.info.title.to_lowercase().contains(t))
     }) {
-        if !popup_like(w) {
+        if popup_like(w) {
+            first_popup.get_or_insert(w);
+        } else if !prefer_minimized || w.minimized {
             return Some(w.clone());
+        } else {
+            first_shown.get_or_insert(w);
         }
-        first_popup.get_or_insert(w);
     }
-    first_popup.cloned()
+    first_shown.or(first_popup).cloned()
 }
 
 /// 画面の縁の枠と予告の音 (D-093)。実行器が、画面を変える操作の前に `show` し、終わりに `release` する。
@@ -666,7 +676,7 @@ mod tests {
             top(0x3, "notepad.exe", "B.TXT - メモ帳"),
         ];
         let hit = |p: &str, t: Option<&str>| {
-            match_window(&list, p, t, &|_| true, &|_| false).map(|w| w.info.hwnd)
+            match_window(&list, p, t, &|_| true, &|_| false, false).map(|w| w.info.hwnd)
         };
         assert_eq!(hit("notepad", None), Some(0x2), "前面に近いもの");
         assert_eq!(hit("NOTEPAD.EXE", None), Some(0x2));
@@ -690,8 +700,15 @@ mod tests {
             top(0xB, "notepad.exe", "secret 2"),
         ];
         let hit = |admit: &dyn Fn(&WindowInfo) -> bool| {
-            match_window(&list, "notepad.exe", Some("secret"), admit, &|_| false)
-                .map(|w| w.info.hwnd)
+            match_window(
+                &list,
+                "notepad.exe",
+                Some("secret"),
+                admit,
+                &|_| false,
+                false,
+            )
+            .map(|w| w.info.hwnd)
         };
         assert_eq!(hit(&|w| w.hwnd != 0xA), Some(0xB), "A を通さなければ B");
         assert_eq!(hit(&|_| false), None, "どれも通さなければ無い");
@@ -715,7 +732,7 @@ mod tests {
         let popup_like = |w: &TopWindow| popups.contains(&w.info.hwnd);
         let all = |_: &WindowInfo| true;
         let hit = |t: Option<&str>, admit: &dyn Fn(&WindowInfo) -> bool| {
-            match_window(&list, "notepad.exe", t, admit, &popup_like).map(|w| w.info.hwnd)
+            match_window(&list, "notepad.exe", t, admit, &popup_like, false).map(|w| w.info.hwnd)
         };
         assert_eq!(hit(None, &all), Some(0x30), "process だけなら本体");
         assert_eq!(
@@ -747,13 +764,59 @@ mod tests {
             popups.contains(&w.info.hwnd)
         };
         let not_hidden = |w: &WindowInfo| w.hwnd != 0x30;
-        let got = match_window(&list, "notepad.exe", None, &not_hidden, &recording);
+        let got = match_window(&list, "notepad.exe", None, &not_hidden, &recording, false);
         assert_eq!(got.map(|w| w.info.hwnd), Some(0x40));
         assert_eq!(
             *calls.borrow(),
             vec![0x10, 0x11, 0x40],
             "別の process (0x20) と admit を通らない窓 (0x30) と、それより後ろの一致 (0x50) には呼ばない"
         );
+    }
+
+    /// restore の名指し (D-182): `prefer_minimized` が偽なら今の順 (Z 順でポップアップらしくない最初の窓)。真なら
+    /// 「最小化でポップアップらしくない窓 → 見えていてポップアップらしくない窓 → ポップアップらしい窓」。
+    /// 最小化のポップアップらしい窓は、見える本体より後に回す
+    #[test]
+    fn match_window_prefers_minimized_when_asked() {
+        let minimized = |mut w: TopWindow| {
+            w.rect = None;
+            w.minimized = true;
+            w
+        };
+        let list = vec![
+            minimized(top(0x10, "notepad.exe", "tip")),
+            top(0x20, "notepad.exe", "a.txt - メモ帳"),
+            minimized(top(0x30, "notepad.exe", "b.txt - メモ帳")),
+            minimized(top(0x40, "notepad.exe", "c.txt - メモ帳")),
+        ];
+        let popup_like = |w: &TopWindow| w.info.hwnd == 0x10;
+        let hit = |t: Option<&str>, admit: &dyn Fn(&WindowInfo) -> bool, prefer: bool| {
+            match_window(&list, "notepad.exe", t, admit, &popup_like, prefer).map(|w| w.info.hwnd)
+        };
+        let all = |_: &WindowInfo| true;
+        assert_eq!(hit(None, &all, false), Some(0x20), "偽なら今の順");
+        assert_eq!(
+            hit(None, &all, true),
+            Some(0x30),
+            "真なら最小化の窓 (Z 順で最初)"
+        );
+        assert_eq!(
+            hit(None, &|w| w.hwnd != 0x30, true),
+            Some(0x40),
+            "最小化の窓の中で Z 順"
+        );
+        let no_minimized_body = |w: &WindowInfo| w.hwnd == 0x10 || w.hwnd == 0x20;
+        assert_eq!(
+            hit(None, &no_minimized_body, true),
+            Some(0x20),
+            "最小化の本体が無ければ見えている本体 (最小化のポップアップより先)"
+        );
+        assert_eq!(
+            hit(None, &|w| w.hwnd == 0x10, true),
+            Some(0x10),
+            "ポップアップしか無ければポップアップ"
+        );
+        assert_eq!(hit(Some("a.txt"), &all, true), Some(0x20), "題名で絞る");
     }
 
     /// 振り分けの材料を組む (テスト用)

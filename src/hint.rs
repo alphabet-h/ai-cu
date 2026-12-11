@@ -146,10 +146,24 @@ pub enum Hint {
     MinimizeUserActive,
     /// minimize: 対象が応答していない (7。`reason: not_responding`。D-182)。要求を置くと後から効いて重なるので送らない
     MinimizeNotResponding,
+    /// restore: 見つからないか、要求を置けなかった (12。D-182)。どちらも要求を置く前なので「戻していない」と言う
+    RestoreNotFound,
+    /// restore: 要求を置いた後の読み直しで窓が消えた (12、partial。D-182)。要求は届いているので「戻していない」と言わない
+    RestoreGoneAfterRequest,
+    /// restore: 対象が許可されていない (7。D-182)
+    RestoreDenied,
+    /// restore: 対象がダイアログを開いていて無効 (7。`reason: target_disabled`。D-182)
+    RestoreDisabled,
+    /// restore: 人が操作中 (10。前面によらず掛ける。D-182)
+    RestoreUserActive,
+    /// restore: 対象が応答していない (7。`reason: not_responding`。D-182)
+    RestoreNotResponding,
+    /// restore: 前面が起動した側でも対象と同じプロセスでもない (7。`reason: front_elsewhere`。D-182)
+    RestoreFrontElsewhere,
 }
 
 impl Hint {
-    pub const ALL: [Hint; 55] = [
+    pub const ALL: [Hint; 62] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -205,6 +219,13 @@ impl Hint {
         Hint::MinimizeDisabled,
         Hint::MinimizeUserActive,
         Hint::MinimizeNotResponding,
+        Hint::RestoreNotFound,
+        Hint::RestoreGoneAfterRequest,
+        Hint::RestoreDenied,
+        Hint::RestoreDisabled,
+        Hint::RestoreUserActive,
+        Hint::RestoreNotResponding,
+        Hint::RestoreFrontElsewhere,
     ];
 }
 
@@ -230,6 +251,33 @@ const MCP_MINIMIZE_DISABLED_HINT: &str = "窓は最小化していない。対�
 pub const MINIMIZE_USER_ACTIVE_HINT: &str = "窓は最小化していない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので最小化しなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず minimize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
 /// minimize: 対象が前面で人が操作中 (10。MCP。D-182)
 const MCP_MINIMIZE_USER_ACTIVE_HINT: &str = "窓は最小化していない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので最小化しなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず minimize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
+/// restore: 応答しない窓 (7、`reason: not_responding`。CLI。D-182)。minimize の文の型 (最小化の窓は撮れないので
+/// 撮影は勧めない)
+pub const RESTORE_NOT_RESPONDING_HINT: &str = "窓は戻していない。対象のウィンドウが応答していない (メッセージを処理していない) ので、要求を置くと後から効いて重なりうるため送らなかった。数秒待って `ai-cu windows` で窓があるかを確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
+/// restore: 応答しない窓 (MCP。D-182)
+const MCP_RESTORE_NOT_RESPONDING_HINT: &str = "窓は戻していない。対象のウィンドウが応答していない (メッセージを処理していない) ので、要求を置くと後から効いて重なりうるため送らなかった。数秒待って windows の道具で窓があるかを確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
+/// restore: 見つからないか、要求を置けなかった (12。CLI。D-182)
+pub const RESTORE_NOT_FOUND_HINT: &str = "窓は戻していない。その実行ファイル名 (と題名) のウィンドウが無い (戻す要求を置く前に消えた場合を含む)。`ai-cu windows` で名前と題名と minimized を確かめる";
+/// restore: 見つからないか、要求を置けなかった (12。MCP。D-182)
+const MCP_RESTORE_NOT_FOUND_HINT: &str = "窓は戻していない。その実行ファイル名 (と題名) のウィンドウが無い (戻す要求を置く前に消えた場合を含む)。windows の道具で名前と題名と minimized を確かめる";
+/// restore: 要求を置いた後に窓が消えた (12、partial。CLI。D-182)
+pub const RESTORE_GONE_AFTER_REQUEST_HINT: &str = "戻す要求は置いた。その後の読み直しで窓が消えた (閉じられたなど) ので、戻ったかは確かめられない。同じ restore を打ち直さず、`ai-cu windows` で窓があるかと minimized を確かめる";
+/// restore: 要求を置いた後に窓が消えた (12、partial。MCP。D-182)
+const MCP_RESTORE_GONE_AFTER_REQUEST_HINT: &str = "戻す要求は置いた。その後の読み直しで窓が消えた (閉じられたなど) ので、戻ったかは確かめられない。同じ restore を打ち直さず、windows の道具で窓があるかと minimized を確かめる";
+/// restore: 対象が許可されていない (7。D-182)。コマンドの書き方を含まないので CLI と MCP で同じ
+pub const RESTORE_DENIED_HINT: &str = "窓は戻していない。戻そうとしたウィンドウが許可されていない。何を許可してほしいかを人間に伝える";
+/// restore: 無効な窓 (7、`reason: target_disabled`。CLI。D-182)
+pub const RESTORE_DISABLED_HINT: &str = "窓は戻していない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) なので戻さなかった。`ai-cu windows` でダイアログを確かめ、どう答えるかは人間に聞く";
+/// restore: 無効な窓 (MCP。D-182)
+const MCP_RESTORE_DISABLED_HINT: &str = "窓は戻していない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) なので戻さなかった。windows の道具でダイアログを確かめ、どう答えるかは人間に聞く";
+/// restore: 人が操作中 (10。前面によらない。CLI。D-182)。minimize の文 (D-172) の型
+pub const RESTORE_USER_ACTIVE_HINT: &str = "窓は戻していない。人がマウスやキーボードを使っている最中なので、画面に窓を出さないよう戻さなかった (restore は対象が前面に無くても人の操作中は断る)。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず restore だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
+/// restore: 人が操作中 (10。MCP。D-182)
+const MCP_RESTORE_USER_ACTIVE_HINT: &str = "窓は戻していない。人がマウスやキーボードを使っている最中なので、画面に窓を出さないよう戻さなかった (restore は対象が前面に無くても人の操作中は断る)。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず restore だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
+/// restore: 前面が起動した側でも対象と同じプロセスでもない (7、`reason: front_elsewhere`。CLI。D-182)
+pub const RESTORE_FRONT_ELSEWHERE_HINT: &str = "窓は戻していない。前面が ai-cu を起動した側 (端末) でも対象と同じアプリでもない (人が別のアプリを使っているか、前面が無い) ので、人の作業中に窓を出さないよう戻さなかった。error.detail.window が今の前面、foreground_is_host が前面が起動した側か。人間に窓を戻してもらう (タスクバーのボタンのクリックでよい) か、端末か同じアプリが前面のときに 1 回だけやり直す。人間が戻したら `ai-cu windows` で minimized が false になったかを確かめてから focus する。前面を移そうとして click、Alt+Tab、他のツールを使わない";
+/// restore: 前面が起動した側でも対象と同じプロセスでもない (MCP。D-182)
+const MCP_RESTORE_FRONT_ELSEWHERE_HINT: &str = "窓は戻していない。前面がこの道具を起動した側 (あなたの端末) でも対象と同じアプリでもない (人が別のアプリを使っているか、前面が無い) ので、人の作業中に窓を出さないよう戻さなかった。error.detail.window が今の前面、foreground_is_host が前面が起動した側か。人間に窓を戻してもらう (タスクバーのボタンのクリックでよい) か、端末か同じアプリが前面のときに 1 回だけやり直す。人間が戻したら windows の道具で minimized が false になったかを確かめてから focus する。前面を移そうとして click、Alt+Tab、他のツールを使わない";
 /// 撮影の window と一緒の region が、画面で切り詰めた窓の矩形に収まらない (12、`reason: region_outside_window`。
 /// D-178)。道具やサブコマンドの名前の書き方を含まない文なので、CLI と MCP で同じ
 pub const REGION_OUTSIDE_WINDOW_HINT: &str = "何も撮っていない。region は画面の座標で、対象の窓の中に収まる必要がある (窓が動いたか大きさが変わった)。今の窓の矩形 (error.detail.window.rect) の中に region を作り直す (要素の位置は find で取り直す)";
@@ -474,6 +522,20 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::MinimizeUserActive => MINIMIZE_USER_ACTIVE_HINT,
         Hint::MinimizeNotResponding if mcp => MCP_MINIMIZE_NOT_RESPONDING_HINT,
         Hint::MinimizeNotResponding => MINIMIZE_NOT_RESPONDING_HINT,
+        Hint::RestoreNotFound if mcp => MCP_RESTORE_NOT_FOUND_HINT,
+        Hint::RestoreNotFound => RESTORE_NOT_FOUND_HINT,
+        Hint::RestoreGoneAfterRequest if mcp => MCP_RESTORE_GONE_AFTER_REQUEST_HINT,
+        Hint::RestoreGoneAfterRequest => RESTORE_GONE_AFTER_REQUEST_HINT,
+        // コマンドの書き方を含まない文なので、CLI と MCP で同じ
+        Hint::RestoreDenied => RESTORE_DENIED_HINT,
+        Hint::RestoreDisabled if mcp => MCP_RESTORE_DISABLED_HINT,
+        Hint::RestoreDisabled => RESTORE_DISABLED_HINT,
+        Hint::RestoreUserActive if mcp => MCP_RESTORE_USER_ACTIVE_HINT,
+        Hint::RestoreUserActive => RESTORE_USER_ACTIVE_HINT,
+        Hint::RestoreNotResponding if mcp => MCP_RESTORE_NOT_RESPONDING_HINT,
+        Hint::RestoreNotResponding => RESTORE_NOT_RESPONDING_HINT,
+        Hint::RestoreFrontElsewhere if mcp => MCP_RESTORE_FRONT_ELSEWHERE_HINT,
+        Hint::RestoreFrontElsewhere => RESTORE_FRONT_ELSEWHERE_HINT,
     }
 }
 
@@ -870,6 +932,13 @@ mod tests {
                 Hint::MinimizeDisabled => 52,
                 Hint::MinimizeUserActive => 53,
                 Hint::MinimizeNotResponding => 54,
+                Hint::RestoreNotFound => 55,
+                Hint::RestoreGoneAfterRequest => 56,
+                Hint::RestoreDenied => 57,
+                Hint::RestoreDisabled => 58,
+                Hint::RestoreUserActive => 59,
+                Hint::RestoreNotResponding => 60,
+                Hint::RestoreFrontElsewhere => 61,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -925,6 +994,12 @@ mod tests {
             Hint::MinimizeDisabled,
             Hint::MinimizeUserActive,
             Hint::MinimizeNotResponding,
+            Hint::RestoreNotFound,
+            Hint::RestoreGoneAfterRequest,
+            Hint::RestoreDisabled,
+            Hint::RestoreUserActive,
+            Hint::RestoreNotResponding,
+            Hint::RestoreFrontElsewhere,
         ] {
             assert_ne!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
@@ -1007,6 +1082,10 @@ mod tests {
                 hint(Hint::MinimizeUserActive, Surface::Mcp),
                 hint(Hint::MinimizeUserActive, Surface::Cli),
             ),
+            (
+                hint(Hint::RestoreUserActive, Surface::Mcp),
+                hint(Hint::RestoreUserActive, Surface::Cli),
+            ),
         ];
         for (mcp, cli) in pairs {
             assert!(mcp.contains("status"), "{mcp}");
@@ -1021,6 +1100,7 @@ mod tests {
             Hint::ResizeUserActive,
             Hint::ClipboardUserActive,
             Hint::MinimizeUserActive,
+            Hint::RestoreUserActive,
         ] {
             assert!(hint(h, Surface::Mcp).contains("retry_after_ms"), "{h:?}");
         }
@@ -1188,6 +1268,63 @@ mod tests {
         }
     }
 
+    /// restore の文 (D-182): 要求を置く前の文はどれも戻していないと言う。前面が別のアプリの 7 は人の作業中に窓を
+    /// 出さない理由と、人間に頼むか端末か同じアプリが前面のときにやり直す次の手を書き、戻った後の focus に導く。
+    /// 人が操作中の 10 は前面のことを言わない。要求の後に消えた 12 は打ち直さないことを書く
+    #[test]
+    fn restore_hints_say_nothing_changed_and_next_steps() {
+        for s in SURFACES {
+            for h in [
+                Hint::RestoreNotFound,
+                Hint::RestoreDenied,
+                Hint::RestoreDisabled,
+                Hint::RestoreUserActive,
+                Hint::RestoreNotResponding,
+                Hint::RestoreFrontElsewhere,
+            ] {
+                assert!(hint(h, s).starts_with("窓は戻していない。"), "{h:?}");
+            }
+            let front = hint(Hint::RestoreFrontElsewhere, s);
+            for word in [
+                "別のアプリ",
+                "人間に窓を戻してもらう",
+                "端末か同じアプリが前面",
+                "1 回だけ",
+                "foreground_is_host",
+                "minimized",
+                "focus",
+            ] {
+                assert!(front.contains(word), "{word}: {front}");
+            }
+            let active = hint(Hint::RestoreUserActive, s);
+            assert!(!active.contains("前面にあり"), "{active}");
+            let hung = hint(Hint::RestoreNotResponding, s);
+            for word in ["応答していない", "重なり", "windows", "1 回だけ", "人間"] {
+                assert!(hung.contains(word), "{word}: {hung}");
+            }
+            let gone = hint(Hint::RestoreGoneAfterRequest, s);
+            assert!(gone.starts_with("戻す要求は置いた。"), "{gone}");
+            assert!(!gone.contains("戻していない"), "{gone}");
+            for word in ["windows", "打ち直さず", "minimized"] {
+                assert!(gone.contains(word), "{word}: {gone}");
+            }
+        }
+        assert_eq!(
+            hint(Hint::RestoreDenied, Surface::Cli),
+            hint(Hint::RestoreDenied, Surface::Mcp)
+        );
+        for h in [
+            Hint::RestoreNotFound,
+            Hint::RestoreGoneAfterRequest,
+            Hint::RestoreDisabled,
+            Hint::RestoreNotResponding,
+            Hint::RestoreFrontElsewhere,
+        ] {
+            assert!(hint(h, Surface::Cli).contains("`ai-cu windows`"), "{h:?}");
+            assert!(!hint(h, Surface::Mcp).contains("ai-cu "), "{h:?}");
+        }
+    }
+
     /// clipboard の文 (D-157): 人が操作中と開けなかった文は書き換えていないと言い、空にした文は言わない。置く順の
     /// 案内 (入力の前に置く) を人が操作中の文に、打ち直すのは clipboard の手だけを 2 つの失敗の文に書く
     #[test]
@@ -1223,7 +1360,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 55);
+        assert_eq!(Hint::ALL.len(), 62);
     }
 
     /// close と resize の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、前の wait を
@@ -1235,6 +1372,7 @@ mod tests {
                 (Hint::CloseUserActive, "何も閉じていない。"),
                 (Hint::ResizeUserActive, "窓の大きさは変えていない。"),
                 (Hint::MinimizeUserActive, "窓は最小化していない。"),
+                (Hint::RestoreUserActive, "窓は戻していない。"),
             ] {
                 let text = hint(h, s);
                 assert!(text.starts_with(head), "{h:?}: {text}");

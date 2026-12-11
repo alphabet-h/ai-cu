@@ -530,6 +530,19 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hwnd: Option<u64>,
     },
+    /// 最小化された許可のアプリのウィンドウを、前面を変えずに戻す (`SW_SHOWNOACTIVATE`。D-182)。入力は送らない。
+    /// 前面が ai-cu を起動した側か対象と同じプロセスの窓のときだけ戻す (そうでなければ 7 `front_elsewhere`)。
+    /// 最小化でなければ何もしない (最大化は解かない)。前面にするのは続く `focus`
+    Restore {
+        /// 実行ファイル名 (`focus` と同じ探し方。合う窓のうち最小化の窓を先に選ぶ)
+        process: String,
+        /// 題名に含む文字列 (大文字小文字を無視)。省略すると、そのプロセスの最小化の窓 (無ければ最前のウィンドウ)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// `windows` の hwnd。process (と title) にも合う窓だけに解く (D-180)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
+    },
 }
 
 /// 操作の種類。設定の `actions` リストで使う名前 (D-028)。
@@ -552,10 +565,11 @@ pub enum ActionKind {
     Resize,
     Clipboard,
     Minimize,
+    Restore,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 17] = [
+    pub const ALL: [ActionKind; 18] = [
         ActionKind::Click,
         ActionKind::DoubleClick,
         ActionKind::Drag,
@@ -573,6 +587,7 @@ impl ActionKind {
         ActionKind::Resize,
         ActionKind::Clipboard,
         ActionKind::Minimize,
+        ActionKind::Restore,
     ];
 
     pub fn name(self) -> &'static str {
@@ -594,6 +609,7 @@ impl ActionKind {
             ActionKind::Resize => "resize",
             ActionKind::Clipboard => "clipboard",
             ActionKind::Minimize => "minimize",
+            ActionKind::Restore => "restore",
         }
     }
 
@@ -609,8 +625,8 @@ impl ActionKind {
     }
 
     /// 本物のマウスかキーボードを動かすか (`focus` は前面を変え、`close` はウィンドウを閉じ、`resize` は窓の大きさを
-    /// 変え、`minimize` は窓を最小化し、`clipboard` はクリップボードを書き換えるが、入力は送らない。`wait_for` は
-    /// 読むだけ。`wait_stable` と `wait_change` は撮るだけ)。
+    /// 変え、`minimize` は窓を最小化し、`restore` は最小化を戻し、`clipboard` はクリップボードを書き換えるが、入力は
+    /// 送らない。`wait_for` は読むだけ。`wait_stable` と `wait_change` は撮るだけ)。
     pub fn is_input(self) -> bool {
         !matches!(
             self,
@@ -620,6 +636,7 @@ impl ActionKind {
                 | ActionKind::Close
                 | ActionKind::Resize
                 | ActionKind::Minimize
+                | ActionKind::Restore
                 | ActionKind::Clipboard
                 | ActionKind::WaitFor
                 | ActionKind::WaitStable
@@ -648,6 +665,7 @@ impl Action {
             Action::Resize { .. } => ActionKind::Resize,
             Action::Clipboard { .. } => ActionKind::Clipboard,
             Action::Minimize { .. } => ActionKind::Minimize,
+            Action::Restore { .. } => ActionKind::Restore,
         }
     }
 
@@ -953,14 +971,22 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             process,
             title,
             hwnd,
+        }
+        | Action::Restore {
+            process,
+            title,
+            hwnd,
         } => {
+            let name = action.kind().name();
             if process.trim().is_empty() {
-                return Some("minimize の process が空".into());
+                return Some(format!("{name} の process が空"));
             }
             if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
-                return Some("minimize の title は省略するか、空でない文字列にする".into());
+                return Some(format!(
+                    "{name} の title は省略するか、空でない文字列にする"
+                ));
             }
-            hwnd_issue("minimize", *hwnd)
+            hwnd_issue(name, *hwnd)
         }
         _ => None,
     }
@@ -1449,7 +1475,7 @@ mod tests {
         assert_eq!(ActionKind::Resize.name(), "resize");
         assert_eq!(ActionKind::parse("Resize"), Some(ActionKind::Resize));
         assert!(!ActionKind::Resize.is_input(), "入力は送らない");
-        assert_eq!(ActionKind::ALL.len(), 17);
+        assert_eq!(ActionKind::ALL.len(), 18);
         assert_eq!(ActionKind::ALL[14], ActionKind::Resize);
         let full = one_action(
             r#"{"type":"resize","process":"a","title":"メモ","width":1,"height":16384,"logical":true,"area":"frame"}"#,
@@ -1583,6 +1609,65 @@ mod tests {
             r#"{"type":"minimize","process":"a","width":1}"#,
             r#"{"type":"minimize"}"#,
             r#"{"type":"minimize","process":"a","hwnd":-1}"#,
+        ] {
+            assert!(one_action(json).is_err(), "{json}");
+        }
+    }
+
+    /// restore (D-182): minimize と同じ形 (process・任意の title・任意の hwnd)。process と title は空にできず、
+    /// 未知のフィールドは読めない。入力は送らず、ALL の末尾に置く
+    #[test]
+    fn script_parses_restore_and_rejects_bad_shapes() {
+        let a = one_action(r#"{"type":"restore","process":"notepad.exe"}"#).unwrap();
+        assert_eq!(
+            a,
+            Action::Restore {
+                process: "notepad.exe".into(),
+                title: None,
+                hwnd: None,
+            }
+        );
+        assert!(shape_issue(&a).is_none());
+        assert_eq!(a.kind(), ActionKind::Restore);
+        assert!(a.mouse_points().is_empty());
+        assert_eq!(ActionKind::Restore.name(), "restore");
+        assert_eq!(ActionKind::parse("Restore"), Some(ActionKind::Restore));
+        assert!(!ActionKind::Restore.is_input(), "入力は送らない");
+        assert_eq!(ActionKind::ALL.last(), Some(&ActionKind::Restore));
+        let full =
+            one_action(r#"{"type":"restore","process":"a","title":"メモ","hwnd":48}"#).unwrap();
+        assert!(shape_issue(&full).is_none(), "{full:?}");
+        assert_eq!(serde_json::to_value(&full).unwrap()["hwnd"], 48);
+        assert!(
+            serde_json::to_value(&a).unwrap().get("title").is_none(),
+            "省いた title は書き出さない"
+        );
+        for (bad, head) in [
+            (
+                r#"{"type":"restore","process":" "}"#,
+                "restore の process が空",
+            ),
+            (
+                r#"{"type":"restore","process":"a","title":""}"#,
+                "restore の title",
+            ),
+            (
+                r#"{"type":"restore","process":"a","title":" "}"#,
+                "restore の title",
+            ),
+            (
+                r#"{"type":"restore","process":"a","hwnd":0}"#,
+                "restore の hwnd",
+            ),
+        ] {
+            let a = one_action(bad).unwrap();
+            let m = shape_issue(&a).unwrap_or_default();
+            assert!(m.starts_with(head), "{bad}: {m}");
+        }
+        for json in [
+            r#"{"type":"restore","process":"a","width":1}"#,
+            r#"{"type":"restore"}"#,
+            r#"{"type":"restore","process":"a","hwnd":-1}"#,
         ] {
             assert!(one_action(json).is_err(), "{json}");
         }
@@ -1835,7 +1920,7 @@ mod tests {
         assert_eq!(ActionKind::parse("wait-for"), Some(ActionKind::WaitFor));
         assert_eq!(ActionKind::parse("WAIT_FOR"), Some(ActionKind::WaitFor));
         assert!(!ActionKind::WaitFor.is_input(), "読むだけで何も送らない");
-        assert_eq!(ActionKind::ALL.len(), 17);
+        assert_eq!(ActionKind::ALL.len(), 18);
         // 出力 (serialize) では省いた項目を出さず、名前が type に戻る
         let v = serde_json::to_value(&s.actions[0]).unwrap();
         assert_eq!(

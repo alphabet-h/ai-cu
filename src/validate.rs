@@ -202,7 +202,7 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
         }
     }
     // 実行には待ち以外の時間もかかる。検証を通った操作列が実行時の期限で必ず止まることのないよう、余裕を見る
-    // (focus が前面になるのを待つ上限、close で消えるのを待つ上限と自分の入力の後に置く前の間 (D-174)、resize と minimize の読み直しの上限、clipboard を開き直す上限、
+    // (focus が前面になるのを待つ上限、close で消えるのを待つ上限と自分の入力の後に置く前の間 (D-174)、resize と minimize と restore の読み直しの上限、clipboard を開き直す上限、
     // wait_for、wait_stable、wait_change、screenshot の settle の timeout_ms も数える)
     if let Err(d) = policy.check_duration(total_sleep, DEADLINE_MARGIN_MS) {
         issues.push(Issue::denied(None, d));
@@ -341,22 +341,24 @@ fn check_action_policy(
             "領域の規則があるので、scroll には x と y を指定する",
         )),
         // 前面にする対象のプロセス (D-050)、閉じる対象のプロセス (D-062)、待つ対象のプロセス (D-068)、
-        // 大きさを変える対象のプロセス (D-150)、最小化する対象のプロセス (D-182)。
+        // 大きさを変える対象のプロセス (D-150)、最小化する対象と戻す対象のプロセス (D-182)。
         // クラスと起動した側は実行時に、探す候補を絞る述語で判定する (通らない窓は無いと数える。D-139)。権限は見つけた窓で判定する
         Action::Focus { process, .. }
         | Action::Close { process, .. }
         | Action::WaitFor { process, .. }
         | Action::Resize { process, .. }
-        | Action::Minimize { process, .. } => {
+        | Action::Minimize { process, .. }
+        | Action::Restore { process, .. } => {
             if let Err(d) = policy.check_process(process) {
                 issues.push(Issue::denied(Some(i), d));
             }
-            // 題名での名指し (focus / resize / minimize の title、close は title が必須) は撮影と同じ許可が要る (D-152)。
+            // 題名での名指し (focus / resize / minimize / restore の title、close は title が必須) は撮影と同じ許可が要る (D-152)。
             // wait_for はここで見ない。撮影の許可そのものが要り、無ければ操作の種類の判定で断る (D-153)
             let named_by_title = match action {
                 Action::Focus { title, .. }
                 | Action::Resize { title, .. }
-                | Action::Minimize { title, .. } => title.is_some(),
+                | Action::Minimize { title, .. }
+                | Action::Restore { title, .. } => title.is_some(),
                 Action::Close { .. } => true,
                 _ => false,
             };
@@ -887,6 +889,55 @@ mod tests {
             Some(ErrorKind::PolicyDenied)
         );
         let empty = script(r#"{"type":"minimize","process":""}"#);
+        assert_eq!(
+            validate(&empty, &policy(ENABLED), None).error_kind(),
+            Some(ErrorKind::InvalidScript)
+        );
+    }
+
+    /// restore の対象 (D-182): minimize と同じく対象のプロセスを allow / deny に通し、deny.actions でも止められる。
+    /// allow.actions に minimize だけなら通らない。title での名指しは撮影の許可が要る (D-152)
+    #[test]
+    fn validate_restore_checks_process_actions_and_title() {
+        let restore = script(r#"{"type":"restore","process":"Notepad.exe"}"#);
+        assert!(validate(&restore, &policy(ENABLED), None).ok());
+        let off = policy(&format!("{ENABLED}[deny]\nactions=[\"restore\"]\n"));
+        let v = validate(&restore, &off, None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
+        assert_eq!(v.issues[0].action_index, Some(0), "{:?}", v.issues);
+        let deny_proc = policy(&format!("{ENABLED}[deny]\nprocesses=[\"notepad\"]\n"));
+        assert_eq!(
+            validate(&restore, &deny_proc, None).error_kind(),
+            Some(ErrorKind::PolicyDenied)
+        );
+        let only_minimize = policy(&format!("{ENABLED}[allow]\nactions=[\"minimize\"]\n"));
+        assert_eq!(
+            validate(&restore, &only_minimize, None).error_kind(),
+            Some(ErrorKind::PolicyDenied),
+            "allow.actions を書いた設定では restore も書かないと通らない"
+        );
+        // 題名での名指し: 撮影の許可が無ければ 4 (rule は撮影を断った軸)、title が無ければ通る
+        let no_capture = policy(
+            "[general]\ninput_enabled = true\ncapture_enabled = false\n[allow]\nprocesses = [\"notepad.exe\"]\n",
+        );
+        let titled = script(r#"{"type":"restore","process":"notepad.exe","title":"a"}"#);
+        let v = validate(&titled, &no_capture, None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
+        assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+        assert_eq!(v.issues[0].rule, Some("general.capture_enabled"));
+        assert!(v.issues[0].message.starts_with("題名での名指し"));
+        assert!(validate(&titled, &policy(ENABLED), None).ok());
+        let untitled = script(r#"{"type":"restore","process":"notepad.exe"}"#);
+        assert!(validate(&untitled, &no_capture, None).ok());
+        // 読み直しの上限 1000 + 余裕 1000 = 2000 は 2000 で通り、1999 では超える
+        let fits = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 2000\n"));
+        assert!(validate(&restore, &fits, None).ok());
+        let tight = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 1999\n"));
+        assert_eq!(
+            validate(&restore, &tight, None).error_kind(),
+            Some(ErrorKind::PolicyDenied)
+        );
+        let empty = script(r#"{"type":"restore","process":""}"#);
         assert_eq!(
             validate(&empty, &policy(ENABLED), None).error_kind(),
             Some(ErrorKind::InvalidScript)
