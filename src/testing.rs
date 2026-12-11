@@ -9,8 +9,8 @@ use std::rc::Rc;
 use crate::config::EnvLookup;
 use crate::device::{
     BackendError, ClipboardSet, Clock, CoverTraits, Desktop, FrameState, HeldInputs, HelperOutcome,
-    HiddenWindow, Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink, StackWindow,
-    TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPresence,
+    HiddenWindow, Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink, ShowCmd,
+    StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPresence,
 };
 use crate::geometry::{Point, Rect};
 use crate::run::ImageWriter;
@@ -267,6 +267,20 @@ pub struct World {
     pub resize_gone: bool,
     /// `window_geometry` が、窓はあるのに読めない (`Err(BackendError::Os)`、8) を返す (D-150)
     pub geometry_broken: bool,
+    /// `show_window` に渡された (hwnd, 種類) (呼ばれた順。D-182)
+    pub show_calls: Vec<(usize, ShowCmd)>,
+    /// `show_window` が要求を置けなかった (false。窓が閉じられた) と返す (D-182)
+    pub show_fails: bool,
+    /// `show_window` は要求を置けた (true) と返すが、状態は変わらない (アプリが拒んだ模擬。D-182)
+    pub show_ignored: bool,
+    /// 要求を置いた (true) ときに、その hwnd の `geometry` と top window を消す (要求の後に窓が消えた模擬。D-182)
+    pub show_gone: bool,
+    /// 最大化のまま最小化された hwnd (D-182)。`ShowNoActivate` で戻すと `maximized` を真に戻す (実機の振る舞いは
+    /// 実機テストで測る)
+    pub was_maximized: std::collections::HashSet<usize>,
+    /// 最小化した top window の元の `rect` (D-182)。最小化では top window の `rect` を None にして (実機の `describe`
+    /// と同じく「最小化していれば None」)、ここに覚え、`ShowNoActivate` で戻すときに戻す
+    pub minimized_rects: HashMap<usize, Rect>,
     /// `set_clipboard_text` で置けた文 (呼ばれた順。D-157)。`Busy` と失敗の呼びは記録しない
     pub clipboard_sets: Vec<String>,
     /// この回数だけ `set_clipboard_text` が `Busy(MOCK_CLIPBOARD_BUSY_ERROR)` を返す (他のアプリが開いている模擬。
@@ -450,6 +464,12 @@ impl World {
             resize_ignored: false,
             resize_gone: false,
             geometry_broken: false,
+            show_calls: Vec::new(),
+            show_fails: false,
+            show_ignored: false,
+            show_gone: false,
+            was_maximized: std::collections::HashSet::new(),
+            minimized_rects: HashMap::new(),
             clipboard_sets: Vec::new(),
             clipboard_busy: 0,
             clipboard_fail: None,
@@ -906,6 +926,52 @@ impl Desktop for MockDesktop {
             g.outer = Rect::new(g.outer.x, g.outer.y, nw, nh);
             g.frame = frame;
             g.client = client;
+        }
+        Ok(true)
+    }
+
+    /// 呼びを記録し、`geometry` と top window の `minimized` と `rect` を変える (D-182。top window の `rect` は
+    /// 最小化で None にして `minimized_rects` に覚え、戻すときに戻す)。`Minimize` と `MinimizeNoActivate` は
+    /// 最小化 (`maximized` は偽にし、元が最大化なら `was_maximized` に覚える)、`ShowNoActivate` は最小化を解く (覚えて
+    /// いれば `maximized` を真に戻す)。前面は変えない (`Minimize` で前面が移る模擬は、テストが `foreground` を置く)
+    fn show_window(&self, hwnd: usize, cmd: ShowCmd) -> Result<bool, BackendError> {
+        let mut w = self.0.borrow_mut();
+        w.show_calls.push((hwnd, cmd));
+        if w.show_fails {
+            return Ok(false);
+        }
+        if w.show_gone {
+            w.geometry.remove(&hwnd);
+            w.top.retain(|t| t.info.hwnd != hwnd);
+            return Ok(true);
+        }
+        if w.show_ignored {
+            return Ok(true);
+        }
+        let minimize = !matches!(cmd, ShowCmd::ShowNoActivate);
+        let was_max = w.geometry.get(&hwnd).is_some_and(|g| g.maximized);
+        if minimize && was_max {
+            w.was_maximized.insert(hwnd);
+        }
+        let restore_max = !minimize && w.was_maximized.remove(&hwnd);
+        if let Some(g) = w.geometry.get_mut(&hwnd) {
+            g.minimized = minimize;
+            if minimize {
+                g.maximized = false;
+            } else if restore_max {
+                g.maximized = true;
+            }
+        }
+        let w = &mut *w;
+        for t in w.top.iter_mut().filter(|t| t.info.hwnd == hwnd) {
+            t.minimized = minimize;
+            if minimize {
+                if let Some(r) = t.rect.take() {
+                    w.minimized_rects.insert(hwnd, r);
+                }
+            } else if let Some(r) = w.minimized_rects.remove(&hwnd) {
+                t.rect = Some(r);
+            }
         }
         Ok(true)
     }
@@ -1978,5 +2044,55 @@ mod tests {
         );
         assert!(!root.join("old").exists(), "古いフォルダは消える");
         assert!(target.join("keep.txt").is_file(), "先の中身が残る");
+    }
+
+    /// 最小化で top window の `rect` は None (実機の `describe` と同じ)、geometry は最大化を解いて覚え、
+    /// `ShowNoActivate` で `rect` と最大化を戻す (D-182)
+    #[test]
+    fn mock_show_window_minimize_hides_rect_and_restore_brings_it_back() {
+        let hwnd = 0x1000;
+        let rect = Rect::new(100, 50, 800, 600);
+        let w = World::new().shared();
+        {
+            let mut m = w.borrow_mut();
+            m.top.push(TopWindow {
+                info: window("notepad.exe", "Notepad"),
+                rect: Some(rect),
+                minimized: false,
+            });
+            m.geometry.insert(
+                hwnd,
+                WindowGeometry {
+                    outer: rect,
+                    frame: rect,
+                    client: rect,
+                    maximized: true,
+                    dpi: None,
+                    minimized: false,
+                    hung: false,
+                },
+            );
+        }
+        let d = MockDesktop(w.clone());
+        assert_eq!(d.show_window(hwnd, ShowCmd::MinimizeNoActivate), Ok(true));
+        {
+            let m = w.borrow();
+            assert_eq!((m.top[0].minimized, m.top[0].rect), (true, None));
+            let g = &m.geometry[&hwnd];
+            assert_eq!((g.minimized, g.maximized), (true, false));
+        }
+        assert_eq!(d.show_window(hwnd, ShowCmd::ShowNoActivate), Ok(true));
+        let m = w.borrow();
+        assert_eq!((m.top[0].minimized, m.top[0].rect), (false, Some(rect)));
+        let g = &m.geometry[&hwnd];
+        assert_eq!((g.minimized, g.maximized), (false, true));
+        assert!(m.minimized_rects.is_empty() && m.was_maximized.is_empty());
+        assert_eq!(
+            m.show_calls,
+            vec![
+                (hwnd, ShowCmd::MinimizeNoActivate),
+                (hwnd, ShowCmd::ShowNoActivate)
+            ]
+        );
     }
 }

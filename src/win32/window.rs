@@ -27,15 +27,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowDisplayAffinity,
     GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, InternalGetWindowText,
     IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, LWA_COLORKEY,
-    PostMessageW, SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos,
+    PostMessageW, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
     WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_NCHITTEST, WS_CAPTION, WS_EX_LAYERED, WS_EX_LAYOUTRTL,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 
 use crate::device::{
-    CoverTraits, HiddenWindow, StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner,
-    WindowPresence,
+    CoverTraits, HiddenWindow, ShowCmd, StackWindow, TopWindow, WindowGeometry, WindowInfo,
+    WindowOwner, WindowPresence,
 };
 use crate::geometry::{Point, Rect};
 
@@ -939,6 +940,47 @@ pub fn set_size(hwnd: usize, w: i32, h: i32) -> Result<(), u32> {
     }
     // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を読むだけ。
     Err(unsafe { GetLastError() })
+}
+
+/// 窓の表示の状態を変える要求を 1 回、待たずに置く (`ShowWindowAsync`。D-182)。`ShowCmd` は順に `SW_MINIMIZE`、
+/// `SW_SHOWMINNOACTIVE`、`SW_SHOWNOACTIVATE` に写す。Microsoft Learn の ShowWindowAsync の Remarks は「posts a
+/// show-window event to the message queue of the given window」で、応答しないアプリを待って ai-cu が止まらない
+/// (resize の `SWP_ASYNCWINDOWPOS`、close の PostMessage と同じ。D-062、D-150)。
+/// 戻り値の読み: Return value は「If the operation was successfully started, the return value is nonzero」
+/// (ShowWindow の「前に見えていたか」とは違う) ので、非 0 なら `Ok(true)` (要求を置けた。届いたかは呼ぶ側が
+/// `geometry` で読み直す)。呼ぶ前に `IsWindow` が偽なら `Ok(false)` (窓が無い。呼ぶ側は 12)。0 なら `IsWindow` を
+/// 見直し、無ければ (間に閉じられた) `Ok(false)`、あれば `Err(GetLastError の値)` (呼ぶ側は 8)。文書は失敗で最後の
+/// エラーを設定するとは書いていないので、呼ぶ前に 0 にしておき、0 のまま返ることもある (推定)。
+/// 応答しない窓へは要求が列に残って後から効くので、呼ぶ側が `geometry` の `hung` を見てから呼ぶ。入力は送らない。
+/// 呼ぶスレッドが作った窓には使わない (その場合は同期の ShowWindow と同じに動き、戻り値の意味が変わる。推定)。
+/// ai-cu の対象は別のプロセスの窓かフィクスチャのスレッドの窓なので、今は当たらない。
+pub fn show_window_async(hwnd: usize, cmd: ShowCmd) -> Result<bool, u32> {
+    let h = hwnd as HWND;
+    // SAFETY: ハンドルの値を渡すだけ。無効なハンドルなら 0 が返り、メモリは参照しない。存在の目安で、直後の消滅や
+    // ハンドルの再利用の競合は残る (resize、close と同じ)。
+    if unsafe { IsWindow(h) } == 0 {
+        return Ok(false);
+    }
+    let n = match cmd {
+        ShowCmd::Minimize => SW_MINIMIZE,
+        ShowCmd::MinimizeNoActivate => SW_SHOWMINNOACTIVE,
+        ShowCmd::ShowNoActivate => SW_SHOWNOACTIVATE,
+    };
+    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    unsafe { SetLastError(0) };
+    // SAFETY: ハンドルの値と SW_ の整数を渡すだけ。要求を窓の列に置いて戻り、無効なハンドルなら 0 が返り、メモリは
+    // 参照しない。
+    if unsafe { ShowWindowAsync(h, n) } != 0 {
+        return Ok(true);
+    }
+    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を読むだけ。IsWindow より先に読む (IsWindow が値を
+    // 書き換えない保証は文書に無いので)。
+    let e = unsafe { GetLastError() };
+    // SAFETY: ハンドルの値を渡すだけ。失敗が窓の消滅によるものかを見分ける。
+    if unsafe { IsWindow(h) } == 0 {
+        return Ok(false);
+    }
+    Err(e)
 }
 
 /// ウィンドウが入力を受け付ける (無効になっていない) か (D-062)。モーダルのダイアログ (保存の確認など) を開いている

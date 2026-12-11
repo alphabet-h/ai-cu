@@ -245,6 +245,35 @@ fn step_child_click_with_shot_dry_run_outputs_plan() {
     }
 }
 
+/// minimize の一手 (D-182): 実際のバイナリの dry-run は装置に触れず、minimize の 1 手の計画を返す
+/// (開発シェルの変数つきでも dry-run は断られない)
+#[test]
+fn step_child_minimize_dry_run_outputs_plan() {
+    let dir = temp_dir("minimize");
+    let floor = dir.join("floor.toml");
+    std::fs::write(&floor, "version = 1\n[general]\ninput_enabled = true\n").unwrap();
+    let floor_s = floor.display().to_string();
+    let (code, stdout, stderr) = run(
+        &["minimize", "notepad.exe", "--hwnd", "48", "--dry-run"],
+        &[("AI_CU_DEV_FLOOR", &floor_s)],
+        b"",
+    );
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert_eq!(v["dry_run"], true, "{v}");
+    let plan = v["plan"].as_array().unwrap();
+    assert_eq!(plan.len(), 1, "{v}");
+    let step = &plan[0]["steps"][0];
+    assert_eq!(step["step"], "minimize", "{v}");
+    assert_eq!(step["process"], "notepad.exe", "{v}");
+    assert_eq!(step["hwnd"], 48, "{v}");
+    assert!(
+        v.get("minimized")
+            .is_none_or(|m| m.as_array().is_some_and(|a| a.is_empty())),
+        "{v}"
+    );
+}
+
 /// 未知のキーの失敗の `issues[0].message` に使える名前が出る (D-131)
 #[test]
 fn key_dry_run_unknown_name_lists_usable_names() {
@@ -498,7 +527,7 @@ fn mcp_child_discover_list_guide_click_then_eof_exits_0_with_json_only_stdout() 
         serde_json::json!(["2026-07-28"])
     );
     assert_eq!(lines[0]["result"]["resultType"], "complete");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 22);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 23);
     // tools/list は設定 (承認の印) で変わるので private、server/discover は public のまま (D-078)
     assert_eq!(lines[1]["result"]["cacheScope"], "private");
     assert_eq!(lines[0]["result"]["cacheScope"], "public");
@@ -555,7 +584,7 @@ fn mcp_child_legacy_initialize_initialized_tools_list_ping_then_eof() {
         by_id(1)["result"]["capabilities"],
         serde_json::json!({ "tools": {} })
     );
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 22);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 23);
     assert_eq!(by_id(3)["result"], serde_json::json!({}));
 }
 

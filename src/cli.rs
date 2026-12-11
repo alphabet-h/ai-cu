@@ -95,7 +95,7 @@ pub fn guide_summary() -> String {
     name = "ai-cu",
     version = crate::build_info::VERSION,
     about = "AI が Windows のデスクトップを操作するための CLI (一手ずつのサブコマンド、または JSON の操作列)",
-    after_help = "初めて使う AI は、まず `ai-cu guide` を読む (要点版。座標の注意、前面化、終了コードごとの次の手)。全文は `ai-cu guide --full` (使い方の流れ、一手ずつの操作、操作列 JSON)。\n一手ずつ操作するなら、click / double-click / drag / move / scroll / type / key / focus / close / resize / wait-for の各サブコマンド (`--shot PATH --window PROCESS` か `--shot PATH --region X,Y,W,H` で操作の後に撮る。両方なら窓の中の region を撮る。出力は run と同じ)。focus / close / resize / wait-for の対象は位置引数で、`--window` は撮る対象 (`--shot` と組む)。\n`clipboard TEXT` (`-` なら標準入力) はクリップボードに文字を置く (Win+V の履歴と同期から外す。元の中身は戻らない。秘密を置かない)。貼るのは続く `key ctrl+v` で、入力の前に置く。\n要素の位置は `find --window PROCESS [--name TEXT] [--type TYPE]` (UI Automation) で取れ、`center` をそのまま click に渡せる。何があるか分からないときは、先に `tree --window PROCESS` で要素の木 (1 行 1 要素の字下げ、`@x,y` は center) を見る。文字列は `text`。\n引数なしで、標準入力と標準出力の両方が端末のときは、設定を編集する TUI を起動する。\n`mcp` は MCP サーバー (stdio) として待ち受ける。クライアントの設定に `ai-cu mcp` を登録する (README の「MCP サーバーモード」)。\n終了コード: 0 成功 / 1 内部 / 2 使い方 / 3 操作列 / 4 ポリシー / 5 設定 / 6 緊急停止 / 7 フォアグラウンドガード / 8 OS / 9 開発シェルでの実入力の拒否 / 10 人が操作中 (shot、pixel、focus を行わない) / 11 前面にできない (focus) / 12 対象のウィンドウが無い (window) / 13 文字列を持つ要素が無い (text) / 14 画面がロックかセーバー (何も送らない) / 15 条件が時間内に満たされない (wait_for、run の wait_stable と wait_change。何も送らない) / 16 別の ai-cu が画面を操作中か、人が TUI を開いていて待ちきれない (何も送らない)"
+    after_help = "初めて使う AI は、まず `ai-cu guide` を読む (要点版。座標の注意、前面化、終了コードごとの次の手)。全文は `ai-cu guide --full` (使い方の流れ、一手ずつの操作、操作列 JSON)。\n一手ずつ操作するなら、click / double-click / drag / move / scroll / type / key / focus / close / resize / minimize / wait-for の各サブコマンド (`--shot PATH --window PROCESS` か `--shot PATH --region X,Y,W,H` で操作の後に撮る。両方なら窓の中の region を撮る。出力は run と同じ)。focus / close / resize / minimize / wait-for の対象は位置引数で、`--window` は撮る対象 (`--shot` と組む)。\n`clipboard TEXT` (`-` なら標準入力) はクリップボードに文字を置く (Win+V の履歴と同期から外す。元の中身は戻らない。秘密を置かない)。貼るのは続く `key ctrl+v` で、入力の前に置く。\n要素の位置は `find --window PROCESS [--name TEXT] [--type TYPE]` (UI Automation) で取れ、`center` をそのまま click に渡せる。何があるか分からないときは、先に `tree --window PROCESS` で要素の木 (1 行 1 要素の字下げ、`@x,y` は center) を見る。文字列は `text`。\n引数なしで、標準入力と標準出力の両方が端末のときは、設定を編集する TUI を起動する。\n`mcp` は MCP サーバー (stdio) として待ち受ける。クライアントの設定に `ai-cu mcp` を登録する (README の「MCP サーバーモード」)。\n終了コード: 0 成功 / 1 内部 / 2 使い方 / 3 操作列 / 4 ポリシー / 5 設定 / 6 緊急停止 / 7 フォアグラウンドガード / 8 OS / 9 開発シェルでの実入力の拒否 / 10 人が操作中 (shot、pixel、focus を行わない) / 11 前面にできない (focus) / 12 対象のウィンドウが無い (window) / 13 文字列を持つ要素が無い (text) / 14 画面がロックかセーバー (何も送らない) / 15 条件が時間内に満たされない (wait_for、run の wait_stable と wait_change。何も送らない) / 16 別の ai-cu が画面を操作中か、人が TUI を開いていて待ちきれない (何も送らない)"
 )]
 pub struct Cli {
     /// 追加の設定ファイル。deny を足せるが allow は広げられない (人間の設定が基本の層)
@@ -427,6 +427,20 @@ pub enum Command {
         #[command(flatten)]
         step: StepOpts,
     },
+    /// 一手ずつ: 許可されたアプリのウィンドウを最小化する (入力は送らない。対象が前面なら、人の最小化のボタンと
+    /// 同じく前面は次の窓へ移る。前面でなければ前面は変えない。D-182)
+    Minimize {
+        /// 実行ファイル名 (例 notepad.exe)。focus と同じ探し方
+        process: String,
+        /// 題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が要り、無いと終了コード 4
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// 対象の hwnd (windows が返した数、1 以上)。process (と題名) にも合う窓だけに限る。同じ題名の窓が複数あるときに狙いを選ぶ。撮影の許可は要らない (D-180)
+        #[arg(long, value_name = "N", value_parser = hwnd_parser())]
+        hwnd: Option<u64>,
+        #[command(flatten)]
+        step: StepOpts,
+    },
     /// 一手ずつ: クリップボードに文字を置く (改行は CRLF にそろえる。Win+V の履歴と同期から外す。元の中身は戻らない。
     /// 入力は送らない。貼るのは続く key ctrl+v。D-157)
     Clipboard {
@@ -511,9 +525,9 @@ pub struct StepOpts {
     pub dry_run: bool,
 }
 
-/// focus / close / resize / wait-for に `--window` を付けて clap の誤りになったときの hint (D-086)。
+/// focus / close / resize / minimize / wait-for に `--window` を付けて clap の誤りになったときの hint (D-086)。
 /// 対象は位置引数で、`--window` は撮る画像の対象 (`StepOpts`) であることを伝える
-pub const STEP_WINDOW_HINT: &str = "focus / close / resize / wait-for は対象のプロセスを位置引数で取る (例 `ai-cu close notepad.exe --title メモ`)。対象の窓の hwnd は --hwnd。--window と --window-title と --window-hwnd は操作の後に撮る画像の対象で、--shot と組む (find / tree / text の --window とは役目が違う)";
+pub const STEP_WINDOW_HINT: &str = "focus / close / resize / minimize / wait-for は対象のプロセスを位置引数で取る (例 `ai-cu close notepad.exe --title メモ`)。対象の窓の hwnd は --hwnd。--window と --window-title と --window-hwnd は操作の後に撮る画像の対象で、--shot と組む (find / tree / text の --window とは役目が違う)";
 
 /// `--hwnd` と `--window-hwnd` の値の解析 (D-180)。`windows` の hwnd と同じ 10 進の整数で、0 は窓のハンドルに
 /// ならないので usage (2) で断る。CLI の hwnd の引数はすべてこれを通す
@@ -523,12 +537,12 @@ fn hwnd_parser() -> clap::builder::RangedU64ValueParser<u64> {
 
 /// 対象のプロセスを位置引数で取り、`StepOpts` の `--window` も持つサブコマンド (D-086)。
 /// clap の定義との一致はテスト (`step_window_hint_targets_match_clap_definition`) で断言する
-const STEP_WINDOW_TARGETS: [&str; 4] = ["focus", "close", "resize", "wait-for"];
+const STEP_WINDOW_TARGETS: [&str; 5] = ["focus", "close", "resize", "minimize", "wait-for"];
 
 /// clap の解析の誤りを、終了コード 2 の usage の `AppError` にする (D-086)。
 ///
 /// `args` は先頭にプログラム名を含む生の引数。誤りの種類が `MissingRequiredArgument` で、
-/// サブコマンドが focus / close / resize / wait-for で、引数に `--window` か `--window-title` か
+/// サブコマンドが focus / close / resize / minimize / wait-for で、引数に `--window` か `--window-title` か
 /// `--window-hwnd` (`=` つきを含む。D-180) があるときだけ、対象は位置引数だと伝える hint を付ける。
 /// clap の `Error` はどのサブコマンドで起きたかを返さないので、生の引数を見る。
 /// サブコマンドの名前は、先頭を除いて `-` で始まらない最初の引数 (値を取る大域のオプション
@@ -681,6 +695,7 @@ pub fn step_opts(cmd: &Command) -> Option<&StepOpts> {
         | Command::Focus { step, .. }
         | Command::Close { step, .. }
         | Command::Resize { step, .. }
+        | Command::Minimize { step, .. }
         | Command::Clipboard { step, .. }
         | Command::WaitFor { step, .. } => Some(step),
         _ => None,
@@ -816,6 +831,17 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             } else {
                 ResizeArea::Client
             },
+            hwnd: *hwnd,
+        },
+        // minimize (D-182): resize と同じ名指し (process、--title、--hwnd)
+        Command::Minimize {
+            process,
+            title,
+            hwnd,
+            ..
+        } => Action::Minimize {
+            process: process.clone(),
+            title: title.clone(),
             hwnd: *hwnd,
         },
         Command::WaitFor {
@@ -2244,6 +2270,7 @@ pub fn schema() -> Value {
             "wait_stable": { "region": "省略可。撮る矩形 (screenshot と同じ。window と一緒なら window の中の撮る範囲 (画面の座標)。窓に収まらなければ 12。両方省略は全画面で、既定の設定では拒否)", "window": { "process": "省略可。撮る対象のウィンドウ (screenshot と同じ探し方。撮るたびに矩形を解く)", "title": "省略可", "hwnd": HWND_NOTE }, "stable_ms": "静けさが続く長さ (既定 300、100 以上 60000 以下)", "threshold": "直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": "上限 (既定 10000、stable_ms 以上 600000 以下)。超えたら終了コード 15 (unmet: stable。何も送らない)", "備考": "100 ms ごとに撮り、長辺 256 に縮めて比べる。window だけのときは、窓が動けば変わったと数える。window と region の併用で窓が動いて region が窓から外れたら 12 で止まる。撮るたびに screenshot と同じ判定 (撮影の許可、deny の窓、ロック) を通す。満たされると結果の waited[] に rect が入る" },
             "wait_change": { "region": "省略可 (wait_stable と同じ)", "window": "省略可 (wait_stable と同じ)", "threshold": "待ち始めの画像 (基準) との差がこれを超えたら変わった (0 以上 1 未満。既定 0.001)", "timeout_ms": "上限 (既定 10000、1 以上 600000 以下)。超えたら終了コード 15 (unmet: change。何も送らない)", "備考": "100 ms ごとに撮り、基準と比べる (直前ではない)。狭い region ではキャレットの点滅でも満たしうる。満たされると結果の waited[] に rect と changed_ratio が入る" },
             "resize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、resized の title は null", "hwnd": HWND_NOTE, "width": format!("幅 (1 以上 {RESIZE_MAX} 以下)"), "height": format!("高さ (1 以上 {RESIZE_MAX} 以下)"), "logical": "真偽 (既定 false = 物理ピクセル)。true なら論理の大きさで、窓が載っている画面の有効 DPI / 96 で物理に換算する (四捨五入)。換算後が上限を超えれば実行時に 3 (validate と dry_run では見えない)。DPI を読めなければ 8", "area": "client | frame (既定 client = 中身。frame は見えている枠)", "備考": "左上は動かさず、前面も Z 順も変えず、入力も送らない。最小化・最大化の窓は 7 (reason minimized / maximized。元に戻さない)、無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding。要求が後から効いて重なるので送らない)、対象が前面で人が操作中なら 10、見つからなければ 12、大きさの読みが壊れていれば (中身か枠が外側より大きい) 8。成功の出力の resized[] に frame と client (物理の矩形)、requested (物理の狙い)、dpi、exact (1 秒のうちに基準が狙いに届いたか。false なら frame と client が実際の大きさ) が入る", "例": { "type": "resize", "process": "notepad.exe", "width": 1280, "height": 720, "logical": true } },
+            "minimize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、minimized の title は null", "hwnd": HWND_NOTE, "備考": "窓を最小化する (入力は送らない)。対象 (か対象が開いたダイアログ) が前面なら、人の最小化のボタンと同じく前面は次の窓に移る (許可の外の窓に移れば、続く入力は 7。そのときは focus する)。前面でなければ前面は変えない。もう最小化なら何も送らず成功 (changed: false)。最大化の窓も最小化する。無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding)、対象が前面で人が操作中なら 10、見つからなければ 12。成功の出力の minimized[] に changed、reached (1 秒のうちに最小化に届いたか)、maximized が入る", "例": { "type": "minimize", "process": "notepad.exe" } },
             "clipboard": { "text": format!("置く文 (1 以上 {CLIPBOARD_MAX_CHARS} 以下の文字。数えるのは文字 (char) で UTF-16 の単位ではない。設定の limits.max_text_len も掛かり、超えれば 4。改行とタブ以外の制御文字は 3。改行 (LF・CR) を含めば enter、タブを含めば tab のキーの規則も掛かる (断られれば 4))"), "備考": "クリップボードに CF_UNICODETEXT で置く。単独の LF と CR は CRLF にそろえる。Win+V の履歴とクラウドの同期から外す印を付ける。元の中身は戻さない (失われる)。入力は送らず、前面も変えない。貼るのは続く key ctrl+v (届く先の判定とパスワード欄の判定は key が通す)。入力の前に置く ([clipboard, click 欄, key ctrl+v])。人が操作中 (capture.min_idle_ms。ai-cu 自身の入力の直後も含む) なら 10 で何も置かない。別のアプリがクリップボードを開いていて 1 秒試し直しても開けなければ 8 (reason clipboard_busy。中身は変わらない)。空にした後に置けなければ 8 (partial。クリップボードは空)。成功の出力の clipboard[] に chars (CRLF にそろえた後の文字数)、lines、history_excluded が入る (置いた文は出さない)。置いた文は他のアプリから読めるので、秘密を置かない", "例": { "type": "clipboard", "text": "1 行目\n2 行目" } }
         },
         "key_names": format!("{}。修飾: {}", usable_key_names(), usable_modifier_names()),
@@ -2277,12 +2304,13 @@ mod tests {
         Cli::try_parse_from(std::iter::once("ai-cu").chain(args.iter().copied())).unwrap()
     }
 
-    /// 手引きの全文は上限 45000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す)
+    /// 手引きの全文は上限 48000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す。上限は
+    /// minimize と restore の小見出しを足すときに 45000 から 48000 にした。D-182)
     #[test]
     fn guide_full_keeps_summary_first_and_stays_within_size_budget() {
         assert!(
-            GUIDE.len() <= 45_000,
-            "手引きの全文が {} バイトになった。D-097 を見直す",
+            GUIDE.len() <= 48_000,
+            "手引きの全文が {} バイトになった。D-097 と D-182 を見直す",
             GUIDE.len()
         );
         let headings: Vec<&str> = GUIDE.lines().filter(|l| l.starts_with("## ")).collect();
@@ -2453,6 +2481,45 @@ mod tests {
         );
     }
 
+    /// 手引きの全文の操作列の節に minimize の小見出しがあり、前面が移ることと続く入力の前の `focus`、7・10・12 を
+    /// 書く。要点版には小見出しを入れず、MCP の道具の一覧にだけ `minimize` を足す (D-182)
+    #[test]
+    fn guide_mentions_minimize_in_full_and_tool_list_in_summary() {
+        let heading = "### 窓を最小化する (minimize)";
+        let section = GUIDE
+            .split("\n## ")
+            .find(|s| s.starts_with("操作列 JSON"))
+            .expect("操作列 JSON の節がある");
+        let sub = section
+            .split(&format!("{heading}\n"))
+            .nth(1)
+            .expect("操作列 JSON の節に minimize の小見出しがある");
+        let sub = sub.split("\n### ").next().unwrap();
+        for word in [
+            "`ai-cu minimize PROCESS",
+            "前面は次の窓に移る",
+            "先に `focus`",
+            "`not_responding`",
+            "`target_disabled`",
+            "10",
+            "12",
+            "`changed` が false",
+        ] {
+            assert!(sub.contains(word), "{word}: {sub}");
+        }
+        assert!(section.contains("`minimize` (`process`、省略可の `title`)"));
+        let summary = guide_summary();
+        assert!(!summary.contains(heading), "要点版に小見出しがある");
+        let tools = summary
+            .lines()
+            .find(|l| l.starts_with("ai-cu は MCP サーバー"))
+            .expect("要点版に MCP の道具の一覧がある");
+        assert!(
+            tools.contains("`resize`、`minimize`、`clipboard`"),
+            "{tools}"
+        );
+    }
+
     /// 要点版の `focus` の最小化の行は、復元しない理由と次の手 (`windows` で確かめて `focus` し直す) を書き、
     /// 人のマウスの移動で止まる `wait_for` を勧めない (D-134)
     #[test]
@@ -2610,12 +2677,13 @@ mod tests {
         usage_error(&argv, e.kind(), e.render().to_string())
     }
 
-    /// focus / close / resize / wait-for に --window を付けた usage の誤りは、対象は位置引数だと伝える (D-086)
+    /// focus / close / resize / minimize / wait-for に --window を付けた usage の誤りは、対象は位置引数だと伝える (D-086)
     #[test]
     fn usage_error_hints_positional_target_for_step_window() {
-        let cases: [&[&str]; 7] = [
+        let cases: [&[&str]; 8] = [
             &["close", "--window", "notepad.exe", "--title", "x"],
             &["focus", "--window", "notepad.exe"],
+            &["minimize", "--window", "notepad.exe"],
             &["wait-for", "--window=notepad.exe"],
             &[
                 "resize",
@@ -4640,6 +4708,12 @@ mod tests {
         // resize の項目の例も 1 操作として読める (D-150)
         let resize = json!({ "version": 1, "actions": [s["actions"]["resize"]["例"].clone()] });
         assert!(Script::from_json(&resize.to_string()).is_ok(), "{resize}");
+        // minimize の項目の例も 1 操作として読める (D-182)
+        let minimize = json!({ "version": 1, "actions": [s["actions"]["minimize"]["例"].clone()] });
+        assert!(
+            Script::from_json(&minimize.to_string()).is_ok(),
+            "{minimize}"
+        );
     }
 
     /// 一手ずつの操作 (D-052): 操作ごとのサブコマンドは、1 操作の操作列に組み立てられる (JSON の書式と同じ意味)
@@ -5144,6 +5218,7 @@ mod tests {
             &a["focus"],
             &a["close"],
             &a["resize"],
+            &a["minimize"],
             &a["wait_for"],
             &a["screenshot"]["window"],
             &a["wait_stable"]["window"],
@@ -5490,11 +5565,11 @@ mod tests {
         assert!(title.contains("届く前に閉じうる"), "{title}");
     }
 
-    /// `schema()` の focus / close / resize の title は撮影の許可が要ることを書き、wait_for には書かない (D-152)
+    /// `schema()` の focus / close / resize / minimize の title は撮影の許可が要ることを書き、wait_for には書かない (D-152)
     #[test]
     fn schema_title_mentions_capture_permission() {
         let s = schema();
-        for kind in ["focus", "close", "resize"] {
+        for kind in ["focus", "close", "resize", "minimize"] {
             let title = s["actions"][kind]["title"].as_str().unwrap();
             assert!(title.contains("general.capture_enabled"), "{kind}: {title}");
         }
@@ -6111,7 +6186,7 @@ mod tests {
         }
     }
 
-    /// D-152: 撮影の許可が無い設定では、一手ずつの focus / resize の --title と close は 4 (rule は撮影の軸、hint は
+    /// D-152: 撮影の許可が無い設定では、一手ずつの focus / resize / minimize の --title と close は 4 (rule は撮影の軸、hint は
     /// 専用の文) で、窓に何もしない
     #[test]
     fn step_title_naming_refused_without_capture() {
@@ -6132,6 +6207,7 @@ mod tests {
                 "600",
             ][..],
             &["close", "notepad.exe", "--title", "a.txt"][..],
+            &["minimize", "notepad.exe", "--title", "a.txt"][..],
         ] {
             let world = World::new().shared();
             match pixel_go(args, &env, &world) {
@@ -6153,6 +6229,7 @@ mod tests {
             assert!(w.focus_calls.is_empty(), "{args:?}");
             assert!(w.close_calls.is_empty(), "{args:?}");
             assert!(w.resize_calls.is_empty(), "{args:?}");
+            assert!(w.show_calls.is_empty(), "{args:?}");
         }
     }
 
@@ -8225,6 +8302,93 @@ mod tests {
         }
     }
 
+    /// minimize のサブコマンド (D-182): 位置引数の process と --title から、JSON と同じ 1 操作に組み立てる。
+    /// title は省略でき、撮る指定が無ければ操作列は minimize の 1 つだけ
+    #[test]
+    fn minimize_subcommand_builds_action() {
+        let cases: [(&[&str], &str); 2] = [
+            (
+                &["minimize", "notepad.exe", "--title", "メモ"],
+                r#"{"type":"minimize","process":"notepad.exe","title":"メモ"}"#,
+            ),
+            (
+                &["minimize", "notepad.exe"],
+                r#"{"type":"minimize","process":"notepad.exe"}"#,
+            ),
+        ];
+        for (args, want) in cases {
+            let s = step_script(&parse(args).command.unwrap(), &mut "".as_bytes()).unwrap();
+            let want =
+                Script::from_json(&format!(r#"{{"version":1,"actions":[{want}]}}"#)).unwrap();
+            assert_eq!(s.actions, want.actions, "{args:?}");
+            assert_eq!(s.actions[0].kind(), ActionKind::Minimize, "{args:?}");
+        }
+        // process は必須
+        let e = Cli::try_parse_from(["ai-cu", "minimize"]).unwrap_err();
+        assert_eq!(
+            e.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{e}"
+        );
+        // 大きさの引数は持たない
+        assert!(
+            Cli::try_parse_from(["ai-cu", "minimize", "notepad.exe", "--width", "10"]).is_err()
+        );
+    }
+
+    /// minimize の `--hwnd` (D-180、D-182): 解析から Action の hwnd まで運ばれる。無ければ None
+    #[test]
+    fn minimize_hwnd_flag_reaches_action() {
+        match step_action(&["minimize", "notepad.exe", "--hwnd", "48"]) {
+            Action::Minimize { hwnd, title, .. } => {
+                assert_eq!(hwnd, Some(48));
+                assert_eq!(title, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        match step_action(&["minimize", "notepad.exe"]) {
+            Action::Minimize { hwnd, .. } => assert_eq!(hwnd, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// minimize の --dry-run (D-182): 装置に触れず、計画の 1 手 (step = minimize) を出す。
+    /// --shot を付ければ minimize、待ち、撮影の 3 手
+    #[test]
+    fn minimize_dry_run_plans_without_touching_desktop() {
+        let env = pixel_env("cli-minimize-dry", ENABLED);
+        for (args, steps) in [
+            (&["minimize", "notepad.exe", "--dry-run"][..], 1),
+            (
+                &[
+                    "minimize",
+                    "notepad.exe",
+                    "--shot",
+                    "a.png",
+                    "--region",
+                    "0,0,10,10",
+                    "--dry-run",
+                ][..],
+                3,
+            ),
+        ] {
+            let world = World::new().shared();
+            match pixel_go(args, &env, &world) {
+                Outcome::Json { code: 0, value, .. } => {
+                    assert_eq!(value["dry_run"], true, "{value}");
+                    let plan = value["plan"].as_array().unwrap();
+                    assert_eq!(plan.len(), steps, "{value}");
+                    assert_eq!(plan[0]["steps"][0]["step"], "minimize", "{value}");
+                    assert_eq!(plan[0]["steps"][0]["process"], "notepad.exe", "{value}");
+                }
+                other => panic!("{args:?}: {other:?}"),
+            }
+            let w = world.borrow();
+            assert!(w.show_calls.is_empty(), "{args:?}");
+            assert!(w.sent.is_empty(), "{args:?}");
+        }
+    }
+
     /// `--window-hwnd` は `--window` と組む (D-180): shot と一手ずつの撮影で、`--window` なしは usage。
     /// 同じ形に `--window` を足すと解析が通る
     #[test]
@@ -8275,8 +8439,9 @@ mod tests {
     /// (必須の引数はそろえてあり、0 だけが理由で断られる)
     #[test]
     fn hwnd_flags_reject_zero() {
-        let cases: [&[&str]; 9] = [
+        let cases: [&[&str]; 10] = [
             &["focus", "notepad.exe", "--hwnd", "V"],
+            &["minimize", "notepad.exe", "--hwnd", "V"],
             &["close", "notepad.exe", "--title", "x", "--hwnd", "V"],
             &[
                 "resize",

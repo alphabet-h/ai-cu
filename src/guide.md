@@ -77,7 +77,7 @@ ai-cu text --window notepad.exe --type document    # 文書の本文を読む
 - 何があるか分からないときは、先に `tree` で木を見る。行は `種類 "名前" @x,y` で `@x,y` は center。名前の無い入れ物と画面外は畳む (`--all` で全部)。数の読み方は出力の `note`
 - 要素の名前は表示言語に依る (「保存」/ "Save")。`find` で実際の名前を見てから使う
 - 対象のウィンドウが見つからない / 最小化なら 12。別のウィンドウに隠れていても読める (撮影と違う)
-- 窓の名指し (`--window`、`focus` / `close` / `resize` / `wait_for` の対象) は、`windows` に出る窓だけから探す。一致する窓のうち、ツールチップなどのポップアップらしい窓は後に回す (D-143)。ポップアップの中身 (メニューなどの項目) を読むときと、狙いを確かにするときは `--window-title` (focus / close / resize / wait-for では `--title`、操作列では `title`。例 PopupHost) で絞り、同じ題名の窓が複数なら `windows` の hwnd を `hwnd` / `window_hwnd` (CLI は `--hwnd` / `--window-hwnd`) で渡す。許可の外と ai-cu を起動した側の窓は、あっても無いときと同じ 12 (`focus` は 11 の `not_found`) で、`wait_for` では無いと数える (待つと 15)。12 が続くなら `windows` に対象が出ているか確かめ、無ければ人間に許可を頼む。実行ファイル名が許可の外なら、窓が無くても 4
+- 窓の名指し (`--window`、`focus` / `close` / `resize` / `minimize` / `wait_for` の対象) は、`windows` に出る窓だけから探す。一致する窓のうち、ツールチップなどのポップアップらしい窓は後に回す (D-143)。ポップアップの中身 (メニューなどの項目) を読むときと、狙いを確かにするときは `--window-title` (focus / close / resize / minimize / wait-for では `--title`、操作列では `title`。例 PopupHost) で絞り、同じ題名の窓が複数なら `windows` の hwnd を `hwnd` / `window_hwnd` (CLI は `--hwnd` / `--window-hwnd`) で渡す。許可の外と ai-cu を起動した側の窓は、あっても無いときと同じ 12 (`focus` は 11 の `not_found`) で、`wait_for` では無いと数える (待つと 15)。12 が続くなら `windows` に対象が出ているか確かめ、無ければ人間に許可を頼む。実行ファイル名が許可の外なら、窓が無くても 4
 - 起動の直後の窓では、`find` が `ok: true` の空の結果を返し、2 回目で取れた事例がある。空を「無い」と決めず、`wait_for` の `element` で待つか、1 回読み直す
 
 条件がそろうまで待つなら `wait_for` (読むだけ。許可は `find` と同じ撮影の許可に加え、`allow.actions` を書いた設定では `wait_for` も要る。D-153)。
@@ -138,7 +138,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 }
 ```
 
-- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`trace`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)
+- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`trace`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)
 - Ctrl / Shift / Alt を押したままクリックする (Ctrl での複数選択など) には、`click` / `double_click` に `modifiers` (例 `["ctrl"]`) を書く。修飾キーは前面の窓に届くので、座標の下の窓に加えて前面の窓も許可された窓であること (違えば 7。先に `focus`)
 - `click` は押してすぐ離す。押した後に描き直す UI では `hold_ms` (例 400) で押して保つ
 - 詳しい書式は `ai-cu schema`。未知のフィールドは拒否される (終了コード 3)
@@ -168,6 +168,14 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 - `--logical` で換算後が 16384 を超えたときの 3 (値を下げるか物理で書く) と、DPI を読めないときと窓の大きさの読みが壊れているとき (中身か枠が外側より大きい) の 8 (何も送っていない) は、窓を見つけた後に分かるので `validate` と `--dry-run` では見えない
 - 12 で `partial` が true なら、大きさの要求を置いた後に窓が消えた。打ち直さず `windows` で確かめる
 - `error.detail` は `close` と同じ形: 設定などに断られた 7 は対象の `window` (`minimized` / `maximized` / `not_responding` / `target_disabled` の 7 には detail が無い)、10 は `idle_ms` と `min_idle_ms`
+
+### 窓を最小化する (minimize)
+
+`ai-cu minimize PROCESS [--title TEXT] [--hwnd N]` (操作列では `minimize`、MCP では道具 `minimize`) は、許可されたアプリの窓を最小化する。入力は送らない。名指しと `title` の扱いは `resize` と同じ (出力は `minimized[]`)。
+
+- 対象 (か対象が開いたダイアログ) が前面なら、人の最小化のボタンと同じく前面は次の窓に移る。続けて入力するなら先に `focus`。前面でなければ前面は変えない
+- もう最小化なら何も送らず成功 (`changed` が false)。最大化の窓も最小化できる。`reached` が false ならアプリが拒んだ (失敗ではない。`windows` の `minimized` で確かめる)
+- 応答しない窓は 7 (`not_responding`。送らない)、ダイアログを開いていれば 7 (`target_disabled`)、対象が前面で人が操作中なら 10、見つからなければ 12。12 で `partial` が true なら、要求を置いた後に窓が消えた
 
 ### クリップボードに文字を置く (clipboard)
 
@@ -229,7 +237,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 
 ## MCP の道具として呼ばれているとき
 
-ai-cu は MCP サーバー (`ai-cu mcp`) としても動く。そのときは、CLI のサブコマンド (全文 `guide --full` の「一手ずつ操作する」) が同じ名前の道具 (`windows`、`shot`、`pixel`、`find`、`tree`、`text`、`wait_for`、`focus`、`click`、`double_click`、`drag`、`move`、`scroll`、`type`、`key`、`close`、`resize`、`clipboard`、`run`、`config`、`guide`) になり、引数は道具の inputSchema のとおり (一手ずつの `--shot` は `shot` オブジェクト)。結果は CLI と同じ JSON が text で返り、撮った画像は成功なら `image` としてそのまま見える (既定で長辺 1568 に縮む。`max_edge`。`path` を書けばファイルにも保存する)。失敗は `isError` の結果に CLI と同じ `error` (`exit_code` と `hint`) と最上位の `executed`、`partial` が入るので、この手引きの終了コードの表がそのまま使える。
+ai-cu は MCP サーバー (`ai-cu mcp`) としても動く。そのときは、CLI のサブコマンド (全文 `guide --full` の「一手ずつ操作する」) が同じ名前の道具 (`windows`、`shot`、`pixel`、`find`、`tree`、`text`、`wait_for`、`focus`、`click`、`double_click`、`drag`、`move`、`scroll`、`type`、`key`、`close`、`resize`、`minimize`、`clipboard`、`run`、`config`、`guide`) になり、引数は道具の inputSchema のとおり (一手ずつの `--shot` は `shot` オブジェクト)。結果は CLI と同じ JSON が text で返り、撮った画像は成功なら `image` としてそのまま見える (既定で長辺 1568 に縮む。`max_edge`。`path` でファイルにも保存)。失敗は `isError` の結果に CLI と同じ `error` (`exit_code` と `hint`) と最上位の `executed`、`partial` が入るので、この手引きの終了コードの表がそのまま使える。
 クライアントの制限時間 (Codex は既定 60 秒) に収まるよう、`run` は短く保つ。制限時間で切れた呼び出しをそのまま再発行せず、`windows` や `shot` で状態を見直す。人が実行を止めた直後 (cooldown) を含め、10 や 14 で断られたら、再試行の前に MCP だけの道具 `status` で原因と待つ時間 (`retry_after_ms`) を読む。人から青枠が出ないと言われたとき、または画面を変える道具が毎回 `lead_ms` ほど長くかかるときは、`status` の `indicator.frame` を読む (枠は撮影に写らないので、自分では気づけない)。別の ai-cu が画面を操作している間は、その終わりまで錠を待ってから `lead_ms` をまるごと待つので長くなる (30 秒で待ちきれなければ 16)。ai-cu を起動した側のウィンドウには、設定にかかわらず送らない (7)。MCP の `hint` は、CLI の書き方ではなく道具の名前で書いてある。道具が終了コードも無く拒否されるならクライアントの判定 (auto モードで allow か ask のルールが無い、dontAsk モードで毎回人の確認が要る `mcp.require_approval` の道具)。人間にルールかモードを見直してもらう。
 
 前面化について: 常駐の MCP サーバーは、起動の後に人が何か入力すると、前面化の権利を失う。そこで `focus` は、自分の呼び出しが断られて前面があなたの端末 (ai-cu を起動した側) なら、使い捨ての補助プロセスを起動して前面化を 1 回だけ頼む。前面が別のアプリなら、補助プロセスも使わない (人の操作を奪わない)。補助を使ったかは、失敗の `error.detail` の `helper` と `helper_result` で分かる。それでも 11 (`reason` が `refused_host_front`) なら、`focus` を繰り返さず、人間に対象のウィンドウを前面に出してもらい (クリックでよい)、`wait_for` の `foreground` で待ってから続ける。中身を読むだけなら、前面でなくても `find` と `text` で読める。起動した側を特定できないとき (7、`reason` が `host_unknown`) は、実入力の道具がすべて断られる (表の 7)。片付けで閉じるなら `close` (前面にしなくてよい)。

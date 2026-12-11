@@ -133,10 +133,23 @@ pub enum Hint {
     /// 撮影の window と一緒の region が窓の矩形に収まらない (12、`reason: region_outside_window`。D-178)。
     /// CLI と MCP で同じ文
     RegionOutsideWindow,
+    /// minimize: 見つからないか、要求を置けなかった (12。D-182)。どちらも要求を置く前なので「最小化していない」と言う
+    MinimizeNotFound,
+    /// minimize: 要求を置いた後の読み直しで窓が消えた (12、partial。D-182)。要求は届いているので「最小化していない」と
+    /// 言わない
+    MinimizeGoneAfterRequest,
+    /// minimize: 対象が許可されていない (7。D-182)
+    MinimizeDenied,
+    /// minimize: 対象がダイアログを開いていて無効 (7。`reason: target_disabled`。D-182)
+    MinimizeDisabled,
+    /// minimize: 対象が前面で、人が操作中 (10。D-182)
+    MinimizeUserActive,
+    /// minimize: 対象が応答していない (7。`reason: not_responding`。D-182)。要求を置くと後から効いて重なるので送らない
+    MinimizeNotResponding,
 }
 
 impl Hint {
-    pub const ALL: [Hint; 49] = [
+    pub const ALL: [Hint; 55] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -186,9 +199,37 @@ impl Hint {
         Hint::ClipboardEmptied,
         Hint::ForegroundWait,
         Hint::RegionOutsideWindow,
+        Hint::MinimizeNotFound,
+        Hint::MinimizeGoneAfterRequest,
+        Hint::MinimizeDenied,
+        Hint::MinimizeDisabled,
+        Hint::MinimizeUserActive,
+        Hint::MinimizeNotResponding,
     ];
 }
 
+/// minimize: 応答しない窓 (7、`reason: not_responding`。CLI。D-182)。resize の文の型
+pub const MINIMIZE_NOT_RESPONDING_HINT: &str = "窓は最小化していない。対象のウィンドウが応答していない (メッセージを処理していない) ので、要求を置くと後から効いて重なりうるため送らなかった。数秒待って `ai-cu windows` と撮影で応答を確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
+/// minimize: 応答しない窓 (MCP。D-182)
+const MCP_MINIMIZE_NOT_RESPONDING_HINT: &str = "窓は最小化していない。対象のウィンドウが応答していない (メッセージを処理していない) ので、要求を置くと後から効いて重なりうるため送らなかった。数秒待って windows の道具と撮影で応答を確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
+/// minimize: 見つからないか、要求を置けなかった (12。CLI。D-182)
+pub const MINIMIZE_NOT_FOUND_HINT: &str = "窓は最小化していない。その実行ファイル名 (と題名) の見えているウィンドウが無い (最小化の要求を置く前に消えた場合を含む)。`ai-cu windows` で名前と題名を確かめる";
+/// minimize: 見つからないか、要求を置けなかった (12。MCP。D-182)
+const MCP_MINIMIZE_NOT_FOUND_HINT: &str = "窓は最小化していない。その実行ファイル名 (と題名) の見えているウィンドウが無い (最小化の要求を置く前に消えた場合を含む)。windows の道具で名前と題名を確かめる";
+/// minimize: 要求を置いた後に窓が消えた (12、partial。CLI。D-182)
+pub const MINIMIZE_GONE_AFTER_REQUEST_HINT: &str = "最小化の要求は置いた。その後の読み直しで窓が消えた (閉じられたなど) ので、最小化されたかは確かめられない。同じ minimize を打ち直さず、`ai-cu windows` で窓があるかと minimized を確かめる";
+/// minimize: 要求を置いた後に窓が消えた (12、partial。MCP。D-182)
+const MCP_MINIMIZE_GONE_AFTER_REQUEST_HINT: &str = "最小化の要求は置いた。その後の読み直しで窓が消えた (閉じられたなど) ので、最小化されたかは確かめられない。同じ minimize を打ち直さず、windows の道具で窓があるかと minimized を確かめる";
+/// minimize: 対象が許可されていない (7。D-182)。コマンドの書き方を含まないので CLI と MCP で同じ
+pub const MINIMIZE_DENIED_HINT: &str = "窓は最小化していない。最小化しようとしたウィンドウが許可されていない。何を許可してほしいかを人間に伝える";
+/// minimize: 無効な窓 (7、`reason: target_disabled`。CLI。D-182)
+pub const MINIMIZE_DISABLED_HINT: &str = "窓は最小化していない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) で、人も最小化のボタンを押せない状態なので最小化しなかった。`ai-cu windows` と撮影でダイアログを確かめ、どう答えるかは人間に聞く";
+/// minimize: 無効な窓 (MCP。D-182)
+const MCP_MINIMIZE_DISABLED_HINT: &str = "窓は最小化していない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) で、人も最小化のボタンを押せない状態なので最小化しなかった。windows の道具と撮影でダイアログを確かめ、どう答えるかは人間に聞く";
+/// minimize: 対象が前面で人が操作中 (10。CLI。D-182)。resize の文 (D-172) の型
+pub const MINIMIZE_USER_ACTIVE_HINT: &str = "窓は最小化していない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので最小化しなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず minimize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
+/// minimize: 対象が前面で人が操作中 (10。MCP。D-182)
+const MCP_MINIMIZE_USER_ACTIVE_HINT: &str = "窓は最小化していない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので最小化しなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず minimize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
 /// 撮影の window と一緒の region が、画面で切り詰めた窓の矩形に収まらない (12、`reason: region_outside_window`。
 /// D-178)。道具やサブコマンドの名前の書き方を含まない文なので、CLI と MCP で同じ
 pub const REGION_OUTSIDE_WINDOW_HINT: &str = "何も撮っていない。region は画面の座標で、対象の窓の中に収まる必要がある (窓が動いたか大きさが変わった)。今の窓の矩形 (error.detail.window.rect) の中に region を作り直す (要素の位置は find で取り直す)";
@@ -421,6 +462,18 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::ForegroundWait => FOREGROUND_WAIT_HINT,
         // 道具やサブコマンドの名前の書き方を含まない文なので、CLI と MCP で同じ (D-178)
         Hint::RegionOutsideWindow => REGION_OUTSIDE_WINDOW_HINT,
+        Hint::MinimizeNotFound if mcp => MCP_MINIMIZE_NOT_FOUND_HINT,
+        Hint::MinimizeNotFound => MINIMIZE_NOT_FOUND_HINT,
+        Hint::MinimizeGoneAfterRequest if mcp => MCP_MINIMIZE_GONE_AFTER_REQUEST_HINT,
+        Hint::MinimizeGoneAfterRequest => MINIMIZE_GONE_AFTER_REQUEST_HINT,
+        // コマンドの書き方を含まない文なので、CLI と MCP で同じ
+        Hint::MinimizeDenied => MINIMIZE_DENIED_HINT,
+        Hint::MinimizeDisabled if mcp => MCP_MINIMIZE_DISABLED_HINT,
+        Hint::MinimizeDisabled => MINIMIZE_DISABLED_HINT,
+        Hint::MinimizeUserActive if mcp => MCP_MINIMIZE_USER_ACTIVE_HINT,
+        Hint::MinimizeUserActive => MINIMIZE_USER_ACTIVE_HINT,
+        Hint::MinimizeNotResponding if mcp => MCP_MINIMIZE_NOT_RESPONDING_HINT,
+        Hint::MinimizeNotResponding => MINIMIZE_NOT_RESPONDING_HINT,
     }
 }
 
@@ -811,6 +864,12 @@ mod tests {
                 Hint::FocusRefusedConsole => 46,
                 Hint::ForegroundWait => 47,
                 Hint::RegionOutsideWindow => 48,
+                Hint::MinimizeNotFound => 49,
+                Hint::MinimizeGoneAfterRequest => 50,
+                Hint::MinimizeDenied => 51,
+                Hint::MinimizeDisabled => 52,
+                Hint::MinimizeUserActive => 53,
+                Hint::MinimizeNotResponding => 54,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -861,6 +920,11 @@ mod tests {
             Hint::ResizeUserActive,
             Hint::ResizeNotResponding,
             Hint::ClipboardUserActive,
+            Hint::MinimizeNotFound,
+            Hint::MinimizeGoneAfterRequest,
+            Hint::MinimizeDisabled,
+            Hint::MinimizeUserActive,
+            Hint::MinimizeNotResponding,
         ] {
             assert_ne!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
@@ -939,6 +1003,10 @@ mod tests {
                 hint(Hint::ClipboardUserActive, Surface::Mcp),
                 hint(Hint::ClipboardUserActive, Surface::Cli),
             ),
+            (
+                hint(Hint::MinimizeUserActive, Surface::Mcp),
+                hint(Hint::MinimizeUserActive, Surface::Cli),
+            ),
         ];
         for (mcp, cli) in pairs {
             assert!(mcp.contains("status"), "{mcp}");
@@ -952,6 +1020,7 @@ mod tests {
             Hint::PixelUserActive,
             Hint::ResizeUserActive,
             Hint::ClipboardUserActive,
+            Hint::MinimizeUserActive,
         ] {
             assert!(hint(h, Surface::Mcp).contains("retry_after_ms"), "{h:?}");
         }
@@ -1073,6 +1142,52 @@ mod tests {
         }
     }
 
+    /// minimize の文 (D-182): 要求を置く前の文はどれも最小化していないと言う。応答しない窓は送らなかった理由と
+    /// 1 回だけの再試行を、要求の後に消えた 12 は打ち直さないことを書く (partial の前置きと食い違わない)。
+    /// 許可されていない文は CLI と MCP で同じ
+    #[test]
+    fn minimize_hints_say_nothing_changed_and_next_steps() {
+        for s in SURFACES {
+            for h in [
+                Hint::MinimizeNotFound,
+                Hint::MinimizeDenied,
+                Hint::MinimizeDisabled,
+                Hint::MinimizeUserActive,
+                Hint::MinimizeNotResponding,
+            ] {
+                assert!(hint(h, s).starts_with("窓は最小化していない。"), "{h:?}");
+            }
+            let hung = hint(Hint::MinimizeNotResponding, s);
+            for word in ["応答していない", "重なり", "windows", "1 回だけ", "人間"] {
+                assert!(hung.contains(word), "{word}: {hung}");
+            }
+            let disabled = hint(Hint::MinimizeDisabled, s);
+            for word in ["無効", "ダイアログ", "人間"] {
+                assert!(disabled.contains(word), "{word}: {disabled}");
+            }
+            let gone = hint(Hint::MinimizeGoneAfterRequest, s);
+            assert!(gone.starts_with("最小化の要求は置いた。"), "{gone}");
+            assert!(!gone.contains("最小化していない"), "{gone}");
+            for word in ["windows", "打ち直さず", "minimized"] {
+                assert!(gone.contains(word), "{word}: {gone}");
+            }
+        }
+        assert_eq!(
+            hint(Hint::MinimizeDenied, Surface::Cli),
+            hint(Hint::MinimizeDenied, Surface::Mcp)
+        );
+        // CLI の文はコマンドの書き方、MCP の文は道具の名前で書く
+        for h in [
+            Hint::MinimizeNotFound,
+            Hint::MinimizeGoneAfterRequest,
+            Hint::MinimizeDisabled,
+            Hint::MinimizeNotResponding,
+        ] {
+            assert!(hint(h, Surface::Cli).contains("`ai-cu windows`"), "{h:?}");
+            assert!(!hint(h, Surface::Mcp).contains("ai-cu "), "{h:?}");
+        }
+    }
+
     /// clipboard の文 (D-157): 人が操作中と開けなかった文は書き換えていないと言い、空にした文は言わない。置く順の
     /// 案内 (入力の前に置く) を人が操作中の文に、打ち直すのは clipboard の手だけを 2 つの失敗の文に書く
     #[test]
@@ -1108,7 +1223,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 49);
+        assert_eq!(Hint::ALL.len(), 55);
     }
 
     /// close と resize の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、前の wait を
@@ -1119,6 +1234,7 @@ mod tests {
             for (h, head) in [
                 (Hint::CloseUserActive, "何も閉じていない。"),
                 (Hint::ResizeUserActive, "窓の大きさは変えていない。"),
+                (Hint::MinimizeUserActive, "窓は最小化していない。"),
             ] {
                 let text = hint(h, s);
                 assert!(text.starts_with(head), "{h:?}: {text}");

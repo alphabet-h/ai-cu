@@ -1483,6 +1483,48 @@ target/release/ai-cu.exe wait-for notepad.exe --name ai-cu-no-such-name --trace 
 
 結果が違ったときは、(a) で wait-for が 15 になり、`error.detail.trace` の最後の件の `names` に打ち終えた列が見えていて `run` が数秒で終わっていれば、まず渡した `--name` の語がその名前に含まれているかを見る。含まれていなければ語の書き方が今のメモ帳と違う (準備の `find` の名前から語を取り直して打ち直す)。含まれているのに 15 なら終わりの条件の照合 (`ElementQuery` の `name` の部分一致、`matches_except_focus`) を疑う。それ以外は D-169 の実装を疑う: (a) で件が 1 つだけなら記録の判定 (`NameTrace::push` の前の件との比較) か、読みの名前の照合 (`ElementQuery` の `name_any`)、題名が入っていれば窓の根の除外 (`names_only`) と `trace_read` の題名・タイトルバーの除外、(a) で wait-for が 15 になり `run` が約 20 秒待っていれば wait_for が入力の錠を取っていないかを疑い、(b) で `error.detail.trace` が無ければ 15 の detail に記録を足す所 (`finish_trace`) を疑う。
 
+## 43. 窓の最小化 (minimize、D-182)
+
+`minimize` が、許可された窓を最小化し、前面でない窓では前面を変えず、もう最小化の窓には何も送らず、最大化の窓も断らずに最小化することを確かめる。タスクバーのボタンと前面の移りは実機のフィクスチャ (縁なしのポップアップ) では見えにくいので、メモ帳で見る。前面の窓の最小化 (前面が次の窓に移る) は実機のフィクスチャのテスト (`fixture_real_minimize_front_minimizes`) が見る。
+基本の層は手順 0 の設定 (allow に notepad、`input_enabled` が true) のまま行い、設定ファイルは作らない。基本の層の `allow.actions` を書いているなら、`minimize` が並んでいることを `target/release/ai-cu.exe config show` で確かめる (無ければ 4 になる。AI は設定を書き換えず、そのまま記録して止まる)。
+入力は送らないが窓を最小化するので、`AI_CU_MANUAL_CHECK=1` のセッションで、release のパスを文字どおり書き、GO を 1 回もらってから行う。端末は前面のままでよく、カウントダウンも Alt+Tab も要らない。撮影はしない。
+
+準備: 人が空の新しいメモ帳の窓を 1 つ開き、最大化も最小化もしていない状態で置き、端末を前面に戻す。AI は `target/release/ai-cu.exe windows` で、題名に「タイトルなし」を含むメモ帳の窓が 1 つだけであること、その `minimized` が false であること、`foreground` (端末) を控える。以下の `<題>` は「タイトルなし」。
+
+(a) 前面でない窓を最小化する:
+
+```
+target/release/ai-cu.exe minimize notepad.exe --title <題>
+target/release/ai-cu.exe windows
+```
+- [ ] 終了コード `0`。`minimized[0]` の `changed` と `reached` が true、`maximized` が false
+- [ ] `windows` のメモ帳の `minimized` が true
+- [ ] `windows` の `foreground` が準備で控えた端末のまま (前面を変えていない)
+- [ ] (人の目) メモ帳がタスクバーに下がり、端末が前面のまま。メモ帳のボタンが点滅しなかった
+
+(b) もう最小化の窓には何も送らない:
+
+```
+target/release/ai-cu.exe minimize notepad.exe --title <題>
+```
+- [ ] 終了コード `0`。`minimized[0]` の `changed` が false、`reached` が true
+
+(c) 最大化の窓も最小化する: 人がメモ帳をタスクバーから戻して最大化し、端末を前面に戻して手を離す。AI は次を打つ:
+
+```
+target/release/ai-cu.exe windows
+target/release/ai-cu.exe minimize notepad.exe --title <題>
+target/release/ai-cu.exe windows
+```
+- [ ] `minimize` は終了コード `0` (7 で断らない)。`minimized[0]` の `changed` と `reached` が true
+- [ ] 後の `windows` のメモ帳の `minimized` が true、`foreground` が端末のまま
+
+後片付け: 人がメモ帳をタスクバーから戻し、保存せずに閉じる。
+
+記録する値: 使った release の版 (`target/release/ai-cu.exe --version`)、各コマンドの終了コードと出力の JSON (`minimized[0]` の全部)、(c) の `maximized` の値 (最大化から最小化した窓の `IsZoomed` の読み)。「実施の記録」の節のとおり、手元に日付つきで書く。
+
+結果が違ったときは、D-182 の実装を疑う: (a) で前面が変わったら、前面でない窓に `SW_SHOWMINNOACTIVE` を渡していない (前面の判定 `front_is` か送る種類の選び方)。`reached` が false なのに直後の `windows` で最小化されていれば、読み直しの上限 (`SHOW_SETTLE_MS`) が短い。(b) で `changed` が true なら、送る前の最小化の判定 (`window_geometry` の `minimized`) を疑う。(c) で 7 になれば、最大化を断る判定が紛れ込んでいる。
+
 ## 結果が違ったとき
 
 - 手順 1 で `dev_mode: true`: この端末に `AI_CU_DEV_FORBID_REAL_INPUT` がある。`Remove-Item Env:AI_CU_DEV_FORBID_REAL_INPUT` で外す
@@ -1499,8 +1541,8 @@ ai-cu.exe を呼んで確かめられる。開発セッション (このリポ�
 手を離す。別のディレクトリで開いたセッション (hook 無し) に頼む形も使える (2026-10-08 に実施)。そのときの依頼文に書くこと:
 
 - 使うのは release の ai-cu.exe だけ。リポジトリを編集しない、cargo を走らせない
-- 実際の設定ファイルは読むだけ。手順 9 と 10 は `--config=` の上書き層 (deny と stop だけを足す。`version = 1` と `[general] input_enabled = true` が要る) で行い、allow を広げる設定は作らない。手順 23 も上書き層で行う (`version = 1`、`[general] capture_enabled = true`、deny だけ)。手順 24 も上書き層で行う (`version = 1`、`[general] capture_enabled = true`、`[mcp] require_approval = ["windows"]` だけ。登録と確認の画面は人が行う)。手順 25 は `guide --setup` と `validate` だけで、設定ファイルを作らない (TUI の左の一覧で fix の場所を探すのは人)。手順 26 は基本の層のまま行い、設定ファイルを作らない (基本の層の `allow.actions` を書いた設定では `wait_stable` / `wait_change` と `screenshot` の両方を並べないと 4 になる。D-153。そのときは記録して止まる)。手順 27 は基本の層のまま行い、設定ファイルを作らない (撮影の許可が要る。実入力は送らない)。手順 28 は確認専用のアプリ pw-probe (`tools/pw-probe`、D-092) で行う。人がビルドし、基本の層の `allow.processes` に `pw-probe.exe` がある (入れたままでよい。無ければ人が TUI で足す) ことを確かめてから、(a) の読み取りは GO 無しで、(b) から (d) は GO をもらって行い、設定ファイルを作らない (`general.password_input` は書かない)。送る文字は無害な 1 文字 (`x`、`a`、`b`、`y`)。読めないアプリでは 4 にならず文字が入るので、先に (a) の `find` で `secret` の `password` が true になることを確かめてから (b) を行う。pw-probe は AI が起動してよい (起動は実入力ではない)。手順 29 は基本の層のまま行い、(d) だけ上書き層 (`version = 1`、`[general] input_enabled = true`、`[indicator] sound = true` だけ) を `target/manual-check/` に作る。枠は撮影に写らないので、枠と札の見え方と音は人に聞いて記録する。手順 30 は基本の層のまま行い、設定ファイルを作らない。ignored の段がフィクスチャへ実入力を送るので GO の後に行う。枠と札は撮影に写らないので、人に聞いて記録する。cargo を走らせるので、別のディレクトリのセッションへの依頼には入れず、開発セッションの主エージェントが行う (D-111)。手順 33 は基本の層のまま行い、設定ファイルを作らない。一手ずつの `focus`、`key`、`type` は実入力なので GO の後に行う。IME の表示は撮影では確かめず、人に聞いて記録する (D-131)。17 の新しい項 (ツールチップ。D-142) は基本の層のまま、設定ファイルを作らず、GO の後に行う。手順 35 は TUI を人が開くための上書き層 (`version = 1` と `[general] input_enabled = true` だけ。`target/manual-check/s35-config.toml`) を作り、TUI の部分は人が行う。AI の `run` はメモ帳への実入力なので GO の後に行う。手順 34 は基本の層のまま (a) を行い、(b) から (d) は上書き層 (`version = 1`、`[general] capture_enabled = true` (d は false)、deny だけ) を `target/manual-check/` に作る。入力を送らないので GO は要らない。(c) の窓の配置は人に頼む (D-146)。手順 36 は手順 28 と同じく pw-probe で、基本の層のまま設定ファイルを作らずに行う (`general.password_input` は書かない)。最初の `find` は GO 無しで、(a) から (c) は GO をもらって行う。先に `find` で `secret` の `password` が true になることを確かめてから (a) を行う (読めないアプリでは 4 にならず押してしまう)。pw-probe は AI が起動してよい (D-149)。手順 37 は基本の層のまま、設定ファイルを作らずに行う。入力は送らないが窓の大きさを変えるので GO の後に行い、メモ帳の配置と最大化は人に頼む (D-150)。手順 38 は基本の層のまま、設定ファイルを作らずに行う (操作列は `target/manual-check/` に書く)。人のクリップボードを書き換えるので、元の中身が失われることを伝えてから GO をもらって行い、履歴の設定の確認、対照のコピー、(c) のマウス、(d) の Win+V の目視は人に頼む (D-157)
-- `--dry-run` の無い `run` は手順 6、7、8、9、17、20、26、28 (c)、29、31、35、38、41、42 だけ (41 は `focus` と repeat の `key` でメモ帳のカーソルを動かす実入力。42 は `focus` と `type` でメモ帳へ打つ実入力で、裏で起動する wait-for は読むだけ。38 は `focus`、`clipboard`、`key ctrl+v` でメモ帳へ貼る実入力。35 は TUI を開いたままメモ帳へ送る `run` と、錠を持つための `focus` と `wait` の `run`。17 はメモ帳のボタンの上へ `move` するだけで、クリックしない。26 の `run` は `focus` と画面の待ちだけで、入力は送らない。28 (c) は pw-probe のふつうの欄に Tab を含む `type` を送る標準入力の `run -`。28 の (b) と (d) は `run` ではなく一手ずつの `focus`、`click`、`key`、`type` で、これも実入力。31 は基本の層のまま (allow に notepad) で、設定ファイルを作らずに 2 本の `run` を同時にメモ帳へ送る実入力なので、GO をもらってから行う。33 は `run` を使わないが、28 の (b) と (d) と同じく一手ずつの `focus`、`key`、`type` が実入力。36 も `run` を使わないが、一手ずつの `focus`、`click` (右と左)、`double-click`、`drag` が実入力。37 も `run` を使わないが、一手ずつの `resize` が窓の大きさを変える)。7 と 8 は実行の直前にターンを終え、人の GO を待つ (GO の後、人は枠が出てから約 3 秒 (予告の間) 待って Alt+Tab でメモ帳を前面にし、マウスに触れない)。7 は `sample-with-focus.json` (sample.json の先頭に `focus` を足したもの) を使えば、端末が前面のままで済み、Alt+Tab の合図が要らない (2026-10-09 に実施)
+- 実際の設定ファイルは読むだけ。手順 9 と 10 は `--config=` の上書き層 (deny と stop だけを足す。`version = 1` と `[general] input_enabled = true` が要る) で行い、allow を広げる設定は作らない。手順 23 も上書き層で行う (`version = 1`、`[general] capture_enabled = true`、deny だけ)。手順 24 も上書き層で行う (`version = 1`、`[general] capture_enabled = true`、`[mcp] require_approval = ["windows"]` だけ。登録と確認の画面は人が行う)。手順 25 は `guide --setup` と `validate` だけで、設定ファイルを作らない (TUI の左の一覧で fix の場所を探すのは人)。手順 26 は基本の層のまま行い、設定ファイルを作らない (基本の層の `allow.actions` を書いた設定では `wait_stable` / `wait_change` と `screenshot` の両方を並べないと 4 になる。D-153。そのときは記録して止まる)。手順 27 は基本の層のまま行い、設定ファイルを作らない (撮影の許可が要る。実入力は送らない)。手順 28 は確認専用のアプリ pw-probe (`tools/pw-probe`、D-092) で行う。人がビルドし、基本の層の `allow.processes` に `pw-probe.exe` がある (入れたままでよい。無ければ人が TUI で足す) ことを確かめてから、(a) の読み取りは GO 無しで、(b) から (d) は GO をもらって行い、設定ファイルを作らない (`general.password_input` は書かない)。送る文字は無害な 1 文字 (`x`、`a`、`b`、`y`)。読めないアプリでは 4 にならず文字が入るので、先に (a) の `find` で `secret` の `password` が true になることを確かめてから (b) を行う。pw-probe は AI が起動してよい (起動は実入力ではない)。手順 29 は基本の層のまま行い、(d) だけ上書き層 (`version = 1`、`[general] input_enabled = true`、`[indicator] sound = true` だけ) を `target/manual-check/` に作る。枠は撮影に写らないので、枠と札の見え方と音は人に聞いて記録する。手順 30 は基本の層のまま行い、設定ファイルを作らない。ignored の段がフィクスチャへ実入力を送るので GO の後に行う。枠と札は撮影に写らないので、人に聞いて記録する。cargo を走らせるので、別のディレクトリのセッションへの依頼には入れず、開発セッションの主エージェントが行う (D-111)。手順 33 は基本の層のまま行い、設定ファイルを作らない。一手ずつの `focus`、`key`、`type` は実入力なので GO の後に行う。IME の表示は撮影では確かめず、人に聞いて記録する (D-131)。17 の新しい項 (ツールチップ。D-142) は基本の層のまま、設定ファイルを作らず、GO の後に行う。手順 35 は TUI を人が開くための上書き層 (`version = 1` と `[general] input_enabled = true` だけ。`target/manual-check/s35-config.toml`) を作り、TUI の部分は人が行う。AI の `run` はメモ帳への実入力なので GO の後に行う。手順 34 は基本の層のまま (a) を行い、(b) から (d) は上書き層 (`version = 1`、`[general] capture_enabled = true` (d は false)、deny だけ) を `target/manual-check/` に作る。入力を送らないので GO は要らない。(c) の窓の配置は人に頼む (D-146)。手順 36 は手順 28 と同じく pw-probe で、基本の層のまま設定ファイルを作らずに行う (`general.password_input` は書かない)。最初の `find` は GO 無しで、(a) から (c) は GO をもらって行う。先に `find` で `secret` の `password` が true になることを確かめてから (a) を行う (読めないアプリでは 4 にならず押してしまう)。pw-probe は AI が起動してよい (D-149)。手順 37 は基本の層のまま、設定ファイルを作らずに行う。入力は送らないが窓の大きさを変えるので GO の後に行い、メモ帳の配置と最大化は人に頼む (D-150)。手順 43 は基本の層のまま、設定ファイルを作らずに行う。入力は送らないが窓を最小化するので GO の後に行い、メモ帳を開くことと最小化から戻すことは人に頼む (D-182)。手順 38 は基本の層のまま、設定ファイルを作らずに行う (操作列は `target/manual-check/` に書く)。人のクリップボードを書き換えるので、元の中身が失われることを伝えてから GO をもらって行い、履歴の設定の確認、対照のコピー、(c) のマウス、(d) の Win+V の目視は人に頼む (D-157)
+- `--dry-run` の無い `run` は手順 6、7、8、9、17、20、26、28 (c)、29、31、35、38、41、42 だけ (41 は `focus` と repeat の `key` でメモ帳のカーソルを動かす実入力。42 は `focus` と `type` でメモ帳へ打つ実入力で、裏で起動する wait-for は読むだけ。38 は `focus`、`clipboard`、`key ctrl+v` でメモ帳へ貼る実入力。35 は TUI を開いたままメモ帳へ送る `run` と、錠を持つための `focus` と `wait` の `run`。17 はメモ帳のボタンの上へ `move` するだけで、クリックしない。26 の `run` は `focus` と画面の待ちだけで、入力は送らない。28 (c) は pw-probe のふつうの欄に Tab を含む `type` を送る標準入力の `run -`。28 の (b) と (d) は `run` ではなく一手ずつの `focus`、`click`、`key`、`type` で、これも実入力。31 は基本の層のまま (allow に notepad) で、設定ファイルを作らずに 2 本の `run` を同時にメモ帳へ送る実入力なので、GO をもらってから行う。33 は `run` を使わないが、28 の (b) と (d) と同じく一手ずつの `focus`、`key`、`type` が実入力。36 も `run` を使わないが、一手ずつの `focus`、`click` (右と左)、`double-click`、`drag` が実入力。37 も `run` を使わないが、一手ずつの `resize` が窓の大きさを変える。43 も `run` を使わないが、一手ずつの `minimize` が窓を最小化する)。7 と 8 は実行の直前にターンを終え、人の GO を待つ (GO の後、人は枠が出てから約 3 秒 (予告の間) 待って Alt+Tab でメモ帳を前面にし、マウスに触れない)。7 は `sample-with-focus.json` (sample.json の先頭に `focus` を足したもの) を使えば、端末が前面のままで済み、Alt+Tab の合図が要らない (2026-10-09 に実施)
 - 手順 2 の前提 (allow に notepad があり、端末と端末を内蔵するエディタが allow に無く deny にある、input_enabled が true、dev_mode が false) が崩れていたら、run 系を走らせずに止まる。allow に `pw-probe` や利用者がふだん使うアプリがあるのは崩れではない
 - 画像は全画面を撮らない。手順 12 の画像は寸法だけ調べて消す。メモ帳の内容は `windows` で矩形を取り、その範囲だけ撮って読んでよい
 - コマンド、終了コード、出力をそのまま記録し、期待と違っても直さず報告する

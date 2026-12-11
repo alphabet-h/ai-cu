@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::config::{EnvLookup, ProcessEnv, dev_forbid_active};
 use crate::device::{
     BackendError, ClipboardSet, CoverTraits, Desktop, FrameState, HeldInputs, HelperOutcome,
-    HiddenWindow, Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink, StackWindow,
-    TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPresence,
+    HiddenWindow, Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink, ShowCmd,
+    StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPresence,
 };
 use crate::geometry::{Point, Rect};
 use crate::win32;
@@ -432,6 +432,21 @@ impl Desktop for Win32Desktop {
         set_size_result(win32::window::set_size(hwnd, w, h))
     }
 
+    fn show_window(&self, hwnd: usize, cmd: ShowCmd) -> Result<bool, BackendError> {
+        // 門を先に通す (resize と同じ形)。開発シェルとフィクスチャ以外の窓では Win32 を呼ばずに断る (D-182)
+        show_window_allowed(self.fixture_hwnd, hwnd, &ProcessEnv)?;
+        win32::window::show_window_async(hwnd, cmd).map_err(|e| {
+            BackendError::Os(if e == 0 {
+                "窓の表示の状態を変える要求 (ShowWindowAsync) が失敗した (OS は理由を返さなかった)"
+                    .to_string()
+            } else {
+                format!(
+                    "窓の表示の状態を変える要求 (ShowWindowAsync) が失敗した (GetLastError {e})"
+                )
+            })
+        })
+    }
+
     fn set_clipboard_text(&self, text: &str) -> Result<ClipboardSet, BackendError> {
         // 門を先に通す (resize と同じ形)。開発シェルでは Win32 を呼ばずに断る (D-157)
         clipboard_allowed(self.fixture_hwnd.is_some(), &ProcessEnv)?;
@@ -585,6 +600,26 @@ pub fn resize_allowed(
         ))),
         None if dev_forbid_active(env) => Err(BackendError::Forbidden(format!(
             "開発シェル ({}) ではウィンドウの大きさを変えない。フィクスチャ限定のテストを使う",
+            crate::config::ENV_DEV_FORBID
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// `minimize` と `restore` の最下層の拒否 (D-182。`resize_allowed` と同じ形)。開発シェルでは窓の表示の状態を変えない。
+/// フィクスチャ専用の装置はフィクスチャの hwnd だけに送る。純粋な判定なので単体でテストする。
+pub fn show_window_allowed(
+    fixture_hwnd: Option<usize>,
+    hwnd: usize,
+    env: &dyn EnvLookup,
+) -> Result<(), BackendError> {
+    match fixture_hwnd {
+        Some(f) if f == hwnd => Ok(()),
+        Some(f) => Err(BackendError::OutOfScope(format!(
+            "表示の状態を変える対象 (hwnd {hwnd:#x}) がフィクスチャ (hwnd {f:#x}) ではない"
+        ))),
+        None if dev_forbid_active(env) => Err(BackendError::Forbidden(format!(
+            "開発シェル ({}) ではウィンドウを最小化も復元もしない。フィクスチャ限定のテストを使う",
             crate::config::ENV_DEV_FORBID
         ))),
         None => Ok(()),
@@ -1591,6 +1626,35 @@ mod tests {
             desktop.set_window_size(0xDEAD, 100, 100),
             Err(BackendError::OutOfScope(_))
         ));
+    }
+
+    /// minimize と restore の最下層 (D-182): 開発シェルでは表示の状態を変えない。フィクスチャ専用の装置はフィクスチャの
+    /// hwnd だけ
+    #[test]
+    fn forbid_real_input_show_window_refused_in_dev_shell_and_limited_to_fixture() {
+        let dev = MapEnv::new(&[(ENV_DEV_FORBID, "1")]);
+        assert!(matches!(
+            show_window_allowed(None, 0x10, &dev),
+            Err(BackendError::Forbidden(m)) if m.contains("最小化も復元もしない")
+        ));
+        assert!(show_window_allowed(None, 0x10, &MapEnv::default()).is_ok());
+        assert!(show_window_allowed(Some(0x10), 0x10, &dev).is_ok());
+        assert!(matches!(
+            show_window_allowed(Some(0x10), 0x20, &MapEnv::default()),
+            Err(BackendError::OutOfScope(_))
+        ));
+        // フィクスチャ専用の装置は、フィクスチャ以外の窓の表示の状態を変えない (Win32 を呼ぶ前に断る)
+        let desktop = Win32Desktop::for_fixture(scope());
+        for cmd in [
+            ShowCmd::Minimize,
+            ShowCmd::MinimizeNoActivate,
+            ShowCmd::ShowNoActivate,
+        ] {
+            assert!(matches!(
+                desktop.show_window(0xDEAD, cmd),
+                Err(BackendError::OutOfScope(_))
+            ));
+        }
     }
 
     /// 前面化の補助プロセス (D-057) は、フィクスチャ専用の装置では起動しない (対象がフィクスチャでも。子は範囲を
