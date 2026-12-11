@@ -3,6 +3,8 @@
 //! (D-089、D-090)。文字列を読む問い合わせでは IsPassword を先に読み、真の要素の文字列は読まずに飛ばす (D-090)。
 //! 入力の判定のために、システム全体のキーボードフォーカスの要素の IsPassword も読む (`focused_is_password`。D-090)。
 //! 右クリックとドロップの判定のために、点の下の要素の IsPassword も読む (`point_is_password`。D-149)。
+//! find と wait_for の要素の条件の読みでは、結果に入れる要素から問い合わせの窓まで祖先の矩形を上り、center が
+//! 祖先か仮想画面の外なら `clipped` を立てる (`read_clipped`。判定は `elements::clip_verdict`。D-176)。
 //! 呼び出しごとに専用のスレッドを立てて MTA で COM を初期化する (UIA のクライアントは窓を持たない MTA の
 //! スレッドから呼ぶ。Microsoft Learn「Understanding Threading Issues」)。主スレッドでは COM を初期化しない。
 
@@ -16,17 +18,19 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
-    IUIAutomationExpandCollapsePattern, IUIAutomationSelectionItemPattern,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, TreeScope_Descendants, UIA_E_TIMEOUT, UIA_ExpandCollapsePatternId,
+    IUIAutomationValuePattern, TreeScope_Descendants, UIA_BoundingRectanglePropertyId,
+    UIA_E_TIMEOUT, UIA_ExpandCollapsePatternId, UIA_NativeWindowHandlePropertyId,
     UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::core::HRESULT;
 
 use crate::elements::{
-    ElementQuery, Elements, ReadError, TreeSource, UiElement, UiTree, WalkStep, control_type_name,
-    expand_collapse_state_name, skip_or_abort, toggle_state_name, walk_tree,
+    CLIP_ANCESTORS_MAX, ElementQuery, Elements, ReadError, TreeSource, UiElement, UiTree, WalkStep,
+    clip_verdict, control_type_name, expand_collapse_state_name, skip_or_abort, toggle_state_name,
+    walk_tree,
 };
 use crate::geometry::{Point, Rect};
 
@@ -599,8 +603,9 @@ pub fn probe_elements(
                 Err(e) => (false, Err(ReadError::Failed(e))),
                 Ok((automation, short_timeouts)) => (
                     short_timeouts,
-                    root_element(&automation, hwnd)
-                        .and_then(|root| query_elements_with(&automation, &root, &q, between)),
+                    root_element(&automation, hwnd).and_then(|root| {
+                        query_elements_with(&automation, hwnd, &root, &q, between)
+                    }),
                 ),
             };
             Ok(ReadProbe {
@@ -820,7 +825,7 @@ fn walker_step(
 
 fn query_elements(hwnd: usize, query: &ElementQuery) -> Result<Elements, ReadError> {
     let (automation, root) = automation_and_root(hwnd)?;
-    query_elements_with(&automation, &root, query, || {})
+    query_elements_with(&automation, hwnd, &root, query, || {})
 }
 
 /// 要素の読みの本体 (D-054、D-109)。`automation` と窓の要素 `root` から、コントロールビューの子孫を `FindAll` で取り、
@@ -836,9 +841,13 @@ fn query_elements(hwnd: usize, query: &ElementQuery) -> Result<Elements, ReadErr
 /// 返る)。本番は何もしない閉包。
 /// `between` の約束は `read_focus_raw` の `between` と同じ: COM を MTA で初期化したこのスレッドで、UIA のオブジェクトを
 /// 持ったまま走る。COM のオブジェクトをスレッドの外へ持ち出さない閉包だけを渡す (計測の入口では、上限で切り離された後に
-/// 走りうる)
+/// 走りうる)。
+/// `hwnd` は `root` の窓のハンドルで、clipped の読み (`read_clipped`) が祖先を上る終わり (根) の印に使う。
+/// clipped は `query.reads_clipped()` が真の問い合わせでだけ読み、その準備 (`clip_reader`) はここで 1 回だけ行う。
+/// 準備の UIA の時間切れは読み全体を打ち切り、他の失敗は印を付けずに続ける (D-176)
 fn query_elements_with(
     automation: &IUIAutomation,
+    hwnd: usize,
     root: &IUIAutomationElement,
     query: &ElementQuery,
     between: impl FnOnce(),
@@ -854,13 +863,20 @@ fn query_elements_with(
         .map_err(|e| read_error("FindAll", &e))?;
     // SAFETY: found は有効な配列。
     let n = unsafe { found.Length() }.map_err(|e| read_error("Length", &e))?;
+    // clipped の読みの準備 (reads_clipped が偽なら None。D-176)。walker と要求はこの関数の局所で、呼び手の
+    // `_apartment` より先に Release される
+    let clip = if query.reads_clipped() {
+        clip_reader(automation, hwnd)?
+    } else {
+        None
+    };
     let mut out = Elements::default();
     // ウィンドウ自身が消えていれば (時間切れも)、全体を失敗にする
     if query.names_only {
         // 名前だけの読み (wait_for の trace。D-169): 根 (名前が窓の題名) は describe で生存だけを見て、結果に
         // 入れない (題名を結果 (trace) に載せない。根が上限の枠を使わないので truncated も誤って立たない)
         describe(root)?;
-    } else if !consider(root, query, &mut out)? {
+    } else if !consider(root, query, clip.as_ref(), true, &mut out)? {
         return Ok(out);
     }
     // 窓の根は値を持たない要素に数えない。数えると UIA に子孫の要素を出さないアプリ (D-070) でも常に
@@ -880,7 +896,7 @@ fn query_elements_with(
                 continue;
             }
         };
-        match consider(&el, query, &mut out) {
+        match consider(&el, query, clip.as_ref(), false, &mut out) {
             Ok(true) => {}
             Ok(false) => break,
             // FindAll の結果は取得時点のもの。その後に消えた要素 (UIA_E_ELEMENTNOTAVAILABLE) は飛ばし、
@@ -896,10 +912,14 @@ fn query_elements_with(
 /// 状態は文字列を読まない問い合わせで結果に入れる要素 (上限の判定の後) についてだけ読む (D-089)。
 /// IsPassword は、文字列を読む問い合わせでは read_text の前に、それ以外は状態と同じ位置で読む (D-090)。
 /// `names_only` の読みではフォーカスとパスワードを読まない (`reads_focus_and_password`。D-169。状態も `reads_states` で読まない)。
+/// clipped は、`clip` がある (呼び手が `reads_clipped` の問い合わせで準備できた) ときだけ、状態と同じ位置 (結果に
+/// 入れる直前) で読む。`is_root` (問い合わせの窓の要素) なら祖先を上らず仮想画面だけで見る (D-176)。
 /// どの読みの UIA の時間切れも、既定値に替えずに `?` で Err として返す (D-110)
 fn consider(
     el: &IUIAutomationElement,
     query: &ElementQuery,
+    clip: Option<&ClipReader>,
+    is_root: bool,
     out: &mut Elements,
 ) -> Result<bool, ReadError> {
     let mut e = describe(el)?;
@@ -954,8 +974,122 @@ fn consider(
     if query.reads_states() {
         read_states(el, &mut e)?;
     }
+    if let Some(reader) = clip {
+        e.clipped = if is_root {
+            // 根は祖先を上らない (根より上の矩形は見ない。D-176)
+            clip_verdict(e.rect, &[], true, reader.screen)
+        } else {
+            read_clipped(reader, el, e.rect)?
+        };
+    }
     out.elements.push(e);
     Ok(true)
+}
+
+/// clipped の読み (D-176) に、問い合わせごとに 1 回だけ作って使い回すもの。`walker` はコントロールビュー
+/// (find の `ControlViewCondition` と tree と同じ見え方)、`request` は矩形と窓のハンドルを載せたキャッシュの要求、
+/// `hwnd` は問い合わせの窓 (祖先がこれになったら根に着いた)、`screen` は仮想画面 (読めなければ None)
+struct ClipReader {
+    walker: IUIAutomationTreeWalker,
+    request: IUIAutomationCacheRequest,
+    hwnd: usize,
+    screen: Option<Rect>,
+}
+
+/// clipped の読みの準備 (D-176)。UIA の時間切れは読み全体を打ち切る Err (D-110)、それ以外の失敗は `Ok(None)`
+/// (印を付けずに今の出力のまま続ける。印は助言なので、準備の失敗で find を失敗にしない。振り分けは `attr`)
+fn clip_reader(automation: &IUIAutomation, hwnd: usize) -> Result<Option<ClipReader>, ReadError> {
+    // SAFETY: 有効な automation オブジェクトの getter。コントロールビューの walker を返す (tree_with と同じ)。
+    let Some(walker) = attr("ControlViewWalker", unsafe {
+        automation.ControlViewWalker()
+    })?
+    else {
+        return Ok(None);
+    };
+    // SAFETY: 有効な automation オブジェクトのメソッド。新しいキャッシュの要求を返すだけ。既定の TreeScope は
+    //         Element (取った要素自身だけをキャッシュする。Microsoft Learn「IUIAutomationCacheRequest::get_TreeScope」)、
+    //         既定の TreeFilter はコントロールビュー (Microsoft Learn「Caching UI Automation Properties and Control
+    //         Patterns」の Cache Requests)。walker と同じビューなので、上った親自身の値がキャッシュに載る。
+    let Some(request) = attr("CreateCacheRequest", unsafe {
+        automation.CreateCacheRequest()
+    })?
+    else {
+        return Ok(None);
+    };
+    for (what, id) in [
+        (
+            "AddProperty(BoundingRectangle)",
+            UIA_BoundingRectanglePropertyId,
+        ),
+        (
+            "AddProperty(NativeWindowHandle)",
+            UIA_NativeWindowHandlePropertyId,
+        ),
+    ] {
+        // SAFETY: request は有効なキャッシュの要求。プロパティの id を値で渡すだけで、知らない id なら Err になるだけ。
+        if attr(what, unsafe { request.AddProperty(id) })?.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(ClipReader {
+        walker,
+        request,
+        hwnd,
+        screen: crate::win32::screen::virtual_screen().ok(),
+    }))
+}
+
+/// 要素 `el` (矩形 `rect`) の clipped の印 (D-176)。コントロールビューの親を、窓のハンドルが問い合わせの窓になる段
+/// (根) まで最大 `CLIP_ANCESTORS_MAX` 段上り、親の矩形 (キャッシュ) を集めて `clip_verdict` に渡す。判定 (中心と矩形の
+/// 比べ、空の矩形を飛ばす、仮想画面を足す) はここで書かない。矩形が無ければ上らず偽。
+/// 親の取得の UIA の時間切れは Err (D-110)。親が無い (End。desktop の親は null)・取得の失敗・上限で根に着かなければ、
+/// 印を付けない (`reached_root` が偽)。親の矩形と窓のハンドルの時間切れでない失敗は「無い」として続ける (`attr`)
+fn read_clipped(
+    reader: &ClipReader,
+    el: &IUIAutomationElement,
+    rect: Option<Rect>,
+) -> Result<bool, ReadError> {
+    if rect.is_none() {
+        return Ok(false);
+    }
+    let mut ancestors = Vec::new();
+    let mut reached_root = false;
+    let mut cur = el.clone();
+    for _ in 0..CLIP_ANCESTORS_MAX {
+        // SAFETY: walker、cur、request は同じスレッドで得た有効なオブジェクト。親が無ければ null が返り (Microsoft Learn
+        //         「IUIAutomationTreeWalker::GetParentElementBuildCache」の parent: NULL if there is no parent element)、
+        //         windows-core が Err (Error::empty) にする (walker_step の End)。要素が消えていれば失敗の HRESULT の
+        //         Err、UIA の待ちが切れれば UIA_E_TIMEOUT などの Err になるだけ。
+        let step = walker_step("GetParentElementBuildCache", unsafe {
+            reader
+                .walker
+                .GetParentElementBuildCache(&cur, &reader.request)
+        });
+        let parent = match step {
+            WalkStep::Next(p) => p,
+            WalkStep::TimedOut(m) => return Err(ReadError::TimedOut(m)),
+            WalkStep::End | WalkStep::Failed => break,
+        };
+        // SAFETY: parent は上の呼び出しが request (矩形を載せた) で返した有効な要素。キャッシュから RECT を値で返し、
+        //         載っていなければ Err になるだけ。
+        let r = attr("CachedBoundingRectangle", unsafe {
+            parent.CachedBoundingRectangle()
+        })?;
+        if let Some(a) = r.and_then(rect_from) {
+            ancestors.push(a);
+        }
+        // SAFETY: 同上 (窓のハンドル。窓を持たない要素では 0)。HWND を値で返すだけで、ハンドルの先には触れない。
+        let h = attr("CachedNativeWindowHandle", unsafe {
+            parent.CachedNativeWindowHandle()
+        })?;
+        // HWND の意味のある部分は下位 32 ビット。符号拡張とゼロ拡張の違いで根を見落とさないよう、そこだけ比べる。
+        if h.is_some_and(|h| h.0 as usize as u32 == reader.hwnd as u32) {
+            reached_root = true;
+            break;
+        }
+        cur = parent;
+    }
+    Ok(clip_verdict(rect, &ancestors, reached_root, reader.screen))
 }
 
 /// 要素がキーボードのフォーカスを持つか (`CurrentHasKeyboardFocus`)。UIA の時間切れは Err (D-110)、他の読めないときは
@@ -1050,6 +1184,7 @@ fn describe(el: &IUIAutomationElement) -> Result<UiElement, ReadError> {
         // 分からなければ安全側 (押しても効かないかもしれない)
         enabled: enabled.is_some_and(|b| b.as_bool()),
         offscreen: off.is_some_and(|b| b.as_bool()),
+        clipped: false,
         // フォーカスと状態は describe (tree と共有) では読まない。find の経路は consider で読む (D-089)
         focused: false,
         password: false,

@@ -143,6 +143,8 @@
   (via: 作業領域の読むだけの ctypes のスクリプトで `GetKeyboardLayout(0)` と `MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR / MAPVK_VK_TO_VSC)` を読んだ (2026-12-06)。US の字は Microsoft Learn の Virtual-Key Codes の表)
   実機: `minus`、`plus`、`oem1`、`oem102`、`add`、`divide` の `key` は、フィクスチャに WM_KEYDOWN の vk 0xBD、0xBB、0xBA、0xE2、0x6B、0x6F として届いた。フィクスチャは wParam だけを記録するので、拡張キーの印の効きはここでは見ていない
   (via: 主エージェントが HEAD e703808 で `python scripts/verify.py --ignored` を打ち、exit 0。ログの `FIXTURE oem_keys vk=[bd, bb, ba, e2, 6b, 6f]`)
+- 子の窓 (入れ物、`WS_CLIPCHILDREN`) の外に丸ごと出た Win32 のボタン (D-176、`FixtureWindow::open_with_clipped`) は、UIA の `IsOffscreen` が false のままだった。見えない要素を `offscreen` で見分けられないのは GPUI に限らない。祖先の矩形で判定する `clipped` は、そのボタンだけに付いた (tree の行も同じ)。読みの時間は、結果のボタン 2 つの find が 49 ms、祖先をたどらない text の読みが 18 ms。`read_clipped` を常に偽にするとこのテストは落ちた (対照)。限界 (推定、確かめていない): 根より手前の要素が問い合わせの窓と同じ `NativeWindowHandle` を返すと、そこで根に着いたと見なして止まり、根の窓の矩形が祖先に入らない (仮想画面は入るので、印を落とす側にだけ倒れる)
+  (via: 主エージェントが HEAD 33f8f71 で `python scripts/verify.py --ignored` を打ち、exit 0 (fixture_real `79 passed`)。target/verify/ の `FIXTURE clip hidden_offscreen=false hidden_rect=982,702,120,30 box_rect=971,551,300,100 visible_clipped=false hidden_clipped=true find_ms=49 text_ms=18`。対照は、`read_clipped` の頭で `Ok(false)` を返す一時の書き換えで `cargo test --test fixture_real fixture_real_uia_find_marks_button_clipped_by_its_container -- --ignored --nocapture --test-threads=1` を打ち、exit 101 (`hidden_clipped=false`、tests\fixture_real.rs:3195 で panicked)。書き戻しは sha256 で確かめた)
 
 ## 実装して分かったこと (2026-10-07)
 

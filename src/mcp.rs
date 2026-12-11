@@ -30,7 +30,7 @@ use crate::cli::{
 use crate::config::{ConfigPaths, DefaultLocator, EnvLookup};
 use crate::device::{BackendError, FrameState, HeldInputs, Image, InputDesktop, WindowInfo};
 use crate::elements::{
-    ELEMENT_NAME_MAX_CHARS, ElementQuery, TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX,
+    CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX,
     TREE_DEPTH_DEFAULT, TREE_DEPTH_MAX, TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX, control_type_names,
     parse_control_type,
 };
@@ -816,7 +816,7 @@ pub fn tools() -> Vec<Value> {
             "find",
             "要素を探す",
             &format!(
-                "対象のウィンドウの要素 (UI Automation) を名前 (部分一致)・種類・automation_id (完全一致)・フォーカスで探し、矩形と中心点 (center。そのまま click に渡せる) を返す。画像から座標を測る代わりに使う。絞らないと多いので name、type、automation_id のどれかで絞る (limit 既定 50、超えると truncated)。撮影の許可が要る。読むだけ。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (0 件でも成功)。要素には focused と password (パスワードの要素。UIA の IsPassword) と、持つものだけ toggle / selected / expanded が出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる)"
+                "対象のウィンドウの要素 (UI Automation) を名前 (部分一致)・種類・automation_id (完全一致)・フォーカスで探し、矩形と中心点 (center。そのまま click に渡せる) を返す。画像から座標を測る代わりに使う。絞らないと多いので name、type、automation_id のどれかで絞る (limit 既定 50、超えると truncated)。撮影の許可が要る。読むだけ。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (0 件でも成功)。要素には focused と password (パスワードの要素。UIA の IsPassword) と、持つものだけ toggle / selected / expanded が出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる)。{CLIPPED_NOTE} (clipped は真のときだけ出る)。親の矩形の外に描かれるが見えている要素 (引き出し、持ち主の窓の下に付け替えられたダイアログ) にも付きうる。矩形を出さない入れ物の下では付かない。offscreen はアプリが出す値"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "name": { "type": "string", "description": "要素の名前に含む文字列 (大文字小文字を無視)" }, "type": schema_element_type(), "automation_id": { "type": "string", "minLength": 1, "description": "要素の automation_id (完全一致。大文字小文字を区別)" }, "focused": { "type": "boolean", "description": "キーボードのフォーカスを持つ要素だけ (窓の中のフォーカス。前面でない窓でも当たり、複数ありうる。既定 false)" }, "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "返す要素の上限 (既定 50)" } }, "required": ["window"] }),
             read_only(),
@@ -824,7 +824,9 @@ pub fn tools() -> Vec<Value> {
         tool(
             "tree",
             "要素の木を見る",
-            "対象のウィンドウの要素 (UI Automation) の木を、深さで切って 1 行 1 要素の字下げの文字列 (結果の tree) で返す。行は `種類 \"名前\" @x,y` (@x,y は要素の中心 center。そのまま click に渡せる)。名前の無い pane / group / custom と画面外の要素は畳む (all で全部)。何があるか分からないときに、撮影の前に使う。truncated は行 (limit) か要素の上限で切ったこと。depth_cut が 0 でなければ depth を上げる。skipped が 0 でなければ木の一部が欠けている。矩形や automation_id は find で引く。撮影の許可が要る。読むだけ",
+            &format!(
+                "対象のウィンドウの要素 (UI Automation) の木を、深さで切って 1 行 1 要素の字下げの文字列 (結果の tree) で返す。行は `種類 \"名前\" @x,y` (@x,y は要素の中心 center。そのまま click に渡せる)。行の @x,y の後の {CLIPPED_NOTE}。名前の無い pane / group / custom と画面外の要素は畳む (all で全部)。何があるか分からないときに、撮影の前に使う。truncated は行 (limit) か要素の上限で切ったこと。depth_cut が 0 でなければ depth を上げる。skipped が 0 でなければ木の一部が欠けている。矩形や automation_id は find で引く。撮影の許可が要る。読むだけ"
+            ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "depth": { "type": "integer", "minimum": 1, "maximum": TREE_DEPTH_MAX, "description": format!("たどる深さ (根が 0。既定 {TREE_DEPTH_DEFAULT})") }, "limit": { "type": "integer", "minimum": 1, "maximum": TREE_LIMIT_MAX, "description": format!("出す行の上限 (既定 {TREE_LIMIT_DEFAULT}。超えると truncated)") }, "all": { "type": "boolean", "description": "畳まずに全部の要素を出す (既定 false)" } }, "required": ["window"] }),
             read_only(),
         ),
@@ -838,7 +840,9 @@ pub fn tools() -> Vec<Value> {
         tool(
             "wait_for",
             "条件がそろうまで待つ",
-            "対象のウィンドウ (process、title)、その要素 (element の name / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground)。trace で待つ間の名前の移り変わりを返す。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない",
+            &format!(
+                "対象のウィンドウ (process、title)、その要素 (element の name / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。{CLIPPED_NOTE} (clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground)。trace で待つ間の名前の移り変わりを返す。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない"
+            ),
             json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_window_title(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "trace": schema_wait_trace(), "timeout_ms": schema_wait_timeout() })), "required": ["process"] }),
             read_only(),
         ),
@@ -3913,6 +3917,7 @@ mod tests {
             rect,
             enabled: true,
             offscreen: false,
+            clipped: false,
             focused: false,
             password: false,
             toggle: None,
@@ -3971,7 +3976,7 @@ mod tests {
         let v = text_json(&r);
         assert_eq!(v["ok"], true, "{v}");
         assert_eq!(
-            v["tree"], "window \"a.txt\" @420,290\n  button \"保存\" @130,70",
+            v["tree"], "window \"a.txt\" @420,290\n  button \"保存\" @130,70 clipped",
             "{v}"
         );
         assert_eq!(v["lines"], 2);
@@ -3979,7 +3984,14 @@ mod tests {
         assert_eq!(v["depth_cut"], 0);
         assert_eq!(v["skipped"], 0);
         assert_eq!(v["truncated"], false);
-        assert_eq!(v["note"], crate::elements::TREE_NOTE);
+        assert_eq!(
+            v["note"],
+            format!(
+                "{}。行の @x,y の後の {}",
+                crate::elements::TREE_NOTE,
+                crate::elements::CLIPPED_NOTE
+            )
+        );
         assert_eq!(v["window"]["hwnd"], 0x20);
         assert!(!v.to_string().contains("別の窓"), "{v}");
         let v = text_json(&reply(
@@ -4147,6 +4159,123 @@ mod tests {
         assert_eq!(props["max_chars"]["type"], "integer");
         assert_eq!(props["max_chars"]["minimum"], 1);
         assert_eq!(props["max_chars"]["maximum"], TEXT_MAX_CHARS_MAX);
+    }
+
+    /// `find` の要素の clipped (D-176): 真の要素にだけ `clipped: true` が出て、偽の要素にはキーが無い
+    #[test]
+    fn mcp_find_json_carries_clipped_only_for_clipped_elements() {
+        let dir = unique_temp_dir("mcp-find-clipped");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = tree_fixture();
+        {
+            let mut w = f.world.borrow_mut();
+            let mut hidden = tree_el("下", "button", Some(Rect::new(110, 900, 40, 20)));
+            hidden.clipped = true;
+            let shown = tree_el("上", "button", Some(Rect::new(110, 60, 40, 20)));
+            w.elements = vec![(0x20, hidden), (0x20, shown)];
+        }
+        let mut s = f.server(paths(&floor));
+        let r = reply(
+            &mut s,
+            &call(
+                1,
+                "find",
+                json!({ "window": "notepad.exe", "type": "button" }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        let els = v["elements"].as_array().unwrap();
+        assert_eq!(els.len(), 2, "{v}");
+        let by_name = |n: &str| els.iter().find(|e| e["name"] == n).unwrap();
+        assert_eq!(by_name("下")["clipped"], true, "{v}");
+        assert!(by_name("上").get("clipped").is_none(), "{v}");
+    }
+
+    /// wait_for の満たした要素の clipped (D-176): 要素の条件で待ち、満たした要素が切られていれば
+    /// `waited[0].element.clipped` が真
+    #[test]
+    fn wait_for_element_json_carries_clipped() {
+        let dir = unique_temp_dir("mcp-wait-for-clipped");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = tree_fixture();
+        {
+            let mut w = f.world.borrow_mut();
+            let mut hidden = tree_el("保存", "button", Some(Rect::new(110, 900, 40, 20)));
+            hidden.clipped = true;
+            w.elements = vec![(0x20, hidden)];
+        }
+        let mut s = f.server(paths(&floor));
+        let r = reply(
+            &mut s,
+            &call(
+                1,
+                "wait_for",
+                json!({ "process": "notepad.exe", "element": { "name": "保存", "type": "button" }, "timeout_ms": 300 }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["waited"][0]["element"]["name"], "保存", "{v}");
+        assert_eq!(v["waited"][0]["element"]["clipped"], true, "{v}");
+    }
+
+    /// `text` は祖先をたどらない読み (D-176): モックの要素が clipped でも、結果の要素に clipped は出ない
+    #[test]
+    fn mcp_text_does_not_carry_clipped() {
+        let dir = unique_temp_dir("mcp-text-clipped");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = tree_fixture();
+        {
+            let mut w = f.world.borrow_mut();
+            let mut doc = tree_el("本文", "document", Some(Rect::new(100, 900, 600, 400)));
+            doc.text = Some("一手ずつ".into());
+            doc.clipped = true;
+            w.elements = vec![(0x20, doc)];
+        }
+        let mut s = f.server(paths(&floor));
+        let r = reply(&mut s, &call(1, "text", json!({ "window": "notepad.exe" })));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["element"]["name"], "本文", "{v}");
+        assert_eq!(v["text"], "一手ずつ", "{v}");
+        assert!(v["element"].get("clipped").is_none(), "{v}");
+    }
+
+    /// clipped の意味と次の手 (D-176) は、呼び手が読む面のすべてに `CLIPPED_NOTE` として届く:
+    /// MCP の find・tree・wait_for の説明、find の出力の note (CLI と同じ `find_cmd`)、schema の wait_for の備考、tree の出力の note
+    #[test]
+    fn clipped_note_reaches_every_surface() {
+        let t = tools();
+        for name in ["find", "tree", "wait_for"] {
+            let d = t.iter().find(|t| t["name"] == name).unwrap()["description"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(d.contains(CLIPPED_NOTE), "{name}: {d}");
+            assert!(d.chars().count() <= 2048, "{name}: {}", d.chars().count());
+        }
+        let s = crate::cli::schema();
+        let note = s["actions"]["wait_for"]["備考"].as_str().unwrap();
+        assert!(note.contains(CLIPPED_NOTE), "{note}");
+        let dir = unique_temp_dir("mcp-clipped-note");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = tree_fixture();
+        f.world.borrow_mut().elements = vec![(
+            0x20,
+            tree_el("保存", "button", Some(Rect::new(110, 60, 40, 20))),
+        )];
+        let mut s = f.server(paths(&floor));
+        let v = text_json(&reply(
+            &mut s,
+            &call(1, "find", json!({ "window": "notepad.exe" })),
+        ));
+        assert!(v["note"].as_str().unwrap().contains(CLIPPED_NOTE), "{v}");
+        let v = text_json(&reply(
+            &mut s,
+            &call(2, "tree", json!({ "window": "notepad.exe" })),
+        ));
+        assert!(v["note"].as_str().unwrap().contains(CLIPPED_NOTE), "{v}");
     }
 
     /// `tree` は読み取りの道具 (D-084): tools/list で readOnlyHint、範囲は定数と同じ。
@@ -4361,6 +4490,7 @@ mod tests {
                     rect: Some(crate::geometry::Rect::new(110, 60, 40, 20)),
                     enabled: true,
                     offscreen: false,
+                    clipped: false,
                     focused: false,
                     password: false,
                     toggle: None,
@@ -4448,6 +4578,7 @@ mod tests {
                     rect: Some(crate::geometry::Rect::new(110, 60, 40, 20)),
                     enabled: true,
                     offscreen: false,
+                    clipped: false,
                     focused: false,
                     password: false,
                     toggle: None,
@@ -4685,6 +4816,7 @@ mod tests {
                     rect: Some(crate::geometry::Rect::new(110, 200, 200, 20)),
                     enabled: true,
                     offscreen: false,
+                    clipped: false,
                     focused: false,
                     password: false,
                     toggle: None,

@@ -1023,6 +1023,10 @@ impl Desktop for MockDesktop {
                         e.selected = None;
                         e.expanded = None;
                     }
+                    // 実装置と同じ。D-176
+                    if !query.reads_clipped() {
+                        e.clipped = false;
+                    }
                     out.elements.push(e);
                     break;
                 }
@@ -1047,6 +1051,10 @@ impl Desktop for MockDesktop {
                 e.toggle = None;
                 e.selected = None;
                 e.expanded = None;
+            }
+            // 実装置と同じ。D-176
+            if !query.reads_clipped() {
+                e.clipped = false;
             }
             out.elements.push(e);
         }
@@ -1743,6 +1751,45 @@ mod tests {
         );
     }
 
+    /// text (`with_text`) と trace (`names_only`) の読みでは clipped を偽に戻し、状態を読む問い合わせでは置いた値の
+    /// まま返す (実装置と同じ。D-176)
+    #[test]
+    fn mock_text_and_trace_queries_drop_clipped() {
+        use crate::elements::ElementQuery;
+        let w = World::new().shared();
+        w.borrow_mut().elements = vec![(
+            1,
+            crate::elements::UiElement {
+                clipped: true,
+                text: Some("本文".into()),
+                ..tree_el("下のボタン")
+            },
+        )];
+        let d = MockDesktop(w);
+        let read = d
+            .ui_elements(1, &ElementQuery::for_text(None, None))
+            .unwrap();
+        assert_eq!(read.elements.len(), 1, "{read:?}");
+        assert!(!read.elements[0].clipped, "text の読み: {read:?}");
+
+        let trace = ElementQuery {
+            names_only: true,
+            limit: 20,
+            ..Default::default()
+        };
+        let read = d.ui_elements(1, &trace).unwrap();
+        assert_eq!(read.elements.len(), 1, "{read:?}");
+        assert!(!read.elements[0].clipped, "trace の読み: {read:?}");
+
+        let states = ElementQuery {
+            limit: 20,
+            ..Default::default()
+        };
+        let read = d.ui_elements(1, &states).unwrap();
+        assert_eq!(read.elements.len(), 1, "{read:?}");
+        assert!(read.elements[0].clipped, "状態を読む問い合わせ: {read:?}");
+    }
+
     fn tree_el(name: &str) -> crate::elements::UiElement {
         crate::elements::UiElement {
             name: name.into(),
@@ -1752,6 +1799,7 @@ mod tests {
             rect: None,
             enabled: true,
             offscreen: false,
+            clipped: false,
             focused: false,
             password: false,
             toggle: None,
