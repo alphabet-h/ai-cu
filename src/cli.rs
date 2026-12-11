@@ -95,7 +95,7 @@ pub fn guide_summary() -> String {
     name = "ai-cu",
     version = crate::build_info::VERSION,
     about = "AI が Windows のデスクトップを操作するための CLI (一手ずつのサブコマンド、または JSON の操作列)",
-    after_help = "初めて使う AI は、まず `ai-cu guide` を読む (要点版。座標の注意、前面化、終了コードごとの次の手)。全文は `ai-cu guide --full` (使い方の流れ、一手ずつの操作、操作列 JSON)。\n一手ずつ操作するなら、click / double-click / drag / move / scroll / type / key / focus / close / resize / minimize / wait-for の各サブコマンド (`--shot PATH --window PROCESS` か `--shot PATH --region X,Y,W,H` で操作の後に撮る。両方なら窓の中の region を撮る。出力は run と同じ)。focus / close / resize / minimize / wait-for の対象は位置引数で、`--window` は撮る対象 (`--shot` と組む)。\n`clipboard TEXT` (`-` なら標準入力) はクリップボードに文字を置く (Win+V の履歴と同期から外す。元の中身は戻らない。秘密を置かない)。貼るのは続く `key ctrl+v` で、入力の前に置く。\n要素の位置は `find --window PROCESS [--name TEXT] [--type TYPE]` (UI Automation) で取れ、`center` をそのまま click に渡せる。何があるか分からないときは、先に `tree --window PROCESS` で要素の木 (1 行 1 要素の字下げ、`@x,y` は center) を見る。文字列は `text`。\n引数なしで、標準入力と標準出力の両方が端末のときは、設定を編集する TUI を起動する。\n`mcp` は MCP サーバー (stdio) として待ち受ける。クライアントの設定に `ai-cu mcp` を登録する (README の「MCP サーバーモード」)。\n終了コード: 0 成功 / 1 内部 / 2 使い方 / 3 操作列 / 4 ポリシー / 5 設定 / 6 緊急停止 / 7 フォアグラウンドガード / 8 OS / 9 開発シェルでの実入力の拒否 / 10 人が操作中 (shot、pixel、focus を行わない) / 11 前面にできない (focus) / 12 対象のウィンドウが無い (window) / 13 文字列を持つ要素が無い (text) / 14 画面がロックかセーバー (何も送らない) / 15 条件が時間内に満たされない (wait_for、run の wait_stable と wait_change。何も送らない) / 16 別の ai-cu が画面を操作中か、人が TUI を開いていて待ちきれない (何も送らない)"
+    after_help = "初めて使う AI は、まず `ai-cu guide` を読む (要点版。座標の注意、前面化、終了コードごとの次の手)。全文は `ai-cu guide --full` (使い方の流れ、一手ずつの操作、操作列 JSON)。\n一手ずつ操作するなら、click / double-click / drag / move / scroll / type / key / focus / close / resize / minimize / restore / wait-for の各サブコマンド (`--shot PATH --window PROCESS` か `--shot PATH --region X,Y,W,H` で操作の後に撮る。両方なら窓の中の region を撮る。出力は run と同じ)。focus / close / resize / minimize / restore / wait-for の対象は位置引数で、`--window` は撮る対象 (`--shot` と組む)。\n`clipboard TEXT` (`-` なら標準入力) はクリップボードに文字を置く (Win+V の履歴と同期から外す。元の中身は戻らない。秘密を置かない)。貼るのは続く `key ctrl+v` で、入力の前に置く。\n要素の位置は `find --window PROCESS [--name TEXT] [--type TYPE]` (UI Automation) で取れ、`center` をそのまま click に渡せる。何があるか分からないときは、先に `tree --window PROCESS` で要素の木 (1 行 1 要素の字下げ、`@x,y` は center) を見る。文字列は `text`。\n引数なしで、標準入力と標準出力の両方が端末のときは、設定を編集する TUI を起動する。\n`mcp` は MCP サーバー (stdio) として待ち受ける。クライアントの設定に `ai-cu mcp` を登録する (README の「MCP サーバーモード」)。\n終了コード: 0 成功 / 1 内部 / 2 使い方 / 3 操作列 / 4 ポリシー / 5 設定 / 6 緊急停止 / 7 フォアグラウンドガード / 8 OS / 9 開発シェルでの実入力の拒否 / 10 人が操作中 (shot、pixel、focus を行わない) / 11 前面にできない (focus) / 12 対象のウィンドウが無い (window) / 13 文字列を持つ要素が無い (text) / 14 画面がロックかセーバー (何も送らない) / 15 条件が時間内に満たされない (wait_for、run の wait_stable と wait_change。何も送らない) / 16 別の ai-cu が画面を操作中か、人が TUI を開いていて待ちきれない (何も送らない)"
 )]
 pub struct Cli {
     /// 追加の設定ファイル。deny を足せるが allow は広げられない (人間の設定が基本の層)
@@ -441,6 +441,20 @@ pub enum Command {
         #[command(flatten)]
         step: StepOpts,
     },
+    /// 一手ずつ: 最小化された許可のアプリのウィンドウを、前面を変えずに戻す (入力は送らない。前面にするのは続く
+    /// focus。前面が ai-cu を起動した側か対象と同じプロセスの窓のときだけ戻し、そうでなければ 7。D-182)
+    Restore {
+        /// 実行ファイル名 (例 notepad.exe)。focus と同じ探し方で、合う窓のうち最小化の窓を先に選ぶ
+        process: String,
+        /// 題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最小化の窓 (無ければ最前のウィンドウ)。撮影の許可 (general.capture_enabled と actions の screenshot) が要り、無いと終了コード 4
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// 対象の hwnd (windows が返した数、1 以上)。process (と題名) にも合う窓だけに限る。同じ題名の窓が複数あるときに狙いを選ぶ。撮影の許可は要らない (D-180)
+        #[arg(long, value_name = "N", value_parser = hwnd_parser())]
+        hwnd: Option<u64>,
+        #[command(flatten)]
+        step: StepOpts,
+    },
     /// 一手ずつ: クリップボードに文字を置く (改行は CRLF にそろえる。Win+V の履歴と同期から外す。元の中身は戻らない。
     /// 入力は送らない。貼るのは続く key ctrl+v。D-157)
     Clipboard {
@@ -525,9 +539,9 @@ pub struct StepOpts {
     pub dry_run: bool,
 }
 
-/// focus / close / resize / minimize / wait-for に `--window` を付けて clap の誤りになったときの hint (D-086)。
+/// focus / close / resize / minimize / restore / wait-for に `--window` を付けて clap の誤りになったときの hint (D-086)。
 /// 対象は位置引数で、`--window` は撮る画像の対象 (`StepOpts`) であることを伝える
-pub const STEP_WINDOW_HINT: &str = "focus / close / resize / minimize / wait-for は対象のプロセスを位置引数で取る (例 `ai-cu close notepad.exe --title メモ`)。対象の窓の hwnd は --hwnd。--window と --window-title と --window-hwnd は操作の後に撮る画像の対象で、--shot と組む (find / tree / text の --window とは役目が違う)";
+pub const STEP_WINDOW_HINT: &str = "focus / close / resize / minimize / restore / wait-for は対象のプロセスを位置引数で取る (例 `ai-cu close notepad.exe --title メモ`)。対象の窓の hwnd は --hwnd。--window と --window-title と --window-hwnd は操作の後に撮る画像の対象で、--shot と組む (find / tree / text の --window とは役目が違う)";
 
 /// `--hwnd` と `--window-hwnd` の値の解析 (D-180)。`windows` の hwnd と同じ 10 進の整数で、0 は窓のハンドルに
 /// ならないので usage (2) で断る。CLI の hwnd の引数はすべてこれを通す
@@ -537,12 +551,14 @@ fn hwnd_parser() -> clap::builder::RangedU64ValueParser<u64> {
 
 /// 対象のプロセスを位置引数で取り、`StepOpts` の `--window` も持つサブコマンド (D-086)。
 /// clap の定義との一致はテスト (`step_window_hint_targets_match_clap_definition`) で断言する
-const STEP_WINDOW_TARGETS: [&str; 5] = ["focus", "close", "resize", "minimize", "wait-for"];
+const STEP_WINDOW_TARGETS: [&str; 6] = [
+    "focus", "close", "resize", "minimize", "restore", "wait-for",
+];
 
 /// clap の解析の誤りを、終了コード 2 の usage の `AppError` にする (D-086)。
 ///
 /// `args` は先頭にプログラム名を含む生の引数。誤りの種類が `MissingRequiredArgument` で、
-/// サブコマンドが focus / close / resize / minimize / wait-for で、引数に `--window` か `--window-title` か
+/// サブコマンドが focus / close / resize / minimize / restore / wait-for で、引数に `--window` か `--window-title` か
 /// `--window-hwnd` (`=` つきを含む。D-180) があるときだけ、対象は位置引数だと伝える hint を付ける。
 /// clap の `Error` はどのサブコマンドで起きたかを返さないので、生の引数を見る。
 /// サブコマンドの名前は、先頭を除いて `-` で始まらない最初の引数 (値を取る大域のオプション
@@ -696,6 +712,7 @@ pub fn step_opts(cmd: &Command) -> Option<&StepOpts> {
         | Command::Close { step, .. }
         | Command::Resize { step, .. }
         | Command::Minimize { step, .. }
+        | Command::Restore { step, .. }
         | Command::Clipboard { step, .. }
         | Command::WaitFor { step, .. } => Some(step),
         _ => None,
@@ -840,6 +857,17 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             hwnd,
             ..
         } => Action::Minimize {
+            process: process.clone(),
+            title: title.clone(),
+            hwnd: *hwnd,
+        },
+        // restore (D-182): minimize と同じ名指し (process、--title、--hwnd)
+        Command::Restore {
+            process,
+            title,
+            hwnd,
+            ..
+        } => Action::Restore {
             process: process.clone(),
             title: title.clone(),
             hwnd: *hwnd,
@@ -2681,13 +2709,14 @@ mod tests {
         usage_error(&argv, e.kind(), e.render().to_string())
     }
 
-    /// focus / close / resize / minimize / wait-for に --window を付けた usage の誤りは、対象は位置引数だと伝える (D-086)
+    /// focus / close / resize / minimize / restore / wait-for に --window を付けた usage の誤りは、対象は位置引数だと伝える (D-086)
     #[test]
     fn usage_error_hints_positional_target_for_step_window() {
-        let cases: [&[&str]; 8] = [
+        let cases: [&[&str]; 9] = [
             &["close", "--window", "notepad.exe", "--title", "x"],
             &["focus", "--window", "notepad.exe"],
             &["minimize", "--window", "notepad.exe"],
+            &["restore", "--window", "notepad.exe"],
             &["wait-for", "--window=notepad.exe"],
             &[
                 "resize",
@@ -6194,7 +6223,7 @@ mod tests {
         }
     }
 
-    /// D-152: 撮影の許可が無い設定では、一手ずつの focus / resize / minimize の --title と close は 4 (rule は撮影の軸、hint は
+    /// D-152: 撮影の許可が無い設定では、一手ずつの focus / resize / minimize / restore の --title と close は 4 (rule は撮影の軸、hint は
     /// 専用の文) で、窓に何もしない
     #[test]
     fn step_title_naming_refused_without_capture() {
@@ -6216,6 +6245,7 @@ mod tests {
             ][..],
             &["close", "notepad.exe", "--title", "a.txt"][..],
             &["minimize", "notepad.exe", "--title", "a.txt"][..],
+            &["restore", "notepad.exe", "--title", "a.txt"][..],
         ] {
             let world = World::new().shared();
             match pixel_go(args, &env, &world) {
@@ -8397,6 +8427,92 @@ mod tests {
         }
     }
 
+    /// restore のサブコマンド (D-182): 位置引数の process と --title から、JSON と同じ 1 操作に組み立てる。
+    /// title は省略でき、撮る指定が無ければ操作列は restore の 1 つだけ
+    #[test]
+    fn restore_subcommand_builds_action() {
+        let cases: [(&[&str], &str); 2] = [
+            (
+                &["restore", "notepad.exe", "--title", "メモ"],
+                r#"{"type":"restore","process":"notepad.exe","title":"メモ"}"#,
+            ),
+            (
+                &["restore", "notepad.exe"],
+                r#"{"type":"restore","process":"notepad.exe"}"#,
+            ),
+        ];
+        for (args, want) in cases {
+            let s = step_script(&parse(args).command.unwrap(), &mut "".as_bytes()).unwrap();
+            let want =
+                Script::from_json(&format!(r#"{{"version":1,"actions":[{want}]}}"#)).unwrap();
+            assert_eq!(s.actions, want.actions, "{args:?}");
+            assert_eq!(s.actions[0].kind(), ActionKind::Restore, "{args:?}");
+        }
+        // process は必須
+        let e = Cli::try_parse_from(["ai-cu", "restore"]).unwrap_err();
+        assert_eq!(
+            e.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{e}"
+        );
+        // 大きさの引数は持たない
+        assert!(Cli::try_parse_from(["ai-cu", "restore", "notepad.exe", "--width", "10"]).is_err());
+    }
+
+    /// restore の `--hwnd` (D-180、D-182): 解析から Action の hwnd まで運ばれる。無ければ None
+    #[test]
+    fn restore_hwnd_flag_reaches_action() {
+        match step_action(&["restore", "notepad.exe", "--hwnd", "48"]) {
+            Action::Restore { hwnd, title, .. } => {
+                assert_eq!(hwnd, Some(48));
+                assert_eq!(title, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        match step_action(&["restore", "notepad.exe"]) {
+            Action::Restore { hwnd, .. } => assert_eq!(hwnd, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// restore の --dry-run (D-182): 装置に触れず (前面も読まない)、計画の 1 手 (step = restore) を出す。
+    /// --shot を付ければ restore、待ち、撮影の 3 手
+    #[test]
+    fn restore_dry_run_plans_without_touching_desktop() {
+        let env = pixel_env("cli-restore-dry", ENABLED);
+        for (args, steps) in [
+            (&["restore", "notepad.exe", "--dry-run"][..], 1),
+            (
+                &[
+                    "restore",
+                    "notepad.exe",
+                    "--shot",
+                    "a.png",
+                    "--region",
+                    "0,0,10,10",
+                    "--dry-run",
+                ][..],
+                3,
+            ),
+        ] {
+            let world = World::new().shared();
+            match pixel_go(args, &env, &world) {
+                Outcome::Json { code: 0, value, .. } => {
+                    assert_eq!(value["dry_run"], true, "{value}");
+                    let plan = value["plan"].as_array().unwrap();
+                    assert_eq!(plan.len(), steps, "{value}");
+                    assert_eq!(plan[0]["steps"][0]["step"], "restore", "{value}");
+                    assert_eq!(plan[0]["steps"][0]["process"], "notepad.exe", "{value}");
+                }
+                other => panic!("{args:?}: {other:?}"),
+            }
+            let w = world.borrow();
+            assert!(w.show_calls.is_empty(), "{args:?}");
+            assert!(w.sent.is_empty(), "{args:?}");
+            assert_eq!(w.foreground_calls, 0, "{args:?}");
+        }
+    }
+
     /// `--window-hwnd` は `--window` と組む (D-180): shot と一手ずつの撮影で、`--window` なしは usage。
     /// 同じ形に `--window` を足すと解析が通る
     #[test]
@@ -8447,9 +8563,10 @@ mod tests {
     /// (必須の引数はそろえてあり、0 だけが理由で断られる)
     #[test]
     fn hwnd_flags_reject_zero() {
-        let cases: [&[&str]; 10] = [
+        let cases: [&[&str]; 11] = [
             &["focus", "notepad.exe", "--hwnd", "V"],
             &["minimize", "notepad.exe", "--hwnd", "V"],
+            &["restore", "notepad.exe", "--hwnd", "V"],
             &["close", "notepad.exe", "--title", "x", "--hwnd", "V"],
             &[
                 "resize",
