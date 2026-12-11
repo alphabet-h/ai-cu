@@ -46,7 +46,7 @@ README の「終了コード」の詳細。[README に戻る](../../README.md#�
 
 `close` と `resize` の対象が無効 (モーダルのダイアログを開いている) なら、`reason` が `target_disabled` の 7 で、何もしていない。`resize` の対象が最小化か最大化なら、`reason` が `minimized` / `maximized` の 7 で、大きさの要求を置いていない。ai-cu は窓を元に戻さないので、人間に元に戻してもらってからやり直す (`minimized` は `focus` の 11 の reason と同じ値。D-150)。`resize` の対象が応答していない (`IsHungAppWindow`) なら、`reason` が `not_responding` の 7 で、大きさの要求を置いていない (置いた要求は列に残って後から効き、送り直しと重なるため)。数秒待って `windows` と撮影で確かめてから 1 回だけやり直し、だめなら人間に確かめる (D-150)。この 4 つの 7 には `error.detail` が無い
 
-`window` で撮る対象が別のウィンドウに隠れていて断った 7 (撮影の隠れ) の `error.detail` は、覆っている窓の `window`、隠れを見つけた点の `point`、その窓の見えている部分の外接矩形の `visible`、`see_through` (その窓が deny の窓の判定 (D-077) で覆いに数えない窓か。透けうる窓などで、条件は [「安全機能」](safety.md) の機密のウィンドウを撮らない項。真なら 7。同じアプリの付属の窓を数えない例外 (D-142) も、透ける窓には効かない)。`visible` と `see_through` は読めなければ省く (省く条件は [「使い方」](cli.md) の `error.detail` の一覧)。対象と同じアプリが対象の窓と同じスレッドで出した、題名が無いかツールウィンドウの窓 (ツールチップ、メニューなど) は、透けなければ隠れに数えない (設定で拒否された窓は機密の判定で断る。D-142)。ai-cu を起動した側の窓は撮る対象として探さないので、名指しすると見つからない 12 で `error.detail` は無い (D-139。以前は 7)。`focus` が通っても同じ 7 が続くなら、`focus` を繰り返さず `find` と `text` で読み、画像が要るならその窓 (`error.detail.window`) を片付けてもらうよう人間に頼む。`region` で撮り直さない (`region` には隠れの確認が無く、写り込みの守りの迂回になる。D-135)
+`window` で撮る対象が別のウィンドウに隠れていて断った 7 (撮影の隠れ) の `error.detail` は、覆っている窓の `window`、隠れを見つけた点の `point`、その窓の見えている部分の外接矩形の `visible`、`see_through` (その窓が deny の窓の判定 (D-077) で覆いに数えない窓か。透けうる窓などで、条件は [「安全機能」](safety.md) の機密のウィンドウを撮らない項。真なら 7。同じアプリの付属の窓を数えない例外 (D-142) も、透ける窓には効かない)。`visible` と `see_through` は読めなければ省く (省く条件は [「使い方」](cli.md) の `error.detail` の一覧)。対象と同じアプリが対象の窓と同じスレッドで出した、題名が無いかツールウィンドウの窓 (ツールチップ、メニューなど) は、透けなければ隠れに数えない (設定で拒否された窓は機密の判定で断る。D-142)。ai-cu を起動した側の窓は撮る対象として探さないので、名指しすると見つからない 12 で `error.detail` は無い (D-139。以前は 7)。`focus` が通っても同じ 7 が続くなら、`focus` を繰り返さず `find` と `text` で読み、画像が要るならその窓 (`error.detail.window`) を片付けてもらうよう人間に頼む。`region` だけで撮り直さない (`region` だけの撮影には隠れの確認が無く、写り込みの守りの迂回になる。D-135)。`window` と一緒に渡した `region` は、その region の中だけで隠れを見る (D-178)。覆う窓が region の外にあれば撮れるので、窓の見えている部分だけが要るなら `window` と `region` を一緒に渡して撮る
 
 操作列で `focus` した窓が前面なのに、マウスの点の下の窓 (`error.detail` に `point` と `window` がある 7) で断るときは、前面の切り替わりの直後の過渡とみなし、500 ms まで 50 ms ごとに確かめ直してから 7 になる。待つ間は何も送らず、通れば 1 回だけ送る。待ったなら message の末尾に待った時間が付く (hint と `error.detail` は変わらない)。押している最中 (drag の途中)、点そのものの判定 (`off_monitor`、`cursor_clipped`、点の下に窓が無い)、一手ずつの呼び出しどうしの間では待たない (D-175)
 
@@ -74,11 +74,11 @@ OS の呼び出しの失敗 (`SendInput`、撮影、保存)。UIA の読み取�
 
 ### `window_not_found`
 
-対象のウィンドウ (`screenshot` の `window`、`shot --window`、`find`、`tree`、`text`、`wait_stable` と `wait_change` の `window`) が見つからない、最小化されている、または画面の外。撮影も読み取りもしていない (操作の後の `--shot` や操作列の `screenshot` なら、どこまで済んだかは最上位の `executed` で分かる)。`close` の対象が見つからない、または `WM_CLOSE` を置けなかったときも 12 で、何も閉じていない。`resize` の対象が見つからない、窓の大きさを読む前に消えた、または大きさの要求を置けなかったときも 12 で、大きさは変えていない。ただし `partial` が true の 12 は、大きさの要求を置いた後の読み直しで窓が消えたもので、打ち直さず `windows` で確かめる (D-150)
+対象のウィンドウ (`screenshot` の `window`、`shot --window`、`find`、`tree`、`text`、`wait_stable` と `wait_change` の `window`) が見つからない、最小化されている、または画面の外。撮影の `window` と一緒に渡した `region` が、窓の矩形 (画面で切り詰めたもの) に収まらないときも 12 (`error.reason` が `region_outside_window`。窓が動いたか大きさが変わった。D-178)。撮影も読み取りもしていない (操作の後の `--shot` や操作列の `screenshot` なら、どこまで済んだかは最上位の `executed` で分かる)。`close` の対象が見つからない、または `WM_CLOSE` を置けなかったときも 12 で、何も閉じていない。`resize` の対象が見つからない、窓の大きさを読む前に消えた、または大きさの要求を置けなかったときも 12 で、大きさは変えていない。ただし `partial` が true の 12 は、大きさの要求を置いた後の読み直しで窓が消えたもので、打ち直さず `windows` で確かめる (D-150)
 
 名指しは `windows` に出る窓 (設定のプロセスとクラスの判定を通り、ai-cu を起動した側でない。操作列ではさらに TUI の端末でない) だけから探す。許可の外と起動した側の窓は、あっても見つからないときと同じ 12 で、message も同じ (末尾に「許可の外と ai-cu を起動した側の窓は探さない (windows に出る窓だけを名指しできる)」が付く)。`focus` の 11 の `not_found` も同じ (D-139)。`windows` に出ていない窓を名指ししていないかを確かめ、出ていなければ人間に許可を頼む
 
-`error.detail.window` (7 と同じ形) は、撮影の対象 (`screenshot`、`shot --window`、`wait_stable` と `wait_change` の `window`) のときだけ入る。最小化は許可された窓のときだけで、画面の外はいつも入り、見つからないときは無い (D-135)
+`error.detail.window` (7 と同じ形) は、撮影の対象 (`screenshot`、`shot --window`、`wait_stable` と `wait_change` の `window`) のときだけ入る。最小化は許可された窓のときだけで、画面の外はいつも入り、見つからないときは無い (D-135)。`region_outside_window` の 12 では、`error.detail.window` に画面で切り詰めた窓の矩形の `rect` (`x`、`y`、`w`、`h`) が足され、渡した region が `error.detail.region` (`x`、`y`、`w`、`h`) に入る。region は画面の座標のまま、`error.detail.window.rect` の中に作り直す (要素の位置は `find` で取り直す)。画面の外にはみ出す region は、`window` と一緒でも 12 ではなく、実行の前に断る (操作列と一手ずつの `--shot` は検証の形の誤り、`shot` と MCP の `shot` 道具は 2。D-178)
 
 ### `element_not_found`
 

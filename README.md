@@ -75,7 +75,7 @@ cargo install --git https://github.com/alphabet-h/ai-cu --locked
 |---|---|
 | `ai-cu guide [--full \| --setup]` | AI 向けの手引き (既定は要点版、`--full` で全文) か、人間向けの導入の文例を出す |
 | `ai-cu windows` | 許可されたアプリのウィンドウの一覧 (矩形、前面か、前面にできるクリック点) を出す |
-| `ai-cu shot --out <PNG> [--region X,Y,W,H \| --window PROCESS]` | 画面の矩形か、対象のウィンドウを png に撮る |
+| `ai-cu shot --out <PNG> [--region X,Y,W,H] [--window PROCESS]` | 画面の矩形か、対象のウィンドウを png に撮る (両方なら窓の中の矩形) |
 | `ai-cu pixel [オプション] X,Y [X,Y ...]` | 画面の点 (1〜64 個) の色を `#RRGGBB` で読む。撮影と同じ許可と守りを点ごとに掛け、1 点でも断れば何も返さない |
 | `ai-cu find` / `tree` / `text` `--window PROCESS` | 許可されたウィンドウの要素 (UI Automation) を探す、木で見る、文字列を読む |
 | `ai-cu validate <FILE\|->` | 操作列 JSON を検証する (装置に触れない) |
@@ -90,7 +90,7 @@ AI からの典型的な使い方:
 
 ```sh
 ai-cu windows                                      # 対象のウィンドウの矩形を知る
-ai-cu shot --out shot.png --region 100,80,1280,720  # そのウィンドウだけを見る (全画面は既定で拒否)
+ai-cu shot --out shot.png --window PROCESS         # そのウィンドウだけを見る (窓の一部なら --region も一緒に)
 ai-cu validate steps.json                          # 実行前に検証する
 ai-cu run steps.json                               # 実行する (先頭の focus で対象を前面にしてから送る)
 ```
@@ -252,7 +252,7 @@ sound = false             # 予告の間に入るときに通知音を 1 回鳴�
 | 9 | `forbidden_dev_env` | 開発シェル (`AI_CU_DEV_FORBID_REAL_INPUT`) での実入力と実画面の撮影の拒否 |
 | 10 | `user_active` | 人が操作中なので、撮らなかった、前面にしなかった、閉じなかった、大きさを変えなかった、クリップボードに置かなかった、送らなかった |
 | 11 | `focus_failed` | `focus` の対象を前面にできなかった |
-| 12 | `window_not_found` | 対象のウィンドウが見つからない (許可の外と ai-cu を起動した側の窓は探さない)、最小化されている、または画面の外 |
+| 12 | `window_not_found` | 対象のウィンドウが見つからない (許可の外と ai-cu を起動した側の窓は探さない)、最小化されている、画面の外、または撮影の `window` と一緒の `region` が窓に収まらない (`reason: region_outside_window`) |
 | 13 | `element_not_found` | `text` の条件で、文字列を持つ要素が無い |
 | 14 | `desktop_unavailable` | 画面のロック、スクリーンセーバー、UAC などの別の画面が前面にある |
 | 15 | `wait_timeout` | `wait_for`、`wait_stable`、`wait_change` の条件が時間内に満たされなかった |
