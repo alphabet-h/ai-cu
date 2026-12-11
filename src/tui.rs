@@ -6562,6 +6562,39 @@ mod tests {
         );
     }
 
+    /// allow.actions と deny.actions のチェックリストに minimize が並び (ActionKind::ALL から出る。D-182)、
+    /// 選ぶと設定の語 "minimize" で入る
+    #[test]
+    fn tui_actions_checklist_lists_minimize() {
+        for side in [Side::Allow, Side::Deny] {
+            let mut a = app();
+            select(&mut a, Field::List(side, ListKind::Actions));
+            a.update(&press(KeyCode::Enter));
+            a.update(&press(KeyCode::Enter));
+            assert!(matches!(a.overlay, Overlay::Checklist { .. }));
+            let text = draw(&a, 120, 40);
+            assert!(
+                text.lines().any(|l| l.contains("[ ] minimize")),
+                "minimize は出す\n{text}"
+            );
+            // minimize は ALL の末尾。先頭から上へ 1 つ (末尾へ回る) で選ぶ
+            assert_eq!(checklist_kinds().last(), Some(&ActionKind::Minimize));
+            a.update(&press(KeyCode::Up));
+            a.update(&press(KeyCode::Char(' ')));
+            a.update(&press(KeyCode::Enter));
+            if side == Side::Allow {
+                // 許可リストを使い始めるときは確かめの画面が出る
+                assert!(matches!(a.overlay, Overlay::Confirm { .. }));
+                a.update(&press(KeyCode::Char('y')));
+            }
+            let list = match side {
+                Side::Allow => &a.config.allow.actions,
+                Side::Deny => &a.config.deny.actions,
+            };
+            assert_eq!(list, &vec!["minimize".to_string()], "{side:?}");
+        }
+    }
+
     /// on_error (D-158): 確認の画面に「失敗のとき撮る → <path>」を出し、件数の行の撮影の枚数には数えない。
     /// on_error が無ければ出さない
     #[test]
