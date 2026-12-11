@@ -39,8 +39,8 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateEllipticRgn, CreateRectRgn, CreateSolidBrush, DeleteObject,
-    EndPaint, FillRect, HGDIOBJ, HRGN, PAINTSTRUCT, SetWindowRgn,
+    BeginPaint, COLOR_WINDOW, ClientToScreen, CreateEllipticRgn, CreateRectRgn, CreateSolidBrush,
+    DeleteObject, EndPaint, FillRect, HBRUSH, HGDIOBJ, HRGN, PAINTSTRUCT, SetWindowRgn,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -101,6 +101,24 @@ pub const FIXTURE_CAPTION_HEIGHT: i32 = 40;
 pub const FIXTURE_GCS_COMPSTR: u32 = GCS_COMPSTR;
 /// `FixtureEvent::ImeComposition` の `flags` の、確定した文字列がある印 (`GCS_RESULTSTR`。D-133)
 pub const FIXTURE_GCS_RESULTSTR: u32 = GCS_RESULTSTR;
+/// 切られた子つきのフィクスチャ (`open_with_clipped`) の入れ物 (専用のクラスの子の窓) の位置と大きさ。
+/// 親のクライアント座標 (D-176)
+pub const FIXTURE_CLIP_BOX_RECT: Rect = Rect::new(10, 10, 300, 100);
+/// 切られた子つきのフィクスチャの入れ物のコントロール ID (D-176)
+pub const FIXTURE_CLIP_BOX_ID: i32 = 104;
+/// 切られた子つきのフィクスチャの、入れ物に収まったボタンの位置と大きさ。入れ物のクライアント座標 (D-176)
+pub const FIXTURE_CLIP_VISIBLE_RECT: Rect = Rect::new(10, 10, 120, 30);
+/// 切られた子つきのフィクスチャの、収まったボタンのコントロール ID (D-176)
+pub const FIXTURE_CLIP_VISIBLE_ID: i32 = 105;
+/// 切られた子つきのフィクスチャの、入れ物の外にはみ出したボタンの位置と大きさ。入れ物のクライアント座標で、中心の y が
+/// 入れ物の高さ 100 の外 (親のクライアント領域の中) にある (D-176)
+pub const FIXTURE_CLIP_HIDDEN_RECT: Rect = Rect::new(10, 150, 120, 30);
+/// 切られた子つきのフィクスチャの、はみ出したボタンのコントロール ID (D-176)
+pub const FIXTURE_CLIP_HIDDEN_ID: i32 = 106;
+/// 収まったボタンの題名 (UIA の名前になる)。tree の印の断言が題名で空振りしないよう、clipped の語を入れない (D-176)
+pub const FIXTURE_CLIP_VISIBLE_TEXT: &str = "ai-cu fixture visible";
+/// はみ出したボタンの題名 (UIA の名前になる)。clipped の語を入れないのは収まったボタンと同じ (D-176)
+pub const FIXTURE_CLIP_HIDDEN_TEXT: &str = "ai-cu fixture hidden";
 
 const MK_LBUTTON: usize = 0x0001;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
@@ -641,6 +659,82 @@ fn create_password_edit(
     Ok(())
 }
 
+/// 切られた子つきのフィクスチャの入れ物のクラス (`ai_cu_fixture_box_<pid>`) を登録し、その名前を返す。窓の手続きは
+/// `DefWindowProcW` だけで、入力の記録も塗りの上書きもしない。既に登録済み (`ERROR_CLASS_ALREADY_EXISTS`) なら
+/// 使い回す (D-176)
+fn register_box_class(hinst: windows_sys::Win32::Foundation::HINSTANCE) -> Result<String, String> {
+    let name = format!("ai_cu_fixture_box_{}", std::process::id());
+    let class = super::wide(&name);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(DefWindowProcW),
+        hInstance: hinst,
+        // 背景はシステムの窓の色 (`COLOR_WINDOW + 1` を HBRUSH として渡す、WNDCLASSEXW の約束の形)
+        hbrBackground: (COLOR_WINDOW + 1) as usize as HBRUSH,
+        lpszClassName: class.as_ptr(),
+        ..Default::default()
+    };
+    // SAFETY: wc は初期化済みで cbSize が正しく、文字列 class は登録の間生きている (クラス名は登録時に複製される)。
+    //         窓の手続きの DefWindowProcW は user32 の関数で、WNDPROC と同じ形 (呼び出し規約と引数) を持つ。
+    let atom = unsafe { RegisterClassExW(&wc) };
+    if atom == 0 {
+        let err = super::last_error();
+        if err != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(format!(
+                "入れ物の RegisterClassExW が失敗 (GetLastError={err})"
+            ));
+        }
+    }
+    Ok(name)
+}
+
+/// 切られた子つきのフィクスチャの子を作る: 親の子の入れ物 (`FIXTURE_CLIP_BOX_RECT`) と、その子のボタン 2 つ
+/// (収まった `FIXTURE_CLIP_VISIBLE_RECT`、はみ出した `FIXTURE_CLIP_HIDDEN_RECT`)。失敗したら、その直後の
+/// `GetLastError` を添えた文を返す (親を壊すのは呼び出し側。作れた子は親と一緒に壊れる。D-176)
+fn create_clipped(
+    parent: HWND,
+    hinst: windows_sys::Win32::Foundation::HINSTANCE,
+) -> Result<(), String> {
+    let class = register_box_class(hinst)?;
+    let container = create_child(
+        parent,
+        hinst,
+        &class,
+        "",
+        WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_BORDER,
+        FIXTURE_CLIP_BOX_RECT,
+        FIXTURE_CLIP_BOX_ID,
+    )
+    .map_err(|err| format!("入れ物の CreateWindowExW が失敗 (GetLastError={err})"))?;
+    // 収まった方を先に作る (UIA の木の順が visible、hidden になる)
+    for (text, rect, id) in [
+        (
+            FIXTURE_CLIP_VISIBLE_TEXT,
+            FIXTURE_CLIP_VISIBLE_RECT,
+            FIXTURE_CLIP_VISIBLE_ID,
+        ),
+        (
+            FIXTURE_CLIP_HIDDEN_TEXT,
+            FIXTURE_CLIP_HIDDEN_RECT,
+            FIXTURE_CLIP_HIDDEN_ID,
+        ),
+    ] {
+        create_child(
+            container,
+            hinst,
+            "BUTTON",
+            text,
+            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON as WINDOW_STYLE,
+            rect,
+            id,
+        )
+        .map_err(|err| {
+            format!("入れ物の子 (button {id}) の CreateWindowExW が失敗 (GetLastError={err})")
+        })?;
+    }
+    Ok(())
+}
+
 /// フィクスチャの子の種類
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Children {
@@ -656,6 +750,8 @@ enum Children {
     Ime,
     /// 子なしで、窓を DPI 非対応 (`DPI_AWARENESS_CONTEXT_UNAWARE`) で作る (`open_dpi_unaware`。D-150)
     DpiUnaware,
+    /// 小さな入れ物の子の窓に、収まったボタンとはみ出したボタン (`open_with_clipped`。D-176)
+    Clipped,
 }
 
 fn window_thread(
@@ -689,7 +785,10 @@ fn window_thread(
         }
     }
     // 子つきのときだけ WS_CLIPCHILDREN を足す (親の WM_PAINT の塗りが子を上書きしないため)。子なしは今までどおり
-    let style = if matches!(children, Children::Controls | Children::Password) {
+    let style = if matches!(
+        children,
+        Children::Controls | Children::Password | Children::Clipped
+    ) {
         WS_POPUP | WS_VISIBLE | WS_BORDER | WS_CLIPCHILDREN
     } else {
         WS_POPUP | WS_VISIBLE | WS_BORDER
@@ -757,6 +856,7 @@ fn window_thread(
         Children::None | Children::Caption | Children::Ime | Children::DpiUnaware => Ok(()),
         Children::Controls => create_controls(hwnd, hinst),
         Children::Password => create_password_edit(hwnd, hinst),
+        Children::Clipped => create_clipped(hwnd, hinst),
     };
     if let Err(e) = made {
         // 最前面の親を残さない。GetLastError は子を作る関数の中で DestroyWindow より先に読んである
@@ -855,6 +955,14 @@ impl FixtureWindow {
         Self::open_impl(rect, title, Children::DpiUnaware)
     }
 
+    /// 小さな入れ物 (専用のクラスの子の窓、`FIXTURE_CLIP_BOX_RECT`) を子に持ち、その入れ物の子に、収まったボタン
+    /// (`FIXTURE_CLIP_VISIBLE_RECT`) と、中心が入れ物の外にはみ出したボタン (`FIXTURE_CLIP_HIDDEN_RECT`) を置いた
+    /// フィクスチャを開く (find / tree の clipped の印の実機テスト用。D-176)。子のメッセージは記録しない。
+    /// 子の矩形は `clip_child_rect` で読む。DPI 認識の宣言を先に済ませておくのは `open` と同じ。
+    pub fn open_with_clipped(rect: Rect, title: &str) -> Result<FixtureWindow, String> {
+        Self::open_impl(rect, title, Children::Clipped)
+    }
+
     fn open_impl(rect: Rect, title: &str, children: Children) -> Result<FixtureWindow, String> {
         // 容量 0 (ランデブー) にする。受け手が実際に受け取ったときだけ send が成功するので、
         // タイムアウトで受け手が去った後に作られたウィンドウは、作ったスレッドが必ず壊す
@@ -912,6 +1020,32 @@ impl FixtureWindow {
         if child.is_null() {
             return Err(format!(
                 "ID {id} の子が無い (GetDlgItem が失敗。GetLastError={})",
+                super::last_error()
+            ));
+        }
+        screen_rect_of(child)
+    }
+
+    /// 切られた子つきのフィクスチャ (`open_with_clipped`) の子の窓の矩形 (スクリーン座標、`GetWindowRect`。入れ物に
+    /// 切られて見えない部分も含む)。`id` は `FIXTURE_CLIP_BOX_ID` (入れ物) か、入れ物の子の `FIXTURE_CLIP_VISIBLE_ID` /
+    /// `FIXTURE_CLIP_HIDDEN_ID`。その ID の子が無ければ `Err` (D-176)。
+    pub fn clip_child_rect(&self, id: i32) -> Result<Rect, String> {
+        // SAFETY: このフィクスチャのウィンドウのハンドルと整数の ID を渡すだけ。無ければ null が返り、メモリは参照しない。
+        let container = unsafe { GetDlgItem(self.handle(), FIXTURE_CLIP_BOX_ID) };
+        if container.is_null() {
+            return Err(format!(
+                "入れ物 (ID {FIXTURE_CLIP_BOX_ID}) が無い (GetDlgItem が失敗。GetLastError={})",
+                super::last_error()
+            ));
+        }
+        if id == FIXTURE_CLIP_BOX_ID {
+            return screen_rect_of(container);
+        }
+        // SAFETY: 上で得た入れ物の窓のハンドルと整数の ID を渡すだけ。無ければ null が返り、メモリは参照しない。
+        let child = unsafe { GetDlgItem(container, id) };
+        if child.is_null() {
+            return Err(format!(
+                "入れ物に ID {id} の子が無い (GetDlgItem が失敗。GetLastError={})",
                 super::last_error()
             ));
         }
@@ -1423,6 +1557,30 @@ mod tests {
         assert_eq!(clip_edges(Rect::new(0, 0, 10, 0)), None);
         assert_eq!(clip_edges(Rect::new(i32::MAX - 5, 0, 10, 10)), None);
         assert_eq!(clip_edges(Rect::new(0, 0, 10, u32::MAX)), None);
+    }
+
+    /// 切られた子つきのフィクスチャの形 (D-176): 入れ物はクライアント領域 (640x400 の窓の内側) に収まり、収まった
+    /// ボタンの中心は入れ物の内側 (縁の 1 px を引いたクライアント領域) に、はみ出したボタンの中心は入れ物の外で
+    /// 親のクライアント領域の中にある。題名に clipped の語が無い (tree の印の断言が題名で空振りしないため)
+    #[test]
+    fn fixture_clip_rects_put_only_hidden_center_outside_the_box() {
+        let client = Rect::new(0, 0, 600, 360);
+        assert!(client.contains_rect(&FIXTURE_CLIP_BOX_RECT));
+        let box_client = Rect::new(
+            0,
+            0,
+            FIXTURE_CLIP_BOX_RECT.w - 2,
+            FIXTURE_CLIP_BOX_RECT.h - 2,
+        );
+        assert!(box_client.contains(FIXTURE_CLIP_VISIBLE_RECT.center()));
+        let hidden = FIXTURE_CLIP_HIDDEN_RECT.center();
+        assert!(!box_client.contains(hidden));
+        let box_origin = Point::new(FIXTURE_CLIP_BOX_RECT.x + 1, FIXTURE_CLIP_BOX_RECT.y + 1);
+        assert!(client.contains(Point::new(box_origin.x + hidden.x, box_origin.y + hidden.y)));
+        assert!(!FIXTURE_CLIP_VISIBLE_RECT.intersects(&FIXTURE_CLIP_HIDDEN_RECT));
+        for text in [FIXTURE_CLIP_VISIBLE_TEXT, FIXTURE_CLIP_HIDDEN_TEXT] {
+            assert!(!text.contains("clipped"), "{text}");
+        }
     }
 
     #[test]

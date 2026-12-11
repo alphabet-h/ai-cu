@@ -42,10 +42,11 @@ use ai_cu::run::{self, ExecOptions, Executor, RunReport};
 use ai_cu::runner::{DeviceFactory, RealDevices};
 use ai_cu::script::{Button, Script};
 use ai_cu::win32::fixture_window::{
-    FIXTURE_BUTTON_ID, FIXTURE_BUTTON_TEXT, FIXTURE_CAPTION_HEIGHT, FIXTURE_EDIT_ID,
-    FIXTURE_EDIT_TEXT, FIXTURE_GCS_COMPSTR, FIXTURE_GCS_RESULTSTR, FIXTURE_PASSWORD_ID,
-    FIXTURE_PASSWORD_TEXT, FIXTURE_RGB, FixtureEvent, FixtureRegion, FixtureWindow,
-    clip_cursor_for_test,
+    FIXTURE_BUTTON_ID, FIXTURE_BUTTON_TEXT, FIXTURE_CAPTION_HEIGHT, FIXTURE_CLIP_BOX_ID,
+    FIXTURE_CLIP_HIDDEN_ID, FIXTURE_CLIP_HIDDEN_TEXT, FIXTURE_CLIP_VISIBLE_ID,
+    FIXTURE_CLIP_VISIBLE_TEXT, FIXTURE_EDIT_ID, FIXTURE_EDIT_TEXT, FIXTURE_GCS_COMPSTR,
+    FIXTURE_GCS_RESULTSTR, FIXTURE_PASSWORD_ID, FIXTURE_PASSWORD_TEXT, FIXTURE_RGB, FixtureEvent,
+    FixtureRegion, FixtureWindow, clip_cursor_for_test,
 };
 use ai_cu::win32::foreground_hook::{self, WatchOptions};
 use ai_cu::win32::input_mutex::InputMutex;
@@ -132,6 +133,8 @@ enum Kids {
     Ime,
     /// 子なしで、窓を DPI 非対応で作る (D-150)
     DpiUnaware,
+    /// 小さな入れ物の中に、収まったボタンとはみ出したボタン (D-176)
+    Clipped,
 }
 
 /// フィクスチャを開いている間、画面の縁の枠を出すか (D-094)。自分の枠を数えるテストは Hide
@@ -232,6 +235,12 @@ impl Fixture {
         Fixture::open_inner(name, 0, Kids::Caption, Frame::Show)
     }
 
+    /// 小さな入れ物 (子の窓) の中に、収まったボタンと中心がはみ出したボタンを置いたフィクスチャを開く
+    /// (clipped の印の実機テスト用。D-176)。子の記録は取らない
+    fn open_with_clipped(name: &'static str) -> Fixture {
+        Fixture::open_inner(name, 0, Kids::Clipped, Frame::Show)
+    }
+
     /// IME を外さないフィクスチャを開く (IME がオンのときの `type` の測定用。D-133)
     fn open_ime(name: &'static str) -> Fixture {
         Fixture::open_inner(name, 0, Kids::Ime, Frame::Show)
@@ -282,6 +291,7 @@ impl Fixture {
             Kids::None => FixtureWindow::open(rect, &title),
             Kids::Controls => FixtureWindow::open_with_controls(rect, &title),
             Kids::Password => FixtureWindow::open_with_password(rect, &title),
+            Kids::Clipped => FixtureWindow::open_with_clipped(rect, &title),
             Kids::Caption => FixtureWindow::open_with_caption(rect, &title),
             Kids::Ime => FixtureWindow::open_with_ime(rect, &title),
             Kids::DpiUnaware => FixtureWindow::open_dpi_unaware(rect, &title),
@@ -3122,6 +3132,101 @@ fn fixture_real_uia_tree_lists_fixture_children_with_centers() {
     );
     assert!(f.win.events().is_empty(), "{:?}", f.win.events());
     println!("FIXTURE uia children tree={:?}", r.text);
+}
+
+/// clipped の印 (D-176): 小さな入れ物 (子の窓) の中で、中心が入れ物の外にはみ出したボタンだけ、find (状態を読む
+/// 問い合わせ) が `clipped` を真にし、収まったボタンは偽。同じ窓の tree の行も、はみ出した方だけ `@x,y clipped` になる。
+/// はみ出したボタンの `offscreen` と、祖先をたどる find の読みの時間と、たどらない text の読みの時間を FIXTURE の行に
+/// 出す (Phase 5 で design-notes に書く)。入れ物が UIA の木に出ず、ボタンが親の直下に並ぶと、はみ出した方の中心は窓の
+/// 中なので印が付かずに落ちる。読むだけ (入力も撮影もしない)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_uia_find_marks_button_clipped_by_its_container() {
+    let f = Fixture::open_with_clipped("uia-clip");
+    let hwnd = f.win.hwnd();
+    let box_rect = f
+        .win
+        .clip_child_rect(FIXTURE_CLIP_BOX_ID)
+        .expect("入れ物の矩形");
+    let visible_rect = f
+        .win
+        .clip_child_rect(FIXTURE_CLIP_VISIBLE_ID)
+        .expect("収まったボタンの矩形");
+    let hidden_rect = f
+        .win
+        .clip_child_rect(FIXTURE_CLIP_HIDDEN_ID)
+        .expect("はみ出したボタンの矩形");
+    assert!(
+        !box_rect.contains(hidden_rect.center()) && f.client.contains(hidden_rect.center()),
+        "はみ出したボタンの中心が入れ物の外・クライアント領域の中に無い: box={box_rect} hidden={hidden_rect} client={}",
+        f.client
+    );
+
+    let buttons = ElementQuery {
+        control_type: Some("button".into()),
+        limit: 20,
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let found = uia_elements(hwnd, &buttons).expect("UIA の問い合わせ");
+    let find_ms = started.elapsed().as_millis();
+    let started = Instant::now();
+    let texts = uia_elements(hwnd, &ElementQuery::for_text(None, None)).expect("text の問い合わせ");
+    let text_ms = started.elapsed().as_millis();
+    let by_name = |name: &str| -> UiElement {
+        found
+            .elements
+            .iter()
+            .find(|e| e.name == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} のボタンが無い: {found:?}"))
+    };
+    let visible = by_name(FIXTURE_CLIP_VISIBLE_TEXT);
+    let hidden = by_name(FIXTURE_CLIP_HIDDEN_TEXT);
+    println!(
+        "FIXTURE clip hidden_offscreen={} hidden_rect={hidden_rect} box_rect={box_rect} visible_clipped={} hidden_clipped={} find_ms={find_ms} text_ms={text_ms} text_elements={}",
+        hidden.offscreen,
+        visible.clipped,
+        hidden.clipped,
+        texts.elements.len()
+    );
+    assert_eq!(visible.rect, Some(visible_rect), "{found:?}");
+    assert_eq!(hidden.rect, Some(hidden_rect), "{found:?}");
+    assert!(
+        hidden.clipped,
+        "はみ出したボタンに clipped が無い: {found:?}"
+    );
+    assert!(
+        !visible.clipped,
+        "収まったボタンに clipped が付いた: {found:?}"
+    );
+
+    let t = ai_cu::win32::uia::tree(hwnd, 8, 5000).expect("UIA の木");
+    let r = render_tree(&t, 200, true, screen::virtual_screen().ok());
+    let line_of = |name: &str| -> String {
+        r.text
+            .lines()
+            .find(|l| l.contains(name))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("{name} の行が無い: {:?}", r.text))
+    };
+    let c = hidden_rect.center();
+    let hidden_line = line_of(FIXTURE_CLIP_HIDDEN_TEXT);
+    assert!(
+        hidden_line.contains(&format!("@{},{} clipped", c.x, c.y)),
+        "はみ出したボタンの行に @{},{} clipped が無い: {:?}",
+        c.x,
+        c.y,
+        r.text
+    );
+    let visible_line = line_of(FIXTURE_CLIP_VISIBLE_TEXT);
+    assert!(
+        !visible_line.contains(" clipped"),
+        "収まったボタンの行に clipped が付いた: {:?}",
+        r.text
+    );
+    assert!(f.win.events().is_empty(), "{:?}", f.win.events());
+    println!("FIXTURE clip tree={:?}", r.text);
 }
 
 /// 要素を 1 行で書く (種類と automation_id。0 件なら `none`)。結果の行に使う
