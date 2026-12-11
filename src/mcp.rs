@@ -3913,6 +3913,7 @@ mod tests {
             rect,
             enabled: true,
             offscreen: false,
+            clipped: false,
             focused: false,
             password: false,
             toggle: None,
@@ -3971,7 +3972,7 @@ mod tests {
         let v = text_json(&r);
         assert_eq!(v["ok"], true, "{v}");
         assert_eq!(
-            v["tree"], "window \"a.txt\" @420,290\n  button \"保存\" @130,70",
+            v["tree"], "window \"a.txt\" @420,290\n  button \"保存\" @130,70 clipped",
             "{v}"
         );
         assert_eq!(v["lines"], 2);
@@ -3979,7 +3980,14 @@ mod tests {
         assert_eq!(v["depth_cut"], 0);
         assert_eq!(v["skipped"], 0);
         assert_eq!(v["truncated"], false);
-        assert_eq!(v["note"], crate::elements::TREE_NOTE);
+        assert_eq!(
+            v["note"],
+            format!(
+                "{}。行の @x,y の後の {}",
+                crate::elements::TREE_NOTE,
+                crate::elements::CLIPPED_NOTE
+            )
+        );
         assert_eq!(v["window"]["hwnd"], 0x20);
         assert!(!v.to_string().contains("別の窓"), "{v}");
         let v = text_json(&reply(
@@ -4361,6 +4369,7 @@ mod tests {
                     rect: Some(crate::geometry::Rect::new(110, 60, 40, 20)),
                     enabled: true,
                     offscreen: false,
+                    clipped: false,
                     focused: false,
                     password: false,
                     toggle: None,
@@ -4448,6 +4457,7 @@ mod tests {
                     rect: Some(crate::geometry::Rect::new(110, 60, 40, 20)),
                     enabled: true,
                     offscreen: false,
+                    clipped: false,
                     focused: false,
                     password: false,
                     toggle: None,
@@ -4685,6 +4695,7 @@ mod tests {
                     rect: Some(crate::geometry::Rect::new(110, 200, 200, 20)),
                     enabled: true,
                     offscreen: false,
+                    clipped: false,
                     focused: false,
                     password: false,
                     toggle: None,

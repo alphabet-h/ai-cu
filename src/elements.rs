@@ -17,6 +17,10 @@ pub struct UiElement {
     pub rect: Option<Rect>,
     pub enabled: bool,
     pub offscreen: bool,
+    /// center が祖先 (問い合わせの窓まで) か仮想画面の矩形の外 (器に切られて見えていない見込み)。find と wait_for の
+    /// 要素の条件の読み (`reads_clipped`) でだけ判定し、それ以外は false。JSON には真のときだけ出す (D-176)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clipped: bool,
     /// キーボードのフォーカスを持つか (UIA の HasKeyboardFocus)。find の問い合わせの経路でだけ読み、
     /// `tree` (describe) では読まずに false のまま (D-089)
     pub focused: bool,
@@ -122,6 +126,12 @@ impl ElementQuery {
     /// モックがこれで分ける (D-089)
     pub fn reads_states(&self) -> bool {
         !self.with_text && !self.names_only
+    }
+
+    /// 祖先をたどって clipped を判定する問い合わせか (今は `reads_states` と同じ値。text と wait_for の trace では
+    /// たどらない)。実装置 (src/win32/uia.rs) とモックがこれで分ける (D-176)
+    pub fn reads_clipped(&self) -> bool {
+        self.reads_states()
     }
 
     /// 結果に入れる要素のフォーカスとパスワードを読む問い合わせか。`names_only` の読みでは読まない (focused・password は
@@ -234,6 +244,37 @@ pub fn element_json(e: &UiElement) -> serde_json::Value {
         o.remove("text");
     }
     v
+}
+
+/// clipped を判定するときに上る祖先の段の上限 (実装置。超えたら根に着かなかったとして印を付けない。D-176)
+pub const CLIP_ANCESTORS_MAX: usize = 64;
+
+/// clipped の印の意味と次の手 (欄の形に依らない句。呼び手が読む面に埋め込む。D-176)
+pub const CLIPPED_NOTE: &str = "clipped は要素の中心が祖先 (スクロールの器、窓) か画面の矩形の外で、見えていない見込み。押す前に scroll で送って引き直すか shot で確かめる";
+
+/// 要素の矩形の中心が、空でない祖先の矩形のどれかの外にあるか (D-176)。矩形が無ければ偽。
+/// 大きさ 0 の祖先 (配置だけの入れ物) は判定に使わない
+pub fn center_clipped(rect: Option<Rect>, ancestors: &[Rect]) -> bool {
+    let Some(c) = rect.map(|r| r.center()) else {
+        return false;
+    };
+    ancestors.iter().any(|a| !a.is_empty() && !a.contains(c))
+}
+
+/// 祖先の読みの結末から clipped の印を決める (D-176)。問い合わせの根 (窓) に着かなかった読み (`reached_root` が偽)
+/// では印を付けない。着いたら祖先の後に仮想画面 (`screen`。読めなければ None) を足して `center_clipped` で見る
+pub fn clip_verdict(
+    rect: Option<Rect>,
+    ancestors: &[Rect],
+    reached_root: bool,
+    screen: Option<Rect>,
+) -> bool {
+    if !reached_root {
+        return false;
+    }
+    let mut all: Vec<Rect> = ancestors.to_vec();
+    all.extend(screen);
+    center_clipped(rect, &all)
 }
 
 /// UIA の control type の id と snake_case の名前 (UIAutomationClient.h の UIA_*ControlTypeId)。
@@ -532,9 +573,9 @@ pub fn short_name(name: &str) -> String {
     }
 }
 
-/// 1 行 (字下げを除く): `種類[ "名前"][ @cx,cy][ disabled]`。名前は 80 char を超えたら 79 char + `…` に切ってから
-/// JSON の文字列として引用する
-fn tree_line(e: &UiElement) -> String {
+/// 1 行 (字下げを除く): `種類[ "名前"][ @cx,cy][ clipped][ disabled]`。名前は 80 char を超えたら 79 char + `…` に
+/// 切ってから JSON の文字列として引用する。`clipped` は `render_tree` が `clip_verdict` で決めた印 (D-176)
+fn tree_line(e: &UiElement, clipped: bool) -> String {
     let mut line = e.control_type.clone();
     if !e.name.is_empty() {
         let name = short_name(&e.name);
@@ -544,6 +585,9 @@ fn tree_line(e: &UiElement) -> String {
     if let Some(p) = e.center() {
         line.push_str(&format!(" @{},{}", p.x, p.y));
     }
+    if clipped {
+        line.push_str(" clipped");
+    }
     if !e.enabled {
         line.push_str(" disabled");
     }
@@ -552,22 +596,28 @@ fn tree_line(e: &UiElement) -> String {
 
 /// 木を字下げの文字列にする (D-084)。根は必ず出す。`all` でなければ根以外の畳む要素 (`tree_folds`) は行を出さず、
 /// 子孫の見かけの深さを 1 つ浅くする (見かけの深さは畳まなかった祖先の数)。`limit` 行を出した後に、出すはずの行が
-/// まだあるときだけ `truncated` (そのとき `limit` 行目より後に畳んだ要素は数えない)。`tree.node_cap_hit` も `truncated`
-pub fn render_tree(tree: &UiTree, limit: usize, all: bool) -> RenderedTree {
+/// まだあるときだけ `truncated` (そのとき `limit` 行目より後に畳んだ要素は数えない)。`tree.node_cap_hit` も `truncated`。
+/// 各行の ` clipped` の印は、木の中の祖先 (畳んだ祖先も含む) の矩形と仮想画面 (`screen`。読めなければ None) で
+/// `clip_verdict` が決める。根の行は仮想画面だけで見る (find と同じ組。D-176)
+pub fn render_tree(tree: &UiTree, limit: usize, all: bool, screen: Option<Rect>) -> RenderedTree {
     let mut out: Vec<String> = Vec::new();
     let mut folded = 0usize;
     // limit 行を出した後に畳んだ数 (打ち切ったら捨てる)
     let mut folded_after_limit = 0usize;
     let mut truncated = false;
-    // 祖先の (実の深さ, 畳んだか)
-    let mut ancestors: Vec<(usize, bool)> = Vec::new();
+    // 祖先の (実の深さ, 畳んだか, 矩形)
+    let mut ancestors: Vec<(usize, bool, Option<Rect>)> = Vec::new();
     for node in &tree.nodes {
-        while ancestors.last().is_some_and(|(d, _)| *d >= node.depth) {
+        while ancestors.last().is_some_and(|(d, _, _)| *d >= node.depth) {
             ancestors.pop();
         }
         let fold = !all && node.depth > 0 && tree_folds(&node.element);
-        let visible_depth = ancestors.iter().filter(|(_, f)| !f).count();
-        ancestors.push((node.depth, fold));
+        let visible_depth = ancestors.iter().filter(|(_, f, _)| !f).count();
+        let clipped = {
+            let rects: Vec<Rect> = ancestors.iter().filter_map(|(_, _, r)| *r).collect();
+            clip_verdict(node.element.rect, &rects, true, screen)
+        };
+        ancestors.push((node.depth, fold, node.element.rect));
         if fold {
             if out.len() >= limit {
                 folded_after_limit += 1;
@@ -583,7 +633,7 @@ pub fn render_tree(tree: &UiTree, limit: usize, all: bool) -> RenderedTree {
         out.push(format!(
             "{}{}",
             "  ".repeat(visible_depth),
-            tree_line(&node.element)
+            tree_line(&node.element, clipped)
         ));
     }
     if !truncated {
@@ -870,6 +920,7 @@ mod tests {
             rect: Some(Rect::new(10, 20, 40, 20)),
             enabled: true,
             offscreen: false,
+            clipped: false,
             focused: false,
             password: false,
             toggle: None,
@@ -892,6 +943,7 @@ mod tests {
             rect,
             enabled: true,
             offscreen: rect.is_none(),
+            clipped: false,
             focused: false,
             password: false,
             toggle: None,
@@ -998,6 +1050,7 @@ mod tests {
             rect: None,
             enabled: true,
             offscreen: false,
+            clipped: false,
             focused: false,
             password: false,
             toggle: None,
@@ -1241,7 +1294,7 @@ mod tests {
         let mut item = te("menu_item", "ファイル");
         item.rect = Some(Rect::new(10, 10, 20, 10));
         let t = tree_of(vec![(0, root), (1, te("menu_bar", "アプリ")), (2, item)]);
-        let r = render_tree(&t, TREE_LIMIT_DEFAULT, false);
+        let r = render_tree(&t, TREE_LIMIT_DEFAULT, false, None);
         assert_eq!(
             r.text,
             "window \"メモ帳\" @50,50\n  menu_bar \"アプリ\"\n    menu_item \"ファイル\" @20,15"
@@ -1264,14 +1317,14 @@ mod tests {
             (2, hidden),
             (3, te("button", "中")),
         ]);
-        let r = render_tree(&t, TREE_LIMIT_DEFAULT, false);
+        let r = render_tree(&t, TREE_LIMIT_DEFAULT, false, None);
         assert_eq!(
             r.text,
             "pane\n  button \"OK\"\n  pane \"サイド\"\n    button \"中\""
         );
         assert_eq!((r.lines, r.folded, r.truncated), (4, 4, false));
 
-        let r = render_tree(&t, TREE_LIMIT_DEFAULT, true);
+        let r = render_tree(&t, TREE_LIMIT_DEFAULT, true, None);
         assert_eq!(
             r.text,
             "pane\n  pane\n    group \"  \"\n      custom\n        button \"OK\"\n  pane \"サイド\"\n    text \"隠\"\n      button \"中\""
@@ -1282,7 +1335,7 @@ mod tests {
     /// 名前は生のまま 80 char で切ってから JSON の文字列として引用する。空の名前は省き、無効は disabled
     #[test]
     fn render_tree_quotes_names_and_truncates_long_ones() {
-        let one = |e: UiElement| render_tree(&tree_of(vec![(0, e)]), 10, false).text;
+        let one = |e: UiElement| render_tree(&tree_of(vec![(0, e)]), 10, false, None).text;
 
         let line = one(te("button", "a\"b\nc\td"));
         assert_eq!(line, "button \"a\\\"b\\nc\\td\"");
@@ -1323,10 +1376,10 @@ mod tests {
             (1, te("button", "c")),
             (1, te("button", "d")),
         ]);
-        let r = render_tree(&five, 3, false);
+        let r = render_tree(&five, 3, false, None);
         assert_eq!((r.lines, r.truncated, r.folded), (3, true, 0));
         assert_eq!(r.text, "window \"r\"\n  button \"a\"\n  button \"b\"");
-        let r = render_tree(&five, 5, false);
+        let r = render_tree(&five, 5, false, None);
         assert_eq!((r.lines, r.truncated, r.folded), (5, false, 1));
 
         let three = tree_of(vec![
@@ -1334,7 +1387,7 @@ mod tests {
             (1, te("button", "a")),
             (1, te("button", "b")),
         ]);
-        let r = render_tree(&three, 3, false);
+        let r = render_tree(&three, 3, false, None);
         assert_eq!((r.lines, r.truncated), (3, false), "ちょうど limit 行");
 
         let tail_folded = tree_of(vec![
@@ -1343,12 +1396,117 @@ mod tests {
             (1, te("button", "b")),
             (1, te("pane", "")),
         ]);
-        let r = render_tree(&tail_folded, 3, false);
+        let r = render_tree(&tail_folded, 3, false, None);
         assert_eq!((r.lines, r.truncated, r.folded), (3, false, 1));
 
         let mut capped = three.clone();
         capped.node_cap_hit = true;
-        let r = render_tree(&capped, 10, false);
+        let r = render_tree(&capped, 10, false, None);
         assert_eq!((r.lines, r.truncated), (3, true));
+    }
+
+    /// 中心が空でない祖先のどれかの外なら真。空の祖先は使わない。矩形が無ければ偽 (D-176)
+    #[test]
+    fn center_clipped_is_true_only_when_center_is_outside_a_nonempty_ancestor() {
+        let r = Some(Rect::new(0, 100, 10, 10)); // 中心 (5,105)
+        assert!(center_clipped(r, &[Rect::new(0, 0, 100, 50)]));
+        assert!(!center_clipped(r, &[Rect::new(0, 0, 100, 200)]));
+        assert!(!center_clipped(r, &[]));
+        assert!(
+            !center_clipped(r, &[Rect::new(0, 0, 0, 0)]),
+            "大きさ 0 の祖先は使わない"
+        );
+        assert!(center_clipped(
+            r,
+            &[Rect::new(0, 0, 100, 200), Rect::new(0, 0, 100, 50)]
+        ));
+        assert!(!center_clipped(None, &[Rect::new(0, 0, 100, 50)]));
+    }
+
+    /// 根に着かなかった読みでは印を付けない。着いたら祖先に仮想画面を足して見る (D-176)
+    #[test]
+    fn clip_verdict_uses_screen_only_when_root_was_reached() {
+        let r = Some(Rect::new(0, 100, 10, 10)); // 中心 (5,105)
+        let inside = [Rect::new(0, 0, 100, 200)];
+        let outside = [Rect::new(0, 0, 100, 50)];
+        assert!(!clip_verdict(
+            r,
+            &inside,
+            false,
+            Some(Rect::new(0, 0, 100, 50))
+        ));
+        assert!(
+            !clip_verdict(r, &outside, false, None),
+            "根に着かなければ、祖先が外でも偽"
+        );
+        assert!(!clip_verdict(
+            r,
+            &inside,
+            true,
+            Some(Rect::new(0, 0, 100, 200))
+        ));
+        assert!(clip_verdict(
+            r,
+            &inside,
+            true,
+            Some(Rect::new(0, 0, 100, 50))
+        ));
+        assert!(!clip_verdict(r, &inside, true, None));
+        // 根の要素の形: 祖先は空で、仮想画面だけで見る
+        assert!(clip_verdict(r, &[], true, Some(Rect::new(0, 0, 100, 50))));
+    }
+
+    /// clipped は真のときだけ JSON に出る (D-176)
+    #[test]
+    fn element_json_has_clipped_only_when_true() {
+        let e = el("保存", "button", Some(Rect::new(0, 0, 10, 10)), None);
+        let v = element_json(&e);
+        assert!(v.get("clipped").is_none(), "{v}");
+        let v = element_json(&UiElement { clipped: true, ..e });
+        assert_eq!(v["clipped"], true, "{v}");
+    }
+
+    /// tree の印は畳んだ祖先の矩形でも判定し、all でも同じ。根の行は仮想画面だけで見る (D-176)
+    #[test]
+    fn render_tree_marks_clipped_lines_using_folded_ancestors_too() {
+        let with_rect = |ty: &str, name: &str, r: Rect| UiElement {
+            rect: Some(r),
+            ..te(ty, name)
+        };
+        let t = tree_of(vec![
+            (0, with_rect("pane", "", Rect::new(0, 0, 400, 400))),
+            (1, with_rect("pane", "", Rect::new(0, 0, 200, 100))),
+            (2, with_rect("button", "下", Rect::new(0, 150, 100, 30))),
+            (2, with_rect("button", "上", Rect::new(0, 10, 100, 30))),
+        ]);
+        let big = Some(Rect::new(0, 0, 1000, 1000));
+        let r = render_tree(&t, TREE_LIMIT_DEFAULT, false, big);
+        assert_eq!(r.folded, 1, "{r:?}");
+        assert_eq!(
+            r.text,
+            "pane @200,200\n  button \"下\" @50,165 clipped\n  button \"上\" @50,25"
+        );
+        let r = render_tree(&t, TREE_LIMIT_DEFAULT, true, big);
+        assert_eq!(
+            r.text,
+            "pane @200,200\n  pane @100,50\n    button \"下\" @50,165 clipped\n    button \"上\" @50,25"
+        );
+        let r = render_tree(
+            &t,
+            TREE_LIMIT_DEFAULT,
+            false,
+            Some(Rect::new(0, 0, 100, 100)),
+        );
+        assert_eq!(r.text.lines().next(), Some("pane @200,200 clipped"));
+    }
+
+    /// 行の印の順は center、clipped、disabled (D-176)
+    #[test]
+    fn tree_line_puts_clipped_before_disabled() {
+        let mut e = te("button", "保存");
+        e.rect = Some(Rect::new(0, 0, 10, 10));
+        e.enabled = false;
+        assert_eq!(tree_line(&e, true), "button \"保存\" @5,5 clipped disabled");
+        assert!(tree_line(&e, true).ends_with(" clipped disabled"));
     }
 }

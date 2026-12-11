@@ -2915,7 +2915,12 @@ fn fixture_real_uia_tree_lists_fixture_root_with_center() {
     assert_eq!(t.skipped, 0, "null を失敗に数えた: {t:?}");
     assert_eq!(t.depth_cut, 0, "{t:?}");
     assert!(!t.node_cap_hit, "{t:?}");
-    let r = render_tree(&t, TREE_LIMIT_DEFAULT, false);
+    let r = render_tree(
+        &t,
+        TREE_LIMIT_DEFAULT,
+        false,
+        ai_cu::win32::screen::virtual_screen().ok(),
+    );
     let c = expected.center();
     let first = r.text.lines().next().unwrap_or_default();
     assert!(
@@ -3098,7 +3103,12 @@ fn fixture_real_uia_tree_lists_fixture_children_with_centers() {
     assert_eq!(t.skipped, 0, "{t:?}");
     assert_eq!(t.depth_cut, 0, "{t:?}");
     assert!(!t.node_cap_hit, "{t:?}");
-    let r = render_tree(&t, TREE_LIMIT_DEFAULT, false);
+    let r = render_tree(
+        &t,
+        TREE_LIMIT_DEFAULT,
+        false,
+        ai_cu::win32::screen::virtual_screen().ok(),
+    );
     let c = button_rect.center();
     let second = r.text.lines().nth(1).unwrap_or_default();
     assert!(

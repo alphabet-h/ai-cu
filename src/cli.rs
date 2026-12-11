@@ -11,7 +11,7 @@ use crate::config::{
 };
 use crate::device::{Desktop, HiddenWindow, TopWindow, WindowInfo, WindowOwner};
 use crate::elements::{
-    ELEMENT_NAME_MAX_CHARS, ElementQuery, TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX,
+    CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX,
     TREE_DEPTH_DEFAULT, TREE_DEPTH_MAX, TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX, TREE_MAX_NODES,
     TREE_NOTE, control_type_names, element_json, first_text, parse_control_type, render_tree,
     textless_note, truncate_chars,
@@ -1988,7 +1988,7 @@ pub(crate) fn tree_cmd(
     let t = desktop
         .ui_tree(w.info.hwnd, depth, TREE_MAX_NODES)
         .map_err(backend_error)?;
-    let r = render_tree(&t, limit, all);
+    let r = render_tree(&t, limit, all, desktop.virtual_screen().ok());
     Ok(Outcome::ok(json!({
         "ok": true,
         "window": window_json(&w),
@@ -1998,7 +1998,7 @@ pub(crate) fn tree_cmd(
         "depth_cut": t.depth_cut,
         "folded": r.folded,
         "skipped": t.skipped,
-        "note": TREE_NOTE,
+        "note": format!("{TREE_NOTE}。行の @x,y の後の {CLIPPED_NOTE}"),
     })))
 }
 
@@ -6616,6 +6616,7 @@ mod tests {
             rect,
             enabled: true,
             offscreen: rect.is_none(),
+            clipped: false,
             focused: false,
             password: false,
             toggle: None,
@@ -7419,7 +7420,7 @@ mod tests {
     }
 
     /// `tree` (D-084): 名前の無い pane を畳み、その子を 1 段浅く出す。読めない要素は skipped に、
-    /// 畳んだ数は folded に出る。note は共有の `TREE_NOTE`
+    /// 畳んだ数は folded に出る。note は共有の `TREE_NOTE` に `CLIPPED_NOTE` を足したもの。畳んだ pane の外の button に clipped が付く (D-176)
     #[test]
     fn tree_cli_renders_folded_tree_with_counts() {
         let dir = unique_temp_dir("cli-tree");
@@ -7435,7 +7436,8 @@ mod tests {
         ) {
             Outcome::Json { code: 0, value, .. } => {
                 assert_eq!(
-                    value["tree"], "window \"無題 - メモ帳\" @420,290\n  button \"保存\" @130,70",
+                    value["tree"],
+                    "window \"無題 - メモ帳\" @420,290\n  button \"保存\" @130,70 clipped",
                     "{value}"
                 );
                 assert_eq!(value["lines"], 2);
@@ -7443,7 +7445,10 @@ mod tests {
                 assert_eq!(value["depth_cut"], 0);
                 assert_eq!(value["skipped"], 1);
                 assert_eq!(value["truncated"], false);
-                assert_eq!(value["note"], TREE_NOTE);
+                assert_eq!(
+                    value["note"],
+                    format!("{TREE_NOTE}。行の @x,y の後の {CLIPPED_NOTE}")
+                );
                 assert_eq!(value["window"]["process"], "Notepad.exe");
                 assert_eq!(value["window"]["hwnd"], 0x20);
                 assert!(!value.to_string().contains("別の窓"), "{value}");
@@ -7475,7 +7480,7 @@ mod tests {
         assert_eq!(all["lines"], 3, "{all}");
         assert_eq!(
             all["tree"],
-            "window \"無題 - メモ帳\" @420,290\n  pane @400,300\n    button \"保存\" @130,70"
+            "window \"無題 - メモ帳\" @420,290\n  pane @400,300\n    button \"保存\" @130,70 clipped"
         );
         let shallow = run(&["tree", "--window", "notepad", "--depth", "1"]);
         assert_eq!(shallow["depth_cut"], 1, "{shallow}");

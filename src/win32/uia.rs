@@ -1050,6 +1050,7 @@ fn describe(el: &IUIAutomationElement) -> Result<UiElement, ReadError> {
         // 分からなければ安全側 (押しても効かないかもしれない)
         enabled: enabled.is_some_and(|b| b.as_bool()),
         offscreen: off.is_some_and(|b| b.as_bool()),
+        clipped: false,
         // フォーカスと状態は describe (tree と共有) では読まない。find の経路は consider で読む (D-089)
         focused: false,
         password: false,

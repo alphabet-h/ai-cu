@@ -12063,6 +12063,7 @@ mod tests {
             rect,
             enabled: true,
             offscreen: rect.is_none(),
+            clipped: false,
             focused: false,
             password: false,
             toggle: None,
