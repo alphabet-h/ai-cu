@@ -137,7 +137,7 @@ codex mcp add ai-cu -- C:\Users\<名前>\.cargo\bin\ai-cu.exe mcp    # Codex CLI
 
 | type | 何をするか |
 |---|---|
-| `click` / `double_click` | 座標へ移動してクリック / ダブルクリックする (`modifiers` で Ctrl / Shift / Alt を押したまま) |
+| `click` / `double_click` | 座標へ移動してクリック / ダブルクリックする (`modifiers` で Ctrl / Shift / Alt を押したまま。`click` は `hold_ms` で押してから離すまで保つ) |
 | `drag` | 始点で押し、補間して移動し、終点で離す |
 | `move` | カーソルを動かす |
 | `scroll` | ホイールを 1 ノッチずつ回す (縦か横) |
@@ -287,7 +287,7 @@ sound = false             # 予告の間に入るときに通知音を 1 回鳴�
 - **DPI の確認**: Per-Monitor V2 の DPI 認識を宣言できなければ、座標を扱う `run`、`shot`、`pixel` を拒否する
 - **後始末**: 停止や失敗のときも、押したかもしれないキーとボタンを離す
 - **TUI からの実行**: CLI の `run` と同じ経路を通り、判定は保存済みの設定ファイルで行う
-- **原子的な送信**: 修飾キーを含む組み合わせとクリック (修飾キーつきのクリックも) は、1 回の `SendInput` で送る
+- **原子的な送信**: 修飾キーを含む組み合わせとクリック (修飾キーつきのクリックも) は、1 回の `SendInput` で送る。ただし `hold_ms` が 1 以上の `click` は、押下の束と離しの束の 2 回に分けて送る (間は押したまま。`drag` と同じく緊急停止と後始末が掛かる)
 
 どの仕組みにも限界がある (読めないアプリでのパスワード欄の判定、撮影の判定の競合など)。
 各項目の細部と限界は [docs/reference/safety.md](docs/reference/safety.md)。

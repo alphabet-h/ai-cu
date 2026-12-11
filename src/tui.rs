@@ -2374,6 +2374,7 @@ pub fn action_summary(a: &Action) -> String {
             y,
             button,
             modifiers,
+            ..
         }
         | Action::DoubleClick {
             x,
@@ -2390,6 +2391,12 @@ pub fn action_summary(a: &Action) -> String {
                     .collect();
                 line.push(' ');
                 line.push_str(&names.join("+"));
+            }
+            // 押して保つ click は保つ時間を添える。0 は今の文字列のまま (D-181)
+            if let Action::Click { hold_ms, .. } = a
+                && *hold_ms > 0
+            {
+                line.push_str(&format!(" hold={hold_ms}ms"));
             }
             line
         }
@@ -6628,6 +6635,7 @@ mod tests {
             y: 2,
             button: Button::Left,
             modifiers,
+            hold_ms: 0,
         };
         assert_eq!(
             action_summary(&click(vec![ClickModifier::Shift, ClickModifier::Ctrl])),
@@ -6642,6 +6650,28 @@ mod tests {
                 modifiers: vec![ClickModifier::Alt],
             }),
             "double_click (3, 4) right alt"
+        );
+    }
+
+    /// 押して保つ click の 1 行要約は保つ時間を末尾に添える。0 は今の文字列のまま (D-181)
+    #[test]
+    fn action_summary_shows_click_hold() {
+        use crate::script::{Button, ClickModifier};
+        let click = |modifiers: Vec<ClickModifier>, hold_ms: u64| Action::Click {
+            x: 1,
+            y: 2,
+            button: Button::Left,
+            modifiers,
+            hold_ms,
+        };
+        assert_eq!(action_summary(&click(vec![], 0)), "click (1, 2) left");
+        assert_eq!(
+            action_summary(&click(vec![], 400)),
+            "click (1, 2) left hold=400ms"
+        );
+        assert_eq!(
+            action_summary(&click(vec![ClickModifier::Ctrl], 300)),
+            "click (1, 2) left ctrl hold=300ms"
         );
     }
 

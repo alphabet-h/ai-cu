@@ -49,10 +49,10 @@ use crate::runner::{DeviceFactory, load_policy, require_dpi, sentinel_paths};
 use crate::script::{
     Action, ActionKind, Button, ClickModifier, DEFAULT_DRAG_MS, DEFAULT_DRAG_STEPS,
     DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS,
-    DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter, MAX_KEY_INTERVAL_MS,
-    MAX_KEY_REPEAT, MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MAX_TRACE_NAME_CHARS,
-    MAX_TRACE_NAMES, MIN_STABLE_MS, OnError, Pos, Region, ResizeArea, SCRIPT_VERSION, Script,
-    WindowTarget,
+    DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter, MAX_CLICK_HOLD_MS,
+    MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS,
+    MAX_TRACE_NAME_CHARS, MAX_TRACE_NAMES, MIN_STABLE_MS, OnError, Pos, Region, ResizeArea,
+    SCRIPT_VERSION, Script, WindowTarget,
 };
 
 pub const SERVER_NAME: &str = "ai-cu";
@@ -438,6 +438,16 @@ fn schema_button() -> Value {
     json!({ "type": "string", "enum": ["left", "right", "middle"], "description": "ボタン (既定 left)" })
 }
 
+/// click の `hold_ms` (D-181)。道具 click と run の操作の click の両方で使う。上限と説明の数は script の定数から作る
+fn schema_click_hold() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "maximum": MAX_CLICK_HOLD_MS,
+        "description": format!("押してから離すまで待つミリ秒 (既定 0、{MAX_CLICK_HOLD_MS} まで)。押した瞬間に描き直すアプリで人の押下に近づける。1 以上は押下と離しを分けて送り、間は押したまま (修飾キーも)"),
+    })
+}
+
 /// click / double_click の `modifiers` (D-137)。名前の並びは `ClickModifier::ALL` の正規の順
 fn schema_modifiers() -> Value {
     json!({
@@ -705,7 +715,7 @@ fn schema_action() -> Value {
         "type": "object",
         "description": "操作 (type で種類を選ぶ)。未知のフィールドは拒否",
         "oneOf": [
-            { "type": "object", "additionalProperties": false, "properties": { "type": t("click"), "x": schema_int("X"), "y": schema_int("Y"), "button": schema_button(), "modifiers": schema_modifiers() }, "required": ["type", "x", "y"] },
+            { "type": "object", "additionalProperties": false, "properties": { "type": t("click"), "x": schema_int("X"), "y": schema_int("Y"), "button": schema_button(), "modifiers": schema_modifiers(), "hold_ms": schema_click_hold() }, "required": ["type", "x", "y"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("double_click"), "x": schema_int("X"), "y": schema_int("Y"), "button": schema_button(), "modifiers": schema_modifiers() }, "required": ["type", "x", "y"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("drag"), "from": point, "to": point, "button": schema_button(), "steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "補間の回数 (既定 20)" }, "duration_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "description": "全体の時間 (既定 300)" } }, "required": ["type", "from", "to"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("move"), "x": schema_int("X"), "y": schema_int("Y") }, "required": ["type", "x", "y"] },
@@ -870,9 +880,9 @@ pub fn tools() -> Vec<Value> {
             "click",
             "クリック",
             &format!(
-                "座標 (物理ピクセル) をクリックする。座標は find の center か windows の rect から取る。Ctrl / Shift / Alt を押したままのクリックは modifiers。{STEP_NOTE}。{LEAD_NOTE}"
+                "座標 (物理ピクセル) をクリックする。座標は find の center か windows の rect から取る。Ctrl / Shift / Alt を押したままのクリックは modifiers。押して保ってから離すなら hold_ms。{STEP_NOTE}。{LEAD_NOTE}"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "x": schema_int("X (物理ピクセル。負でもよい)"), "y": schema_int("Y"), "button": schema_button(), "modifiers": schema_modifiers() })), "required": ["x", "y"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "x": schema_int("X (物理ピクセル。負でもよい)"), "y": schema_int("Y"), "button": schema_button(), "modifiers": schema_modifiers(), "hold_ms": schema_click_hold() })), "required": ["x", "y"] }),
             input_tool(false),
         ),
         tool(
@@ -1062,6 +1072,25 @@ struct ClickArgs {
     #[serde(default)]
     button: Button,
     /// 押したままクリックする修飾キー (D-137)。重複は形の検査 (3) が断る
+    #[serde(default)]
+    modifiers: Vec<ClickModifier>,
+    /// 押してから離すまで待つミリ秒 (D-181)。上限は形の検査 (3) が断る
+    #[serde(default)]
+    hold_ms: u64,
+    shot: Option<ShotArgs>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// 道具 double_click の引数。`hold_ms` を持たないので、渡すと未知のフィールドで usage (2) になる (D-181)。
+/// serde の flatten は deny_unknown_fields と組めないので、`ClickArgs` と欄を分けて書く
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoubleClickArgs {
+    x: i32,
+    y: i32,
+    #[serde(default)]
+    button: Button,
     #[serde(default)]
     modifiers: Vec<ClickModifier>,
     shot: Option<ShotArgs>,
@@ -2306,22 +2335,24 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 let a: ClipboardArgs = parse_args(args)?;
                 step(Action::Clipboard { text: a.text }, a.shot, a.dry_run, ctx)
             }
-            "click" | "double_click" => {
+            "click" => {
                 let a: ClickArgs = parse_args(args)?;
-                let action = if name == "click" {
-                    Action::Click {
-                        x: a.x,
-                        y: a.y,
-                        button: a.button,
-                        modifiers: a.modifiers,
-                    }
-                } else {
-                    Action::DoubleClick {
-                        x: a.x,
-                        y: a.y,
-                        button: a.button,
-                        modifiers: a.modifiers,
-                    }
+                let action = Action::Click {
+                    x: a.x,
+                    y: a.y,
+                    button: a.button,
+                    modifiers: a.modifiers,
+                    hold_ms: a.hold_ms,
+                };
+                step(action, a.shot, a.dry_run, ctx)
+            }
+            "double_click" => {
+                let a: DoubleClickArgs = parse_args(args)?;
+                let action = Action::DoubleClick {
+                    x: a.x,
+                    y: a.y,
+                    button: a.button,
+                    modifiers: a.modifiers,
                 };
                 step(action, a.shot, a.dry_run, ctx)
             }
@@ -3685,6 +3716,132 @@ mod tests {
                 .unwrap();
             check(&format!("run.{kind}"), &item["properties"]["modifiers"]);
         }
+    }
+
+    /// click の `hold_ms` (D-181) は道具 click と run の操作の click の inputSchema にあり、上限は定数と同じ。
+    /// double_click には道具にも run の操作にも無い
+    #[test]
+    fn mcp_click_hold_schema_matches_constant() {
+        let all = tools();
+        let tool = |name: &str| all.iter().find(|t| t["name"] == name).unwrap().clone();
+        let check = |where_: &str, h: &Value| {
+            assert_eq!(h["type"], "integer", "{where_}: {h}");
+            assert_eq!(h["minimum"], 0, "{where_}: {h}");
+            assert_eq!(h["maximum"], MAX_CLICK_HOLD_MS, "{where_}: {h}");
+            let desc = h["description"].as_str().unwrap();
+            assert!(
+                desc.contains(&MAX_CLICK_HOLD_MS.to_string()),
+                "{where_}: {desc}"
+            );
+        };
+        let click = tool("click");
+        check("click", &click["inputSchema"]["properties"]["hold_ms"]);
+        assert!(
+            click["description"].as_str().unwrap().contains("hold_ms"),
+            "{click}"
+        );
+        assert!(
+            tool("double_click")["inputSchema"]["properties"]
+                .get("hold_ms")
+                .is_none()
+        );
+        let run = tool("run");
+        let items = run["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let item = |kind: &str| {
+            items
+                .iter()
+                .find(|i| i["properties"]["type"]["const"] == kind)
+                .unwrap()
+                .clone()
+        };
+        check("run.click", &item("click")["properties"]["hold_ms"]);
+        assert!(item("double_click")["properties"].get("hold_ms").is_none());
+    }
+
+    /// 道具 click の `hold_ms` は Action に渡り、dry_run の計画が押下の束・待ち・離しの束の 3 手順になる。
+    /// 上限を超えると形の検査の 3 (invalid_script)。どちらも何も送らない (D-181)
+    #[test]
+    fn mcp_click_hold_plans_three_steps_and_over_limit_is_invalid_script() {
+        let dir = unique_temp_dir("mcp-click-hold");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::default();
+        let locator = TripwireLocator;
+        let world = World::new().shared();
+        let mut devices = DesktopOnly(world.clone());
+        let mut disk = MemoryImages::default();
+        let mut s = Server::new(
+            paths(&floor),
+            &env,
+            &locator,
+            &mut devices,
+            &mut disk,
+            Ok(()),
+            Vec::new(),
+            Arc::new(Inbox::default()),
+        );
+        let r = reply(
+            &mut s,
+            &call(
+                1,
+                "click",
+                json!({ "x": 10, "y": 10, "hold_ms": 300, "dry_run": true }),
+            ),
+        );
+        assert_eq!(exit_code(&r), 0, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["dry_run"], true, "{v}");
+        let steps = v["plan"][0]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3, "{v}");
+        assert_eq!(steps[1], json!({ "step": "sleep", "ms": 300 }), "{v}");
+        let r = reply(
+            &mut s,
+            &call(
+                2,
+                "click",
+                json!({ "x": 10, "y": 10, "hold_ms": MAX_CLICK_HOLD_MS + 1, "dry_run": true }),
+            ),
+        );
+        assert_eq!(exit_code(&r), 3, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["error"]["code"], "invalid_script", "{v}");
+        assert!(
+            v["issues"]
+                .to_string()
+                .contains(&MAX_CLICK_HOLD_MS.to_string()),
+            "{v}"
+        );
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// 道具 double_click に `hold_ms` を渡すと未知の引数で usage (2)。入力は何も送らない (D-181)
+    #[test]
+    fn mcp_double_click_hold_is_usage() {
+        let dir = unique_temp_dir("mcp-dblclick-hold");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::default();
+        let locator = TripwireLocator;
+        let world = World::new().shared();
+        let mut devices = DesktopOnly(world.clone());
+        let mut disk = MemoryImages::default();
+        let mut s = Server::new(
+            paths(&floor),
+            &env,
+            &locator,
+            &mut devices,
+            &mut disk,
+            Ok(()),
+            Vec::new(),
+            Arc::new(Inbox::default()),
+        );
+        let r = reply(
+            &mut s,
+            &call(1, "double_click", json!({ "x": 1, "y": 1, "hold_ms": 300 })),
+        );
+        assert_eq!(exit_code(&r), 2, "{r}");
+        assert_eq!(text_json(&r)["error"]["code"], "usage", "{r}");
+        assert!(world.borrow().sent.is_empty());
     }
 
     /// 未知の修飾キーは、一手ずつの道具でも run でも引数の誤り (2)。入力の装置は作らない (D-137)

@@ -1425,6 +1425,9 @@ struct MouseCheck {
 /// - 束の後に新しく押されたままになるボタン (drag の押下) があれば、それより後で最初にそのボタンを離すマウスの束の
 ///   点 (離す点 = ドロップの点) を、押下の束の前に読む。押下の束のガードはこの点を見ないので `guard_first` は真
 /// - 同じ束に両方当たれば、右クリックの方を先に並べる。点の無い束 (今のカーソル位置) は読まない
+/// - 押して保つ click の形 (`hold_click_shape`) では離す点を読まない (D-181)。押下と離しが別の束になっても、
+///   保たない click と同じ判定 (右は押す点を読み、左と中は読まず断らない。D-149) にする。drag は `from` と `to`
+///   が同じでも補間の移動の束が間に入るので、今までどおり離す点を読む
 fn password_mouse_checks(steps: &[Step]) -> Vec<MouseCheck> {
     fn mouse_batch(s: &Step) -> Option<(Option<Point>, &[InputEvent])> {
         match s {
@@ -1435,6 +1438,7 @@ fn password_mouse_checks(steps: &[Step]) -> Vec<MouseCheck> {
             _ => None,
         }
     }
+    let hold_click = hold_click_shape(steps);
     let mut out = Vec::new();
     let mut held: Vec<Button> = Vec::new();
     for (j, s) in steps.iter().enumerate() {
@@ -1463,6 +1467,9 @@ fn password_mouse_checks(steps: &[Step]) -> Vec<MouseCheck> {
         for b in &held {
             remove_one(&mut new, b);
         }
+        if hold_click {
+            new.clear();
+        }
         for b in new {
             let drop = steps[j + 1..].iter().find_map(|s| {
                 let (first, events) = mouse_batch(s)?;
@@ -1484,6 +1491,40 @@ fn password_mouse_checks(steps: &[Step]) -> Vec<MouseCheck> {
         held = after;
     }
     out
+}
+
+/// 1 つの操作の手順が押して保つ click の形か (D-181)。形は「押下の束 → 待ち → 離しの束」で、
+/// どちらもマウスの束で点が同じ、押下の束が新しくボタンを押したままにし、離しの束が移動を含まずにそのボタンを
+/// 離す (押下と離しの間に移動の束が無い)。計画 (`plan::plan` の `Action::Click` の `hold_ms` が 1 以上) が作る形で、
+/// パスワード欄の判定 (`password_mouse_checks`) と、押している最中の 7 の次の手 (`Ctx::hold_click`) が共有する。
+/// drag は `from` と `to` が同じでも補間の移動の束が間に入るので、この形にならない。
+/// 離しの束の後には待ちだけを許す: 実行器が受け取る手順には、次の操作が type か key なら
+/// `plan::settle_before_next` の待ち (`CLICK_SETTLE_MS`) が末尾に足されている (validate が足す。D-059)
+fn hold_click_shape(steps: &[Step]) -> bool {
+    let [
+        Step::Batch {
+            target: Target::Mouse { points: press_at },
+            events: press,
+        },
+        Step::Sleep { .. },
+        Step::Batch {
+            target: Target::Mouse { points: release_at },
+            events: release,
+        },
+        rest @ ..,
+    ] = steps
+    else {
+        return false;
+    };
+    let held = held_after(&[], press);
+    rest.iter().all(|s| matches!(s, Step::Sleep { .. }))
+        && !press_at.is_empty()
+        && press_at == release_at
+        && !held.is_empty()
+        && !release
+            .iter()
+            .any(|e| matches!(e, InputEvent::MoveTo { .. }))
+        && held_after(&held, release).is_empty()
 }
 
 impl State {
@@ -1564,26 +1605,16 @@ impl State {
         self.record_downs(events);
     }
 
-    /// 押したままを解くためのバッチの列: キーを離す / 最後に確かめた点へ戻る / ボタンを離す。
+    /// 押したままを解くためのバッチの列: 最後に確かめた点へ戻る / ボタンを離す / キーを離す。
     /// ボタンを押したまま止まった (ドラッグの途中など) ときは、利用者がカーソルを動かした先で離すと、
     /// 確かめていない場所にドロップしうる。最後にガードを通った点へ戻してから離す。
+    /// ボタンを先に離すのは、押して保つ修飾キーつきの click (D-181) が保つ間に止められたとき、押下と同じ修飾の
+    /// まま離しを届けるため (キーを先に離すと、修飾つきのクリックがただのクリックとして決まりうる)。
+    /// 離す方向だけを送り、抑えのキー (0xE8) は送らない (D-137)。だから保つ Alt クリックの停止では Alt が抑え
+    /// なしで離れる (限界。D-181)。
     /// 各バッチは別々に送り、1 つが拒否されても残りは送る。
     fn release_batches(&self) -> Vec<Vec<InputEvent>> {
         let mut out = Vec::new();
-        let mut keys = Vec::new();
-        for &(vk, extended) in self.held_keys.iter().rev() {
-            keys.push(InputEvent::Key {
-                vk,
-                down: false,
-                extended,
-            });
-        }
-        for &unit in self.held_units.iter().rev() {
-            keys.push(InputEvent::Unicode { unit, down: false });
-        }
-        if !keys.is_empty() {
-            out.push(keys);
-        }
         if !self.held_buttons.is_empty() {
             if let Some(p) = self.expected {
                 out.push(vec![InputEvent::move_to(p)]);
@@ -1598,6 +1629,20 @@ impl State {
                     })
                     .collect(),
             );
+        }
+        let mut keys = Vec::new();
+        for &(vk, extended) in self.held_keys.iter().rev() {
+            keys.push(InputEvent::Key {
+                vk,
+                down: false,
+                extended,
+            });
+        }
+        for &unit in self.held_units.iter().rev() {
+            keys.push(InputEvent::Unicode { unit, down: false });
+        }
+        if !keys.is_empty() {
+            out.push(keys);
         }
         out
     }
@@ -1662,6 +1707,9 @@ struct Ctx<'h> {
     partial: bool,
     /// 今の操作で送り終えた入力の束の数 (D-168)。各操作の頭で 0 にする。repeat の key の `keys_sent` に使う
     batches_sent: usize,
+    /// 今の操作が押して保つ click の形か (`hold_click_shape`。D-181)。各操作の頭で決める。真なら、押している最中の
+    /// 7 の次の手を drag の途中の文 (`DragGuardMidway`) に置き換えない (押している最中の判定そのものは変えない)
+    hold_click: bool,
     shots: Vec<ShotInfo>,
     focused: Vec<FocusInfo>,
     closed: Vec<CloseInfo>,
@@ -2042,6 +2090,7 @@ impl Executor<'_> {
             executed: 0,
             partial: false,
             batches_sent: 0,
+            hold_click: false,
             shots: Vec::new(),
             focused: Vec::new(),
             closed: Vec::new(),
@@ -2185,6 +2234,7 @@ impl Executor<'_> {
         for (i, steps) in plans.iter().enumerate() {
             ctx.partial = false;
             ctx.batches_sent = 0;
+            ctx.hold_click = hold_click_shape(steps);
             // パスワード欄の判定は、操作ごとに最初のキーの束と、フォーカスを動かしうるキー (Tab と Enter) を
             // 送った後の次のキーの束で行う (D-090)
             let mut password_checked = false;
@@ -2648,7 +2698,7 @@ impl Executor<'_> {
 
     /// 1 つの束のガードの組 (D-033、D-137)。キーのイベントを含むマウスの束 (修飾キーつきのクリック) なら、先に
     /// 前面の窓を確かめ (修飾キーは前面の窓に届く。前面の窓は捨てる)、続いて束の `guard`。ドラッグの途中の 7 は
-    /// 次の手を置き換える (D-132)。束の最初のガードと、パスワード欄の判定 (D-149) で読んだ後の取り直しが共有する
+    /// 次の手を置き換える (D-132。押して保つ click の離しの束では置き換えない。D-181)。束の最初のガードと、パスワード欄の判定 (D-149) で読んだ後の取り直しが共有する
     fn batch_guard(
         &self,
         target: &Target,
@@ -2665,11 +2715,11 @@ impl Executor<'_> {
                     "修飾キーつきのクリックは前面の窓にも修飾キーが届くので前面も確かめる: {}",
                     e.message
                 );
-                mid_drag_hint(e, mid_drag, target, ctx.surface)
+                mid_drag_hint(e, mid_drag && !ctx.hold_click, target, ctx.surface)
             })?;
         }
         self.guard(target, ctx)
-            .map_err(|e| mid_drag_hint(e, mid_drag, target, ctx.surface))
+            .map_err(|e| mid_drag_hint(e, mid_drag && !ctx.hold_click, target, ctx.surface))
     }
 
     /// 束の最初のガード。`batch_guard` が断り、それが同じ実行の focus の直後の過渡 (`focus_transient`) なら、
@@ -4652,7 +4702,7 @@ mod tests {
     }
 
     /// 修飾キーつきのクリックの束の送信が OS の誤りで失敗しても、後始末は修飾キーを離す。後始末は離す方向だけで、
-    /// 押下 (抑えの 0xE8 も) を送らない (D-019、D-137)
+    /// 押下 (抑えの 0xE8 も) を送らない (D-019、D-137)。順はボタン → キー (D-181 で後始末の順を変えた)
     #[test]
     fn modifier_click_releases_modifiers_after_send_failure() {
         let world = World::new().shared();
@@ -4686,17 +4736,17 @@ mod tests {
             extended: false,
         };
         assert_eq!(w.sent.len(), 3, "{:?}", w.sent);
-        // (1) キーを離す束 (離す方向だけ。抑えの 0xE8 の離しが入るのは許す)
-        assert!(w.sent[0].iter().all(|e| e.is_release()), "{:?}", w.sent[0]);
-        assert!(w.sent[0].contains(&key_up(0x12)), "{:?}", w.sent[0]);
-        assert!(w.sent[0].contains(&key_up(0x10)), "{:?}", w.sent[0]);
-        // (2) クリックの点への移動 (3) ボタンを離す
-        assert_eq!(w.sent[1], vec![InputEvent::MoveTo { x: 30, y: 40 }]);
+        // (1) クリックの点への移動 (2) ボタンを離す
+        assert_eq!(w.sent[0], vec![InputEvent::MoveTo { x: 30, y: 40 }]);
         assert!(
-            matches!(w.sent[2][..], [InputEvent::Button { down: false, .. }]),
+            matches!(w.sent[1][..], [InputEvent::Button { down: false, .. }]),
             "{:?}",
-            w.sent[2]
+            w.sent[1]
         );
+        // (3) キーを離す束 (離す方向だけ。抑えの 0xE8 の離しが入るのは許す)
+        assert!(w.sent[2].iter().all(|e| e.is_release()), "{:?}", w.sent[2]);
+        assert!(w.sent[2].contains(&key_up(0x12)), "{:?}", w.sent[2]);
+        assert!(w.sent[2].contains(&key_up(0x10)), "{:?}", w.sent[2]);
         assert!(
             !w.all_events()
                 .iter()
@@ -8163,6 +8213,7 @@ mod tests {
                     executed: 0,
                     partial: false,
                     batches_sent: 0,
+                    hold_click: false,
                     shots: Vec::new(),
                     focused: focused.to_vec(),
                     closed: Vec::new(),
@@ -11382,6 +11433,7 @@ mod tests {
             executed: 0,
             partial: false,
             batches_sent: 0,
+            hold_click: false,
             shots: Vec::new(),
             focused: Vec::new(),
             closed: Vec::new(),
@@ -11885,6 +11937,376 @@ mod tests {
                     guard_first: true
                 }
             ]
+        );
+    }
+
+    /// 押して保つ click (D-181) の操作の JSON
+    fn hold_click(button: &str, modifiers: &str) -> String {
+        format!(r#"{{"type":"click","x":10,"y":10,"button":"{button}","hold_ms":300{modifiers}}}"#)
+    }
+
+    const DRAG_SAME_POINT: &str =
+        r#"{"type":"drag","from":{"x":10,"y":10},"to":{"x":10,"y":10},"steps":2,"duration_ms":40}"#;
+
+    fn plan_of(action: &str) -> Vec<Step> {
+        crate::plan::plan(&script(action).actions[0]).unwrap()
+    }
+
+    /// 保つ click の形は計画の「押下の束 → 待ち → 離しの束」だけ。保たない click、double_click、同じ点の drag
+    /// (補間の移動の束が間に入る) は当たらない (D-181)
+    #[test]
+    fn hold_click_shape_matches_only_hold_click_plan() {
+        for b in ["left", "right", "middle"] {
+            assert!(hold_click_shape(&plan_of(&hold_click(b, ""))), "{b}");
+            let m = hold_click(b, r#","modifiers":["ctrl","shift"]"#);
+            assert!(hold_click_shape(&plan_of(&m)), "{m}");
+            // 次が type か key なら、validate が離しの束の後に待ちを足す (D-059)
+            let mut settled = plan_of(&hold_click(b, ""));
+            settled.push(Step::Sleep {
+                ms: crate::plan::CLICK_SETTLE_MS,
+            });
+            assert!(hold_click_shape(&settled), "{b} + settle");
+            // 待ち以外の手順が続けば当たらない
+            let mut more = plan_of(&hold_click(b, ""));
+            more.push(more[0].clone());
+            assert!(!hold_click_shape(&more), "{b} + batch");
+        }
+        for action in [
+            r#"{"type":"click","x":10,"y":10}"#,
+            r#"{"type":"click","x":10,"y":10,"modifiers":["ctrl"]}"#,
+            r#"{"type":"double_click","x":10,"y":10}"#,
+            DRAG_SAME_POINT,
+            DRAG_4,
+        ] {
+            assert!(!hold_click_shape(&plan_of(action)), "{action}");
+        }
+    }
+
+    /// 保つ click のパスワード欄の判定の点は保たない click と同じ: 左と中は読まず、右は押す点 (D-149、D-181)。
+    /// 同じ点の drag は今までどおり離す点 (ドロップ) を読む
+    #[test]
+    fn password_mouse_checks_hold_click_like_unheld_click() {
+        let p = Point::new(10, 10);
+        assert!(checks_of(&hold_click("left", "")).is_empty());
+        assert!(checks_of(&hold_click("middle", "")).is_empty());
+        assert!(checks_of(&hold_click("left", r#","modifiers":["ctrl"]"#)).is_empty());
+        assert_eq!(
+            checks_of(&hold_click("right", "")),
+            vec![MouseCheck {
+                step: 0,
+                point: p,
+                guard_first: false
+            }]
+        );
+        assert_eq!(
+            checks_of(DRAG_SAME_POINT),
+            vec![MouseCheck {
+                step: 2,
+                point: p,
+                guard_first: true
+            }]
+        );
+    }
+
+    /// 保つ click は押下の束と離しの束の 2 回で送り、その間に hold_ms の待ちがある (D-181)
+    #[test]
+    fn hold_click_sends_press_then_release_after_hold() {
+        let world = World::new().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&hold_click("left", "")),
+        );
+        assert_eq!(r.unwrap().executed, 1);
+        let w = world.borrow();
+        let left = |down| InputEvent::Button {
+            button: Button::Left,
+            down,
+        };
+        assert_eq!(
+            w.sent,
+            vec![
+                vec![InputEvent::MoveTo { x: 10, y: 10 }, left(true)],
+                vec![left(false)],
+            ]
+        );
+        assert!(
+            w.sent_at_ms[1] - w.sent_at_ms[0] >= 300,
+            "{:?}",
+            w.sent_at_ms
+        );
+    }
+
+    /// 保つ間に人がカーソルを動かして止まれば、後始末は押した点へ戻ってボタンを離す。partial は真 (D-181)
+    #[test]
+    fn hold_click_stopped_during_hold_releases_button() {
+        let mut w = World::new();
+        w.user_moves.push((0, Point::new(2000, 1500)));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&hold_click("left", "")),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(progress(&e)["executed"], 0);
+        assert_eq!(progress(&e)["partial"], true);
+        let w = world.borrow();
+        assert_eq!(
+            w.sent[1..],
+            [
+                vec![InputEvent::MoveTo { x: 10, y: 10 }],
+                vec![InputEvent::Button {
+                    button: Button::Left,
+                    down: false
+                }],
+            ],
+            "{:?}",
+            w.sent
+        );
+    }
+
+    /// 修飾キーつきの保つ click が保つ間に止まれば、後始末はボタンを先に離してから修飾キーを離す。後始末は
+    /// 離す方向だけで、抑えのキー (0xE8) も押下も送らない (D-137、D-181)
+    #[test]
+    fn hold_modifier_click_stopped_releases_button_before_keys() {
+        let mut w = World::new();
+        w.user_moves.push((0, Point::new(2000, 1500)));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&hold_click("left", r#","modifiers":["ctrl"]"#)),
+        );
+        assert_eq!(r.unwrap_err().kind, ErrorKind::Stopped);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 4, "{:?}", w.sent);
+        assert_eq!(
+            w.sent[1..],
+            [
+                vec![InputEvent::MoveTo { x: 10, y: 10 }],
+                vec![InputEvent::Button {
+                    button: Button::Left,
+                    down: false
+                }],
+                vec![InputEvent::Key {
+                    vk: 0x11,
+                    down: false,
+                    extended: false
+                }],
+            ],
+            "{:?}",
+            w.sent
+        );
+        assert!(
+            w.sent[1..]
+                .iter()
+                .flatten()
+                .all(|e| e.is_release() || matches!(e, InputEvent::MoveTo { .. })),
+            "後始末は離す方向だけ: {:?}",
+            w.sent
+        );
+    }
+
+    /// 保つ click の離しの束が点の下の窓のガードで断られたら 7。押したボタンは後始末で離し、hint は drag の途中の
+    /// 文に差し替えない (元のマウスのガードの文。D-181)
+    #[test]
+    fn hold_click_release_refused_under_point_keeps_mouse_hint() {
+        let mut w = World::new();
+        w.windows_at = vec![(Rect::new(0, 0, 3000, 2000), chrome())];
+        // 押下の束のガード (t = 0) の後、保つ間に点の下が許可の外の窓になる
+        w.windows_at_from_ms = Some(1);
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &script(&hold_click("left", "")),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.contains("partial=true"), "{h}");
+        assert!(
+            !h.ends_with(hint(Hint::DragGuardMidway, Surface::Cli)),
+            "{h}"
+        );
+        assert!(h.ends_with(hint(Hint::MouseGuard, Surface::Cli)), "{h}");
+        assert_eq!(progress(&e)["partial"], true);
+        let w = world.borrow();
+        assert!(w.sent.iter().any(|b| b.contains(&InputEvent::Button {
+            button: Button::Left,
+            down: true
+        })));
+        assert!(
+            is_button(w.sent.last().unwrap(), false),
+            "押したボタンは離す: {:?}",
+            w.sent
+        );
+    }
+
+    /// 修飾キーつきの保つ click の離しの束が前面のガードで断られても 7 で、hint は drag の途中の文に差し替えない。
+    /// 後始末はボタン → 修飾キーの順に離す (D-181)
+    #[test]
+    fn hold_modifier_click_release_refused_by_foreground_keeps_hint() {
+        let mut w = World::new();
+        w.foreground_after_sends.push((0, chrome()));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &script(&hold_click("left", r#","modifiers":["ctrl"]"#)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert!(e.message.contains("修飾キーつきのクリック"), "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.contains("partial=true"), "{h}");
+        assert!(
+            !h.ends_with(hint(Hint::DragGuardMidway, Surface::Cli)),
+            "{h}"
+        );
+        assert!(h.ends_with(hint(Hint::KeyboardGuard, Surface::Cli)), "{h}");
+        let w = world.borrow();
+        let n = w.sent.len();
+        assert_eq!(
+            w.sent[n - 2..],
+            [
+                vec![InputEvent::Button {
+                    button: Button::Left,
+                    down: false
+                }],
+                vec![InputEvent::Key {
+                    vk: 0x11,
+                    down: false,
+                    extended: false
+                }],
+            ],
+            "{:?}",
+            w.sent
+        );
+    }
+
+    /// 保つ左と中のクリックは、点がパスワード欄でも読まず断らない (保たない click と同じ。D-149、D-181)
+    #[test]
+    fn password_point_not_read_for_hold_left_and_middle_click() {
+        for b in ["left", "middle"] {
+            let world = pt_world(Ok(Some(true)));
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&hold_click(b, "")),
+            );
+            r.unwrap_or_else(|e| panic!("{b}: {e}"));
+            let w = world.borrow();
+            assert_eq!(w.sent.len(), 2, "{b}: {:?}", w.sent);
+            assert_eq!(w.point_password_calls, 0, "{b}");
+        }
+    }
+
+    /// 保つ右クリックは押す点を読み、パスワード欄なら何も押さずに 4。同じ点の drag は今までどおり離す点で断る
+    #[test]
+    fn password_point_refuses_hold_right_click_and_same_point_drag() {
+        for action in [hold_click("right", ""), DRAG_SAME_POINT.to_string()] {
+            let world = pt_world(Ok(Some(true)));
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&action),
+            );
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::PolicyDenied, "{action}: {e}");
+            assert_eq!(
+                e.deny.as_ref().map(|d| d.rule),
+                Some("general.password_input")
+            );
+            let w = world.borrow();
+            assert_eq!(
+                w.point_password_points,
+                vec![Point::new(10, 10)],
+                "{action}"
+            );
+            assert!(!sent_button_down(&w), "{action}: {:?}", w.sent);
+        }
+    }
+
+    /// 保つ左クリックの次が type なら、validate が足す待ち (D-059) が手順の末尾にあっても保つ click と判定する。
+    /// 点がパスワード欄でも click は読まずに押して離し、断りは type の側 (フォーカスの判定) で起きる (D-181)
+    #[test]
+    fn password_point_not_read_for_hold_click_followed_by_type() {
+        let mut w = World::new();
+        w.point_password = Ok(Some(true));
+        w.focused_password = Ok(Some(true));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(
+                r#"{},{{"type":"type","text":"ab"}}"#,
+                hold_click("left", "")
+            )),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PolicyDenied, "{e}");
+        assert_eq!(e.action_index, Some(1), "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.ends_with(hint(Hint::PasswordField, Surface::Cli)), "{h}");
+        assert_eq!(progress(&e)["executed"], 1);
+        let w = world.borrow();
+        assert_eq!(w.point_password_calls, 0);
+        let left = |down| InputEvent::Button {
+            button: Button::Left,
+            down,
+        };
+        assert_eq!(
+            w.sent,
+            vec![
+                vec![InputEvent::MoveTo { x: 10, y: 10 }, left(true)],
+                vec![left(false)],
+            ]
+        );
+    }
+
+    /// 保つ click の次が key でも (末尾に待ちが足される)、離しの束が点の下の窓のガードで断られたときの hint は
+    /// drag の途中の文に差し替えない (D-181)
+    #[test]
+    fn hold_click_followed_by_key_release_refused_keeps_mouse_hint() {
+        let mut w = World::new();
+        w.windows_at = vec![(Rect::new(0, 0, 3000, 2000), chrome())];
+        w.windows_at_from_ms = Some(1);
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &script(&format!(
+                r#"{},{{"type":"key","keys":"enter"}}"#,
+                hold_click("left", "")
+            )),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.action_index, Some(0), "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.contains("partial=true"), "{h}");
+        assert!(
+            !h.ends_with(hint(Hint::DragGuardMidway, Surface::Cli)),
+            "{h}"
+        );
+        assert!(h.ends_with(hint(Hint::MouseGuard, Surface::Cli)), "{h}");
+        let w = world.borrow();
+        assert!(
+            is_button(w.sent.last().unwrap(), false),
+            "押したボタンは離す: {:?}",
+            w.sent
         );
     }
 
@@ -13335,6 +13757,7 @@ mod tests {
             executed: 0,
             partial: false,
             batches_sent: 0,
+            hold_click: false,
             shots: Vec::new(),
             focused: Vec::new(),
             closed: Vec::new(),

@@ -33,9 +33,9 @@ use crate::script::{
     Action, ActionKind, Button, CLIPBOARD_MAX_CHARS, ClickModifier, DEFAULT_DRAG_MS,
     DEFAULT_DRAG_STEPS, DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE,
     DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter,
-    ErrorShot, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS,
-    MIN_STABLE_MS, OnError, Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION, Script, Settle,
-    WindowTarget,
+    ErrorShot, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS,
+    MAX_STABLE_MS, MIN_STABLE_MS, OnError, Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION,
+    Script, Settle, WindowTarget,
 };
 use crate::validate::{Validation, validate};
 
@@ -279,6 +279,9 @@ pub enum Command {
         /// 押したままクリックする修飾キー: ctrl, alt, shift (カンマ区切り)
         #[arg(long, value_name = "MODS", value_delimiter = ',', value_parser = parse_click_modifier)]
         modifiers: Vec<ClickModifier>,
+        /// 押してから離すまで待つミリ秒 (既定 0。範囲は操作列の形の検査で見る。D-181)
+        #[arg(long, value_name = "MS")]
+        hold_ms: Option<u64>,
         #[command(flatten)]
         step: StepOpts,
     },
@@ -694,12 +697,14 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             y,
             button,
             modifiers,
+            hold_ms,
             ..
         } => Action::Click {
             x: *x,
             y: *y,
             button: *button,
             modifiers: modifiers.clone(),
+            hold_ms: hold_ms.unwrap_or(0),
         },
         Command::DoubleClick {
             x,
@@ -2224,7 +2229,7 @@ pub fn schema() -> Value {
         "coordinates": "物理ピクセルのスクリーン座標 (仮想デスクトップ。スクリーンショットと同じ)",
         "unknown_fields": "拒否する",
         "actions": {
-            "click": { "x": "整数", "y": "整数", "button": "left | right | middle (既定 left)", "modifiers": modifiers },
+            "click": { "x": "整数", "y": "整数", "button": "left | right | middle (既定 left)", "modifiers": modifiers, "hold_ms": format!("押してから離すまで待つミリ秒 (既定 0、最大 {MAX_CLICK_HOLD_MS})。0 は押してすぐ離す (1 回で送る)。1 以上は押下と離しを分けて送り、間は押したまま (修飾キーも)。押した瞬間に描き直すアプリで人の押下に近づける") },
             "double_click": { "x": "整数", "y": "整数", "button": "left | right | middle (既定 left)", "modifiers": modifiers },
             "drag": { "from": point, "to": point, "button": "既定 left", "steps": "補間の回数 1..=1000 (既定 20)", "duration_ms": "全体の時間 (既定 300、最大 60000)" },
             "move": { "x": "整数", "y": "整数" },
@@ -2422,6 +2427,26 @@ mod tests {
             .find(|l| l.contains("`modifiers`") && l.contains("押したまま"))
             .expect("全文に modifiers と「押したまま」の行がある");
         assert!(line.contains("前面の窓も許可"), "{line}");
+        assert!(
+            !guide_summary().lines().any(|l| l == line),
+            "要点版に入っている: {line}"
+        );
+    }
+
+    /// 手引きの全文の操作列の節に、click は押してすぐ離し、押した後に描き直す UI では `hold_ms` で保つ、の 1 句がある。
+    /// 要点版は上限 (21000 バイト) のほぼ上限なので、その行は要点版には入れない (D-181)
+    #[test]
+    fn guide_full_mentions_click_hold_ms() {
+        let line = GUIDE
+            .lines()
+            .find(|l| l.contains("`hold_ms`") && l.contains("押して保つ"))
+            .expect("全文に hold_ms と「押して保つ」の行がある");
+        assert!(line.contains("`click` は押してすぐ離す"), "{line}");
+        let section = GUIDE.split("\n## ").find(|s| s.starts_with("操作列 JSON"));
+        assert!(
+            section.is_some_and(|s| s.lines().any(|l| l == line)),
+            "操作列 JSON の節に無い: {line}"
+        );
         assert!(
             !guide_summary().lines().any(|l| l == line),
             "要点版に入っている: {line}"
@@ -3028,6 +3053,7 @@ mod tests {
             y: 2,
             button: Button::Left,
             modifiers: vec![],
+            hold_ms: 0,
         };
         let s = step_with_shot(click.clone(), None);
         assert_eq!(s.version, SCRIPT_VERSION);
@@ -3081,6 +3107,7 @@ mod tests {
             y: 2,
             button: Button::Left,
             modifiers: vec![],
+            hold_ms: 0,
         };
         let spec = ShotSpec {
             path: "a.png".into(),
@@ -4648,6 +4675,11 @@ mod tests {
                 &["click", "1", "2", "--modifiers", "CTRL"],
                 r#"{"type":"click","x":1,"y":2,"modifiers":["ctrl"]}"#,
             ),
+            // hold_ms (D-181): 無ければ 0 (上の click の行)
+            (
+                &["click", "1", "2", "--hold-ms", "400"],
+                r#"{"type":"click","x":1,"y":2,"hold_ms":400}"#,
+            ),
             (
                 &[
                     "drag",
@@ -4806,6 +4838,64 @@ mod tests {
         }
     }
 
+    /// `click --hold-ms` は Action の hold_ms に写り、無ければ 0。double-click には無く使い方の誤り (2) (D-181)
+    #[test]
+    fn click_hold_ms_cli_maps_to_action() {
+        let hold_of = |args: &[&str]| {
+            let s = step_script(&parse(args).command.unwrap(), &mut "".as_bytes()).unwrap();
+            match &s.actions[0] {
+                Action::Click { hold_ms, .. } => *hold_ms,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(hold_of(&["click", "1", "2", "--hold-ms", "400"]), 400);
+        assert_eq!(hold_of(&["click", "1", "2"]), 0);
+        let e = Cli::try_parse_from(["ai-cu", "double-click", "1", "2", "--hold-ms", "400"])
+            .unwrap_err();
+        assert_eq!(e.kind(), clap::error::ErrorKind::UnknownArgument);
+        // 使い方の誤りは終了コード 2
+        let err = usage_error_for(&["double-click", "1", "2", "--hold-ms", "400"]);
+        assert_eq!(err.kind.exit_code(), 2);
+    }
+
+    /// `click --hold-ms` の dry-run の計画は束・待ち・束の 3 手順。上限の外は clap ではなく形の検査で 3 (D-181)
+    #[test]
+    fn click_hold_ms_cli_dry_run_plans_press_sleep_release() {
+        let dir = unique_temp_dir("cli-click-hold-dry");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let o = go(
+            &["click", "10", "10", "--hold-ms", "400", "--dry-run"],
+            &env,
+            "",
+            &mut NoDevices,
+            (false, false),
+        );
+        match o {
+            Outcome::Json { code, value, .. } => {
+                assert_eq!(code, 0, "{value}");
+                assert_eq!(value["batches"], 2, "{value}");
+                let steps = value["plan"][0]["steps"].as_array().unwrap();
+                let kinds: Vec<&str> = steps.iter().map(|s| s["step"].as_str().unwrap()).collect();
+                assert_eq!(kinds, ["batch", "sleep", "batch"], "{value}");
+                assert_eq!(steps[1]["ms"], 400, "{value}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let over = (MAX_CLICK_HOLD_MS + 1).to_string();
+        assert_eq!(
+            go(
+                &["click", "10", "10", "--hold-ms", &over, "--dry-run"],
+                &env,
+                "",
+                &mut NoDevices,
+                (false, false)
+            )
+            .code(),
+            Some(3)
+        );
+    }
+
     /// `--modifiers win` は使い方の誤り (2)。win は使えない修飾キー (D-137)
     #[test]
     fn click_modifiers_cli_rejects_win() {
@@ -4845,6 +4935,19 @@ mod tests {
             }
             assert!(text.contains(CLICK_MODIFIERS_NOTE), "{action}: {text}");
         }
+    }
+
+    /// `schema()` の click に hold_ms があり、上限は script の定数と合う。double_click には無い (D-181)
+    #[test]
+    fn schema_click_lists_hold_ms_from_constant() {
+        let s = schema();
+        let hold = s["actions"]["click"]["hold_ms"].as_str().unwrap();
+        assert!(hold.contains("既定 0"), "{hold}");
+        assert!(
+            hold.contains(&format!("最大 {MAX_CLICK_HOLD_MS}")),
+            "{hold}"
+        );
+        assert!(s["actions"]["double_click"].get("hold_ms").is_none());
     }
 
     #[test]
