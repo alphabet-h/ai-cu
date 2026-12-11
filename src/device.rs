@@ -156,6 +156,18 @@ pub struct WindowGeometry {
     pub hung: bool,
 }
 
+/// 窓の表示の状態を変える要求の種類 (`Desktop::show_window`。`minimize` と `restore` が使う。D-182)。
+/// 実装置では順に `SW_MINIMIZE`、`SW_SHOWMINNOACTIVE`、`SW_SHOWNOACTIVATE` を `ShowWindowAsync` に渡す
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShowCmd {
+    /// 最小化し、Z 順で次の最上位の窓を活性にする (`SW_MINIMIZE`。人の最小化のボタンと同じ。前面の窓に使う)
+    Minimize,
+    /// 最小化し、活性を動かさない (`SW_SHOWMINNOACTIVE`。前面でない窓に使う)
+    MinimizeNoActivate,
+    /// 最小化や最大化の前の大きさと位置で見せ、活性を動かさない (`SW_SHOWNOACTIVATE`。`restore` が使う)
+    ShowNoActivate,
+}
+
 /// クリップボードに文字を置いた結果 (`Desktop::set_clipboard_text`。D-157)。開く前の失敗 (形式の登録、置き場の確保、
 /// 持ち主の窓) と、開いた後の `EmptyClipboard` 自身の失敗は `Err(BackendError::Os)` で、中身は変わらない
 /// (`EmptyClipboard` の失敗で中身が残るかは文書に無いので、変わっていない扱いにする。推定)
@@ -391,6 +403,10 @@ pub trait Desktop {
         outer_w: u32,
         outer_h: u32,
     ) -> Result<bool, BackendError>;
+    /// 窓の表示の状態を変える要求 (`cmd`) を 1 回、待たずに置く (`ShowWindowAsync`。D-182)。戻り値は要求を置けたか
+    /// (届いたかは `window_geometry` の `minimized` で読み直す)。窓が無い (閉じられた) なら `Ok(false)` (呼ぶ側は 12)、
+    /// それ以外の OS の失敗は `Err(BackendError::Os)` (8)。入力は送らない。前面を動かすのは `ShowCmd::Minimize` だけ
+    fn show_window(&self, hwnd: usize, cmd: ShowCmd) -> Result<bool, BackendError>;
     /// クリップボードに `text` (改行は呼ぶ側が CRLF にそろえたもの) を `CF_UNICODETEXT` で置き、Win+V の履歴と
     /// クラウドの同期から外す印を付ける (D-157)。入力は送らず、前面も Z 順も変えない。結果の形は `ClipboardSet`
     fn set_clipboard_text(&self, text: &str) -> Result<ClipboardSet, BackendError>;
