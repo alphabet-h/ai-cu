@@ -2494,17 +2494,21 @@ pub fn action_summary(a: &Action) -> String {
     }
 }
 
-/// 撮る対象の 1 語の要約 (画面の待ち。D-081): window はプロセス (と題名)、region は矩形、両方無ければ全画面
+/// 撮る対象の要約 (画面の待ち。D-081): window はプロセス (と題名)、region は矩形、
+/// 両方あれば「プロセス (と題名) 矩形」(窓の中の範囲。D-178)、両方無ければ全画面
 fn capture_target_summary(
     region: Option<&crate::script::Region>,
     window: Option<&crate::script::WindowTarget>,
 ) -> String {
+    let window_label = |w: &crate::script::WindowTarget| match &w.title {
+        Some(t) => format!("{} \"{t}\"", w.process),
+        None => w.process.clone(),
+    };
     match (region, window) {
-        (Some(r), _) => crate::geometry::Rect::from(*r).to_string(),
-        (None, Some(w)) => match &w.title {
-            Some(t) => format!("{} \"{t}\"", w.process),
-            None => w.process.clone(),
-        },
+        // window と一緒の region は窓の中の撮る範囲 (D-178)
+        (Some(r), Some(w)) => format!("{} {}", window_label(w), crate::geometry::Rect::from(*r)),
+        (Some(r), None) => crate::geometry::Rect::from(*r).to_string(),
+        (None, Some(w)) => window_label(w),
         (None, None) => "全画面".to_string(),
     }
 }
@@ -6631,6 +6635,36 @@ mod tests {
         };
         assert_eq!(action_summary(&key(20)), "key down ×20");
         assert_eq!(action_summary(&key(1)), "key down");
+    }
+
+    /// 撮る対象の要約: window と region が両方あれば「プロセス (題名) 矩形」(D-178)。片方だけと省略は今のまま
+    #[test]
+    fn capture_target_summary_shows_window_and_region_together() {
+        use crate::script::{Region, WindowTarget};
+        let region = Region {
+            x: 10,
+            y: 20,
+            w: 30,
+            h: 40,
+        };
+        let window = |title: Option<&str>| WindowTarget {
+            process: "notepad.exe".to_string(),
+            title: title.map(str::to_string),
+        };
+        assert_eq!(
+            capture_target_summary(Some(&region), Some(&window(None))),
+            "notepad.exe 10,20,30,40"
+        );
+        assert_eq!(
+            capture_target_summary(Some(&region), Some(&window(Some("メモ")))),
+            "notepad.exe \"メモ\" 10,20,30,40"
+        );
+        assert_eq!(capture_target_summary(Some(&region), None), "10,20,30,40");
+        assert_eq!(
+            capture_target_summary(None, Some(&window(None))),
+            "notepad.exe"
+        );
+        assert_eq!(capture_target_summary(None, None), "全画面");
     }
 
     #[test]

@@ -392,7 +392,14 @@ fn check_capture_target(
     issues: &mut Vec<Issue>,
 ) {
     match (region, window) {
-        (Some(r), _) => {
+        // region は画面の座標で撮る矩形。window と一緒なら窓の中の撮る範囲 (D-178): 矩形の規則と
+        // window の process の判定を両方前倒しする。窓に収まるかは実行時まで分からない
+        (Some(r), w) => {
+            if let Some(w) = w
+                && let Err(d) = policy.check_process(&w.process)
+            {
+                issues.push(Issue::denied(Some(i), d));
+            }
             let rect = Rect::from(*r);
             if let Some(s) = screen
                 && !s.contains_rect(&rect)
@@ -826,6 +833,64 @@ mod tests {
         let v = validate(&resize, &tight, None);
         assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
         assert!(v.issues[0].message.contains("resize"), "{:?}", v.issues);
+    }
+
+    /// window と region の併用 (D-178) は、region の矩形の規則と window の process の判定を両方行う。
+    /// 形の検査を通らない経路として `check_capture_target` を直に呼ぶ
+    #[test]
+    fn validate_capture_window_and_region_checks_both() {
+        let screen = Some(Rect::new(0, 0, 1920, 1080));
+        let target = |process: &str| WindowTarget {
+            process: process.to_string(),
+            title: None,
+        };
+        let issues_for = |p: &Policy, process: &str, region: Region| {
+            let mut issues = Vec::new();
+            check_capture_target(
+                0,
+                "screenshot",
+                Some(&region),
+                Some(&target(process)),
+                p,
+                screen,
+                &mut issues,
+            );
+            issues
+        };
+        let off_screen = Region {
+            x: 1900,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let inside = Region {
+            x: 10,
+            y: 10,
+            w: 100,
+            h: 100,
+        };
+
+        // 拒否のプロセスと画面の外の region: 拒否と形の誤りの 2 つ
+        let deny = policy(&format!("{ENABLED}[deny]\nprocesses = [\"notepad.exe\"]\n"));
+        let issues = issues_for(&deny, "notepad.exe", off_screen);
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        let codes: Vec<&str> = issues.iter().map(|x| x.code).collect();
+        assert!(
+            codes.contains(&ErrorKind::PolicyDenied.code())
+                && codes.contains(&ErrorKind::InvalidScript.code()),
+            "{issues:?}"
+        );
+        assert!(
+            issues.iter().any(|x| x.rule == Some("deny.processes")),
+            "{issues:?}"
+        );
+
+        // 許可のプロセスと画面の内側の region: issue なし
+        let allow = policy(&format!(
+            "{ENABLED}[allow]\nprocesses = [\"notepad.exe\"]\n"
+        ));
+        let issues = issues_for(&allow, "notepad.exe", inside);
+        assert!(issues.is_empty(), "{issues:?}");
     }
 
     /// 題名での名指し (D-152): 撮影の許可が無ければ、focus / resize の title の指定と close (title が必須) は 4。
