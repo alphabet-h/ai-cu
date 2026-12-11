@@ -556,7 +556,7 @@ fn mcp_child_discover_list_guide_click_then_eof_exits_0_with_json_only_stdout() 
         serde_json::json!(["2026-07-28"])
     );
     assert_eq!(lines[0]["result"]["resultType"], "complete");
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 24);
     // tools/list は設定 (承認の印) で変わるので private、server/discover は public のまま (D-078)
     assert_eq!(lines[1]["result"]["cacheScope"], "private");
     assert_eq!(lines[0]["result"]["cacheScope"], "public");
@@ -613,7 +613,7 @@ fn mcp_child_legacy_initialize_initialized_tools_list_ping_then_eof() {
         by_id(1)["result"]["capabilities"],
         serde_json::json!({ "tools": {} })
     );
-    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 23);
+    assert_eq!(by_id(2)["result"]["tools"].as_array().unwrap().len(), 24);
     assert_eq!(by_id(3)["result"], serde_json::json!({}));
 }
 

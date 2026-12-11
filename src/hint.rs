@@ -107,7 +107,8 @@ pub enum Hint {
     ResizeDisabled,
     /// resize: 対象が前面で、人が操作中 (10。D-150)
     ResizeUserActive,
-    /// resize: 対象が最小化か最大化されている (7。`reason: minimized` / `maximized`。D-150)。ai-cu は元に戻さない
+    /// resize: 対象が最小化か最大化されている (7。`reason: minimized` / `maximized`。D-150)。resize は元に戻さない
+    /// (最小化は restore、最大化は人間に頼む。D-182)
     ResizeWindowState,
     /// resize: logical の大きさを物理に換算すると上限を超える (3。D-150)。窓を見つけた後に分かるので実行時に出る
     ResizeTooLarge,
@@ -327,8 +328,9 @@ const MCP_RESIZE_DISABLED_HINT: &str = "窓の大きさは変えていない。�
 pub const RESIZE_USER_ACTIVE_HINT: &str = "窓の大きさは変えていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので変えなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず resize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
 /// resize: 対象が前面で人が操作中 (MCP。D-073、D-150、D-172)。待つ時間は `status` の `retry_after_ms`
 const MCP_RESIZE_USER_ACTIVE_HINT: &str = "窓の大きさは変えていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので変えなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず resize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
-/// resize: 最小化か最大化 (CLI と MCP で同じ文。コマンドの書き方を含まない。D-150)
-pub const RESIZE_WINDOW_STATE_HINT: &str = "窓の大きさは変えていない。対象は最小化か最大化されている (どちらかは error.reason)。ai-cu は元に戻さない (元に戻すと前面が変わりうるため)。人間に元に戻してもらってから 1 回だけ再試行する";
+/// resize: 最小化か最大化 (CLI と MCP で同じ文。コマンドの書き方を含まない。D-150)。次の手は reason で書き分ける
+/// (最小化は restore、最大化は人間。D-182)
+pub const RESIZE_WINDOW_STATE_HINT: &str = "窓の大きさは変えていない。対象は最小化か最大化されている (どちらかは error.reason)。resize は元に戻さない (元に戻すと前面が変わりうるため)。minimized なら restore で前面を変えずに戻してから、maximized なら人間に元に戻してもらってから 1 回だけ再試行する";
 /// resize: logical の換算後が上限を超える (CLI と MCP で同じ文。コマンドの書き方を含まない。D-150)
 pub const RESIZE_TOO_LARGE_HINT: &str = "窓の大きさは変えていない。logical の大きさを窓の画面の倍率で物理に換算すると 16384 を超える。論理の値を下げるか、物理 (logical なし) で指定する。倍率は窓を見つけた後に分かるので、この誤りは validate と dry_run では見えない";
 
@@ -556,7 +558,7 @@ pub fn default_hint(kind: ErrorKind, surface: Surface) -> &'static str {
             "何も送っていない。入力が届く先のウィンドウが許可されていないか、前面にない。windows の道具で対象を確かめ、先に focus の道具で対象を前面にしてから再試行する (run なら先頭に focus)。focus が focus_failed なら、繰り返さず人間に前面に出してもらう"
         }
         ErrorKind::WindowNotFound => {
-            "対象のウィンドウが見つからない、最小化されている、または画面の外。撮影も読み取りもしていない (操作の後の shot オブジェクトや run の screenshot なら、それより前の操作は済んでいるので、やり直す前に状態を見る)。windows の道具で実行ファイル名と題名を確かめる。起動した直後なら数秒待つ。最小化は人間に復元してもらう"
+            "対象のウィンドウが見つからない、最小化されている、または画面の外。撮影も読み取りもしていない (操作の後の shot オブジェクトや run の screenshot なら、それより前の操作は済んでいるので、やり直す前に状態を見る)。windows の道具で実行ファイル名と題名を確かめる。起動した直後なら数秒待つ。最小化なら restore の道具で前面を変えずに戻してからやり直す (foreground_guard の front_elsewhere なら人間に戻してもらう)"
         }
         ErrorKind::ElementNotFound => {
             "何もしていない。その名前と種類で文字列を持つ要素が無い。find の道具で要素の名前と種類を確かめる (name は部分一致、大文字小文字を無視)"
@@ -785,7 +787,8 @@ mod tests {
             assert_eq!(hint(h, Surface::Cli), s, "{h:?}");
         }
         // 文の中身も固定する。D-056 の直前 (0460a92) の src/run.rs から一字一句写した値と比べる
-        // (上の比較は hint() が定数を返すことしか見ないので、定数そのものの書き換えはここで捕まえる)
+        // (上の比較は hint() が定数を返すことしか見ないので、定数そのものの書き換えはここで捕まえる)。
+        // FOCUS_MINIMIZED_HINT だけは、最小化の次の手を「restore してから focus」に書き換えた D-182 の文を写す
         let snapshot: [(&str, &str); 12] = [
             (
                 MOUSE_GUARD_HINT,
@@ -809,7 +812,7 @@ mod tests {
             ),
             (
                 FOCUS_MINIMIZED_HINT,
-                "何も送っていない。対象は最小化されている。ai-cu は復元しない (人が別のアプリを使っていても前面を奪えてしまうため)。人間に復元してもらう",
+                "何も送っていない。対象は最小化されている。focus は復元しない (人が別のアプリを使っていても前面を奪えてしまうため)。restore で前面を変えずに戻してから focus し直す。restore が front_elsewhere で断られたら、人間に戻してもらい、windows で確かめてから focus し直す",
             ),
             (
                 FOCUS_REFUSED_HINT,
@@ -1171,7 +1174,8 @@ mod tests {
         }
     }
 
-    /// resize の文 (D-150): どれも大きさを変えていないと言う。最小化・最大化は ai-cu が元に戻さず人に頼むこと、
+    /// resize の文 (D-150): どれも大きさを変えていないと言う。最小化・最大化は resize が元に戻さないことと、
+    /// 次の手を reason で書き分けること (最小化は restore、最大化は人に頼む。D-182)、
     /// 換算後の上限超えは validate と dry_run で見えないことを書く。この 2 つは CLI と MCP で同じ文
     #[test]
     fn resize_hints_say_nothing_changed_and_next_steps() {
@@ -1196,9 +1200,19 @@ mod tests {
                 assert!(hung.contains(word), "{word}: {hung}");
             }
             let state = hint(Hint::ResizeWindowState, s);
-            for word in ["error.reason", "元に戻さない", "人間"] {
+            for word in ["error.reason", "元に戻さない", "1 回だけ"] {
                 assert!(state.contains(word), "{word}: {state}");
             }
+            // 最小化は restore、最大化は人間に頼む (最小化で人に頼むと言わない。D-182)
+            let (_, minimized) = state
+                .split_once("minimized なら")
+                .unwrap_or_else(|| panic!("minimized なら: {state}"));
+            let (minimized, maximized) = minimized
+                .split_once("maximized なら")
+                .unwrap_or_else(|| panic!("maximized なら: {state}"));
+            assert!(minimized.contains("restore"), "{minimized}");
+            assert!(!minimized.contains("人間"), "{minimized}");
+            assert!(maximized.contains("人間"), "{maximized}");
             let large = hint(Hint::ResizeTooLarge, s);
             // 上限は定数と結び付ける (RESIZE_MAX を変えたら文も直させる)
             let max = crate::script::RESIZE_MAX.to_string();

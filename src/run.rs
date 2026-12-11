@@ -35,8 +35,8 @@ pub const ELEVATED_HINT: &str = "何も送っていない。管理者権限の�
 pub const SELF_WINDOW_HINT: &str = "何も送っていない。届く先が ai-cu を動かしている端末のウィンドウなので送らない。カウントダウンの間に対象のウィンドウを前面にするか、操作列の先頭に対象への focus を入れる";
 /// focus: 対象が見つからない (D-050)
 pub const FOCUS_NOT_FOUND_HINT: &str = "何も送っていない。その実行ファイル名 (と題名) の見えているウィンドウが無い。`ai-cu windows` で名前と題名を確かめる。起動した直後なら数秒待って `windows` を見直す";
-/// focus: 対象が最小化されている (復元はしない)
-pub const FOCUS_MINIMIZED_HINT: &str = "何も送っていない。対象は最小化されている。ai-cu は復元しない (人が別のアプリを使っていても前面を奪えてしまうため)。人間に復元してもらう";
+/// focus: 対象が最小化されている (focus は復元しない。次の手は restore してから focus。D-182)
+pub const FOCUS_MINIMIZED_HINT: &str = "何も送っていない。対象は最小化されている。focus は復元しない (人が別のアプリを使っていても前面を奪えてしまうため)。restore で前面を変えずに戻してから focus し直す。restore が front_elsewhere で断られたら、人間に戻してもらい、windows で確かめてから focus し直す";
 /// focus: Windows が前面の切り替えを断った
 pub const FOCUS_REFUSED_HINT: &str = "何も送っていない。Windows が前面の切り替えを断った (人が別のアプリを使っている)。繰り返さず、人間に対象を前面に出してもらう。タスクバーや Alt+Tab、他のツールで前面にしようとしない";
 /// focus: 対象が許可されていない
@@ -644,7 +644,9 @@ fn resolve_capture_window_parts(
         _ => {
             let err = AppError::new(
                 ErrorKind::WindowNotFound,
-                format!("撮る対象のウィンドウは最小化されている ({shown})。ai-cu は復元しない"),
+                format!(
+                    "撮る対象のウィンドウは最小化されている ({shown})。撮影は復元しない (restore で戻せる)"
+                ),
             );
             return Err(if allowed.is_ok() {
                 err.with_detail(found())
@@ -2976,7 +2978,9 @@ impl Executor<'_> {
         if w.minimized {
             return Err(AppError::new(
                 ErrorKind::FocusFailed,
-                format!("対象 ({describe}) は最小化されている。ai-cu は復元しない"),
+                format!(
+                    "対象 ({describe}) は最小化されている。focus は復元しない (restore で戻せる)"
+                ),
             )
             .with_reason(reason::MINIMIZED)
             .with_hint(hint(Hint::FocusMinimized, ctx.surface)));
@@ -3390,7 +3394,7 @@ impl Executor<'_> {
 
     /// 許可されたウィンドウの大きさを変える (D-150)。入力は送らず、前面も Z 順も変えないので、前面のガードは掛けない。
     /// close と同じ順で探して判定し (名指しの候補、`check_window`、無効、無操作)、最小化・最大化の窓は 7 で断る
-    /// (ai-cu は元に戻さない)。大きさの読みが壊れている (中身か枠が外側より大きい) か、論理の指定で画面の DPI が
+    /// (resize は元に戻さない。最小化は restore で戻せる。D-182)。大きさの読みが壊れている (中身か枠が外側より大きい) か、論理の指定で画面の DPI が
     /// 読めなければ 8、換算後が上限を超えれば 3 で、どれも何も送らない。外側の大きさは今の実測の差
     /// (外側 − 基準) を狙いに足して逆算する。要求を置いた後は `RESIZE_SETTLE_MS` まで `STOP_POLL_MS` ごとに読み直し、
     /// 基準が狙いに届けば抜ける。届かなくても成功のまま `exact: false` で、最後の読みを `resized` に残す
@@ -3439,7 +3443,9 @@ impl Executor<'_> {
         // 最小化の判定は focus と同じ場所 (`TopWindow::minimized`)
         if w.minimized {
             return Err(window_state(
-                format!("対象 ({describe}) は最小化されている。ai-cu は元に戻さない"),
+                format!(
+                    "対象 ({describe}) は最小化されている。resize は元に戻さない (restore で戻せる)"
+                ),
                 reason::MINIMIZED,
             ));
         }
@@ -3455,7 +3461,9 @@ impl Executor<'_> {
         // 探した後に最小化された窓へは送らない (上の `TopWindow::minimized` と 2 重の確認)
         if g.minimized {
             return Err(window_state(
-                format!("対象 ({describe}) は最小化されている。ai-cu は元に戻さない"),
+                format!(
+                    "対象 ({describe}) は最小化されている。resize は元に戻さない (restore で戻せる)"
+                ),
                 reason::MINIMIZED,
             ));
         }

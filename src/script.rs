@@ -405,6 +405,7 @@ pub enum Action {
         settle: Option<Settle>,
     },
     /// 許可されたアプリのウィンドウを前面にする (D-050)。`SetForegroundWindow` を 1 回呼ぶだけで、最小化は復元しない
+    /// (最小化の窓は `restore` で戻してから focus する。D-182)
     Focus {
         /// 実行ファイル名 (例 `notepad.exe`。大文字小文字と `.exe` の有無は問わない)
         process: String,

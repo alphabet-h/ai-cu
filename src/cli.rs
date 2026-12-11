@@ -376,7 +376,7 @@ pub enum Command {
         #[command(flatten)]
         step: StepOpts,
     },
-    /// 一手ずつ: 許可されたアプリのウィンドウを前面にする (最小化は復元しない)
+    /// 一手ずつ: 許可されたアプリのウィンドウを前面にする (最小化は復元しない。restore で戻してから)
     Focus {
         /// 実行ファイル名 (例 notepad.exe)
         process: String,
@@ -1715,7 +1715,7 @@ pub(crate) fn windows_cmd(
         "windows": out,
         "other_windows": hidden,
         "hidden_allowed": hidden_allowed,
-        "note": "座標は物理ピクセル。前面にするには操作列の focus を使う (CLI として呼ぶたびに起動されるときは、ai-cu を呼んだ端末が前面なら、隠れていても効く。常駐の MCP では端末が前面でも断られることがある。最小化は人間に復元してもらう)。click_point は題名の帯の点 (互換のため残している)",
+        "note": "座標は物理ピクセル。前面にするには操作列の focus を使う (CLI として呼ぶたびに起動されるときは、ai-cu を呼んだ端末が前面なら、隠れていても効く。常駐の MCP では端末が前面でも断られることがある。最小化の窓は restore で戻してから focus する。restore が front_elsewhere なら人間に戻してもらう)。click_point は題名の帯の点 (互換のため残している)",
     });
     let mut hidden_shown = false;
     if let Some(list) = &hidden_list {
@@ -2051,7 +2051,9 @@ fn resolve_ui_window(
     if w.minimized {
         return Err(AppError::new(
             ErrorKind::WindowNotFound,
-            format!("対象のウィンドウは最小化されている ({shown})。ai-cu は復元しない"),
+            format!(
+                "対象のウィンドウは最小化されている ({shown})。読み取りは復元しない (restore で戻せる)"
+            ),
         ));
     }
     // 起動した側 (D-055) と設定の判定は、wait_for と同じ関数 (D-068)。述語を通った窓には当たらない守りの重ね (D-139)
@@ -2295,12 +2297,12 @@ pub fn schema() -> Value {
             "key": { "keys": format!("組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)。{KEY_SYMBOL_NOTE}"), "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS) },
             "wait": { "ms": "待つミリ秒 (最大 600000)" },
             "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と一緒なら region はその窓の中の撮る範囲 (画面の座標)。窓に収まらなければ終了コード 12 (reason region_outside_window))", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": format!("保存する画像の縮尺 (0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数。既定 1)。2 以上は最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)"), "max_edge": format!("長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る。拡大 (scale が 2 以上) は、長辺が max_edge (無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない"), "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下)。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
-            "focus": { "process": "実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回す。権限で断られれば 7) を SetForegroundWindow で前面にする。既に前面なら何もしない。最小化は復元しない。人が操作中 (capture.min_idle_ms) なら 10。できなければ終了コード 11 (何も送らない)。成功の出力の focused に、前面にしたウィンドウが入る。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、focused の title は null", "hwnd": HWND_NOTE },
+            "focus": { "process": "実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回す。権限で断られれば 7) を SetForegroundWindow で前面にする。既に前面なら何もしない。最小化は復元しない (restore で戻してから focus する)。人が操作中 (capture.min_idle_ms) なら 10。できなければ終了コード 11 (何も送らない)。成功の出力の focused に、前面にしたウィンドウが入る。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、focused の title は null", "hwnd": HWND_NOTE },
             "close": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "必須。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回すので、title がポップアップと本体の両方に当たると本体に届く。権限で断られれば 7) に WM_CLOSE を 1 回置く。前面は変えず、前面でなくても届く。対象が前面で人が操作中 (capture.min_idle_ms) なら 10。見つからなければ 12 (何もしない)。閉じるか (保存の確認を出すか) はアプリが決める。同じ操作列で自分の入力の後に置いた close は、送り終えてから 200 ミリ秒空けて WM_CLOSE を置く (待つ間も停止を見る。--dry-run の計画には出ない)。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理されるので、別の呼び出しの直後や応答の遅いアプリでは打った字が届く前に閉じうる (確かめるなら × の位置を click するか、前に wait を置く)。成功の出力の closed に、閉じようとしたウィンドウと gone (1 秒のうちに見える窓から消えたか。破棄とは限らない) と hidden (破棄されず隠れただけ。トレイに入るアプリで、プロセスは動いている) が入る。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら撮って確かめる。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと close は 4", "hwnd": HWND_NOTE },
             "wait_for": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "element": { "name": "省略可。要素の名前に含む文字列", "type": "省略可。要素の種類 (find --help の一覧)" }, "text": "省略可。要素の文字列に含む文字列 (改行は LF にそろえる。大文字小文字を区別。パスワードの要素は読まずに飛ばす。値を持たない要素は読まない (名前の変化を待つなら text を外し、待つ字を element.name に入れる))", "absent": "真偽 (既定 false)。true なら無くなるまで待つ", "foreground": "真偽 (既定 false)。true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。対象が開いたダイアログが前面でも前面と数える。element / text と一緒に使えない。待つ間は人のマウスで止めない。満たされない段は unmet の foreground", "trace": format!("省略可。文字列の配列 (1 以上 {} 個以下、各 1 以上 {} 文字以下、空白だけは不可)。待つ間、名前がどれかを含む要素 (大文字小文字を無視) を確かめるたびに読み (1 回 {} 要素まで)、名前の並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す (window_missing は窓が無い回、truncated は読みが上限で切れた回)。満たされると waited[].trace、時間切れ (15) なら error.detail.trace に入る。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方から捨て、捨てた数を trace_dropped に出す。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件 (element / text) は途中の名前で満たされない完了の印にする", crate::script::MAX_TRACE_NAMES, crate::script::MAX_TRACE_NAME_CHARS, crate::run::TRACE_READ_LIMIT, crate::run::MAX_TRACE_ENTRIES, crate::run::MAX_TRACE_ENTRIES_PER_RUN, crate::run::MAX_TRACE_CHARS), "timeout_ms": "上限 (既定 10000、最大 600000)。超えたら終了コード 15 (何も送らない)", "備考": format!("条件は一番細かい指定 (text > element > window)。foreground は窓の段の条件で element / text と使えない。250 ms ごとに確かめる。満たされると結果の waited[] に窓と要素 (center) が入る。{CLIPPED_NOTE} (waited[].element の clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note に注意が付く") },
             "wait_stable": { "region": "省略可。撮る矩形 (screenshot と同じ。window と一緒なら window の中の撮る範囲 (画面の座標)。窓に収まらなければ 12。両方省略は全画面で、既定の設定では拒否)", "window": { "process": "省略可。撮る対象のウィンドウ (screenshot と同じ探し方。撮るたびに矩形を解く)", "title": "省略可", "hwnd": HWND_NOTE }, "stable_ms": "静けさが続く長さ (既定 300、100 以上 60000 以下)", "threshold": "直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": "上限 (既定 10000、stable_ms 以上 600000 以下)。超えたら終了コード 15 (unmet: stable。何も送らない)", "備考": "100 ms ごとに撮り、長辺 256 に縮めて比べる。window だけのときは、窓が動けば変わったと数える。window と region の併用で窓が動いて region が窓から外れたら 12 で止まる。撮るたびに screenshot と同じ判定 (撮影の許可、deny の窓、ロック) を通す。満たされると結果の waited[] に rect が入る" },
             "wait_change": { "region": "省略可 (wait_stable と同じ)", "window": "省略可 (wait_stable と同じ)", "threshold": "待ち始めの画像 (基準) との差がこれを超えたら変わった (0 以上 1 未満。既定 0.001)", "timeout_ms": "上限 (既定 10000、1 以上 600000 以下)。超えたら終了コード 15 (unmet: change。何も送らない)", "備考": "100 ms ごとに撮り、基準と比べる (直前ではない)。狭い region ではキャレットの点滅でも満たしうる。満たされると結果の waited[] に rect と changed_ratio が入る" },
-            "resize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、resized の title は null", "hwnd": HWND_NOTE, "width": format!("幅 (1 以上 {RESIZE_MAX} 以下)"), "height": format!("高さ (1 以上 {RESIZE_MAX} 以下)"), "logical": "真偽 (既定 false = 物理ピクセル)。true なら論理の大きさで、窓が載っている画面の有効 DPI / 96 で物理に換算する (四捨五入)。換算後が上限を超えれば実行時に 3 (validate と dry_run では見えない)。DPI を読めなければ 8", "area": "client | frame (既定 client = 中身。frame は見えている枠)", "備考": "左上は動かさず、前面も Z 順も変えず、入力も送らない。最小化・最大化の窓は 7 (reason minimized / maximized。元に戻さない)、無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding。要求が後から効いて重なるので送らない)、対象が前面で人が操作中なら 10、見つからなければ 12、大きさの読みが壊れていれば (中身か枠が外側より大きい) 8。成功の出力の resized[] に frame と client (物理の矩形)、requested (物理の狙い)、dpi、exact (1 秒のうちに基準が狙いに届いたか。false なら frame と client が実際の大きさ) が入る", "例": { "type": "resize", "process": "notepad.exe", "width": 1280, "height": 720, "logical": true } },
+            "resize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、resized の title は null", "hwnd": HWND_NOTE, "width": format!("幅 (1 以上 {RESIZE_MAX} 以下)"), "height": format!("高さ (1 以上 {RESIZE_MAX} 以下)"), "logical": "真偽 (既定 false = 物理ピクセル)。true なら論理の大きさで、窓が載っている画面の有効 DPI / 96 で物理に換算する (四捨五入)。換算後が上限を超えれば実行時に 3 (validate と dry_run では見えない)。DPI を読めなければ 8", "area": "client | frame (既定 client = 中身。frame は見えている枠)", "備考": "左上は動かさず、前面も Z 順も変えず、入力も送らない。最小化・最大化の窓は 7 (reason minimized / maximized。元に戻さない。最小化は restore で戻せる)、無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding。要求が後から効いて重なるので送らない)、対象が前面で人が操作中なら 10、見つからなければ 12、大きさの読みが壊れていれば (中身か枠が外側より大きい) 8。成功の出力の resized[] に frame と client (物理の矩形)、requested (物理の狙い)、dpi、exact (1 秒のうちに基準が狙いに届いたか。false なら frame と client が実際の大きさ) が入る", "例": { "type": "resize", "process": "notepad.exe", "width": 1280, "height": 720, "logical": true } },
             "minimize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、minimized の title は null", "hwnd": HWND_NOTE, "備考": "窓を最小化する (入力は送らない)。対象 (か対象が開いたダイアログ) が前面なら、人の最小化のボタンと同じく前面は次の窓に移る (許可の外の窓に移れば、続く入力は 7。そのときは focus する)。前面でなければ前面は変えない。もう最小化なら何も送らず成功 (changed: false)。最大化の窓も最小化する。無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding)、対象が前面で人が操作中なら 10、見つからなければ 12。成功の出力の minimized[] に changed、reached (1 秒のうちに最小化に届いたか)、maximized が入る", "例": { "type": "minimize", "process": "notepad.exe" } },
             "restore": { "process": "実行ファイル名 (focus と同じ探し方。合う窓のうち最小化の窓を先に選ぶ)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最小化の窓 (無ければ最前のウィンドウ)。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、restored の title は null", "hwnd": HWND_NOTE, "備考": "最小化の窓を前面を変えずに戻す (入力は送らない。前面にするのは続く focus)。前面が ai-cu を起動した側 (端末) か対象と同じプロセスの窓のときだけ戻す。そうでなければ (前面が無いときも) 7 (reason front_elsewhere。error.detail に前面の window と foreground_is_host。人間に頼むか、端末か同じアプリが前面のときにやり直す)。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding)、人が操作中なら前面によらず 10、見つからなければ 12、ロック中は 14。成功の出力の restored[] に changed、reached (1 秒のうちに最小化でなくなったか)、maximized (戻した後に最大化か) が入る", "例": { "type": "restore", "process": "notepad.exe" } },
             "clipboard": { "text": format!("置く文 (1 以上 {CLIPBOARD_MAX_CHARS} 以下の文字。数えるのは文字 (char) で UTF-16 の単位ではない。設定の limits.max_text_len も掛かり、超えれば 4。改行とタブ以外の制御文字は 3。改行 (LF・CR) を含めば enter、タブを含めば tab のキーの規則も掛かる (断られれば 4))"), "備考": "クリップボードに CF_UNICODETEXT で置く。単独の LF と CR は CRLF にそろえる。Win+V の履歴とクラウドの同期から外す印を付ける。元の中身は戻さない (失われる)。入力は送らず、前面も変えない。貼るのは続く key ctrl+v (届く先の判定とパスワード欄の判定は key が通す)。入力の前に置く ([clipboard, click 欄, key ctrl+v])。人が操作中 (capture.min_idle_ms。ai-cu 自身の入力の直後も含む) なら 10 で何も置かない。別のアプリがクリップボードを開いていて 1 秒試し直しても開けなければ 8 (reason clipboard_busy。中身は変わらない)。空にした後に置けなければ 8 (partial。クリップボードは空)。成功の出力の clipboard[] に chars (CRLF にそろえた後の文字数)、lines、history_excluded が入る (置いた文は出さない)。置いた文は他のアプリから読めるので、秘密を置かない", "例": { "type": "clipboard", "text": "1 行目\n2 行目" } }
@@ -2547,23 +2549,74 @@ mod tests {
             .find(|l| l.starts_with("ai-cu は MCP サーバー"))
             .expect("要点版に MCP の道具の一覧がある");
         assert!(
-            tools.contains("`resize`、`minimize`、`clipboard`"),
+            tools.contains("`resize`、`minimize`、`restore`、`clipboard`"),
             "{tools}"
         );
     }
 
-    /// 要点版の `focus` の最小化の行は、復元しない理由と次の手 (`windows` で確かめて `focus` し直す) を書き、
-    /// 人のマウスの移動で止まる `wait_for` を勧めない (D-134)
+    /// 手引きの全文の操作列の節に restore の小見出しがあり、前面を変えないことと続く `focus`、`front_elsewhere` と
+    /// 10 の次の手、7・12・14 を書く。要点版には小見出しを入れない (D-182)
     #[test]
-    fn guide_says_why_minimized_is_not_restored_and_what_to_do() {
+    fn guide_mentions_restore_in_full_only() {
+        let heading = "### 最小化の窓を戻す (restore)";
+        let section = GUIDE
+            .split("\n## ")
+            .find(|s| s.starts_with("操作列 JSON"))
+            .expect("操作列 JSON の節がある");
+        let sub = section
+            .split(&format!("{heading}\n"))
+            .nth(1)
+            .expect("操作列 JSON の節に restore の小見出しがある");
+        let sub = sub.split("\n### ").next().unwrap();
+        for word in [
+            "`ai-cu restore PROCESS",
+            "前面を変えずに戻す",
+            "続く `focus`",
+            "最小化の窓を先に選ぶ",
+            "`front_elsewhere`",
+            "`foreground_is_host`",
+            "人間に戻してもらう",
+            "前面によらず 10",
+            "`not_responding`",
+            "`target_disabled`",
+            "12",
+            "14",
+            "`changed` が false",
+            "`maximized`",
+        ] {
+            assert!(sub.contains(word), "{word}: {sub}");
+        }
+        assert!(
+            section.contains("`restore` (`minimize` と同じ)"),
+            "種類の一覧に restore"
+        );
+        assert!(!guide_summary().contains(heading), "要点版に小見出しがある");
+    }
+
+    /// 要点版の `focus` の最小化の行は、focus が復元しない理由と次の手 (`restore` で戻してから `focus` し直す。
+    /// `front_elsewhere` なら人間に戻してもらい `windows` で確かめる) を書き、人のマウスの移動で止まる `wait_for` を
+    /// 勧めない (D-134、D-182。最小化を人に戻してもらうのを既定の次の手にしない)。12 の行も最小化には `restore` を言う
+    #[test]
+    fn guide_says_minimized_is_restored_with_restore_then_focus() {
         let s = guide_summary();
         let lines: Vec<&str> = s.lines().filter(|l| l.contains("(`minimized`)")).collect();
         assert_eq!(lines.len(), 1, "{lines:?}");
         let line = lines[0];
         assert!(line.contains("前面を奪える"), "{line}");
-        assert!(line.contains("`windows`"), "{line}");
-        assert!(line.contains("`focus` し直す"), "{line}");
+        let (_, next) = line
+            .split_once("`restore` で前面を変えずに戻してから `focus` し直す")
+            .unwrap_or_else(|| panic!("restore の次の手: {line}"));
+        assert!(next.contains("`front_elsewhere`"), "{line}");
+        assert!(next.contains("人間に戻してもらい"), "{line}");
+        assert!(next.contains("`windows`"), "{line}");
         assert!(!line.contains("wait_for"), "{line}");
+        assert!(!line.contains("人間に復元してもらい"), "{line}");
+        let row = s
+            .lines()
+            .find(|l| l.starts_with("| 12 |"))
+            .expect("要点版に 12 の行がある");
+        assert!(row.contains("最小化なら `restore` で戻す"), "{row}");
+        assert!(!row.contains("復元してもらう"), "{row}");
     }
 
     /// 要点版の `error.detail` の状況の行は、撮影の 7 の隠れの覆う窓と `see_through` を挙げる (D-135)。起動した側の
