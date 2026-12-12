@@ -118,8 +118,16 @@ pub struct Tui {
     pub theme: ThemeName,
 }
 
-/// `indicator.lead_ms` の上限 (ミリ秒)。超えたら設定のエラー (D-093。誤記で毎回長く止まるのを防ぐ)
+/// `indicator.lead_ms` の上限 (ミリ秒)。超えたら設定のエラー (D-093。誤記で毎回長く止まるのを防ぐ)。
+/// `indicator.lead_max_ms` の上限は `INDICATOR_LEAD_MAX_MS_LIMIT` (名前が似ているが別のキー)
 pub const INDICATOR_LEAD_MAX_MS: u64 = 30_000;
+
+/// `indicator.quiet_ms` の上限 (ミリ秒)。超えたら設定のエラー (D-184。予告は入力の錠 (D-113) を
+/// 持ったまま待つので、錠の待ちと MCP の制限時間にそろえる)
+pub const INDICATOR_QUIET_MS_LIMIT: u64 = 30_000;
+
+/// `indicator.lead_max_ms` の上限 (ミリ秒)。超えたら設定のエラー (D-184。理由は `INDICATOR_QUIET_MS_LIMIT` と同じ)
+pub const INDICATOR_LEAD_MAX_MS_LIMIT: u64 = 30_000;
 
 /// 操作の前の枠と予告の間 (D-093)。既定は知らせる側 (枠を出し、3 秒の予告、音は鳴らさない)。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +139,15 @@ pub struct IndicatorConfig {
     /// 枠を出してから最初の操作までの予告の間 (ミリ秒。0 なら待たない)。既定 3000。上限 `INDICATOR_LEAD_MAX_MS`
     #[serde(default = "IndicatorConfig::default_lead_ms")]
     pub lead_ms: u64,
+    /// 動き始める直前に要る、人の入力の無い長さ (ミリ秒。0 なら求めない。D-184)。既定 3000。
+    /// 実効は `capture.min_idle_ms` との長い方。上限 `INDICATOR_QUIET_MS_LIMIT`。層の最大で合成する
+    #[serde(default = "IndicatorConfig::default_quiet_ms")]
+    pub quiet_ms: u64,
+    /// 予告の間に静かになるのを待つ上限 (ミリ秒。枠を出してから数える。D-184)。既定 10000。
+    /// `lead_ms` と同じく、枠が先から出ていればその分縮む。`lead_ms` 未満なら `lead_ms` に寄せる。
+    /// 上限 `INDICATOR_LEAD_MAX_MS_LIMIT`。層の最小で合成する
+    #[serde(default = "IndicatorConfig::default_lead_max_ms")]
+    pub lead_max_ms: u64,
     /// 予告の間に入るときに通知音を鳴らすか。既定 false
     #[serde(default)]
     pub sound: bool,
@@ -143,6 +160,12 @@ impl IndicatorConfig {
     fn default_lead_ms() -> u64 {
         3000
     }
+    fn default_quiet_ms() -> u64 {
+        3000
+    }
+    fn default_lead_max_ms() -> u64 {
+        10_000
+    }
 }
 
 impl Default for IndicatorConfig {
@@ -150,6 +173,8 @@ impl Default for IndicatorConfig {
         IndicatorConfig {
             enabled: Self::default_enabled(),
             lead_ms: Self::default_lead_ms(),
+            quiet_ms: Self::default_quiet_ms(),
+            lead_max_ms: Self::default_lead_max_ms(),
             sound: false,
         }
     }
@@ -540,6 +565,18 @@ impl Layer {
                 cfg.indicator.lead_ms
             ));
         }
+        if cfg.indicator.quiet_ms > INDICATOR_QUIET_MS_LIMIT {
+            return Err(format!(
+                "indicator.quiet_ms は {INDICATOR_QUIET_MS_LIMIT} 以下にする (ミリ秒): {}",
+                cfg.indicator.quiet_ms
+            ));
+        }
+        if cfg.indicator.lead_max_ms > INDICATOR_LEAD_MAX_MS_LIMIT {
+            return Err(format!(
+                "indicator.lead_max_ms は {INDICATOR_LEAD_MAX_MS_LIMIT} 以下にする (ミリ秒): {}",
+                cfg.indicator.lead_max_ms
+            ));
+        }
         let save_dirs = normalized_save_dirs(&cfg.capture.save_dirs)?;
         let mcp_require_approval = normalized_mcp_tools(&cfg.mcp.require_approval)?;
         Ok(Layer {
@@ -867,6 +904,10 @@ require_approval = []
 enabled = true
 # 枠を出してから最初の操作までの予告の間 (ミリ秒。0 なら待たない。枠が lead_ms 以上前から出ていれば待たず、出て間もなければ残りだけ待つ。上限 30000)
 lead_ms = 3000
+# 動き始める直前に要る、人の入力 (マウス、キー) の無い長さ (ミリ秒。0 なら求めない。既定 3000。上限 30000)。予告の間に人が触れても即座には止めず、この長さだけ静かになるのを待つ。capture.min_idle_ms より短くても、実効はその長さ
+quiet_ms = 3000
+# 予告の間に静かになるのを待つ上限 (ミリ秒。枠を出してから数える。lead_ms と同じく、枠が先から出ていればその分縮む。既定 10000。上限 30000。lead_ms 未満なら lead_ms に寄せる)。それまでに静かにならなければ、何も送らずに止める (終了コード 10、lead_input)。実効の静かさが lead_max_ms 以上なら予告の間のどの入力でも 10。そうでなくても、上限の「実効の静かさ」前より後の入力は 10
+lead_max_ms = 10000
 # 予告の間に入るときに通知音を鳴らすか (既定 false)
 sound = false
 
@@ -983,6 +1024,8 @@ pub fn render_edit(existing: Option<&str>, cfg: &Config) -> Result<String, Strin
         let t = table_mut(&mut doc, "indicator");
         set_preserving(t, "enabled", cfg.indicator.enabled.into());
         set_preserving(t, "lead_ms", to_i64(cfg.indicator.lead_ms)?.into());
+        set_preserving(t, "quiet_ms", to_i64(cfg.indicator.quiet_ms)?.into());
+        set_preserving(t, "lead_max_ms", to_i64(cfg.indicator.lead_max_ms)?.into());
         set_preserving(t, "sound", cfg.indicator.sound.into());
     }
     // `[tui]` は既定 (auto) なら書き出さない (D-129)。ファイルにすでにあれば、auto に戻しても値を更新する
@@ -1226,16 +1269,18 @@ mod tests {
         assert_eq!(Config::parse(&text).unwrap(), c);
     }
 
-    /// `[indicator]` を書かなければ既定値 (true、3000、false)。書いたキーだけが変わる (D-093)
+    /// `[indicator]` を書かなければ既定値 (true、3000、3000、10000、false)。書いたキーだけが変わる (D-093、D-184)
     #[test]
     fn indicator_defaults_when_section_missing() {
-        let cases: [(&str, IndicatorConfig); 4] = [
+        let cases: [(&str, IndicatorConfig); 5] = [
             ("", IndicatorConfig::default()),
             (
                 "[indicator]\n",
                 IndicatorConfig {
                     enabled: true,
                     lead_ms: 3000,
+                    quiet_ms: 3000,
+                    lead_max_ms: 10_000,
                     sound: false,
                 },
             ),
@@ -1244,6 +1289,8 @@ mod tests {
                 IndicatorConfig {
                     enabled: false,
                     lead_ms: 3000,
+                    quiet_ms: 3000,
+                    lead_max_ms: 10_000,
                     sound: false,
                 },
             ),
@@ -1252,7 +1299,19 @@ mod tests {
                 IndicatorConfig {
                     enabled: true,
                     lead_ms: 0,
+                    quiet_ms: 3000,
+                    lead_max_ms: 10_000,
                     sound: true,
+                },
+            ),
+            (
+                "[indicator]\nquiet_ms = 0\nlead_max_ms = 1000\n",
+                IndicatorConfig {
+                    enabled: true,
+                    lead_ms: 3000,
+                    quiet_ms: 0,
+                    lead_max_ms: 1000,
+                    sound: false,
                 },
             ),
         ];
@@ -1261,6 +1320,8 @@ mod tests {
             IndicatorConfig {
                 enabled: true,
                 lead_ms: 3000,
+                quiet_ms: 3000,
+                lead_max_ms: 10_000,
                 sound: false,
             }
         );
@@ -1283,6 +1344,8 @@ mod tests {
             "[indicator]\nlead = 3000\n",
             "[indicator]\nenabled = 1\n",
             "[indicator]\nlead_ms = -1\n",
+            "[indicator]\nquiet_ms = -1\n",
+            "[indicator]\nlead_max_ms = '10000'\n",
             "[indicator]\nsound = 'yes'\n",
         ] {
             assert!(
@@ -1310,13 +1373,45 @@ mod tests {
         }
     }
 
-    /// `[indicator]` の 3 キーを書けて、読み戻すと同じ。既存のファイルに節が無くても足され、コメントは残る
+    /// `quiet_ms` と `lead_max_ms` の上限はどちらも 30000 (D-184)。30001 は設定のエラーで、文面にキーと上限が出る
+    #[test]
+    fn indicator_rejects_quiet_and_lead_max_over_limit() {
+        assert_eq!(INDICATOR_QUIET_MS_LIMIT, 30_000);
+        assert_eq!(INDICATOR_LEAD_MAX_MS_LIMIT, 30_000);
+        type Set = fn(&mut IndicatorConfig, u64);
+        let keys: [(&str, Set); 2] = [
+            ("quiet_ms", |i, v| i.quiet_ms = v),
+            ("lead_max_ms", |i, v| i.lead_max_ms = v),
+        ];
+        for (key, set) in keys {
+            let ok = Config::parse(&format!("version = 1\n[indicator]\n{key} = 30000\n")).unwrap();
+            let mut want = IndicatorConfig::default();
+            set(&mut want, 30_000);
+            assert_eq!(ok.indicator, want, "{key}");
+            assert!(Layer::from_config(&ok, "t").is_ok(), "{key}");
+            for v in [30_001u64, 3_000_000] {
+                let e =
+                    Config::parse(&format!("version = 1\n[indicator]\n{key} = {v}\n")).unwrap_err();
+                assert!(e.contains(&format!("indicator.{key}")), "{e}");
+                assert!(e.contains("30000"), "{e}");
+                // 構造体から作っても同じ判定 (TUI の保存は render_edit の読み戻しでここを通る)
+                let mut c = Config::default();
+                set(&mut c.indicator, v);
+                assert!(Layer::from_config(&c, "t").is_err(), "{key} {v}");
+                assert!(render_edit(None, &c).is_err(), "{key} {v}");
+            }
+        }
+    }
+
+    /// `[indicator]` の 5 キーを書けて、読み戻すと同じ。既存のファイルに節が無くても足され、コメントは残る
     #[test]
     fn indicator_render_edit_round_trips() {
         let c = Config {
             indicator: IndicatorConfig {
                 enabled: false,
                 lead_ms: 1500,
+                quiet_ms: 700,
+                lead_max_ms: 4500,
                 sound: true,
             },
             ..Config::default()
@@ -1325,10 +1420,16 @@ mod tests {
         assert!(text.contains("[indicator]"), "{text}");
         assert!(text.contains("enabled = false"), "{text}");
         assert!(text.contains("lead_ms = 1500"), "{text}");
+        assert!(text.contains("quiet_ms = 700"), "{text}");
+        assert!(text.contains("lead_max_ms = 4500"), "{text}");
         assert!(text.contains("sound = true"), "{text}");
         // 雛形のコメントが残る
         assert!(
             text.contains("# 予告の間に入るときに通知音を鳴らすか"),
+            "{text}"
+        );
+        assert!(
+            text.contains("# 予告の間に静かになるのを待つ上限"),
             "{text}"
         );
         assert_eq!(Config::parse(&text).unwrap(), c);

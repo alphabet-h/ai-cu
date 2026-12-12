@@ -666,6 +666,30 @@ impl Policy {
             .unwrap_or(0)
     }
 
+    /// 動き始める直前に要る静かな長さの設定の値 (ミリ秒。D-184)。層の中で最も大きい値 (延ばすのは
+    /// 守る側なので、上の層は延ばせるが縮められない)。書いていない層は既定の 3000 で加わる。
+    /// 生の値で、実行器が `capture_min_idle_ms()` との長い方を実効の静かさにする (0 なら求めない)
+    pub fn indicator_quiet_ms(&self) -> u64 {
+        self.layers
+            .iter()
+            .map(|l| l.indicator.quiet_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// 予告の間に静かになるのを待つ上限 (ミリ秒。枠を出してから数え、枠が先から出ていればその分縮む。D-184)。層の中で最も
+    /// 小さい値 (上限を延ばすと人が触れていても動き出す場面が増えるので、上の層は縮めるだけ。D-018)。
+    /// 書いていない層は既定の 10000 で加わる。`indicator_lead_ms()` 未満なら `indicator_lead_ms()` に寄せる
+    pub fn indicator_lead_max_ms(&self) -> u64 {
+        let min = self
+            .layers
+            .iter()
+            .map(|l| l.indicator.lead_max_ms)
+            .min()
+            .unwrap_or(0);
+        min.max(self.indicator_lead_ms())
+    }
+
     /// 予告の間に入るときに通知音を鳴らすか (D-093)。どれかの層が true なら鳴らす
     pub fn indicator_sound(&self) -> bool {
         self.layers.iter().any(|l| l.indicator.sound)
@@ -949,8 +973,9 @@ mod tests {
         assert_eq!(policy(&[ENABLED]).capture_min_idle_ms(), 3000);
     }
 
-    /// 枠の設定の合成 (D-093): enabled と sound はどれかの層が true なら true、lead_ms は層の最大。
-    /// `[indicator]` の無い層は既定値 (true、3000、false) で加わるので、基本の層だけで弱めても
+    /// 枠の設定の合成 (D-093、D-184): enabled と sound はどれかの層が true なら true、lead_ms と
+    /// quiet_ms は層の最大、lead_max_ms は層の最小 (lead_ms 未満なら lead_ms に寄せる)。
+    /// `[indicator]` の無い層は既定値 (true、3000、3000、10000、false) で加わるので、基本の層だけで弱めても
     /// 追加の層を使う実行では既定に戻る
     #[test]
     fn policy_indicator_combines_layers() {
@@ -1013,10 +1038,47 @@ mod tests {
             assert_eq!(p.indicator_lead_ms(), lead_ms, "{layers:?}");
             assert_eq!(p.indicator_sound(), sound, "{layers:?}");
         }
+        // quiet_ms は層の最大、lead_max_ms は層の最小 (D-184)。どちらも大きい方を後の層に置く
+        // (最後の層の値を返す実装と区別する。quiet_ms は先にも置いて順に依らないことを見る)
+        let ql = |quiet_ms: u64, lead_max_ms: u64| {
+            format!("[indicator]\nquiet_ms = {quiet_ms}\nlead_max_ms = {lead_max_ms}\n")
+        };
+        // (層ごとの設定, quiet_ms, lead_max_ms)
+        let cases: Vec<(Vec<String>, u64, u64)> = vec![
+            (vec![ql(1000, 5000), ql(4000, 20_000)], 4000, 5000),
+            (vec![ql(4000, 5000), ql(1000, 20_000)], 4000, 5000),
+            (vec![ql(0, 8000), ql(2000, 9000)], 2000, 8000),
+            // 書いていない層は既定 (3000、10000) で加わる: 基本の層で延ばした上限は追加の層で戻る
+            (vec![ql(500, 20_000), String::new()], 3000, 10_000),
+            (vec![ql(0, 4000)], 0, 4000),
+            (vec![String::new()], 3000, 10_000),
+            // lead_max_ms が lead_ms 未満なら lead_ms に寄せる (エラーにはしない)
+            (
+                vec!["[indicator]\nlead_ms = 3000\nlead_max_ms = 1000\n".into()],
+                3000,
+                3000,
+            ),
+            (
+                vec![
+                    "[indicator]\nlead_ms = 0\nlead_max_ms = 1000\n".into(),
+                    "[indicator]\nlead_ms = 5000\nlead_max_ms = 30000\n".into(),
+                ],
+                3000,
+                5000,
+            ),
+        ];
+        for (layers, quiet_ms, lead_max_ms) in cases {
+            let tomls: Vec<&str> = layers.iter().map(String::as_str).collect();
+            let p = policy(&tomls);
+            assert_eq!(p.indicator_quiet_ms(), quiet_ms, "{layers:?}");
+            assert_eq!(p.indicator_lead_max_ms(), lead_max_ms, "{layers:?}");
+        }
         // 閉じた層 (基本の層なし) も既定値で加わる
         let closed = Policy::closed();
         assert!(closed.indicator_enabled());
         assert_eq!(closed.indicator_lead_ms(), 3000);
+        assert_eq!(closed.indicator_quiet_ms(), 3000);
+        assert_eq!(closed.indicator_lead_max_ms(), 10_000);
         assert!(!closed.indicator_sound());
     }
 

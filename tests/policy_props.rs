@@ -10,7 +10,8 @@ use std::cell::Cell;
 use std::path::PathBuf;
 
 use ai_cu::config::{
-    Config, General, INDICATOR_LEAD_MAX_MS, IndicatorConfig, Layer, Limits, Rules, Stop,
+    Config, General, INDICATOR_LEAD_MAX_MS, INDICATOR_LEAD_MAX_MS_LIMIT, INDICATOR_QUIET_MS_LIMIT,
+    IndicatorConfig, Layer, Limits, Rules, Stop,
 };
 use ai_cu::device::WindowInfo;
 use ai_cu::error::ErrorKind;
@@ -272,8 +273,14 @@ fn arb_config() -> impl Strategy<Value = Config> {
         (1u32..=100, select(&["", r"C:\stop\a", r"C:\stop\b"][..])),
         (weighted(0.75), 0u64..=5000, select(&SAVE_DIRS[..])),
         select(&MCP_SETS[..]),
-        // 枠の設定 (D-093): enabled と sound は半々、lead_ms は 0 から上限まで
-        (weighted(0.5), 0u64..=INDICATOR_LEAD_MAX_MS, weighted(0.5)),
+        // 枠の設定 (D-093、D-184): enabled と sound は半々、lead_ms・quiet_ms・lead_max_ms は 0 から上限まで
+        (
+            weighted(0.5),
+            0u64..=INDICATOR_LEAD_MAX_MS,
+            0u64..=INDICATOR_QUIET_MS_LIMIT,
+            0u64..=INDICATOR_LEAD_MAX_MS_LIMIT,
+            weighted(0.5),
+        ),
     )
         .prop_map(
             |(
@@ -284,7 +291,7 @@ fn arb_config() -> impl Strategy<Value = Config> {
                 (mouse_threshold_px, sentinel),
                 (full_screen, min_idle_ms, save_dirs),
                 mcp_tools,
-                (indicator_enabled, lead_ms, sound),
+                (indicator_enabled, lead_ms, quiet_ms, lead_max_ms, sound),
             )| {
                 let mut cfg = Config {
                     general: General {
@@ -312,6 +319,8 @@ fn arb_config() -> impl Strategy<Value = Config> {
                 cfg.indicator = IndicatorConfig {
                     enabled: indicator_enabled,
                     lead_ms,
+                    quiet_ms,
+                    lead_max_ms,
                     sound,
                 };
                 cfg
@@ -636,6 +645,13 @@ fn prop_overlays_only_tighten_limits() {
         prop_assert!(p.indicator_enabled() >= pf.indicator_enabled());
         prop_assert!(p.indicator_lead_ms() >= pf.indicator_lead_ms());
         prop_assert!(p.indicator_sound() >= pf.indicator_sound());
+        // 静かさを待つ形 (D-184): 追加の層は静かさを縮められず、延び (上限 - 最短の予告) を増やせない。
+        // 実効の上限が lead_ms と一緒に延びるのは知らせを長くする側なので許す (寄せた後の値そのものでは断言しない)
+        prop_assert!(p.indicator_quiet_ms() >= pf.indicator_quiet_ms());
+        prop_assert!(
+            p.indicator_lead_max_ms() - p.indicator_lead_ms()
+                <= pf.indicator_lead_max_ms() - pf.indicator_lead_ms()
+        );
         let sentinels = p.sentinel_files();
         for s in pf.sentinel_files() {
             prop_assert!(sentinels.contains(&s), "基本の層の停止の目印 {s} が消えた");
