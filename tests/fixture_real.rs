@@ -1940,13 +1940,14 @@ fn fixture_real_restore_from_maximized() {
         .expect("窓の読み")
         .expect("窓がある");
     println!(
-        "FIXTURE restore-max maximized={} zoomed={} minimized={} changed={} reached={} fg_same={}",
+        "FIXTURE restore-max maximized={} zoomed={} minimized={} changed={} reached={} fg_same={} fg_a={}",
         info.maximized,
         g.maximized,
         g.minimized,
         info.changed,
         info.reached,
-        b.is_foreground()
+        b.is_foreground(),
+        a.is_foreground()
     );
     assert!(info.changed && info.reached, "{info:?}");
     assert!(!g.minimized, "A は最小化でない (IsIconic が偽)");

@@ -376,7 +376,8 @@ pub trait Desktop {
     /// 前面から探す (D-050)。ポップアップらしくない窓の中で最初に一致したもの、無ければポップアップらしい窓
     /// (ツールチップなど) の中で最初に一致したもの (D-143)。読み取りだけ。
     /// `admit` を通らない窓は無いものとして扱う (探してから捨てるのではなく、通る窓の中で最初の一致。D-139)。
-    /// `prefer_minimized` が真なら、ポップアップらしくない窓の中で最小化の窓を先に選ぶ (restore だけ。D-182)
+    /// `prefer_minimized` が真なら、最小化の窓を先に選ぶ (最小化の中ではポップアップらしくない窓が先。restore だけ。
+    /// 順は `match_window`。D-182)
     fn find_window(
         &self,
         process: &str,
@@ -457,9 +458,11 @@ pub trait Desktop {
 /// 最初のもの。無ければ `popup_like` が真の Z 順で最初のもの (ツールチップなどのポップアップを後に回す。外しは
 /// しない。D-143)。`popup_like` は一致した窓にだけ、各 1 回まで呼ぶ (走査は 1 回で、ポップアップらしくない一致が
 /// 出たところで止まる)。
-/// `prefer_minimized` が真なら (restore の名指し。D-182)、順は「最小化でポップアップらしくない窓 → 見えていて
-/// ポップアップらしくない窓 → ポップアップらしい窓」(それぞれ Z 順で最初のもの)。走査は最小化でポップアップらしく
-/// ない一致が出たところで止まる (見つからなければ最後まで読む)
+/// `prefer_minimized` が真なら (restore の名指し。D-182)、順は「最小化でポップアップらしくない窓 → 最小化で
+/// ポップアップらしい窓 → 見えていてポップアップらしくない窓 → 見えていてポップアップらしい窓」(それぞれ Z 順で
+/// 最初のもの)。ツールチップの類は最小化されないので、最小化の窓の中では枠を自前で描く本体 (WS_POPUP) を
+/// 見えている別の窓より先にする (見えている窓を選ぶと、restore は戻さずに changed: false の成功を返すため)。
+/// 走査は最小化でポップアップらしくない一致が出たところで止まる (見つからなければ最後まで読む)
 pub fn match_window(
     top: &[TopWindow],
     process: &str,
@@ -471,6 +474,7 @@ pub fn match_window(
     let want = crate::config::normalize_process(process);
     let want_title = title.map(str::to_lowercase);
     let mut first_popup: Option<&TopWindow> = None;
+    let mut first_min_popup: Option<&TopWindow> = None;
     let mut first_shown: Option<&TopWindow> = None;
     for w in top.iter().filter(|w| {
         admit(&w.info)
@@ -480,14 +484,18 @@ pub fn match_window(
                 .is_none_or(|t| w.info.title.to_lowercase().contains(t))
     }) {
         if popup_like(w) {
-            first_popup.get_or_insert(w);
+            if prefer_minimized && w.minimized {
+                first_min_popup.get_or_insert(w);
+            } else {
+                first_popup.get_or_insert(w);
+            }
         } else if !prefer_minimized || w.minimized {
             return Some(w.clone());
         } else {
             first_shown.get_or_insert(w);
         }
     }
-    first_shown.or(first_popup).cloned()
+    first_min_popup.or(first_shown).or(first_popup).cloned()
 }
 
 /// 画面の縁の枠と予告の音 (D-093)。実行器が、画面を変える操作の前に `show` し、終わりに `release` する。
@@ -808,8 +816,19 @@ mod tests {
         let no_minimized_body = |w: &WindowInfo| w.hwnd == 0x10 || w.hwnd == 0x20;
         assert_eq!(
             hit(None, &no_minimized_body, true),
+            Some(0x10),
+            "最小化でポップアップらしい窓 (自前で枠を描く本体) は見えている窓より先"
+        );
+        assert_eq!(
+            hit(None, &no_minimized_body, false),
             Some(0x20),
-            "最小化の本体が無ければ見えている本体 (最小化のポップアップより先)"
+            "偽なら見えている本体がポップアップらしい窓より先 (今の順)"
+        );
+        let shown_only = |w: &WindowInfo| w.hwnd == 0x20;
+        assert_eq!(
+            hit(None, &shown_only, true),
+            Some(0x20),
+            "最小化の窓が無ければ見えている本体"
         );
         assert_eq!(
             hit(None, &|w| w.hwnd == 0x10, true),

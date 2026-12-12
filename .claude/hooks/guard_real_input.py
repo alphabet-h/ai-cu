@@ -84,7 +84,7 @@ CONFIG_READ = {"show", "path", "get", "validate", "list"}
 # `mcp` は常駐の MCP サーバーで、道具として実入力を送る (D-055)。`focus` は前面化 (D-050)
 # `resize` は許可された窓の大きさを変える (入力は送らないが、実デスクトップの窓を変える。D-150)
 # `clipboard` は利用者のクリップボードに文字を置く (入力は送らないが、元の中身は戻らない。D-157)
-ACTIONS = {"run", "click", "dblclick", "double-click", "drag", "move", "type", "key", "scroll", "wait", "focus", "mcp", "close", "resize", "clipboard", "minimize"}
+ACTIONS = {"run", "click", "dblclick", "double-click", "drag", "move", "type", "key", "scroll", "wait", "focus", "mcp", "close", "resize", "clipboard", "minimize", "restore"}
 SAFE_FLAGS = {"--help", "-h", "--version", "-V", "--dry-run"}
 # サブコマンドの前に置ける値つきオプション (今は src/cli.rs の global な `--config` だけ) の写し。
 # clap と同じく、次の語は中身によらず (読み取りの語でも、空でも) 値として 1 語消費する (D-164)。

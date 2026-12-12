@@ -1208,7 +1208,8 @@ impl FixtureWindow {
     /// (呼んだテストは終わりに必ず閉じる)。入力は送らないが、SW_MAXIMIZE は窓を前面にしうる。
     pub fn maximize(&self) -> bool {
         // SAFETY: このフィクスチャのウィンドウのハンドルと表示の定数を渡すだけ。持ち主のスレッドのキューに
-        // 表示の変更を置いて待たずに戻る。既に無ければ失敗するだけで、メモリは参照しない。
+        // 表示の変更を置いて待たずに戻る。メモリは参照しない。`&self` がある間は Drop が走らないが、窓だけが
+        // 先に壊れて (WM_CLOSE など) ハンドルの値が再利用されていれば、別の窓に届く競合は残る (`hide` と同じ)。
         unsafe { ShowWindowAsync(self.handle(), SW_MAXIMIZE) };
         let zoomed = || {
             matches!(
