@@ -179,7 +179,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 
 ### 最小化の窓を戻す (restore)
 
-`ai-cu restore PROCESS [--title TEXT] [--hwnd N]` (操作列では `restore`、MCP では道具 `restore`) は、許可されたアプリの最小化の窓を前面を変えずに戻す。入力は送らず、前面にするのは続く `focus`。名指しは `resize` と同じで、合う窓のうち最小化の窓を先に選ぶ (出力は `restored[]`)。
+`ai-cu restore PROCESS [--title TEXT] [--hwnd N]` (操作列では `restore`、MCP では道具 `restore`) は、許可されたアプリの最小化の窓を前面を変えずに戻す (最大化のまま最小化された窓は最大化に戻り、OS が前面にもする。結果の `maximized` が true)。入力は送らず、前面にするのは続く `focus`。名指しは `resize` と同じで、合う窓のうち最小化の窓を先に選ぶ (出力は `restored[]`)。
 
 - 前面があなたの端末か対象と同じアプリのときだけ戻す。違えば 7 (`front_elsewhere`。`error.detail` に前面の `window` と `foreground_is_host`)。前面を移そうとせず、人間に戻してもらうか、端末か同じアプリが前面のときに 1 回だけやり直す
 - 人が操作中なら前面によらず 10。待ってから 1 回だけやり直す

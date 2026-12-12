@@ -7853,6 +7853,10 @@ mod tests {
                 (0x20, ShowCmd::ShowNoActivate)
             ]
         );
+        // 最大化に戻った窓は前面にもなる (実機の測り。利用者が許した。D-182)。ai-cu は入力を送っていない
+        let w = world.borrow();
+        assert_eq!(w.foreground.as_ref().map(|f| f.hwnd), Some(0x20));
+        assert!(w.sent.is_empty());
     }
 
     /// 応答しない窓には要求を置かず 7 (`not_responding`)

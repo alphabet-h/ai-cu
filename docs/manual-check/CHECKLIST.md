@@ -1527,7 +1527,7 @@ target/release/ai-cu.exe windows
 
 ## 44. 最小化から戻す (restore、D-182)
 
-`restore` が、最小化された許可の窓を前面を変えずに戻し、続く `focus` で前面にでき、最小化でない窓には何も送らず、人が別のアプリを使っている間は 7 (`front_elsewhere`) で断ることを確かめる。前面を変えないことと、最大化から最小化した窓が最大化に戻るかは、実機のフィクスチャのテスト (`fixture_real_restore_restores_without_changing_foreground`、`fixture_real_restore_from_maximized`) も見る。ここではメモ帳とタスクバーで見る。
+`restore` が、最小化された許可の窓を前面を変えずに戻し、続く `focus` で前面にでき、最小化でない窓には何も送らず、人が別のアプリを使っている間は 7 (`front_elsewhere`) で断ることを確かめる。前面を変えないことと、最大化から最小化した窓が最大化に戻るかは、実機のフィクスチャのテスト (`fixture_real_restore_restores_without_changing_foreground`、`fixture_real_restore_from_maximized`) も見る (最大化のまま最小化した窓は、戻すと前面にもなる。D-182)。ここではメモ帳とタスクバーで見る。
 基本の層は手順 0 の設定 (allow に notepad、`input_enabled` が true) のまま行い、設定ファイルは作らない。基本の層の `allow.actions` を書いているなら、`restore` (と (a) の後の `focus`) が並んでいることを `target/release/ai-cu.exe config show` で確かめる (無ければ 4 になる。AI は設定を書き換えず、そのまま記録して止まる)。
 入力は送らないが窓を画面に戻す (続く `focus` は前面を変える) ので、`AI_CU_MANUAL_CHECK=1` のセッションで、release のパスを文字どおり書き、GO を 1 回もらってから行う。撮影はしない。
 
