@@ -139,14 +139,14 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 }
 ```
 
-- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`trace`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)
+- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`key_down` / `key_up` (`keys`。run の中だけ)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`trace`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)
 - Ctrl / Shift / Alt を押したままクリックする (Ctrl での複数選択など) には、`click` / `double_click` に `modifiers` (例 `["ctrl"]`) を書く。修飾キーは前面の窓に届くので、座標の下の窓に加えて前面の窓も許可された窓であること (違えば 7。先に `focus`)
 - `click` は押してすぐ離す。押した後に描き直す UI では `hold_ms` (例 400) で押して保つ
 - 詳しい書式は `ai-cu schema`。未知のフィールドは拒否される (終了コード 3)
 - `validate` と `--dry-run` も画面の大きさを読み、画面の外の座標は終了コード 3 にする。出力の `screen` が null なら範囲は見ていない (`run` の実行の前に見る)
 - `type` は 1 文字ずつ 20 ミリ秒の間隔で送る (`interval_ms` で変えられる)。間隔を 0 にするとアプリが文字を落とすことがある。改行 (`\n`) は Enter、タブは Tab のキーとして送る
 - `type` の文字は Unicode として送る。IME がオンだと受け手によっては文字の順が乱れたり変換の窓が出たりする。先に `key` の `imeoff` で切ってから打ち、打った後に `text` か `shot` で確かめる。IME のキーは `key` の `kanji` (半角/全角)、`imeon`、`imeoff`、`convert` (変換)、`nonconvert` (無変換) で送る (反応は IME とアプリに依る)。IME がオンのとき、`key` で 1 字ずつ送った文字は未確定に入る。使えるキーの名前は、未知のキーの失敗の出力の最上位の `issues[].message` に出る
-- 入力欄を `click` して続けて `type` / `key` を書くと、間に 200 ミリ秒待つ (最初の文字が落ちるのを避ける)。それでも先頭が欠けるアプリでは、間に `wait` (300〜500) を書く。`text` で値を読めない入力欄 (gpui など) は、撮って確かめる
+- 入力欄を `click` して続けて `type` / `key` / `key_down` / `key_up` を書くと、間に 200 ミリ秒待つ (最初の文字が落ちるのを避ける)。それでも先頭が欠けるアプリでは、間に `wait` (300〜500) を書く。`text` で値を読めない入力欄 (gpui など) は、撮って確かめる
 - `key` の例: `ctrl+s`、`alt+tab`、`enter`、`f5`、`shift+left`。`Win` を含む組み合わせ、`Alt+F4`、`Ctrl+Alt+` 系、`Ctrl+Shift+Esc`、`Ctrl+Esc`、`PrintScreen` (修飾キーにかかわらず。画面は `screenshot` か `shot` で撮る) は常に拒否される (設定でも許可できない。`modifiers` に `ctrl` と `alt` を両方書いたクリックも)
 - 同じキーを続けて押すなら `key` の `repeat` (100 まで) と `interval_ms` (回の間。既定 50)。止まると `keys_sent` が送った回数。操作と操作の間合いは保証しないので、詰めて送るならこれか `type` の文字列で
 - 窓のタイトルバーの `drag` は窓がカーソルの後から動くので、1 歩を掴んだ点から進む向きの窓の端までの距離の半分以下にする (`steps` を増やし、`duration_ms` は 1 歩 50 ms ほど)。各点の下が許可された窓かを見るため
@@ -157,6 +157,16 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 - 最上位に `"on_error": {"screenshot": {...}}` (`screenshot` と同じ項目) を書くと、操作に入った後の失敗で 1 枚撮り、失敗の結果の最上位の `error_shot` に入れる (撮れなければ `ok: false` と理由)。停止 (6)、人が操作中 (10)、ロック (14) と操作の前の失敗では撮らない。一手ずつは `shot` に `on_error: true` (CLI は `--shot-on-error`)
 - 失敗の結果の `mcp:inline` の画像 (`run` の途中までの撮影、`on_error`、一手ずつの `shot.on_error`) はクライアントに届かないことがある (Claude Code は失敗の結果の画像を捨てる)。撮り直せない画面は `path` (一手ずつなら `shot.path`) に保存先を書くか、失敗しうる操作の前で run を分ける
 - JSON はファイルに書いて `ai-cu run <file>` で渡すのが確実 (シェルによっては複数行を標準入力に渡しにくい)
+
+### キーを押したまま字を送る (key_down / key_up)
+
+```json
+{ "type": "key_down", "keys": "enter" },
+{ "type": "type", "text": "a" },
+{ "type": "key_up", "keys": "enter" }
+```
+
+- `keys` は修飾キーを含まない 1 キー。同じ run の `key_up` で離す (閉じ忘れ、間の `focus` や `click` は 3)。止まれば後始末で離し、`released_keys` に出る。続けるなら残りの先頭に `key_down` を足す
 
 ### 窓の大きさを変える (resize)
 

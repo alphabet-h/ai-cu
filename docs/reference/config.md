@@ -30,6 +30,7 @@ TOML。allow と deny を、操作の種類、プロセス、ウィンドウク�
 - 画面領域は、マウスの各点 (ドラッグの補間の点を含む) と撮影の矩形に適用する。撮影の矩形は、deny の領域と少しでも重なれば拒否し、allow の領域があればどれかに丸ごと収まる必要がある
 - `type` の改行とタブは、Enter と Tab のキーとしても判定する
 - `modifiers` つきの `click` / `double_click` は、操作の種類 `key` の許可 (`allow.actions` / `deny.actions`) にも通し、`allow.keys` が空でない層があれば断る (4、`rule` は `allow.keys`。許可リストに修飾キーだけは書けないため)。`deny.keys` は見ない (止めるなら `deny.actions` の `key` か `click`。D-137)
+- `key_down` / `key_up` (キーを押したまま別の打鍵を送る。D-189) は、操作の種類 `key` に数える (`key_down` という値は `allow.actions` / `deny.actions` に無い)。既に `allow.actions` に `key` を書いた設定は、足した版から押したままも許す (利用者の決定。させたくなければ `deny.actions = ["key"]` だが、`key` そのものも止まる)。`deny.keys` / `allow.keys` と組み込みの拒否は、`key_down` のキーにその 1 キーの組み合わせとして掛かる (例 `deny.keys = ["enter"]` なら `key_down` の `enter` は 4)。`key_up` には掛けない (離すのは安全側。離しを断ると押したままが残る)。修飾キーは `key_down` に書けない (3) ので、押したままで組み合わせの判定を回ることはできない
 - 領域の規則があるときは、`scroll` に `x` と `y` を求める。画面の大きさを読めなかった検証 (出力の `screen` が null) は、領域の規則があると全画面の `screenshot` を通さない (`region` を指定する)
 - 待ちの合計に実行の余裕 1000 ミリ秒を足した値が `max_duration_ms` を超える操作列は、検証で拒否する。`max_duration_ms` は 1000 より大きい値にする
 - 検証 (`validate`、`--dry-run`、`run` の実行の前) は、画面の大きさ (`GetSystemMetrics` の読み取りだけ) を使って、画面の外の座標を終了コード 3 にする (D-058)。使った画面は出力の `screen` に出る (DPI 認識の宣言に失敗したときなど、読まなかったら null で、範囲は `run` の実行の前に見る)。画面の大きさを使うので、領域の規則の上では、領域に収まる全画面の `screenshot` も判定できる (全画面の許可は次の項で別に要る)

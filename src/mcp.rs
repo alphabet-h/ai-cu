@@ -22,10 +22,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    CLICK_MODIFIERS_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS, GUIDE, KEY_SYMBOL_NOTE,
-    Outcome, PIXEL_MAX_POINTS, SettleOpt, ShotSpec, TYPE_IME_NOTE, click_modifier_names,
-    config_cmd, find_cmd, guide_summary, pixel, run_script, shot, step_with_shot, text_cmd,
-    tree_cmd, window_allowed, windows_cmd, with_policy,
+    CLICK_MODIFIERS_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS, GUIDE, KEY_HOLD_BLOCKED_NOTE,
+    KEY_HOLD_NOTE, KEY_SYMBOL_NOTE, Outcome, PIXEL_MAX_POINTS, SettleOpt, ShotSpec, TYPE_IME_NOTE,
+    click_modifier_names, config_cmd, find_cmd, guide_summary, pixel, run_script, shot,
+    step_with_shot, text_cmd, tree_cmd, window_allowed, windows_cmd, with_policy,
 };
 use crate::config::{ConfigPaths, DefaultLocator, EnvLookup};
 use crate::device::{BackendError, FrameState, HeldInputs, Image, InputDesktop, WindowInfo};
@@ -722,6 +722,8 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "properties": { "type": t("scroll"), "clicks": schema_scroll_clicks(), "x": schema_int("省略可 (y と組)"), "y": schema_int("省略可 (x と組)"), "horizontal": { "type": "boolean" } }, "required": ["type", "clicks"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("type"), "text": { "type": "string", "description": format!("改行は Enter、タブは Tab。{TYPE_IME_NOTE}") }, "interval_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "文字の間の待ち (既定 20)" } }, "required": ["type", "text"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("key"), "keys": { "type": "string", "description": format!("例 ctrl+s、alt+tab、enter、f5、kanji (半角/全角) (反応は IME とアプリに依る)。{KEY_SYMBOL_NOTE}。未知のキーの失敗の issues の message に使える名前が出る") }, "repeat": schema_key_repeat(), "interval_ms": schema_key_interval() }, "required": ["type", "keys"] },
+            { "type": "object", "additionalProperties": false, "description": format!("キーを押したままにする (押下 1 つ、後の待ちなし)。許可は key と同じ。同時に {} キーまで。押したままの間は{KEY_HOLD_BLOCKED_NOTE} を書けず (閉じ忘れ・重ねとともに invalid_script)、キーは押した窓のプロセスにだけ送る (違えば foreground_guard の target_changed)。止まったら後始末で離し、released_keys に出る (続けるなら残りの先頭に key_down を足す)", crate::script::MAX_HELD_KEYS), "properties": { "type": t("key_down"), "keys": { "type": "string", "description": KEY_HOLD_NOTE } }, "required": ["type", "keys"] },
+            { "type": "object", "additionalProperties": false, "description": format!("key_down で押したままのキーを離す (押したままでなければ invalid_script)。後に {} ms 待つ", crate::plan::KEY_SETTLE_MS), "properties": { "type": t("key_up"), "keys": { "type": "string", "description": KEY_HOLD_NOTE } }, "required": ["type", "keys"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("wait"), "ms": { "type": "integer", "minimum": 0, "maximum": 600000 } }, "required": ["type", "ms"] },
             { "type": "object", "additionalProperties": false, "properties": screenshot_props(Some(t("screenshot"))), "required": ["type", "path"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("focus"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
@@ -984,7 +986,7 @@ pub fn tools() -> Vec<Value> {
             "run",
             "操作列を実行する",
             &format!(
-                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、wait、screenshot、focus、close、resize、minimize、restore、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。gone が false なら撮って確かめる。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。{LEAD_NOTE}"
+                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。gone が false なら撮って確かめる。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "actions": { "type": "array", "minItems": 1, "items": schema_action() }, "on_error": schema_on_error(), "dry_run": schema_dry_run(), "inline": schema_inline() }, "required": ["actions"] }),
             input_tool(false),
@@ -3363,7 +3365,7 @@ mod tests {
                 );
             }
         }
-        // run の操作の書式は Action の全種類を網羅する
+        // run の操作の書式は操作の種類 (ActionKind) を網羅する。key_down / key_up は別のテストで見る
         let run = a.iter().find(|t| t["name"] == "run").unwrap();
         let kinds: Vec<String> = run["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
             .as_array()
@@ -6426,6 +6428,31 @@ mod tests {
         let schema = schema_shot();
         assert_eq!(schema["additionalProperties"], false);
         assert_eq!(schema["properties"]["on_error"]["type"], "boolean");
+    }
+
+    /// run の inputSchema の操作に key_down / key_up があり (D-189)、未知のフィールドを拒み、keys だけを持つ。
+    /// run の道具の説明文の操作の一覧にも出る。一手ずつの道具には足さない
+    #[test]
+    fn mcp_run_schema_lists_key_down_and_key_up() {
+        let all = tools();
+        let run = all.iter().find(|t| t["name"] == "run").unwrap();
+        let actions = run["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
+            .as_array()
+            .unwrap();
+        for name in ["key_down", "key_up"] {
+            let a = actions
+                .iter()
+                .find(|v| v["properties"]["type"]["const"] == name)
+                .unwrap_or_else(|| panic!("{name} が無い"));
+            assert_eq!(a["additionalProperties"], false, "{a}");
+            assert_eq!(a["required"], json!(["type", "keys"]), "{a}");
+            assert_eq!(a["properties"].as_object().unwrap().len(), 2, "{a}");
+            let keys = a["properties"]["keys"]["description"].as_str().unwrap();
+            assert!(keys.contains("修飾キー"), "{name}: {keys}");
+            let desc = run["description"].as_str().unwrap();
+            assert!(desc.contains(name), "{desc}");
+            assert!(all.iter().all(|t| t["name"] != name), "{name}");
+        }
     }
 
     /// run の inputSchema に on_error があり、screenshot の項目は操作列の screenshot と同じ (type を除く)

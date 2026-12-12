@@ -920,6 +920,60 @@ fn fixture_real_key_repeat_reaches_foreground_fixture() {
     println!("FIXTURE key repeat down x5");
 }
 
+/// key_down / key_up (D-189): Enter を押したまま 'a' を送り、後で離す。記録で、Enter の押下が 'a' の字より前、
+/// Enter の離しがちょうど 1 つで 'a' の字より後 (押下と 'a' の間に Enter の離しが無い) を確かめる。
+/// Enter の押下に伴う `\r` の WM_CHAR はあってよい
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_key_down_type_key_up_order() {
+    const VK_RETURN: u16 = 0x0D;
+    let f = Fixture::open("key-hold");
+    f.activate();
+    let policy = fixture_policy(f.client, |c| {
+        c.allow.actions = vec!["key".to_string(), "type".to_string()];
+    });
+    f.execute_with(
+        &policy,
+        r#"{"type":"key_down","keys":"enter"},{"type":"type","text":"a"},{"type":"key_up","keys":"enter"}"#,
+    )
+    .expect("key_down / type / key_up の操作列");
+    let ev = f.events_until(|e| e.contains(&FixtureEvent::KeyUp { vk: VK_RETURN }));
+    let order: Vec<String> = ev
+        .iter()
+        .filter_map(|e| match e {
+            FixtureEvent::KeyDown { vk } => Some(format!("down:{vk:02x}")),
+            FixtureEvent::KeyUp { vk } => Some(format!("up:{vk:02x}")),
+            FixtureEvent::Char { unit } => Some(format!("char:{unit:02x}")),
+            _ => None,
+        })
+        .collect();
+    // 失敗の回も順が残るように、断言の前に出す
+    println!("FIXTURE key_hold order={order:?}");
+    let down = ev
+        .iter()
+        .position(|e| *e == FixtureEvent::KeyDown { vk: VK_RETURN });
+    let ch = ev.iter().position(|e| {
+        *e == FixtureEvent::Char {
+            unit: u16::from(b'a'),
+        }
+    });
+    let ups: Vec<usize> = ev
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| **e == FixtureEvent::KeyUp { vk: VK_RETURN })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(ups.len(), 1, "Enter の離しがちょうど 1 つでない: {ev:?}");
+    let (Some(down), Some(ch)) = (down, ch) else {
+        panic!("Enter の押下か 'a' の字が届いていない: {ev:?}");
+    };
+    assert!(down < ch, "Enter の押下が 'a' の字より前でない: {ev:?}");
+    assert!(
+        ups[0] > ch,
+        "Enter の離しが 'a' の字より後でない (押したままになっていない): {ev:?}"
+    );
+}
+
 /// IME のキー (D-131): 名前が vk に写り、`WM_KEYDOWN` としてフィクスチャに届く。フィクスチャは IME を外してあるので、
 /// IME の反応そのものはここでは見ない (手動確認の手順 33)
 #[test]

@@ -211,6 +211,9 @@ pub const DEFAULT_KEY_INTERVAL_MS: u64 = 50;
 pub const MAX_KEY_REPEAT: u32 = 100;
 /// `key` の `interval_ms` の上限 (D-168。`type` の `interval_ms` とそろえる)
 pub const MAX_KEY_INTERVAL_MS: u64 = 1000;
+/// `key_down` で同時に押したままにできるキーの数の上限 (D-189)。要る場面 (Enter を押したまま字) の 1 キーに
+/// 余裕を持たせた推定の値
+pub const MAX_HELD_KEYS: usize = 4;
 
 fn default_key_repeat() -> u32 {
     1
@@ -378,6 +381,15 @@ pub enum Action {
             skip_serializing_if = "is_default_key_interval"
         )]
         interval_ms: u64,
+    },
+    /// キーを押したままにする (D-189)。`keys` は修飾キーを含まない 1 キー。同じ run の `key_up` で離す
+    /// (run の終わり・失敗・停止でも実行器の後始末が離す)。操作の種類 (許可の名前) は `key`
+    KeyDown {
+        keys: String,
+    },
+    /// `key_down` で押したままのキーを離す (D-189)。操作の種類 (許可の名前) は `key`
+    KeyUp {
+        keys: String,
     },
     Wait {
         ms: u64,
@@ -655,7 +667,8 @@ impl Action {
             Action::Move { .. } => ActionKind::Move,
             Action::Scroll { .. } => ActionKind::Scroll,
             Action::Type { .. } => ActionKind::Type,
-            Action::Key { .. } => ActionKind::Key,
+            // 押したまま (D-189) も許可の名前は key に数える (利用者の決定)
+            Action::Key { .. } | Action::KeyDown { .. } | Action::KeyUp { .. } => ActionKind::Key,
             Action::Wait { .. } => ActionKind::Wait,
             Action::Screenshot { .. } => ActionKind::Screenshot,
             Action::Focus { .. } => ActionKind::Focus,
@@ -667,6 +680,16 @@ impl Action {
             Action::Clipboard { .. } => ActionKind::Clipboard,
             Action::Minimize { .. } => ActionKind::Minimize,
             Action::Restore { .. } => ActionKind::Restore,
+        }
+    }
+
+    /// 操作列の JSON の型の名前 (`type`)。押したまま (D-189) は許可の名前 (`kind`) が key なので、
+    /// `key_down` / `key_up` を返す。他は `kind().name()` と同じ
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Action::KeyDown { .. } => "key_down",
+            Action::KeyUp { .. } => "key_up",
+            other => other.kind().name(),
         }
     }
 
@@ -782,6 +805,14 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             }
             None
         }
+        // 修飾キーそのもの (shift など) は KeyCombo の読みが「修飾キー以外のキーが必要」で断る (D-189)
+        Action::KeyDown { keys } | Action::KeyUp { keys } => match keys.parse::<KeyCombo>() {
+            Err(m) => Some(m),
+            Ok(combo) if !combo.modifiers.is_empty() => {
+                Some("key_down / key_up の keys は修飾キーを含まない 1 キー (例 enter)".into())
+            }
+            Ok(_) => None,
+        },
         Action::Wait { ms } if *ms > MAX_SINGLE_WAIT_MS => {
             Some(format!("wait の ms は {MAX_SINGLE_WAIT_MS} 以下"))
         }
@@ -2120,6 +2151,64 @@ mod tests {
             interval_ms: 50,
         };
         assert!(!shape_issue(&bad).unwrap().contains("repeat"));
+    }
+
+    /// key_down / key_up (D-189): 読めて、シリアライズで同じ形に戻る。操作の種類は key
+    #[test]
+    fn script_key_down_up_parse_and_round_trip() {
+        let json = r#"{"version":1,"actions":[{"type":"key_down","keys":"enter"},{"type":"key_up","keys":"enter"}]}"#;
+        let s = Script::from_json(json).unwrap();
+        assert_eq!(
+            s.actions,
+            vec![
+                Action::KeyDown {
+                    keys: "enter".into()
+                },
+                Action::KeyUp {
+                    keys: "enter".into()
+                },
+            ]
+        );
+        for a in &s.actions {
+            assert_eq!(a.kind(), ActionKind::Key, "{a:?}");
+            assert!(shape_issue(a).is_none(), "{a:?}");
+        }
+        assert_eq!(
+            serde_json::to_value(&s).unwrap(),
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+    }
+
+    /// key_down / key_up の keys は修飾キーを含まない 1 キー (D-189)。修飾キーそのものと空は既存の読みの文
+    #[test]
+    fn script_key_down_refuses_modifiers() {
+        for make in [
+            (|k: &str| Action::KeyDown { keys: k.into() }) as fn(&str) -> Action,
+            |k: &str| Action::KeyUp { keys: k.into() },
+        ] {
+            let issue = shape_issue(&make("ctrl+a")).expect("修飾キーつきは断る");
+            assert!(issue.contains("修飾キーを含まない"), "{issue}");
+            let issue = shape_issue(&make("shift")).expect("修飾キーそのものは断る");
+            assert!(issue.contains("修飾キー以外のキーが必要"), "{issue}");
+            assert!(shape_issue(&make("")).is_some(), "空は断る");
+            for ok in ["enter", "a", "k"] {
+                assert_eq!(shape_issue(&make(ok)), None, "{ok}");
+            }
+        }
+    }
+
+    /// key_down は未知のフィールドを拒む (D-189)
+    #[test]
+    fn script_key_down_rejects_unknown_field() {
+        for json in [
+            r#"{"version":1,"actions":[{"type":"key_down","keys":"enter","repeat":2}]}"#,
+            r#"{"version":1,"actions":[{"type":"key_up","keys":"enter","interval_ms":2}]}"#,
+        ] {
+            assert!(
+                matches!(Script::from_json(json), Err(ScriptError::Parse(_))),
+                "{json}"
+            );
+        }
     }
 
     /// wait_for の foreground (D-167): true で読め、false はシリアライズに出さない

@@ -1109,18 +1109,25 @@ fn window_detail(w: &WindowInfo) -> serde_json::Value {
     })
 }
 
-/// 1 つの操作のキーの束の途中で、前面が控えた pid と別のプロセスの窓に変わった (7、`target_changed`。D-100)。
-/// `now` は変わった後の前面 (ガードは通っている)、`pinned_pid` は最初の束で控えた pid
-fn target_changed(now: &WindowInfo, pinned_pid: u32, surface: Surface) -> AppError {
+/// キーの束の届く先の前面が、控えた pid と別のプロセスの窓に変わった (7、`target_changed`。D-100)。控えるのは
+/// 1 つの操作の最初の束か、key_down で押したままの間 (`held`) なら押した束 (操作をまたぐ。D-189)。
+/// `now` は変わった後の前面 (ガードは通っている)、`pinned_pid` は控えた pid。押したままの間は文と次の手を
+/// 押したままの形にする (送り直しは key_down から。`partial` は呼び手が実際に送ったかで決める)
+fn target_changed(now: &WindowInfo, pinned_pid: u32, held: bool, surface: Surface) -> AppError {
+    let (what, kind) = if held {
+        ("キーを押したままの間に", Hint::TargetChangedHeld)
+    } else {
+        ("入力の途中で", Hint::TargetChanged)
+    };
     AppError::new(
         ErrorKind::ForegroundGuard,
         format!(
-            "入力の途中で前面が別のプロセスの窓に変わった (process={:?}, pid={}。最初は pid={pinned_pid})。残りは送らない",
+            "{what}前面が別のプロセスの窓に変わった (process={:?}, pid={}。最初は pid={pinned_pid})。残りは送らない",
             now.process, now.pid
         ),
     )
     .with_reason(reason::TARGET_CHANGED)
-    .with_hint(hint(Hint::TargetChanged, surface))
+    .with_hint(hint(kind, surface))
     .with_detail(serde_json::json!({ "window": window_detail(now), "pinned_pid": pinned_pid }))
 }
 
@@ -1414,13 +1421,17 @@ pub(crate) fn idle_refusal(
 /// hint の頭に実行済みの一文を足す (D-065)。元の hint は状況の hint か、呼ばれ方の既定の文
 /// (`AppError::hint()` は CLI の既定を返すので使わない。MCP の結果に `ai-cu ...` が混ざる)。
 /// 失敗した操作が repeat 2 以上の key のときだけ、送り終えた回数 (`batches_sent`) を `keys_sent` として
-/// 進み具合と hint の頭に出す (D-168)。失敗した操作の番号はここで 1 回だけ求め、`keys_sent` の判定と hint の頭の両方に使う
+/// 進み具合と hint の頭に出す (D-168)。失敗した操作の番号はここで 1 回だけ求め、`keys_sent` の判定と hint の頭の両方に使う。
+/// `released_keys` は key_down で押したままの間に止まったときだけ Some (後始末で離したキーの名前。D-189)。
+/// そのとき進み具合に `released_keys` を足し、hint の頭 (実行済みの一文の前) に押したままが途切れた一文を置く
+/// (理由を問わずこの 1 箇所で判定する)
 fn with_progress(
     mut e: AppError,
     report: RunReport,
     partial: bool,
     key_repeats: &[u32],
     batches_sent: usize,
+    released_keys: Option<&[String]>,
     surface: Surface,
 ) -> AppError {
     let executed = report.executed;
@@ -1431,7 +1442,11 @@ fn with_progress(
     if let Some(n) = keys_sent {
         progress["keys_sent"] = serde_json::json!(n);
     }
-    let prefix = crate::hint::done_prefix(executed, partial, i, surface, keys_sent);
+    let mut prefix = crate::hint::done_prefix(executed, partial, i, surface, keys_sent);
+    if let Some(names) = released_keys {
+        progress["released_keys"] = serde_json::json!(names);
+        prefix = format!("{}{prefix}", crate::hint::held_keys_released_note(names));
+    }
     if !prefix.is_empty() {
         let original = e
             .hint
@@ -1463,6 +1478,10 @@ struct State {
     /// この実行で入力の束を送ったか (D-186)。持ち越しの書き戻しと、最初の束の前の読みの判定に使う (時刻の比較では
     /// 同じミリ秒に送ったときに見落とすので、真偽で持つ)。後始末の束では立てない
     sent_own_batch: bool,
+    /// `key_down` で押したままのキーがある間の、キーの束の届く先の pid (D-189)。押下を送ったキーの束のガードで
+    /// 得た前面の pid で、押したままが無くなれば None。操作の中の固定 (D-100) の初期値にして、押している間は
+    /// 操作をまたいで固定を延ばす。マウスの束 (押して保つ修飾クリック。D-181) では入れない
+    hold_pid: Option<u32>,
 }
 
 /// 束 `events` を送った後に押されたままのボタン。`held` は送る前に押されたままのボタン。
@@ -1570,7 +1589,7 @@ fn password_mouse_checks(steps: &[Step]) -> Vec<MouseCheck> {
 /// 離す (押下と離しの間に移動の束が無い)。計画 (`plan::plan` の `Action::Click` の `hold_ms` が 1 以上) が作る形で、
 /// パスワード欄の判定 (`password_mouse_checks`) と、押している最中の 7 の次の手 (`Ctx::hold_click`) が共有する。
 /// drag は `from` と `to` が同じでも補間の移動の束が間に入るので、この形にならない。
-/// 離しの束の後には待ちだけを許す: 実行器が受け取る手順には、次の操作が type か key なら
+/// 離しの束の後には待ちだけを許す: 実行器が受け取る手順には、次の操作が type・key・key_down・key_up なら
 /// `plan::settle_before_next` の待ち (`CLICK_SETTLE_MS`) が末尾に足されている (validate が足す。D-059)
 fn hold_click_shape(steps: &[Step]) -> bool {
     let [
@@ -2227,6 +2246,15 @@ impl Executor<'_> {
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
         };
         let result = self.run_plans(&v.plans, state, &mut ctx);
+        // key_down で押したままの間に止まったら、後始末で離すキーの名前を控える (D-189)。押して保つ修飾クリック
+        // (D-181) の修飾キーは hold_pid が None なので入らない
+        let released_keys: Option<Vec<String>> = state.hold_pid.map(|_| {
+            state
+                .held_keys
+                .iter()
+                .map(|&(vk, _)| crate::keys::Key { vk }.name())
+                .collect()
+        });
         // 失敗や停止の後でも、押したままのキーとボタンを必ず離す
         for batch in state.release_batches() {
             let _ = self.sink.send(&batch);
@@ -2258,6 +2286,7 @@ impl Executor<'_> {
                 ctx.partial,
                 &v.key_repeats,
                 ctx.batches_sent,
+                released_keys.as_deref(),
                 surface,
             )),
         }
@@ -2417,8 +2446,9 @@ impl Executor<'_> {
             // パスワード欄の判定は、操作ごとに最初のキーの束と、フォーカスを動かしうるキー (Tab と Enter) を
             // 送った後の次のキーの束で行う (D-090)
             let mut password_checked = false;
-            // キーの束の届く先は、操作の中では最初の束の前面のプロセスに固定する (D-100)
-            let mut pinned_pid: Option<u32> = None;
+            // キーの束の届く先は、操作の中では最初の束の前面のプロセスに固定する (D-100)。key_down で押したままの
+            // 間は、押した束の前面のプロセスから始める (操作をまたいで固定を延ばす。D-189)
+            let mut pinned_pid: Option<u32> = state.hold_pid;
             // 右クリックとドロップの点のパスワード欄の判定 (D-149)。手順の添字で引く
             let mouse_checks = password_mouse_checks(steps);
             for (j, step) in steps.iter().enumerate() {
@@ -2429,16 +2459,22 @@ impl Executor<'_> {
                         let fg = self
                             .batch_guard_after_focus(target, events, mid_drag, state, ctx)
                             .map_err(|e| e.at(i))?;
+                        let fg_pid = fg.as_ref().map(|w| w.pid);
                         if let Some(fg) = &fg {
                             match pinned_pid {
                                 None => pinned_pid = Some(fg.pid),
                                 Some(pid) if pid != fg.pid => {
-                                    return Err(target_changed(fg, pid, ctx.surface).at(i));
+                                    let held = state.hold_pid.is_some();
+                                    return Err(target_changed(fg, pid, held, ctx.surface).at(i));
                                 }
                                 Some(_) => {}
                             }
                         }
+                        // 押下を含まないキーボードの束 (key_up の離しだけ) は字を入れないので、パスワード欄の
+                        // 判定を掛けない (D-189)。判定は次の押下を含む束に回す
+                        let presses = events.iter().any(|e| !e.is_release());
                         if let Some(fg) = fg
+                            && presses
                             && !password_checked
                         {
                             password_checked = true;
@@ -2466,6 +2502,15 @@ impl Executor<'_> {
                         ctx.partial = true;
                         ctx.batches_sent += 1;
                         state.apply(events);
+                        // 押したままの間の届く先 (D-189): キーの束 (前面を確かめた束) で押したままが残れば、その
+                        // 前面の pid を控える。押したままが無くなれば外す
+                        if state.held_keys.is_empty() {
+                            state.hold_pid = None;
+                        } else if state.hold_pid.is_none()
+                            && let Some(pid) = fg_pid
+                        {
+                            state.hold_pid = Some(pid);
+                        }
                         if moves_focus(events) {
                             password_checked = false;
                         }
@@ -13800,7 +13845,7 @@ mod tests {
             assert!(hold_click_shape(&plan_of(&hold_click(b, ""))), "{b}");
             let m = hold_click(b, r#","modifiers":["ctrl","shift"]"#);
             assert!(hold_click_shape(&plan_of(&m)), "{m}");
-            // 次が type か key なら、validate が離しの束の後に待ちを足す (D-059)
+            // 次が type・key・key_down・key_up なら、validate が離しの束の後に待ちを足す (D-059、D-189)
             let mut settled = plan_of(&hold_click(b, ""));
             settled.push(Step::Sleep {
                 ms: crate::plan::CLICK_SETTLE_MS,
@@ -14148,6 +14193,251 @@ mod tests {
             "押したボタンは離す: {:?}",
             w.sent
         );
+    }
+
+    const KEY_HOLD_ENTER_A: &str = r#"{"type":"key_down","keys":"enter"},{"type":"type","text":"a"},{"type":"key_up","keys":"enter"}"#;
+
+    fn vk_return(down: bool) -> InputEvent {
+        InputEvent::Key {
+            vk: 0x0D,
+            down,
+            extended: false,
+        }
+    }
+
+    fn unicode_a(down: bool) -> InputEvent {
+        InputEvent::Unicode {
+            unit: u16::from(b'a'),
+            down,
+        }
+    }
+
+    /// [key_down enter, type a, key_up enter] は Enter の押下 → a → Enter の離しの順に送り、後始末の束は無い (D-189)
+    #[test]
+    fn run_key_down_type_key_up_sends_in_order() {
+        let world = World::new().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &script(KEY_HOLD_ENTER_A),
+        );
+        assert_eq!(r.unwrap().executed, 3);
+        let w = world.borrow();
+        assert_eq!(
+            w.sent,
+            vec![
+                vec![vk_return(true)],
+                vec![unicode_a(true), unicode_a(false)],
+                vec![vk_return(false)],
+            ]
+        );
+    }
+
+    /// 押したままの間の type が前面のガードで断られたら 7。押した Enter は後始末で離し、進み具合の released_keys と
+    /// hint の頭の一文で key_down から送り直すよう言う (D-189)
+    #[test]
+    fn run_key_hold_failure_releases_held_key() {
+        let world = World::new().shared();
+        world
+            .borrow_mut()
+            .foreground_after_sends
+            .push((0, chrome()));
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &script(KEY_HOLD_ENTER_A),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.action_index, Some(1), "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.contains("残りの操作の先頭に key_down を足して"), "{h}");
+        assert!(
+            h.starts_with("押したままは途切れた (後始末で離した: enter)。"),
+            "{h}"
+        );
+        assert!(h.ends_with(hint(Hint::KeyboardGuard, Surface::Cli)), "{h}");
+        assert_eq!(progress(&e)["released_keys"], serde_json::json!(["enter"]));
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2, "{:?}", w.sent);
+        assert!(
+            w.sent.last().unwrap().contains(&vk_return(false)),
+            "{:?}",
+            w.sent
+        );
+    }
+
+    /// key_down の後に前面が許可された別のプロセスに移れば、次の type の最初の束で 7 target_changed (操作をまたぐ
+    /// 固定。D-189)。partial は偽、hint は押したままの形 (残りだけを送ると言わない)。Enter は後始末で離す
+    #[test]
+    fn run_key_hold_target_changed_between_actions() {
+        let world = World::new().shared();
+        world
+            .borrow_mut()
+            .foreground_after_sends
+            .push((0, other("notepad.exe", 0x3000, 77)));
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET_AND_NOTEPAD}")),
+            &mut StopSet::new(),
+            &script(KEY_HOLD_ENTER_A),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.reason, Some(reason::TARGET_CHANGED));
+        assert_eq!(e.action_index, Some(1), "{e}");
+        assert!(
+            e.message
+                .contains("押したままの間に前面が別のプロセスの窓に変わった"),
+            "{e}"
+        );
+        assert_eq!(detail(&e)["pinned_pid"], 4242);
+        assert_eq!(progress(&e)["partial"], false);
+        assert_eq!(progress(&e)["executed"], 1);
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.contains("key_down を足して"), "{h}");
+        assert!(!h.contains("残りだけを送る"), "{h}");
+        assert!(
+            h.ends_with(hint(Hint::TargetChangedHeld, Surface::Cli)),
+            "{h}"
+        );
+        let w = world.borrow();
+        assert_eq!(w.sent, vec![vec![vk_return(true)], vec![vk_return(false)]]);
+    }
+
+    /// key_up で押したままが無くなれば固定の pid を外す (D-189)。その後に前面が許可された別のプロセスに移っても
+    /// 次の type は 7 target_changed にならずに送る。後の失敗には released_keys も押したままの一文も付かない
+    #[test]
+    fn run_key_up_clears_hold_pin() {
+        let world = World::new().shared();
+        {
+            let mut w = world.borrow_mut();
+            w.foreground_after_sends
+                .push((1, other("notepad.exe", 0x3000, 77)));
+            w.foreground_after_sends.push((2, chrome()));
+        }
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET_AND_NOTEPAD}")),
+            &mut StopSet::new(),
+            &script(
+                r#"{"type":"key_down","keys":"enter"},{"type":"key_up","keys":"enter"},{"type":"type","text":"a"},{"type":"type","text":"a"}"#,
+            ),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_ne!(e.reason, Some(reason::TARGET_CHANGED), "{e}");
+        assert_eq!(e.action_index, Some(3), "{e}");
+        assert_eq!(progress(&e)["executed"], 3);
+        assert!(progress(&e).get("released_keys").is_none(), "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(!h.contains("押したままは途切れた"), "{h}");
+        let w = world.borrow();
+        assert_eq!(
+            w.sent,
+            vec![
+                vec![vk_return(true)],
+                vec![vk_return(false)],
+                vec![unicode_a(true), unicode_a(false)],
+            ]
+        );
+    }
+
+    /// 押したままの間の type の途中で前面が移れば 7 target_changed で partial は真。hint は押したままの形 (D-189)
+    #[test]
+    fn run_key_hold_target_changed_mid_type() {
+        let world = World::new().shared();
+        world
+            .borrow_mut()
+            .foreground_after_sends
+            .push((1, other("notepad.exe", 0x3000, 77)));
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET_AND_NOTEPAD}")),
+            &mut StopSet::new(),
+            &script(
+                r#"{"type":"key_down","keys":"enter"},{"type":"type","text":"ab","interval_ms":0},{"type":"key_up","keys":"enter"}"#,
+            ),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.reason, Some(reason::TARGET_CHANGED), "{e}");
+        assert_eq!(e.action_index, Some(1), "{e}");
+        assert_eq!(progress(&e)["partial"], true);
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.contains("key_down を足して"), "{h}");
+        assert!(!h.contains("残りだけを送る"), "{h}");
+        assert!(
+            h.ends_with(hint(Hint::TargetChangedHeld, Surface::Cli)),
+            "{h}"
+        );
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 3, "{:?}", w.sent);
+        assert_eq!(w.sent[2], vec![vk_return(false)]);
+    }
+
+    /// 離しだけの束 (key_up) はパスワード欄の判定を呼ばない。押した後にフォーカスがパスワード欄に移っても
+    /// key_up は 4 にならず送られる (D-189)
+    #[test]
+    fn run_key_up_skips_password_check() {
+        let mut w = World::new();
+        w.focused_password = Ok(Some(false));
+        w.password_after_calls = Some((1, Ok(Some(true))));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &script(r#"{"type":"key_down","keys":"enter"},{"type":"key_up","keys":"enter"}"#),
+        );
+        r.unwrap();
+        let w = world.borrow();
+        assert_eq!(w.focused_password_calls, 1, "key_down だけが読む");
+        assert_eq!(w.sent, vec![vec![vk_return(true)], vec![vk_return(false)]]);
+    }
+
+    /// 押したままの間の待ちで止まれば 6。Enter は後始末で離し、hint の頭で key_down から送り直すよう言う (D-189)
+    #[test]
+    fn run_key_hold_stop_releases_held_key() {
+        let world = World::new().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterPolls(2)));
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut stops,
+            &script(
+                r#"{"type":"key_down","keys":"enter"},{"type":"wait","ms":50},{"type":"key_up","keys":"enter"}"#,
+            ),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(e.action_index, Some(1), "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.contains("key_down を足して"), "{h}");
+        assert_eq!(progress(&e)["released_keys"], serde_json::json!(["enter"]));
+        let w = world.borrow();
+        assert_eq!(w.sent, vec![vec![vk_return(true)], vec![vk_return(false)]]);
+    }
+
+    /// 押して保つ修飾クリック (D-181) の失敗は key_down ではないので、押したままの一文も released_keys も出さない
+    #[test]
+    fn run_hold_click_failure_has_no_held_keys_note() {
+        let mut w = World::new();
+        w.foreground_after_sends.push((0, chrome()));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &script(&hold_click("left", r#","modifiers":["ctrl"]"#)),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(!h.contains(crate::hint::HELD_KEYS_RELEASED_NOTE), "{h}");
+        assert!(progress(&e).get("released_keys").is_none(), "{e:?}");
     }
 
     /// 既定の設定で右クリックの点がパスワード欄なら、何も押さずに 4 (`detail.point` は押す点)

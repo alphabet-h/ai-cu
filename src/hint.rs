@@ -90,6 +90,9 @@ pub enum Hint {
     /// 1 つの操作のキーの束の途中で、前面が別のプロセスに変わった (7。`reason: target_changed`。D-100)。
     /// 途中まで送ってあるので「何も送っていない」とは言わない
     TargetChanged,
+    /// key_down で押したままの間 (操作の切れ目でも途中でも) に、前面が押した束の前面と別のプロセスに変わった
+    /// (7。`reason: target_changed`。D-189)。「残りだけを送る」と言わず、key_down から送り直すよう案内する
+    TargetChangedHeld,
     /// ドラッグの途中 (実行器が押したままのボタンを持つ) のマウスの束がガードに断られた (7。D-132)。
     /// 途中まで送ってあり、窓を動かす drag は窓がカーソルの後から動くので、組み直し方を hint が持つ
     DragGuardMidway,
@@ -164,7 +167,7 @@ pub enum Hint {
 }
 
 impl Hint {
-    pub const ALL: [Hint; 62] = [
+    pub const ALL: [Hint; 63] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -227,6 +230,7 @@ impl Hint {
         Hint::RestoreUserActive,
         Hint::RestoreNotResponding,
         Hint::RestoreFrontElsewhere,
+        Hint::TargetChangedHeld,
     ];
 }
 
@@ -353,6 +357,25 @@ pub const TARGET_CHANGED_HINT: &str = "途中まで送った。入力の途中�
 /// 操作の途中で前面が別のプロセスに変わった (MCP。D-100)
 const MCP_TARGET_CHANGED_HINT: &str = "途中まで送った。入力の途中で前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、最初の窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、focus の道具で対象を前面にしてから残りだけを送る (run なら先頭に focus)。操作ごと送り直すと二重に入る";
 
+/// key_down で押したままの間に前面が別のプロセスに変わった (CLI。D-189)。「残りだけを送る」とは言わない
+/// (残りだけでは key_up が対にならない。続け方は hint の頭の `HELD_KEYS_RELEASED_NOTE` の一文)
+pub const TARGET_CHANGED_HELD_HINT: &str = "途中まで送った。キーを押したままの間 (key_down から key_up まで) に前面が別のアプリの窓に変わったので、残りを送らずに止め、押したキーは後始末で離した (変わった後の窓は error.detail.window、押した窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、`ai-cu focus` で対象を前面にしてから、先頭の一文のとおり残りの操作の先頭に key_down を足して送る。操作ごと送り直すと二重に入る";
+/// key_down で押したままの間に前面が別のプロセスに変わった (MCP。D-189)
+const MCP_TARGET_CHANGED_HELD_HINT: &str = "途中まで送った。キーを押したままの間 (key_down から key_up まで) に前面が別のアプリの窓に変わったので、残りを送らずに止め、押したキーは後始末で離した (変わった後の窓は error.detail.window、押した窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、focus の道具で対象を前面にしてから、先頭の一文のとおり残りの操作の先頭に key_down を足して送る (run なら focus、key_down、残りの順)。操作ごと送り直すと二重に入る";
+
+/// key_down で押したままの間に止まった (理由を問わない) ときの、hint の頭の一文の後半 (D-189)。
+/// 前半の離したキーの名前は `held_keys_released_note` が組む
+pub const HELD_KEYS_RELEASED_NOTE: &str = "続けるなら、残りの操作の先頭に key_down を足して送る (実行済みの操作は送り直さない。残りだけでは key_up が対にならない)。";
+
+/// key_down で押したままの間に止まったときに hint の頭 (実行済みの一文の前) に置く一文 (D-189)。
+/// `names` は後始末で離したキーの名前 (進み具合の `released_keys` と同じ)。呼ばれ方に依らない文
+pub fn held_keys_released_note(names: &[String]) -> String {
+    format!(
+        "押したままは途切れた (後始末で離した: {})。{HELD_KEYS_RELEASED_NOTE}",
+        names.join(", ")
+    )
+}
+
 /// 予告の間に人の入力が続き、上限まで静かにならなかった (CLI。D-093、D-184)
 pub const LEAD_USER_ACTIVE_HINT: &str = "何も送っていない。予告の間 (画面の縁に枠を出してから動かすまで) に人のマウスかキーボードの入力が続き、上限 (indicator.lead_max_ms) まで静かにならなかったので止めた。人が離れてから 1 回だけやり直し、続くなら人間に確かめる";
 /// 予告の間に人の入力が続き、上限まで静かにならなかった (MCP。D-093、D-184)。待つ時間は `status` の `retry_after_ms`
@@ -478,6 +501,8 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::LeadUserActive => LEAD_USER_ACTIVE_HINT,
         Hint::TargetChanged if mcp => MCP_TARGET_CHANGED_HINT,
         Hint::TargetChanged => TARGET_CHANGED_HINT,
+        Hint::TargetChangedHeld if mcp => MCP_TARGET_CHANGED_HELD_HINT,
+        Hint::TargetChangedHeld => TARGET_CHANGED_HELD_HINT,
         Hint::DragGuardMidway if mcp => MCP_DRAG_GUARD_MIDWAY_HINT,
         Hint::DragGuardMidway => DRAG_GUARD_MIDWAY_HINT,
         Hint::PixelSensitive if mcp => MCP_PIXEL_SENSITIVE_HINT,
@@ -942,6 +967,7 @@ mod tests {
                 Hint::RestoreUserActive => 59,
                 Hint::RestoreNotResponding => 60,
                 Hint::RestoreFrontElsewhere => 61,
+                Hint::TargetChangedHeld => 62,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -984,6 +1010,7 @@ mod tests {
             Hint::PasswordFieldMouse,
             Hint::LeadUserActive,
             Hint::TargetChanged,
+            Hint::TargetChangedHeld,
             Hint::DragGuardMidway,
             Hint::PixelUserActive,
             Hint::ResizeNotFound,
@@ -1374,7 +1401,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 62);
+        assert_eq!(Hint::ALL.len(), 63);
     }
 
     /// close、resize、minimize、restore の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、
@@ -1438,6 +1465,25 @@ mod tests {
                 assert!(h.contains(word), "{word}: {h}");
             }
         }
+    }
+
+    /// 押したままの間に前面が変わった (D-189): 途中まで送ったと言い、key_down を足して送るよう案内し、
+    /// 「残りだけを送る」と言わない。押したままの一文は呼ばれ方に依らず、離したキーの名前を並べる
+    #[test]
+    fn target_changed_held_hint_points_to_key_down() {
+        for s in SURFACES {
+            let h = hint(Hint::TargetChangedHeld, s);
+            assert!(h.starts_with("途中まで送った。"), "{h}");
+            for word in ["pinned_pid", "key_down を足して", "二重に入る"] {
+                assert!(h.contains(word), "{word}: {h}");
+            }
+            assert!(!h.contains("残りだけを送る"), "{h}");
+        }
+        let note = held_keys_released_note(&["enter".to_string(), "a".to_string()]);
+        assert!(note.starts_with("押したままは途切れた (後始末で離した: enter, a)。"));
+        assert!(note.ends_with(HELD_KEYS_RELEASED_NOTE), "{note}");
+        assert!(note.contains("key_down を足して"), "{note}");
+        assert!(!note.contains("残りだけを送る"), "{note}");
     }
 
     /// ドラッグの途中で断られた (D-132): 途中まで送ったと言い、断った点、離したこと、rect の読み直し、歩幅の目安、
