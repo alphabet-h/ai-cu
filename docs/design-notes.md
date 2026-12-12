@@ -40,6 +40,7 @@
   (via: microsoft-learn の GetLastInputInfo の Remarks「an event raised by SendInput, which supplies its own tick count」を読んだ。単調とは限らないことは実測はしていない)。
   `SendInput` で更新されることは、この PC でキーとマウスの両方を確かめた。キー: 予告の間 (D-093) にフィクスチャへ `SendInput` で Shift を押して離すと、予告の終わりに読んだ無操作は 797 ms で、送り終えてから実行器が返るまでの 792 ms とほぼ等しかった (1 回の計測。差は `GetTickCount` の刻みの範囲)。マウス: 予告の間のカーソルのずれの判定を一時的に外すと、`SendInput` の移動だけで予告の終わりの無操作の判定が 10 `lead_input` を返した (D-095)
   (via: `python scripts/verify.py --ignored --continue --jobs 4` の `target/verify/ignored.log` の `FIXTURE lead key exit=10 returned_ms=1575 sent_to_return_ms=792 idle_ms=797 hidden_in_ms=28`。マウスは対照で `cargo test --test fixture_real fixture_real_lead_stops_on_injected_mouse_move -- --ignored --nocapture --test-threads=1 --exact` が `FIXTURE lead mouse exit=10 returned_ms=1541` を出して落ちた。2026-10-29)。
+  D-184 から予告の間は人の入力で即停止せず、静かさ (`indicator.quiet_ms` と `capture.min_idle_ms` の長い方) を待つ (始めの 300 ms の猶予は消した)。上の計測は D-095 の当時の実機テスト (予告の間の入力で止まる形) のもので、その 2 本は D-184 で書き換えた ([開発](reference/development.md))。
   `shot` の無操作の判定 (D-049) では、`run` の直後も「操作中」になる。`GetTickCount` との差は `wrapping_sub` で取り、「いま」より先に見える値 (余裕 60 秒) は 0 (直前の入力) に倒す。
   見るのは呼び出したセッションの入力だけで、RDP など別のセッションの操作は数えない (同じ Remarks)。
   `close` と `resize` の判定は、同じ実行の自分の入力の束を送り終えた時計の時刻を覚え、`idle_ms + 32 >= 今 − 覚えた時刻` なら最後の入力は自分のものとみなして断らない (余裕 32 ms は `GetTickCount` の刻み約 15.6 ms の 2 刻み分で、推定。測っていない)。最新の入力の時刻しか返らないので、束を送る前ごとにも無操作を読んで間の人の入力を覚え、実行の前の人の入力は最初の束の前の読みで見る。見落とすのは、束を送っている最中と送り終えてから余裕の内の人の入力。別の呼び出しの自分の入力は人に数える (D-172)

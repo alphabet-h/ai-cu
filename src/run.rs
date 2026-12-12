@@ -156,11 +156,17 @@ fn same_app_popup(desktop: &dyn Desktop, w: &WindowInfo, target: &WindowInfo) ->
 /// 待ちの途中で停止要因を確かめる間隔
 pub const STOP_POLL_MS: u64 = 50;
 
-/// 予告の間の始めのこの長さの入力は、人の入力に数えない (D-093)。端末で Enter を押して CLI を起動したとき、
-/// そのキーを離した入力が予告の始めの直後に届いて毎回 10 になるのを避ける (時刻の前後は推定、測っていない)
-pub const LEAD_INPUT_GRACE_MS: u64 = 300;
+/// 人のマウスの動きを見たときの扱い (`Executor::check_user_mouse`。D-184)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseMove {
+    /// 止める (6)。停止の確認 (`check_stop`)
+    Stop,
+    /// 止めずに基準を読んだ点に置き直し、動いたことを返す。予告の間
+    Rebase,
+}
 
-/// 枠を見せる期限の余裕 (D-093)。期限は 予告の間 + `limits.max_duration_ms` + 残す時間 + これ
+/// 枠を見せる期限の余裕 (D-093)。期限は 予告の間を諦める時刻 (`wait_ms` + 延び。延び = 寄せた後の
+/// `indicator.lead_max_ms` − `indicator.lead_ms`。D-184) + `limits.max_duration_ms` + 残す時間 + これ
 pub const OVERLAY_DEADLINE_MARGIN_MS: u64 = 2000;
 
 /// 入力の錠 (別の ai-cu との排他) を待つ上限 (ミリ秒。D-113)。これを過ぎても取れなければ、何も送らずに 16 (`input_busy`)。
@@ -1175,7 +1181,7 @@ fn idle_detail(idle_ms: u64, min_idle_ms: u64) -> serde_json::Value {
 
 /// 人が操作中か (D-049): 無操作の下限 `min_idle_ms` が 0 より大きく、最後の入力からの経過 `idle_ms` がそれ未満。
 /// `min_idle_ms` が 0 なら無操作を見ない。実入力と撮影の門 (`shot`、`focus`、前面の `close`、MCP の cooldown)、
-/// MCP の `status` の `user_active` (D-073)、実行器の予告の間の終わりの人の入力の判定 (D-093)、
+/// MCP の `status` の `user_active` (D-073)、実行器の予告の間の静かさの判定 (D-093、D-184)、
 /// 入力の束の前の人の入力の記録 (実行の最初の束の前。D-172) がこの 1 つの述語を共有する
 pub fn user_active(idle_ms: u64, min_idle_ms: u64) -> bool {
     min_idle_ms > 0 && idle_ms < min_idle_ms
@@ -2105,7 +2111,16 @@ impl Executor<'_> {
                 let shown_for = self.indicator.shown_for_ms().unwrap_or(0);
                 lead_ms - lead_ms.min(shown_for)
             };
-            let deadline = wait_ms
+            // 静かにならなければ諦める時刻 (予告に入ってからの経過。D-184): wait_ms + 延び。延びは寄せた後の
+            // lead_max_ms と lead_ms の差で、縮んだ予告にも同じ延びを与える。ここで 1 回だけ計算し、枠の期限と
+            // 予告の間の両方に使う (待たないなら 0)
+            let give_up_ms = if wait_ms == 0 {
+                0
+            } else {
+                let extra = self.policy.indicator_lead_max_ms().saturating_sub(lead_ms);
+                wait_ms.saturating_add(extra)
+            };
+            let deadline = give_up_ms
                 .saturating_add(self.policy.max_duration_ms())
                 .saturating_add(linger_ms)
                 .saturating_add(OVERLAY_DEADLINE_MARGIN_MS);
@@ -2114,10 +2129,12 @@ impl Executor<'_> {
                 if self.policy.indicator_sound() {
                     self.indicator.beep();
                 }
-                // 予告の間の失敗 (6、10) は何も送る前なので、進み具合 (D-065) を付けない。枠は残さない
-                if let Err(e) = self.lead(wait_ms, lead_ms, &mut state, surface) {
-                    self.indicator
-                        .release(if e.stopped_by_user() { 0 } else { linger_ms });
+                // 予告の間の失敗 (6、10。keys_held の 10 を含む) は何も送る前なので、進み具合 (D-065) を付けない。
+                // 枠は種類によらず残さない (残すと次の呼び出しが予告と静かさの判定を省き、人が離した直後に動ける。D-184)
+                let input = has_input(steps());
+                if let Err(e) = self.lead(wait_ms, give_up_ms, lead_ms, input, &mut state, surface)
+                {
+                    self.indicator.release(0);
                     cleanup.frame_released = true;
                     return Err(e);
                 }
@@ -2183,39 +2200,92 @@ impl Executor<'_> {
         }
     }
 
-    /// 予告の間 (D-093)。`wait_ms` の間、`STOP_POLL_MS` ごとに停止要因 (目印、取り消し) とマウスの移動を見る
-    /// (時間の上限は見ない)。終わりに無操作の長さを読み、始めの猶予 (`LEAD_INPUT_GRACE_MS`) より後に人の入力
-    /// (キーを含む) があれば 10 (`lead_input`)。無操作が読めなければ判定を飛ばす
+    /// 予告の間 (D-093、D-184)。`STOP_POLL_MS` ごとに、停止要因 (目印、取り消し。6) を見て、マウスの動きを
+    /// 止めずに読む (動いたら基準をその点に置き直し、最後の動きの時刻を控える)。予告に入ってからの経過が `wait_ms`
+    /// 以上になったら、静かな長さが実効の静かさ (`indicator.quiet_ms` と `capture.min_idle_ms` の長い方。
+    /// `quiet_ms` が 0 なら求めない) 以上かを `user_active` で判定し、そろえば (入力を含む操作列 `has_input` なら
+    /// 押されたままのキーとボタンを読み直して) 始める。経過が `give_up_ms` (wait_ms + 延び) に達しても
+    /// 静かにならなければ 10 (`lead_input`)。時間の上限は見ない。
+    /// 静かな長さは、無操作の長さ (`idle_ms`) と、予告の間に見たカーソルの最後の動きからの経過の小さい方
+    /// (動きを見ていなければ `idle_ms` だけ)。`idle_ms` が読めなければカーソルの側だけで、動きが無ければ予告の始めから数える
     fn lead(
         &mut self,
         wait_ms: u64,
+        give_up_ms: u64,
         lead_ms: u64,
+        has_input: bool,
         state: &mut State,
         surface: Surface,
     ) -> Result<(), AppError> {
-        let mut left = wait_ms;
-        while left > 0 {
-            let chunk = left.min(STOP_POLL_MS);
+        let quiet_ms = self.policy.indicator_quiet_ms();
+        let min_idle_ms = self.policy.capture_min_idle_ms();
+        let need = if quiet_ms == 0 {
+            0
+        } else {
+            quiet_ms.max(min_idle_ms)
+        };
+        let start = self.clock.now_ms();
+        let mut last_move: Option<u64> = None;
+        loop {
+            let elapsed = self.clock.now_ms().saturating_sub(start);
+            // 次の区切り (wait_ms と give_up_ms) をまたがない長さで眠る
+            let next = if elapsed < wait_ms {
+                wait_ms
+            } else {
+                give_up_ms
+            };
+            let chunk = next.saturating_sub(elapsed).clamp(1, STOP_POLL_MS);
             self.clock.sleep_ms(chunk);
-            left -= chunk;
             if let Some(r) = self.stops.poll() {
                 return Err(Self::stopped(r));
             }
-            self.check_user_mouse(state, surface)?;
+            let elapsed = self.clock.now_ms().saturating_sub(start);
+            if self.check_user_mouse(state, surface, MouseMove::Rebase)? {
+                last_move = Some(elapsed);
+            }
+            if elapsed < wait_ms {
+                continue;
+            }
+            // 実効の静かさが 0 なら述語が偽なので、無操作を読まずに始める
+            let idle = if need == 0 {
+                None
+            } else {
+                self.desktop.idle_ms().ok()
+            };
+            let since_move = last_move.map(|m| elapsed.saturating_sub(m));
+            let quiet_len = match (idle, since_move) {
+                (Some(i), Some(m)) => i.min(m),
+                (Some(i), None) => i,
+                (None, Some(m)) => m,
+                (None, None) => elapsed,
+            };
+            if !user_active(quiet_len, need) {
+                if has_input {
+                    // ボタンを押したまま動かさない人は入力の出来事を出さず静かに見える (D-184)
+                    self.check_keys_held(surface)?;
+                }
+                return Ok(());
+            }
+            if elapsed >= give_up_ms {
+                let mut detail = serde_json::json!({
+                    "lead_ms": lead_ms,
+                    "quiet_ms": quiet_ms,
+                    "min_idle_ms": min_idle_ms,
+                    "lead_max_ms": self.policy.indicator_lead_max_ms(),
+                    "waited_ms": elapsed,
+                });
+                if let Some(i) = idle {
+                    detail["idle_ms"] = serde_json::json!(i);
+                }
+                return Err(AppError::new(
+                    ErrorKind::UserActive,
+                    "予告の間 (枠を出してから動かすまで) に人の入力が続き、静かにならなかったので、何も送らずに止めた",
+                )
+                .with_reason(reason::LEAD_INPUT)
+                .with_detail(detail)
+                .with_hint(hint(Hint::LeadUserActive, surface)));
+            }
         }
-        if wait_ms > LEAD_INPUT_GRACE_MS
-            && let Ok(idle) = self.desktop.idle_ms()
-            && user_active(idle, wait_ms - LEAD_INPUT_GRACE_MS)
-        {
-            return Err(AppError::new(
-                ErrorKind::UserActive,
-                "予告の間 (枠を出してから動かすまで) に人の入力があったので、何も送らずに止めた",
-            )
-            .with_reason(reason::LEAD_INPUT)
-            .with_detail(serde_json::json!({ "idle_ms": idle, "lead_ms": lead_ms }))
-            .with_hint(hint(Hint::LeadUserActive, surface)));
-        }
-        Ok(())
     }
 
     /// 操作に入った後の失敗 `e` の後に、操作列の `on_error` の 1 枚を撮る (D-158)。撮らないなら None: on_error が無い、
@@ -2517,7 +2587,8 @@ impl Executor<'_> {
 
     fn check_stop(&mut self, state: &mut State, ctx: &Ctx<'_>) -> Result<(), AppError> {
         self.check_stop_without_mouse(ctx)?;
-        self.check_user_mouse(state, ctx.surface)
+        self.check_user_mouse(state, ctx.surface, MouseMove::Stop)
+            .map(|_| ())
     }
 
     /// 停止の要求 (目印のファイル、MCP の取り消しと EOF) と実行の期限。人のマウスは見ない。
@@ -2534,13 +2605,21 @@ impl Executor<'_> {
     }
 
     /// 利用者のマウスの移動 (6)。直前に自分が送った移動の線分から閾値より離れていれば止める。
-    /// 停止の確認 (`check_stop`) と予告の間 (D-093) が共有する (判定はここだけ)。
-    /// 閾値を超え、この実行で移動を送った後なら、カーソルの動く範囲 (ClipCursor) を読み、予定の点が範囲の外なら
+    /// 停止の確認 (`check_stop`) と予告の間 (D-093、D-184) が共有する (判定はここだけ)。停止の確認は
+    /// `MouseMove::Stop` で呼び、動いたら 6。予告の間は `MouseMove::Rebase` で呼び、動いても止めずに基準
+    /// (`prev`・`expected`) を読んだ点に置き直して `Ok(true)` を返す (置き直さないと動き始めた最初の確認で 6 になる)。
+    /// 動いていなければ (監視を始めただけのときも) `Ok(false)`。
+    /// `Stop` で閾値を超え、この実行で移動を送った後なら、カーソルの動く範囲 (ClipCursor) を読み、予定の点が範囲の外なら
     /// 人の操作ではなく範囲への寄せとして 6 `cursor_clipped` にする (D-151)。ただし読んだカーソルが、予定の点を
     /// 範囲の中へ丸めた点 (OS が寄せる先) から閾値以内にあるときに限る (範囲が掛かったのと同じ頃に人が範囲の中の
     /// 別の所へ動かしたなら人の操作)。範囲が読めないか絞られていなければ今どおり人の操作の 6。
     /// 閾値の内のずれと、移動を送る前 (予告の間、待ちだけの経路) は範囲を読まない
-    fn check_user_mouse(&mut self, state: &mut State, surface: Surface) -> Result<(), AppError> {
+    fn check_user_mouse(
+        &mut self,
+        state: &mut State,
+        surface: Surface,
+        on_move: MouseMove,
+    ) -> Result<bool, AppError> {
         // 監視なしで始めた (ロック中の close、resize、clipboard、wait、wait_for だけの操作列。D-066、D-068、D-150、D-157)
         // か、前面の待ちの後の置き直し (D-167): 読めるようになった時点の点から監視を始める
         if state.prev.is_none() && state.expected.is_none() {
@@ -2552,13 +2631,19 @@ impl Executor<'_> {
                 Err(BackendError::DesktopUnavailable(_)) => {}
                 Err(e) => return Err(backend_error(e)),
             }
-            return Ok(());
+            return Ok(false);
         }
         if let (Some(prev), Some(expected)) = (state.prev, state.expected) {
             let actual = self.desktop.cursor_pos().map_err(backend_error)?;
             let d = actual.distance_to_segment(prev, expected);
             let threshold = f64::from(self.policy.mouse_threshold_px());
             if d > threshold {
+                if on_move == MouseMove::Rebase {
+                    // 予告の間 (D-184): 止めずに、読んだ点から監視し直す
+                    state.prev = Some(actual);
+                    state.expected = Some(actual);
+                    return Ok(true);
+                }
                 // 停止の状況: 読んだカーソルと、直前の移動の線分 (D-065)。cursor_clipped の 6 も同じ形に clip を足す
                 let mut detail = serde_json::json!({
                     "cursor": { "x": actual.x, "y": actual.y },
@@ -2595,7 +2680,7 @@ impl Executor<'_> {
                 state.prev = Some(expected);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn sleep(&mut self, ms: u64, state: &mut State, ctx: &Ctx<'_>) -> Result<(), AppError> {
@@ -5973,7 +6058,8 @@ mod tests {
         let hook = SendHook(Rc::new(move || {
             if let Some(w) = weak.upgrade() {
                 let mut w = w.borrow_mut();
-                w.input_at_lead_ms = Some(w.now_ms + after_ms);
+                let t = w.now_ms + after_ms;
+                w.inputs_at_ms.push(t);
             }
         }));
         world.borrow_mut().hooks_after_sends.push((n, hook));
@@ -17037,70 +17123,224 @@ mod tests {
         assert_eq!(w.releases, vec![0]);
     }
 
-    /// 予告の間にカーソルを動かすと 6 で、何も送らない
-    #[test]
-    fn lead_stops_on_mouse_move() {
-        let mut w = indicator_world(None);
-        // 読み 0 は開始の読み。予告の間の 2 回目の確認の前に人が動かす
-        w.cursor_moves_after_reads = vec![(2, Point::new(1500, 900))];
-        let world = w.shared();
-        // 残す時間を 0 以外にして、止められた実行が release(0) になることを見分ける
-        let e = exec_opts(
-            &world,
-            &indicator_policy("lead_ms = 3000\n"),
+    /// 静かさ 2000 ms を求め、`capture.min_idle_ms` を 0 にした予告 3000 ms の方針 (実効の静かさは 2000)
+    const QUIET_2000: &str = "lead_ms = 3000\nquiet_ms = 2000\n[capture]\nmin_idle_ms = 0\n";
+
+    /// 予告の間の実行: 残す時間を 0 以外にして、予告の間の失敗が release(0) になることを見分ける
+    fn lead_exec(world: &Rc<RefCell<World>>, extra: &str) -> Result<RunReport, AppError> {
+        exec_opts(
+            world,
+            &indicator_policy(extra),
             &mut StopSet::new(),
             &script(CLICK),
             &lead_opts(5000, false),
         )
-        .unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
-        assert!(e.message.contains("マウス"), "{}", e.message);
-        assert_lead_refused(&world, &e);
-        assert_eq!(world.borrow().now_ms, 2 * STOP_POLL_MS, "その場で止まる");
     }
 
-    /// 予告の間の人の入力の判定は、予告の始めから猶予 (300 ms) より後の入力だけを見る。
-    /// 始めより前 (100 ms 前) の入力と、始めから 200 ms の入力では止まらず、1500 ms の入力で 10 `lead_input`
+    /// 予告の後半 (2500 ms) にカーソルを動かしても止まらず、基準を置き直して静かさ (2000 ms) の分だけ遅れて送る。
+    /// 続く click の確認で 6 にならない (D-184)
     #[test]
-    fn lead_detects_input_only_after_lead_start() {
-        let start = 1000;
-        let run = |input_at: Option<u64>| {
-            let mut w = indicator_world(None);
-            w.now_ms = start;
-            w.last_input_at_ms = Some(start - 100);
-            w.input_at_lead_ms = input_at;
-            let world = w.shared();
-            // 残す時間を 0 以外にして、10 の後が release(0) になることを見分ける
-            let r = exec_opts(
-                &world,
-                &indicator_policy("lead_ms = 3000\n"),
-                &mut StopSet::new(),
-                &script(CLICK),
-                &lead_opts(5000, false),
-            );
-            (world, r)
-        };
-        let (world, r) = run(None);
-        let report = r.unwrap();
-        assert_eq!(waited_before_run(&world, start, &report), 3000);
-        let (world, r) = run(Some(start + 200));
-        r.unwrap();
-        assert_eq!(world.borrow().sent.len(), 1, "猶予の内の入力では止まらない");
+    fn lead_mouse_move_rebaselines_and_runs() {
+        let mut w = indicator_world(None);
+        // 読み 0 は開始の読み。予告の間の k 回目の確認 (k * 50 ms) が読み k
+        w.cursor_moves_after_reads = vec![(50, Point::new(1500, 900))];
+        let world = w.shared();
+        let report = lead_exec(&world, QUIET_2000).unwrap_or_else(|e| panic!("{e}"));
+        let waited = waited_before_run(&world, 0, &report);
+        assert!(waited >= 4500, "{waited}");
+        assert_eq!(waited, 4500);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 1);
+        assert_eq!(w.releases, vec![5000], "止められていない");
+    }
 
-        let (world, r) = run(Some(start + 1500));
-        let e = r.unwrap_err();
-        assert_eq!(e.kind, ErrorKind::UserActive);
+    /// 予告の間 (2500 ms) のキー入力 (無操作の長さで見る) では止まらず、静かさがそろう 4500 ms で送る
+    #[test]
+    fn lead_input_delays_start_until_quiet() {
+        let mut w = indicator_world(None);
+        w.inputs_at_ms = vec![2500];
+        let world = w.shared();
+        let report = lead_exec(&world, QUIET_2000).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_before_run(&world, 0, &report), 4500);
+        assert_eq!(world.borrow().sent.len(), 1);
+    }
+
+    /// 実効の静かさは quiet_ms と capture.min_idle_ms の長い方: quiet 2000・min_idle 3000 で 2500 ms の入力なら 5500 ms
+    #[test]
+    fn lead_quiet_uses_capture_min_idle_when_longer() {
+        let mut w = indicator_world(None);
+        w.inputs_at_ms = vec![2500];
+        let world = w.shared();
+        let report = lead_exec(
+            &world,
+            "lead_ms = 3000\nquiet_ms = 2000\n[capture]\nmin_idle_ms = 3000\n",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_before_run(&world, 0, &report), 5500);
+    }
+
+    /// 人が上限 (lead_max_ms 10000) まで触り続けたら、何も送らずに 10 `lead_input` で枠をすぐ消す
+    #[test]
+    fn lead_gives_up_at_lead_max_with_lead_input() {
+        let mut w = indicator_world(None);
+        w.inputs_at_ms = (1..=50).map(|k| k * 200).collect();
+        let world = w.shared();
+        let e = lead_exec(&world, "lead_ms = 3000\n").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
         assert_eq!(e.kind.exit_code(), 10);
         assert_eq!(e.reason, Some(reason::LEAD_INPUT));
         assert_eq!(
             *detail(&e),
-            serde_json::json!({"idle_ms": 1500, "lead_ms": 3000})
+            serde_json::json!({
+                "idle_ms": 0,
+                "lead_ms": 3000,
+                "quiet_ms": 3000,
+                "min_idle_ms": 3000,
+                "lead_max_ms": 10000,
+                "waited_ms": 10000,
+            })
         );
         assert_eq!(
             e.hint.as_deref(),
             Some(hint(Hint::LeadUserActive, Surface::Cli))
         );
         assert_lead_refused(&world, &e);
+        assert_eq!(world.borrow().now_ms, 10000);
+    }
+
+    /// 予告の前から静かなら lead_ms (3000 ms) で送る
+    #[test]
+    fn lead_starts_at_lead_ms_when_already_quiet() {
+        let mut w = indicator_world(None);
+        w.now_ms = 10_000;
+        w.last_input_at_ms = Some(1000);
+        let world = w.shared();
+        let report = lead_exec(&world, "lead_ms = 3000\n").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_before_run(&world, 10_000, &report), 3000);
+    }
+
+    /// 枠が出て間もない (1000 ms 前。wait_ms 2000) 予告でも静かさを求める: 500 ms の入力なら 2500 ms で送る
+    #[test]
+    fn lead_young_overlay_still_requires_quiet() {
+        let mut w = indicator_world(Some(1000));
+        w.inputs_at_ms = vec![500];
+        let world = w.shared();
+        let report = lead_exec(&world, QUIET_2000).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_before_run(&world, 0, &report), 2500);
+    }
+
+    /// 枠が 2000 ms 前から出ている (wait_ms 1000) 予告は、予告の前から静かなら実効の静かさ (3000) より短い wait_ms で送る
+    #[test]
+    fn lead_young_overlay_quiet_before_starts_at_wait() {
+        let world = indicator_world(Some(2000)).shared();
+        let report = lead_exec(&world, "lead_ms = 3000\n").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_before_run(&world, 0, &report), 1000);
+    }
+
+    /// 静かさがそろった時点で、入力を含む操作列なら押されたままのボタンを読み直し、あれば 10 (keys_held) で何も送らず
+    /// 枠を残さない
+    #[test]
+    fn lead_rechecks_keys_held_after_quiet() {
+        let mut w = indicator_world(None);
+        // run の最初の判定 (呼び出し 0) は通し、予告の後の判定から押されたまま
+        w.held_after_calls = Some((
+            1,
+            crate::device::HeldInputs {
+                keys: Vec::new(),
+                buttons: vec!["left"],
+            },
+        ));
+        let world = w.shared();
+        let e = lead_exec(&world, "lead_ms = 3000\n").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.reason, Some(reason::KEYS_HELD), "{e}");
+        assert_lead_refused(&world, &e);
+        let w = world.borrow();
+        assert_eq!(w.keys_held_calls, 2);
+        assert!(w.now_ms >= 3000, "{}", w.now_ms);
+    }
+
+    /// 入力の無い操作列 (close だけ) は、予告の後も押されたままのキーを読まない
+    #[test]
+    fn lead_skips_keys_held_recheck_without_input() {
+        let mut w = close_world();
+        w.indicator_shown_for = None;
+        w.held = crate::device::HeldInputs {
+            keys: vec!["shift"],
+            buttons: vec!["left"],
+        };
+        let world = w.shared();
+        let report = exec_opts(
+            &world,
+            &indicator_policy("lead_ms = 3000\n"),
+            &mut StopSet::new(),
+            &script(CLOSE_A),
+            &lead_opts(5000, false),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.closed.len(), 1);
+        assert_eq!(waited_before_run(&world, 0, &report), 3000);
+        assert_eq!(world.borrow().keys_held_calls, 0);
+    }
+
+    /// 無操作の長さが読めなければ、カーソルの側だけで数え、動きが無ければ予告の始めから数える。
+    /// 枠が若い (wait_ms 1000) 予告で実効の静かさ 3000: 動きが無ければ 3000 ms、2500 ms に動けば 5500 ms で送る。
+    /// 上限 (1000 + 延び 7000) まで動き続ければ 10 で、detail に idle_ms が無い
+    #[test]
+    fn lead_idle_unreadable_counts_from_lead_start() {
+        let run = |moves: Vec<(usize, Point)>| {
+            let mut w = indicator_world(Some(2000));
+            w.idle_ms_err = Some(BackendError::Os("GetLastInputInfo".into()));
+            w.cursor_moves_after_reads = moves;
+            let world = w.shared();
+            let r = lead_exec(&world, "lead_ms = 3000\n");
+            (world, r)
+        };
+        let (world, r) = run(Vec::new());
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_before_run(&world, 0, &report), 3000);
+
+        let (world, r) = run(vec![(50, Point::new(1500, 900))]);
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_before_run(&world, 0, &report), 5500);
+
+        // 読みごとに 2 点を行き来する
+        let moves = (1..=200)
+            .map(|k| {
+                let p = if k % 2 == 0 {
+                    Point::new(1500, 900)
+                } else {
+                    Point::new(300, 300)
+                };
+                (k, p)
+            })
+            .collect();
+        let (world, r) = run(moves);
+        let e = r.unwrap_err();
+        assert_eq!(e.reason, Some(reason::LEAD_INPUT), "{e}");
+        assert_eq!(
+            *detail(&e),
+            serde_json::json!({
+                "lead_ms": 3000,
+                "quiet_ms": 3000,
+                "min_idle_ms": 3000,
+                "lead_max_ms": 10000,
+                "waited_ms": 8000,
+            })
+        );
+        assert_lead_refused(&world, &e);
+    }
+
+    /// quiet_ms が 0 なら静かさを求めず、入力が続いていても wait_ms (3000 ms) で送る
+    #[test]
+    fn lead_quiet_zero_starts_at_wait() {
+        let mut w = indicator_world(None);
+        w.inputs_at_ms = (1..=50).map(|k| k * 200).collect();
+        let world = w.shared();
+        let report =
+            lead_exec(&world, "lead_ms = 3000\nquiet_ms = 0\n").unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_before_run(&world, 0, &report), 3000);
+        assert_eq!(world.borrow().sent.len(), 1);
     }
 
     /// 予告の間に目印のファイル (停止要因) があれば 6 で止まり、枠を残さない
@@ -17138,23 +17378,31 @@ mod tests {
         assert_eq!(waited_before_run(&world, 0, &report), 3000);
     }
 
-    /// 枠の期限は 予告の間 (待つときだけ) + 時間の上限 + 残す時間 + 余裕
+    /// 枠の期限は 予告の間を諦める時刻 (待つときだけ。wait_ms + 延び。延び = 寄せた後の lead_max_ms − lead_ms。
+    /// D-184) + 時間の上限 + 残す時間 + 余裕
     #[test]
     fn overlay_deadline_covers_lead_and_run() {
-        for (shown_for, want) in [
-            (None, 3000 + 600_000 + 5000 + OVERLAY_DEADLINE_MARGIN_MS),
-            (Some(3000), 600_000 + 5000 + OVERLAY_DEADLINE_MARGIN_MS),
+        let rest = 600_000 + 5000 + OVERLAY_DEADLINE_MARGIN_MS;
+        for (shown_for, lead_max, want) in [
+            (None, "", 3000 + 7000 + rest),
+            (Some(1000), "", 2000 + 7000 + rest),
+            (Some(3000), "", rest),
+            (None, "lead_max_ms = 20000\n", 3000 + 17_000 + rest),
+            // lead_ms 未満の上限は lead_ms に寄せる (延びは 0)
+            (None, "lead_max_ms = 1000\n", 3000 + rest),
         ] {
             let world = indicator_world(shown_for).shared();
             exec_opts(
                 &world,
-                &indicator_policy("lead_ms = 3000\n[limits]\nmax_duration_ms = 600000\n"),
+                &indicator_policy(&format!(
+                    "lead_ms = 3000\n{lead_max}[limits]\nmax_duration_ms = 600000\n"
+                )),
                 &mut StopSet::new(),
                 &script(CLICK),
                 &lead_opts(5000, false),
             )
             .unwrap();
-            assert_eq!(world.borrow().shows, vec![want], "{shown_for:?}");
+            assert_eq!(world.borrow().shows, vec![want], "{shown_for:?} {lead_max}");
         }
     }
 
@@ -17880,7 +18128,7 @@ mod tests {
     }
 
     /// 錠を待つ間に停止要因が立つと 6 で何も送らず、前の呼び出しの枠を 1 回だけ消す。待った後の予告の間で
-    /// 止まる (マウスの移動) ときも、枠の解放は 1 回だけ
+    /// 止まる (人の入力が上限まで続いた 10 `lead_input`。D-184) ときも、枠の解放は 1 回だけ
     #[test]
     fn input_lock_wait_honors_stop_file() {
         let mut w = World::new();
@@ -17909,8 +18157,8 @@ mod tests {
 
         let mut w = World::new();
         w.lock_busy = 1;
-        // 読み 0 は開始の読み。予告の間の 2 回目の確認の前に人が動かす
-        w.cursor_moves_after_reads = vec![(2, Point::new(1500, 900))];
+        // 予告の間ずっと人が入力し続ける (200 ms ごと。錠の待ちの分も覆う)
+        w.inputs_at_ms = (1..=100).map(|k| k * 200).collect();
         let world = w.shared();
         let e = exec_opts(
             &world,
@@ -17920,7 +18168,7 @@ mod tests {
             &lead_opts(5000, false),
         )
         .unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(e.reason, Some(reason::LEAD_INPUT), "{e}");
         assert_lead_refused(&world, &e);
         assert_eq!(lock_releases(&world.borrow()), 1);
     }

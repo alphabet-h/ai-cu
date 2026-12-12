@@ -152,6 +152,9 @@ pub enum Field {
     /// 画面を変える操作の前の枠と予告の間 (D-093)
     IndicatorEnabled,
     IndicatorLeadMs,
+    /// 予告の間の静かさと、それを待つ上限 (D-184)
+    IndicatorQuietMs,
+    IndicatorLeadMaxMs,
     IndicatorSound,
     /// TUI の配色 (D-129)
     Theme,
@@ -177,6 +180,8 @@ pub fn fields() -> Vec<Field> {
         Field::McpRequireApproval,
         Field::IndicatorEnabled,
         Field::IndicatorLeadMs,
+        Field::IndicatorQuietMs,
+        Field::IndicatorLeadMaxMs,
         Field::IndicatorSound,
         Field::Theme,
     ]);
@@ -227,6 +232,8 @@ impl Field {
             Field::McpRequireApproval => "mcp.require_approval".into(),
             Field::IndicatorEnabled => "indicator.enabled".into(),
             Field::IndicatorLeadMs => "indicator.lead_ms".into(),
+            Field::IndicatorQuietMs => "indicator.quiet_ms".into(),
+            Field::IndicatorLeadMaxMs => "indicator.lead_max_ms".into(),
             Field::IndicatorSound => "indicator.sound".into(),
             Field::Theme => "tui.theme".into(),
         }
@@ -249,6 +256,8 @@ impl Field {
             Field::McpRequireApproval => "毎回の承認を求める MCP の道具",
             Field::IndicatorEnabled => "操作の前の枠",
             Field::IndicatorLeadMs => "予告の間 (ミリ秒)",
+            Field::IndicatorQuietMs => "静かさ (ミリ秒)",
+            Field::IndicatorLeadMaxMs => "静かさを待つ上限 (ミリ秒)",
             Field::IndicatorSound => "予告の音",
             Field::Theme => "テーマ",
         }
@@ -269,6 +278,8 @@ impl Field {
             Field::McpRequireApproval => "MCP",
             Field::IndicatorEnabled
             | Field::IndicatorLeadMs
+            | Field::IndicatorQuietMs
+            | Field::IndicatorLeadMaxMs
             | Field::IndicatorSound
             | Field::Theme => "表示",
         }
@@ -342,9 +353,28 @@ impl Field {
             ],
             Field::IndicatorLeadMs => vec![
                 "枠を出してから最初の操作までの予告の間 (ミリ秒)。0 なら待たない。",
-                "枠が予告の間より前から出ていれば待たず、出て間もなければ残りだけ待つ。その間にマウスを動かすかキーに触れると、何も送らずに止まる。",
+                "枠が予告の間より前から出ていれば待たず、出て間もなければ残りだけ待つ。",
+                "その間に人が触れても即座には止めず、静かになるのを待ってから動く。",
+                "静かさを待つ上限までに静かにならなければ、何も送らずに止まる (終了コード 10)。",
                 "層の最大を使う (上の層は延ばせるが縮められない)。",
                 "TUI からの実行は枠を出すが待たず、予告の音も鳴らない (実行前のカウントダウンがあるため)。",
+            ],
+            // 既知の見積もりのずれの回避: 右の枠の高さは文字幅を枠の幅で割って見積もるが、Paragraph は
+            // 空白で折り返すので行が増えうる。最後の行 (上限) が切れないよう、1 行を短く保つ
+            Field::IndicatorQuietMs => vec![
+                "動き始める直前に要る、人の入力の無い長さ (ミリ秒)。",
+                "0 なら求めない。予告の間に人が触れたら、この長さだけ静かになるのを待つ。",
+                "0 でなければ、capture.min_idle_ms より短くても実効はその長さ。",
+                "層の最大を使う (上の層は延ばせるが縮められない)。",
+            ],
+            Field::IndicatorLeadMaxMs => vec![
+                "予告の間に静かになるのを待つ上限 (ミリ秒)。",
+                "枠を出してから数え、枠が先から出ていればその分縮む。",
+                "それまでに静かにならなければ、何も送らずに止まる (終了コード 10)。",
+                "予告の間より短ければ予告の間に寄せる。",
+                "実効の静かさがこれ以上なら、予告の間のどの入力でも止まる。",
+                "層の最小を使う (上の層は縮められるが延ばせない)。",
+                "延ばすと、人が触れていても動き出す場面が増えるため。",
             ],
             Field::IndicatorSound => vec![
                 "有効にすると、予告の間に入るとき (待つときだけ) に Windows の通知音を 1 回鳴らす。",
@@ -360,11 +390,14 @@ impl Field {
         if let Field::List(_, k) = self {
             out.push(format!("書き方: {}", k.hint()));
         }
-        if self == Field::IndicatorLeadMs {
-            out.push(format!(
-                "上限 {} (超えると保存しない)。",
-                config::INDICATOR_LEAD_MAX_MS
-            ));
+        let limit = match self {
+            Field::IndicatorLeadMs => Some(config::INDICATOR_LEAD_MAX_MS),
+            Field::IndicatorQuietMs => Some(config::INDICATOR_QUIET_MS_LIMIT),
+            Field::IndicatorLeadMaxMs => Some(config::INDICATOR_LEAD_MAX_MS_LIMIT),
+            _ => None,
+        };
+        if let Some(limit) = limit {
+            out.push(format!("上限 {limit} (超えると保存しない)。"));
         }
         out
     }
@@ -449,6 +482,8 @@ fn short_value(cfg: &Config, f: Field) -> String {
         }
         Field::IndicatorEnabled => on_off(cfg.indicator.enabled).into(),
         Field::IndicatorLeadMs => cfg.indicator.lead_ms.to_string(),
+        Field::IndicatorQuietMs => cfg.indicator.quiet_ms.to_string(),
+        Field::IndicatorLeadMaxMs => cfg.indicator.lead_max_ms.to_string(),
         Field::IndicatorSound => on_off(cfg.indicator.sound).into(),
         Field::Theme => cfg.tui.theme.as_str().into(),
     }
@@ -561,23 +596,23 @@ pub fn check_scalar_input(f: Field, input: &str) -> Checked {
             .map(|v| v.to_string())
             .ok_or_else(|| format!("{name}は 1 以上の整数"))
     };
+    let millis = |name: &str| -> Result<String, String> {
+        s.parse::<u64>()
+            .ok()
+            .filter(|v| *v <= i64::MAX as u64)
+            .map(|v| v.to_string())
+            .ok_or_else(|| format!("{name}は 0 以上の整数 (ミリ秒)"))
+    };
     let value = match f {
         Field::MaxActions => positive("最大の操作数"),
         Field::MaxTextLen => positive("最大の文字数"),
         Field::MouseThreshold => positive("移動の閾値"),
-        Field::CaptureIdleMs => s
-            .parse::<u64>()
-            .ok()
-            .filter(|v| *v <= i64::MAX as u64)
-            .map(|v| v.to_string())
-            .ok_or_else(|| "無操作の時間は 0 以上の整数 (ミリ秒)".to_string()),
-        // 上限 (config::INDICATOR_LEAD_MAX_MS) は保存の経路 (request_save の Layer::from_config) が断る。判定を 2 か所にしない
-        Field::IndicatorLeadMs => s
-            .parse::<u64>()
-            .ok()
-            .filter(|v| *v <= i64::MAX as u64)
-            .map(|v| v.to_string())
-            .ok_or_else(|| "予告の間は 0 以上の整数 (ミリ秒)".to_string()),
+        Field::CaptureIdleMs => millis("無操作の時間"),
+        // 上限 (config::INDICATOR_LEAD_MAX_MS、INDICATOR_QUIET_MS_LIMIT、INDICATOR_LEAD_MAX_MS_LIMIT) は
+        // 保存の経路 (request_save の Layer::from_config) が断る。判定を 2 か所にしない (D-184)
+        Field::IndicatorLeadMs => millis("予告の間"),
+        Field::IndicatorQuietMs => millis("静かさ"),
+        Field::IndicatorLeadMaxMs => millis("静かさを待つ上限"),
         Field::MaxDurationMs => {
             let margin = crate::validate::DEADLINE_MARGIN_MS;
             s.parse::<u64>()
@@ -642,6 +677,20 @@ pub fn widening_changes(old: &Config, new: &Config) -> Vec<String> {
         out.push(format!(
             "予告の間を短くする (知らせを弱める。{} → {} ms)",
             old.indicator.lead_ms, new.indicator.lead_ms
+        ));
+    }
+    // 静かさを縮めるのは知らせを弱め、待つ上限を延ばすのは人が触れていても動き出す場面を増やす
+    // (合成で lead_max_ms の最小を取るのと同じ理由。D-184)
+    if new.indicator.quiet_ms < old.indicator.quiet_ms {
+        out.push(format!(
+            "人が離れてから動くまでを短くする (知らせを弱める。{} → {} ms)",
+            old.indicator.quiet_ms, new.indicator.quiet_ms
+        ));
+    }
+    if new.indicator.lead_max_ms > old.indicator.lead_max_ms {
+        out.push(format!(
+            "人が触れていても動き出すまでの上限を延ばす (安全を緩める。{} → {} ms)",
+            old.indicator.lead_max_ms, new.indicator.lead_max_ms
         ));
     }
     if old.indicator.sound && !new.indicator.sound {
@@ -2834,6 +2883,10 @@ fn apply_scalar(c: &mut Config, f: Field, v: &str) {
         Field::CaptureSaveDirs => c.capture.save_dirs = split_save_dirs(v),
         Field::McpRequireApproval => c.mcp.require_approval = split_mcp_tools(v),
         Field::IndicatorLeadMs => c.indicator.lead_ms = v.parse().unwrap_or(c.indicator.lead_ms),
+        Field::IndicatorQuietMs => c.indicator.quiet_ms = v.parse().unwrap_or(c.indicator.quiet_ms),
+        Field::IndicatorLeadMaxMs => {
+            c.indicator.lead_max_ms = v.parse().unwrap_or(c.indicator.lead_max_ms)
+        }
         _ => {}
     }
 }
@@ -4358,28 +4411,28 @@ mod tests {
     #[test]
     fn theme_field_shows_resolved_theme_for_auto() {
         let mut a = app();
-        let text = draw(&a, 120, 40);
+        let text = draw(&a, 120, 44);
         assert!(has(&text, "テーマ"), "{text}");
         assert!(has(&text, "(auto:calm)"), "{text}");
         a.env = ThemeEnv {
             no_color: true,
             vt: true,
         };
-        assert!(has(&draw(&a, 120, 40), "(auto:mono)"));
+        assert!(has(&draw(&a, 120, 44), "(auto:mono)"));
         a.env = ThemeEnv::default();
         a.config.tui.theme = config::ThemeName::CalmLight;
-        let text = draw(&a, 120, 40);
+        let text = draw(&a, 120, 44);
         assert!(has(&text, "テーマ calm-light"), "{text}");
         assert!(!has(&text, "(auto:"), "{text}");
         a.env = ThemeEnv {
             no_color: false,
             vt: false,
         };
-        let text = draw(&a, 120, 40);
+        let text = draw(&a, 120, 44);
         assert!(has(&text, "calm-light→ansi"), "{text}");
         // 右ペインには説明とキーが出る
         select(&mut a, Field::Theme);
-        let text = draw(&a, 120, 40);
+        let text = draw(&a, 120, 44);
         assert!(has(&text, "tui.theme"), "{text}");
         assert!(has(&text, "NO_COLOR"), "{text}");
         assert!(has(&text, "左の一覧で Enter: 切り替え"), "{text}");
@@ -5067,7 +5120,7 @@ mod tests {
         assert!(has(&text, "全画面の撮影"), "{text}");
     }
 
-    /// 操作の前の枠 (D-093): 3 項目がグループ「表示」に並び、左の一覧に名前と値、右に設定のキーが出る
+    /// 操作の前の枠 (D-093、D-184): 5 項目がグループ「表示」に並び、左の一覧に名前と値、右に設定のキーが出る
     #[test]
     fn tui_indicator_fields_render_in_display_group() {
         let mut a = app();
@@ -5083,6 +5136,18 @@ mod tests {
                 "indicator.lead_ms",
                 "表示 > 予告の間 (ミリ秒)",
                 "予告の間 (ミリ秒)  3000",
+            ),
+            (
+                Field::IndicatorQuietMs,
+                "indicator.quiet_ms",
+                "表示 > 静かさ (ミリ秒)",
+                "静かさ (ミリ秒)  3000",
+            ),
+            (
+                Field::IndicatorLeadMaxMs,
+                "indicator.lead_max_ms",
+                "表示 > 静かさを待つ上限 (ミリ秒)",
+                "静かさを待つ上限 (ミリ秒)  10000",
             ),
             (
                 Field::IndicatorSound,
@@ -5101,23 +5166,31 @@ mod tests {
             assert!(has(&text, row), "{text}");
             assert!(has(&text, key), "{text}");
         }
-        // 3 項目は続けて並ぶ (グループの見出しが 1 回だけ出る)
+        // 5 項目は続けて並ぶ (グループの見出しが 1 回だけ出る)
         let fs = fields();
         let i = fs
             .iter()
             .position(|f| *f == Field::IndicatorEnabled)
             .unwrap();
         assert_eq!(
-            fs[i..i + 3],
+            fs[i..i + 5],
             [
                 Field::IndicatorEnabled,
                 Field::IndicatorLeadMs,
+                Field::IndicatorQuietMs,
+                Field::IndicatorLeadMaxMs,
                 Field::IndicatorSound
             ]
         );
-        select(&mut a, Field::IndicatorLeadMs);
-        let text = draw(&a, 120, 40);
-        assert!(has(&text, "上限 30000"), "{text}");
+        for f in [
+            Field::IndicatorLeadMs,
+            Field::IndicatorQuietMs,
+            Field::IndicatorLeadMaxMs,
+        ] {
+            select(&mut a, f);
+            let text = draw(&a, 120, 40);
+            assert!(has(&text, "上限 30000"), "{f:?}: {text}");
+        }
     }
 
     /// 真偽の 2 項目は両向きとも確認なしで切り替わり、予告の間は数値の入力で変わる (D-093)
@@ -5159,6 +5232,36 @@ mod tests {
         assert!(a.dirty());
     }
 
+    /// 静かさとその上限も、数でない値と負の値は入力欄が断り、値を変えない。文は項目ごと (D-184)
+    #[test]
+    fn tui_indicator_quiet_fields_refuse_invalid_input() {
+        let cases = [
+            (Field::IndicatorQuietMs, "静かさは 0 以上の整数 (ミリ秒)"),
+            (
+                Field::IndicatorLeadMaxMs,
+                "静かさを待つ上限は 0 以上の整数 (ミリ秒)",
+            ),
+        ];
+        for (f, msg) in cases {
+            for bad in ["abc", "-1"] {
+                assert_eq!(check_scalar_input(f, bad).value, Err(msg.to_string()));
+            }
+            assert_eq!(check_scalar_input(f, " 0 ").value, Ok("0".to_string()));
+            let mut a = app();
+            let before = (a.config.indicator.quiet_ms, a.config.indicator.lead_max_ms);
+            select(&mut a, f);
+            for bad in ["abc", "-1"] {
+                a.update(&press(KeyCode::Enter));
+                type_str(&mut a, bad);
+                a.update(&press(KeyCode::Enter));
+                let now = (a.config.indicator.quiet_ms, a.config.indicator.lead_max_ms);
+                assert_eq!(now, before, "{f:?} {bad}: 不正な値は変えない");
+                a.update(&press(KeyCode::Esc));
+            }
+            assert!(!a.dirty(), "{f:?}");
+        }
+    }
+
     /// 上限 (30000) を超える予告の間は、入力欄では通るが保存の経路 (Layer::from_config) が断る。
     /// 保存の効果を返さないのでファイルは変わらない。30000 なら保存する (D-093)
     #[test]
@@ -5195,7 +5298,55 @@ mod tests {
         );
     }
 
-    /// 知らせを弱める 3 つの変更 (枠をやめる、予告の間を縮める、音をやめる) が要約に並び、強める変更は並ばない (D-093)
+    /// 上限 (30000) を超える静かさと、静かさを待つ上限も、入力欄では通るが保存の経路が断る。
+    /// 30000 なら保存する (D-184)
+    #[test]
+    fn tui_indicator_quiet_over_limit_is_refused_on_save() {
+        for (f, key) in [
+            (Field::IndicatorQuietMs, "indicator.quiet_ms"),
+            (Field::IndicatorLeadMaxMs, "indicator.lead_max_ms"),
+        ] {
+            let mut a = app();
+            select(&mut a, f);
+            a.update(&press(KeyCode::Enter));
+            type_str(&mut a, "30001");
+            a.update(&press(KeyCode::Enter));
+            assert_eq!(short_value(&a.config, f), "30001", "{key}");
+            assert_eq!(a.update(&ctrl('s')), Effect::None, "{key}: 保存しない");
+            assert_eq!(a.overlay, Overlay::None, "{key}: 確認も出さない");
+            assert!(a.dirty(), "{key}: 保存済みの設定は元のまま");
+            assert_eq!(a.status_kind, StatusKind::Error);
+            let msg = format!("{key} は 30000 以下");
+            assert!(
+                a.status.starts_with("保存しない: ") && a.status.contains(&msg),
+                "{}",
+                a.status
+            );
+
+            select(&mut a, f);
+            a.update(&press(KeyCode::Enter));
+            type_str(&mut a, "30000");
+            a.update(&press(KeyCode::Enter));
+            assert_eq!(short_value(&a.config, f), "30000", "{key}");
+            // 静かさは延ばす向き (確認なしで保存)。上限は延ばす向きなので要約の確認が出る
+            match f {
+                Field::IndicatorQuietMs => {
+                    assert_eq!(a.update(&ctrl('s')), Effect::Save, "{key}")
+                }
+                _ => {
+                    assert_eq!(a.update(&ctrl('s')), Effect::None, "{key}");
+                    assert!(
+                        matches!(&a.overlay, Overlay::Confirm { lines, .. } if lines.iter().any(|l| l.contains("⚠ 人が触れていても動き出すまでの上限を延ばす"))),
+                        "{:?}",
+                        a.overlay
+                    );
+                }
+            }
+        }
+    }
+
+    /// 知らせを弱める変更 (枠をやめる、予告の間を縮める、静かさを縮める、静かさを待つ上限を延ばす、音をやめる)
+    /// が要約に並び、強める変更は並ばない (D-093、D-184)
     #[test]
     fn widening_changes_reports_indicator_weakening() {
         let mut strong = Config::default();
@@ -5203,19 +5354,29 @@ mod tests {
         let mut weak = strong.clone();
         weak.indicator.enabled = false;
         weak.indicator.lead_ms = 1000;
+        weak.indicator.quiet_ms = 1000;
+        weak.indicator.lead_max_ms = 20_000;
         weak.indicator.sound = false;
         assert_eq!(
             widening_changes(&strong, &weak),
             vec![
                 "操作の前の枠をやめる (知らせを弱める。予告の間と音も無くなる)".to_string(),
                 "予告の間を短くする (知らせを弱める。3000 → 1000 ms)".to_string(),
+                "人が離れてから動くまでを短くする (知らせを弱める。3000 → 1000 ms)".to_string(),
+                "人が触れていても動き出すまでの上限を延ばす (安全を緩める。10000 → 20000 ms)"
+                    .to_string(),
                 "予告の音をやめる (知らせを弱める)".to_string(),
             ]
         );
         assert!(widening_changes(&weak, &strong).is_empty(), "強める変更");
         let mut longer = strong.clone();
         longer.indicator.lead_ms = 5000;
-        assert!(widening_changes(&strong, &longer).is_empty(), "延ばす変更");
+        longer.indicator.quiet_ms = 5000;
+        longer.indicator.lead_max_ms = 5000;
+        assert!(
+            widening_changes(&strong, &longer).is_empty(),
+            "予告と静かさを延ばし、上限を縮める変更"
+        );
         assert!(widening_changes(&strong, &strong).is_empty());
 
         // 保存のときも ⚠ で並ぶ

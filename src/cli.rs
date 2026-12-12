@@ -2228,10 +2228,13 @@ fn layer_json(l: &Layer) -> Value {
         },
         // 正規化した一覧 (D-078)。書いたままの mcp.require_approval は使わない
         "mcp": { "require_approval": l.mcp_require_approval },
-        // 操作の前の枠と予告の間 (D-093)。書いていない層は既定値
+        // 操作の前の枠と予告の間 (D-093)。書いていない層は既定値。
+        // quiet_ms と lead_max_ms は層に書いた生の値 (合成と lead_ms への寄せは status の側。D-184)
         "indicator": {
             "enabled": l.indicator.enabled,
             "lead_ms": l.indicator.lead_ms,
+            "quiet_ms": l.indicator.quiet_ms,
+            "lead_max_ms": l.indicator.lead_max_ms,
             "sound": l.indicator.sound,
         },
     })
@@ -3807,7 +3810,7 @@ mod tests {
                 ENV_DEV_FLOOR,
                 &floor_file(
                     &dir,
-                    "[deny]\nkeys=[\"Control+W\"]\n[capture]\nsave_dirs = ['C:\\Shots\\.\\x\\..', 'D:\\a']\n[mcp]\nrequire_approval = ['Click', 'type', 'click']\n[indicator]\nenabled = false\nlead_ms = 1200\nsound = true\n",
+                    "[deny]\nkeys=[\"Control+W\"]\n[capture]\nsave_dirs = ['C:\\Shots\\.\\x\\..', 'D:\\a']\n[mcp]\nrequire_approval = ['Click', 'type', 'click']\n[indicator]\nenabled = false\nlead_ms = 1200\nquiet_ms = 500\nlead_max_ms = 1000\nsound = true\n",
                 ),
             ),
             (ENV_CONFIG, &overlay),
@@ -3833,14 +3836,27 @@ mod tests {
                     json!(["click", "type"])
                 );
                 assert_eq!(value["layers"][1]["mcp"]["require_approval"], json!([]));
-                // indicator は層ごとに書いたまま。書かない層は既定値 (D-093)
+                // indicator は層ごとに書いたまま。書かない層は既定値 (D-093)。
+                // lead_max_ms は lead_ms 未満でも層の生の値のまま (寄せるのは合成の側。D-184)
                 assert_eq!(
                     value["layers"][0]["indicator"],
-                    json!({ "enabled": false, "lead_ms": 1200, "sound": true })
+                    json!({
+                        "enabled": false,
+                        "lead_ms": 1200,
+                        "quiet_ms": 500,
+                        "lead_max_ms": 1000,
+                        "sound": true,
+                    })
                 );
                 assert_eq!(
                     value["layers"][1]["indicator"],
-                    json!({ "enabled": true, "lead_ms": 3000, "sound": false })
+                    json!({
+                        "enabled": true,
+                        "lead_ms": 3000,
+                        "quiet_ms": 3000,
+                        "lead_max_ms": 10000,
+                        "sound": false,
+                    })
                 );
             }
             other => panic!("{other:?}"),

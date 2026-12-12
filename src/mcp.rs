@@ -781,7 +781,7 @@ pub fn tools_with_approval(require: &BTreeSet<String>) -> Vec<Value> {
 /// 画面を変える操作の道具 (run と一手ずつの入力の道具) の説明に足す 1 句 (D-093)。別の ai-cu の錠を待つこと (D-113)
 /// も書く (人が TUI を開いている間も錠を持つ。D-147)。待ちの上限の秒は `run::INPUT_LOCK_WAIT_MS` と同じ
 /// (テスト `lead_note_mentions_input_lock_wait` が見る)
-const LEAD_NOTE: &str = "動かす前に画面の縁に枠を出し、枠が出ていなければ lead_ms (status の indicator) 待つ。その間の人の入力で 10 (error.reason=lead_input。何も送っていない)。別の ai-cu が画面を操作中か、人が TUI を開いているなら終わるまで (最大 30 秒) 待ち、待った後は枠が出ていても lead_ms 待つ。待ちきれなければ input_busy (16。何も送っていない)";
+const LEAD_NOTE: &str = "動かす前に画面の縁に枠を出し、枠が出ていなければ lead_ms (status の indicator) 待ち、人が静か (quiet_ms と capture.min_idle_ms の長い方。quiet_ms が 0 なら求めない) なら動く。人が触れていれば静かになるまで lead_max_ms まで待ち、ならなければ 10 (error.reason=lead_input。何も送っていない)。別の ai-cu が画面を操作中か、人が TUI を開いているなら終わるまで (最大 30 秒) 待ち、待った後は枠が出ていても lead_ms 待つ。待ちきれなければ input_busy (16。何も送っていない)";
 
 /// 道具の一覧 (順序は固定)。
 pub fn tools() -> Vec<Value> {
@@ -804,7 +804,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "status",
             "今の状態",
-            "実入力と撮影が今通るかの材料を読むだけで返す: 無操作 (idle_ms、min_idle_ms、user_active、retry_after_ms。ai-cu 自身の入力も数える)、人が止めた直後の待ち (cooldown)、押されたままのキー、画面のロックとセーバー (desktop)、停止の目印のファイル、前面のアプリと ai-cu を起動した側か、いつから前面か (foreground.since_ms) と、MCP が立ってからの切り替わり (foreground_history)、実入力を断る理由、操作の前の枠と予告の間の設定 (indicator の enabled、lead_ms、sound) と枠の状態 (indicator.frame)。user_active (10) や desktop_unavailable (14) で断られたら、再試行の前にこれを読む",
+            "実入力と撮影が今通るかの材料を読むだけで返す: 無操作 (idle_ms、min_idle_ms、user_active、retry_after_ms。ai-cu 自身の入力も数える)、人が止めた直後の待ち (cooldown)、押されたままのキー、画面のロックとセーバー (desktop)、停止の目印のファイル、前面のアプリと ai-cu を起動した側か、いつから前面か (foreground.since_ms) と、MCP が立ってからの切り替わり (foreground_history)、実入力を断る理由、操作の前の枠と予告の間の設定 (indicator の enabled、lead_ms、quiet_ms、lead_max_ms、sound) と枠の状態 (indicator.frame)。user_active (10) や desktop_unavailable (14) で断られたら、再試行の前にこれを読む",
             empty_schema(),
             read_only(),
         ),
@@ -1470,10 +1470,33 @@ struct StatusFacts {
     input_refused: Option<Value>,
     /// 読めなかった項目の名前
     unreadable: Vec<&'static str>,
-    /// 枠と予告の間の設定 (方針の合成後の値。D-093): (enabled, lead_ms, sound)
-    indicator: (bool, u64, bool),
+    /// 枠と予告の間の設定 (方針の合成後の値。D-093、D-184)
+    indicator: IndicatorFacts,
     /// 枠の状態 (D-103)。None は枠の装置を持たない
     frame: Option<FrameState>,
+}
+
+/// `status` の `indicator` の設定の欄 (方針の合成後の値。D-093、D-184)
+struct IndicatorFacts {
+    enabled: bool,
+    lead_ms: u64,
+    /// 合成後の設定の値 (実効の静かさは `capture.min_idle_ms` との長い方。10 の `lead_input` の detail と同じ意味)
+    quiet_ms: u64,
+    /// `lead_ms` に寄せた後の値
+    lead_max_ms: u64,
+    sound: bool,
+}
+
+impl IndicatorFacts {
+    fn of(policy: &Policy) -> Self {
+        IndicatorFacts {
+            enabled: policy.indicator_enabled(),
+            lead_ms: policy.indicator_lead_ms(),
+            quiet_ms: policy.indicator_quiet_ms(),
+            lead_max_ms: policy.indicator_lead_max_ms(),
+            sound: policy.indicator_sound(),
+        }
+    }
 }
 
 /// `status` の `foreground_history` の材料 (D-166)
@@ -1608,9 +1631,11 @@ fn status_value(f: StatusFacts) -> Value {
         "input_refused": f.input_refused,
         "unreadable": f.unreadable,
         "indicator": {
-            "enabled": f.indicator.0,
-            "lead_ms": f.indicator.1,
-            "sound": f.indicator.2,
+            "enabled": f.indicator.enabled,
+            "lead_ms": f.indicator.lead_ms,
+            "quiet_ms": f.indicator.quiet_ms,
+            "lead_max_ms": f.indicator.lead_max_ms,
+            "sound": f.indicator.sound,
             "frame": f.frame.as_ref().map(frame_value),
         },
         "note": status_note(),
@@ -2055,11 +2080,7 @@ impl<'a> Server<'a> {
             history,
             input_refused,
             unreadable,
-            indicator: (
-                policy.indicator_enabled(),
-                policy.indicator_lead_ms(),
-                policy.indicator_sound(),
-            ),
+            indicator: IndicatorFacts::of(&policy),
             // 工場が持ち続ける枠を借りて読むだけ (枠を立てない。D-103)
             frame: self.devices.indicator().frame_state(),
         })
@@ -6981,7 +7002,8 @@ mod tests {
         assert!(w.sent.is_empty());
     }
 
-    /// status は枠の設定 (方針の合成後の値) を出す (D-093)
+    /// status は枠の設定 (方針の合成後の値) を出す (D-093)。quiet_ms は設定の値 (capture.min_idle_ms との
+    /// 長い方にしない)、lead_max_ms は lead_ms に寄せた後の値 (D-184)
     #[test]
     fn mcp_status_reports_indicator() {
         let floor = floor_file(&unique_temp_dir("mcp-status-indicator"), ENABLED);
@@ -6989,17 +7011,33 @@ mod tests {
         let mut s = f.server(paths(&floor));
         assert_eq!(
             status_of(&mut s, 1)["indicator"],
-            json!({ "enabled": true, "lead_ms": 3000, "sound": false, "frame": null })
+            json!({
+                "enabled": true,
+                "lead_ms": 3000,
+                "quiet_ms": 3000,
+                "lead_max_ms": 10000,
+                "sound": false,
+                "frame": null,
+            })
         );
         let floor = floor_file(
             &unique_temp_dir("mcp-status-indicator2"),
-            &format!("{ENABLED}[indicator]\nenabled = false\nlead_ms = 1200\nsound = true\n"),
+            &format!(
+                "{ENABLED}[indicator]\nenabled = false\nlead_ms = 1200\nquiet_ms = 1000\nlead_max_ms = 500\nsound = true\n"
+            ),
         );
         let mut f = Fixture::new(MapEnv::default());
         let mut s = f.server(paths(&floor));
         assert_eq!(
             status_of(&mut s, 2)["indicator"],
-            json!({ "enabled": false, "lead_ms": 1200, "sound": true, "frame": null })
+            json!({
+                "enabled": false,
+                "lead_ms": 1200,
+                "quiet_ms": 1000,
+                "lead_max_ms": 1200,
+                "sound": true,
+                "frame": null,
+            })
         );
     }
 
@@ -7018,6 +7056,8 @@ mod tests {
             json!({
                 "enabled": true,
                 "lead_ms": 3000,
+                "quiet_ms": 3000,
+                "lead_max_ms": 10000,
                 "sound": false,
                 "frame": { "state": "start_failed", "error": "x", "retry_in_ms": 1234 },
             })
@@ -7244,7 +7284,13 @@ mod tests {
             history: None,
             input_refused: None,
             unreadable: Vec::new(),
-            indicator: (true, 3000, false),
+            indicator: IndicatorFacts {
+                enabled: true,
+                lead_ms: 3000,
+                quiet_ms: 3000,
+                lead_max_ms: 10_000,
+                sound: false,
+            },
             frame: None,
         });
         let note = v["note"].as_str().unwrap();
@@ -7266,7 +7312,13 @@ mod tests {
             history: None,
             input_refused: None,
             unreadable: Vec::new(),
-            indicator: (true, 3000, false),
+            indicator: IndicatorFacts {
+                enabled: true,
+                lead_ms: 3000,
+                quiet_ms: 3000,
+                lead_max_ms: 10_000,
+                sound: false,
+            },
             frame: None,
         });
         assert_eq!(v["user_active"], false);
@@ -8550,6 +8602,25 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// 予告の間の句は、静かさ (quiet_ms と capture.min_idle_ms) と待つ上限 (lead_max_ms) と、
+    /// 上限で諦めたときの 10 (lead_input) を書く (D-184)。status の説明も 2 キーを挙げる
+    #[test]
+    fn lead_note_mentions_quiet_and_lead_max() {
+        for needle in [
+            "quiet_ms",
+            "capture.min_idle_ms",
+            "quiet_ms が 0 なら求めない",
+            "lead_max_ms",
+            "10 (error.reason=lead_input",
+        ] {
+            assert!(LEAD_NOTE.contains(needle), "{needle}: {LEAD_NOTE}");
+        }
+        let list = tools();
+        let status = list.iter().find(|t| t["name"] == "status").unwrap();
+        let d = status["description"].as_str().unwrap();
+        assert!(d.contains("lead_ms、quiet_ms、lead_max_ms、sound"), "{d}");
     }
 
     /// INSTRUCTIONS は 2048 文字に収まり、focus が断られたら人間に頼む流れを書く
