@@ -1705,13 +1705,10 @@ pub(crate) fn windows_cmd(
             "content_point": content.map(|p| json!({ "x": p.x, "y": p.y })),
         }));
     }
+    // 前面のウィンドウは、許可されていなくても、プロセス名とクラスだけを出す (題名・hwnd・pid は出さない。D-187)
     let fg = foreground.map(|f| {
-        if window_allowed(policy, &f, &ctx.host_pids) {
-            json!({ "process": f.process, "allowed": true })
-        } else {
-            // 許可されていない前面のウィンドウは、プロセス名だけを出す (題名は出さない)
-            json!({ "process": f.process, "allowed": false })
-        }
+        let allowed = window_allowed(policy, &f, &ctx.host_pids);
+        json!({ "process": f.process, "class": f.class, "allowed": allowed })
     });
     let empty = out.is_empty();
     let mut value = json!({
@@ -4238,6 +4235,10 @@ mod tests {
                     "最小化"
                 );
                 assert_eq!(value["foreground"]["allowed"], false);
+                assert_eq!(
+                    value["foreground"]["class"], "Cls",
+                    "許可の外の前面もクラスを出す (D-187): {value}"
+                );
                 assert!(
                     value["foreground"].get("title").is_none(),
                     "許可されていない前面の題名は出さない"
@@ -4274,6 +4275,14 @@ mod tests {
                 assert!(value["hidden_allowed"].is_array(), "{value}");
                 assert_eq!(value["foreground"]["allowed"], false, "{value}");
                 assert_eq!(value["foreground"]["process"], "WindowsTerminal.exe");
+                assert_eq!(
+                    value["foreground"]["class"], "Cls",
+                    "ホストの前面もクラスを出す (D-187): {value}"
+                );
+                assert!(
+                    value["foreground"].get("title").is_none(),
+                    "ホストの前面の題名は出さない: {value}"
+                );
             }
             other => panic!("{other:?}"),
         }
@@ -4282,6 +4291,76 @@ mod tests {
             Outcome::Json { code: 0, value, .. } => {
                 assert_eq!(value["windows"].as_array().unwrap().len(), 2, "{value}");
                 assert_eq!(value["foreground"]["allowed"], true);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// 許可の前面も、プロセス名とクラスだけを出す (題名・hwnd・pid は出さない。D-187)
+    #[test]
+    fn windows_cli_foreground_reports_class_without_title_when_allowed() {
+        let dir = unique_temp_dir("cli-windows-fg-allowed");
+        let floor = floor_file(
+            &dir,
+            &format!("{ENABLED}[allow]\nprocesses=[\"notepad\"]\n"),
+        );
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let mut w = World::new();
+        let mut notepad = top(1, "notepad.exe", Rect::new(100, 100, 800, 600));
+        notepad.info.class = "Notepad".to_string();
+        w.foreground = Some(notepad.info.clone());
+        w.top = vec![notepad];
+        match go(
+            &["windows"],
+            &env,
+            "",
+            &mut MockDevices(w.shared()),
+            (false, false),
+        ) {
+            Outcome::Json { code: 0, value, .. } => {
+                assert_eq!(
+                    value["foreground"],
+                    json!({ "process": "notepad.exe", "class": "Notepad", "allowed": true }),
+                    "{value}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// 操作で OS が開いた許可の外のエクスプローラのフォルダ (CabinetWClass) が前面のとき、
+    /// プロセス名とクラスで分かる。題名・hwnd・pid は出さず、一覧には出さず other_windows に数える (D-187)
+    #[test]
+    fn windows_cli_foreground_reports_explorer_folder_class_when_not_allowed() {
+        let dir = unique_temp_dir("cli-windows-fg-explorer");
+        let floor = floor_file(
+            &dir,
+            &format!("{ENABLED}[allow]\nprocesses=[\"notepad\"]\n"),
+        );
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let mut w = World::new();
+        let mut folder = top(2, "explorer.exe", Rect::new(0, 0, 900, 700));
+        folder.info.class = "CabinetWClass".to_string();
+        let notepad = top(1, "notepad.exe", Rect::new(100, 100, 800, 600));
+        w.foreground = Some(folder.info.clone());
+        w.top = vec![folder, notepad];
+        match go(
+            &["windows"],
+            &env,
+            "",
+            &mut MockDevices(w.shared()),
+            (false, false),
+        ) {
+            Outcome::Json { code: 0, value, .. } => {
+                assert_eq!(
+                    value["foreground"],
+                    json!({ "process": "explorer.exe", "class": "CabinetWClass", "allowed": false }),
+                    "{value}"
+                );
+                let list = value["windows"].as_array().unwrap();
+                assert_eq!(list.len(), 1, "{value}");
+                assert_eq!(list[0]["process"], "notepad.exe");
+                assert_eq!(value["other_windows"], 1, "{value}");
             }
             other => panic!("{other:?}"),
         }
