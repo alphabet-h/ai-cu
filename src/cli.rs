@@ -11,10 +11,10 @@ use crate::config::{
 };
 use crate::device::{Desktop, HiddenWindow, TopWindow, WindowInfo, WindowOwner};
 use crate::elements::{
-    CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX,
-    TREE_DEPTH_DEFAULT, TREE_DEPTH_MAX, TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX, TREE_MAX_NODES,
-    TREE_NOTE, control_type_names, element_json, first_text, parse_control_type, render_tree,
-    textless_note, truncate_chars,
+    CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, FIND_EMPTY_NOTE, TEXT_MAX_CHARS_DEFAULT,
+    TEXT_MAX_CHARS_MAX, TREE_DEPTH_DEFAULT, TREE_DEPTH_MAX, TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX,
+    TREE_MAX_NODES, TREE_NOTE, control_type_names, element_json, first_text, parse_control_type,
+    render_tree, textless_note, truncate_chars,
 };
 use crate::error::{AppError, ErrorKind};
 use crate::estop::StopSource;
@@ -2065,7 +2065,8 @@ fn window_json(w: &TopWindow) -> Value {
     json!({ "hwnd": w.info.hwnd, "process": w.info.process, "title": w.info.title })
 }
 
-/// `ai-cu find`: 要素を名前・種類・automation_id・フォーカスで探す (D-054、D-089)
+/// `ai-cu find`: 要素を名前・種類・automation_id・フォーカスで探す (D-054、D-089)。
+/// 結果が空なら (focused の問い合わせを除き) `note` の頭に `FIND_EMPTY_NOTE` を置く (D-183)
 pub(crate) fn find_cmd(
     policy: &Policy,
     target: &WindowTarget,
@@ -2087,13 +2088,23 @@ pub(crate) fn find_cmd(
         .ui_elements(w.info.hwnd, query)
         .map_err(backend_error)?;
     let elements: Vec<Value> = found.elements.iter().map(element_json).collect();
+    let note = format!(
+        "rect と center は物理ピクセル。center はそのまま click X Y に渡せる。type は find --help の一覧の名前。skipped は一覧の後に消えて読めなかった要素の数。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (--focused で 0 件でも成功)。password はパスワードの要素 (UIA の IsPassword)。toggle / selected / expanded はそのパターンを持つ要素だけに出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる)。{CLIPPED_NOTE} (clipped は真のときだけ出る)"
+    );
+    // 空の結果は「無い」と読み違えやすいので、頭に手がかりを置く (D-183)。
+    // focused の空は「フォーカスを持つ要素が無い」の正常な結果なので足さない
+    let note = if elements.is_empty() && !query.focused {
+        format!("{FIND_EMPTY_NOTE}{note}")
+    } else {
+        note
+    };
     Ok(Outcome::ok(json!({
         "ok": true,
         "window": window_json(&w),
         "elements": elements,
         "truncated": found.truncated,
         "skipped": found.skipped,
-        "note": format!("rect と center は物理ピクセル。center はそのまま click X Y に渡せる。type は find --help の一覧の名前。skipped は一覧の後に消えて読めなかった要素の数。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (--focused で 0 件でも成功)。password はパスワードの要素 (UIA の IsPassword)。toggle / selected / expanded はそのパターンを持つ要素だけに出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる)。{CLIPPED_NOTE} (clipped は真のときだけ出る)"),
+        "note": note,
     })))
 }
 
@@ -7511,6 +7522,53 @@ mod tests {
             Cli::try_parse_from(["ai-cu", "find", "--window", "n", "--type", "bogus"]).is_err(),
             "未知の種類は使い方の誤り"
         );
+    }
+
+    /// 空の find の note は頭に `FIND_EMPTY_NOTE` を置き、残りは要素のある結果の note と同じ (D-183)。
+    /// focused の空には置かず、automation_id の空には置く
+    #[test]
+    fn find_cli_empty_result_note_starts_with_hint() {
+        let dir = unique_temp_dir("cli-find-empty");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let mut w = World::new();
+        w.top = vec![top(0x20, "Notepad.exe", Rect::new(100, 50, 640, 480))];
+        w.elements = vec![(
+            0x20,
+            element("保存", "button", Some(Rect::new(110, 60, 40, 20))),
+        )];
+        let mut devices = MockDevices(w.shared());
+        let mut find = |args: &[&str]| -> (usize, String) {
+            match go(args, &env, "", &mut devices, (false, false)) {
+                Outcome::Json { code: 0, value, .. } => (
+                    value["elements"].as_array().unwrap().len(),
+                    value["note"].as_str().unwrap().to_string(),
+                ),
+                other => panic!("{args:?}: {other:?}"),
+            }
+        };
+        // (1) 名前で空
+        let (n, empty) = find(&["find", "--window", "notepad", "--name", "存在しない名前"]);
+        assert_eq!(n, 0);
+        assert!(empty.starts_with(FIND_EMPTY_NOTE), "{empty}");
+        // (2) 要素がある結果は今の note のまま。空との差は頭の文だけ
+        let (n, found) = find(&["find", "--window", "notepad", "--name", "保存"]);
+        assert_eq!(n, 1);
+        assert!(!found.contains(FIND_EMPTY_NOTE), "{found}");
+        assert_eq!(found, empty[FIND_EMPTY_NOTE.len()..]);
+        assert!(
+            found.starts_with("rect と center は物理ピクセル。"),
+            "{found}"
+        );
+        assert!(found.ends_with("(clipped は真のときだけ出る)"), "{found}");
+        // (3) focused の空は正常な結果なので置かない
+        let (n, focused) = find(&["find", "--window", "notepad", "--focused"]);
+        assert_eq!(n, 0);
+        assert!(!focused.contains(FIND_EMPTY_NOTE), "{focused}");
+        // (4) automation_id の空は木の欠けでも起きうるので置く
+        let (n, aid) = find(&["find", "--window", "notepad", "--automation-id", "999"]);
+        assert_eq!(n, 0);
+        assert!(aid.starts_with(FIND_EMPTY_NOTE), "{aid}");
     }
 
     /// find の automation_id とフォーカスの絞り込み (D-089) の試験用の World: メモ帳の窓 0x20 に、

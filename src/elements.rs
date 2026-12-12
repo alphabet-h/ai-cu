@@ -252,6 +252,10 @@ pub const CLIP_ANCESTORS_MAX: usize = 64;
 /// clipped の印の意味と次の手 (欄の形に依らない句。呼び手が読む面に埋め込む。D-176)
 pub const CLIPPED_NOTE: &str = "clipped は要素の中心が祖先 (スクロールの器、窓) か画面の矩形の外で、見えていない見込み。押す前に scroll で送って引き直すか shot で確かめる";
 
+/// `find` の結果が空のとき (focused の問い合わせを除く)、`note` の頭に置く文 (D-183)。
+/// 空を「要素が無い」と読み違えないための手がかり。CLI と MCP で同じ文なので、コマンドの書き方を含まない
+pub const FIND_EMPTY_NOTE: &str = "一致する要素が今の木に無かっただけで、無いとは限らない。起動や scroll の直後に空になり、待つか別の部分文字列や種類で引き直すと取れた事例がある (原因は未確認)。現れるのを待つなら wait_for (要素の name か type を条件に)、何があるかは tree で見る。名前は大文字小文字だけを無視した部分一致。";
+
 /// 要素の矩形の中心が、空でない祖先の矩形のどれかの外にあるか (D-176)。矩形が無ければ偽。
 /// 大きさ 0 の祖先 (配置だけの入れ物) は判定に使わない
 pub fn center_clipped(rect: Option<Rect>, ancestors: &[Rect]) -> bool {
@@ -658,6 +662,23 @@ mod tests {
             textless_note(1),
             "一致した要素 1 個は文字列 (値) を持たない"
         );
+    }
+
+    /// 空の find の note の頭の文は次の手の道具を名指しし、CLI と MCP の両方で読める語で書く (D-183)
+    #[test]
+    fn find_empty_note_names_next_tools() {
+        for want in [
+            "wait_for (要素の name か type",
+            "tree",
+            "無いとは限らない",
+            "原因は未確認",
+            "引き直す",
+        ] {
+            assert!(FIND_EMPTY_NOTE.contains(want), "{want}: {FIND_EMPTY_NOTE}");
+        }
+        for not in ["--", "ai-cu "] {
+            assert!(!FIND_EMPTY_NOTE.contains(not), "{not}: {FIND_EMPTY_NOTE}");
+        }
     }
 
     #[test]
