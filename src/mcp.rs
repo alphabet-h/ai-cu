@@ -536,7 +536,7 @@ fn schema_shot() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "description": "操作の後に撮る (操作列の screenshot と同じ扱いで、無操作の判定は掛からない)。画像は結果の image に入る",
+        "description": "操作の後に撮る (操作列の screenshot と同じ扱いで、無操作の判定は掛からない)。画像は結果の image に入る。window / window_title / window_hwnd は撮る窓で、この道具の操作の対象の指定ではない",
         "properties": {
             "window": schema_window(),
             "window_title": schema_window_title(),
@@ -1408,8 +1408,32 @@ fn required_window_target(
     window_target("", Some(window), title, hwnd)?.ok_or_else(|| usage("window が要る"))
 }
 
+/// 窓を名指さない一手の道具 (click など) に最上位の window の類を渡したときの次の手 (D-188)。
+/// clipboard にも出るので、前面のガードの条件は言わず、座標の文は「座標を取る道具なら」と条件付きにする
+const SHOT_WINDOW_HINT_NO_TARGET: &str = "window / window_title / window_hwnd は shot オブジェクトの中に書く (操作の後に撮る窓)。この道具には操作の対象の窓を名指す欄は無い。座標を取る道具なら、座標は find の center か windows の rect から取る。どの窓が前面かは windows の foreground で確かめ、要れば先に focus";
+
+/// 窓を process で名指す一手の道具 (focus など) に最上位の window の類を渡したときの次の手 (D-188。CLI の D-086 の MCP 版)
+const SHOT_WINDOW_HINT_PROCESS: &str = "この道具の対象の窓は process (と title、hwnd) で名指す。window / window_title / window_hwnd は shot オブジェクトの中に書く (操作の後に撮る窓)";
+
+/// 引数の形の誤り (serde の文) から usage (2) を組む。一手の道具の最上位に shot の中の欄 (window の類) を
+/// 書いた取り違えだけ hint を差し替える (D-188)。道具の名前は持たないので、誤りの文の期待の一覧に
+/// `shot` があるか (shot を持つ道具か)、`process` があるか (窓を名指す道具か) で見分ける
+fn arg_error(msg: &str) -> AppError {
+    let err = usage(format!("引数の形が違う: {msg}"));
+    let shot_window = ["window", "window_title", "window_hwnd"]
+        .iter()
+        .any(|f| msg.starts_with(&format!("unknown field `{f}`")));
+    if !shot_window || !msg.contains("`shot`") {
+        err
+    } else if msg.contains("`process`") {
+        err.with_hint(SHOT_WINDOW_HINT_PROCESS)
+    } else {
+        err.with_hint(SHOT_WINDOW_HINT_NO_TARGET)
+    }
+}
+
 fn parse_args<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T, AppError> {
-    serde_json::from_value(args.clone()).map_err(|e| usage(format!("引数の形が違う: {e}")))
+    serde_json::from_value(args.clone()).map_err(|e| arg_error(&e.to_string()))
 }
 
 fn check_scale(scale: f64) -> Result<(), AppError> {
@@ -9375,5 +9399,96 @@ mod tests {
                 ["window"]["properties"]["hwnd"],
             "on_error",
         );
+    }
+
+    /// 一手の道具の最上位に shot の中の window の類を書くと usage (2) で、hint が shot の中に書く撮る窓と、
+    /// その道具での窓の扱いを言う。他の未知の欄、shot を持たない道具、run の操作は既定の hint のまま (D-188)
+    #[test]
+    fn top_level_shot_window_field_hint() {
+        let (mut f, floor, host) = twin_fixture("mcp-top-window-hint");
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        s.host_pids = vec![host.pid];
+        let mut id = 0;
+        let mut hint_of = |s: &mut Server, tool: &str, args: Value, field: &str| {
+            id += 1;
+            let r = reply(s, &call(id, tool, args));
+            assert_usage(&r, &format!("引数の形が違う: unknown field `{field}`"));
+            text_json(&r)["error"]["hint"].as_str().unwrap().to_string()
+        };
+        let no_target = [
+            (
+                "click",
+                json!({ "x": 1, "y": 1, "window": "notepad.exe" }),
+                "window",
+            ),
+            (
+                "click",
+                json!({ "x": 1, "y": 1, "window_title": "a", "shot": {} }),
+                "window_title",
+            ),
+            (
+                "click",
+                json!({ "x": 1, "y": 1, "window_hwnd": 48 }),
+                "window_hwnd",
+            ),
+            (
+                "key",
+                json!({ "keys": "enter", "window": "notepad.exe" }),
+                "window",
+            ),
+            (
+                "clipboard",
+                json!({ "text": "a", "window": "notepad.exe" }),
+                "window",
+            ),
+        ];
+        for (tool, args, field) in no_target {
+            let h = hint_of(&mut s, tool, args.clone(), field);
+            assert_eq!(h, SHOT_WINDOW_HINT_NO_TARGET, "{tool} {args}");
+            assert!(h.contains("shot オブジェクトの中に書く") && h.contains("名指す欄は無い"));
+            assert!(!h.contains("foreground_guard"), "{h}");
+        }
+        for tool in ["focus", "wait_for"] {
+            let h = hint_of(
+                &mut s,
+                tool,
+                json!({ "process": "notepad.exe", "window": "notepad.exe" }),
+                "window",
+            );
+            assert_eq!(h, SHOT_WINDOW_HINT_PROCESS, "{tool}");
+            assert!(h.contains("process (と title、hwnd) で名指す"), "{h}");
+            assert!(!h.contains("名指す欄は無い"), "{h}");
+        }
+        // 対照: 既定の hint のまま
+        let default_hint = "未知のフィールドは拒否される";
+        let controls = [
+            ("click", json!({ "x": 1, "y": 1, "foo": 1 }), "foo"),
+            ("windows", json!({ "window": "notepad.exe" }), "window"),
+            (
+                "run",
+                json!({ "actions": [{ "type": "click", "x": 1, "y": 1, "window": "notepad.exe" }] }),
+                "window",
+            ),
+            (
+                "click",
+                json!({ "x": 1, "y": 1, "windows": "notepad.exe" }),
+                "windows",
+            ),
+        ];
+        for (tool, args, field) in controls {
+            let h = hint_of(&mut s, tool, args.clone(), field);
+            assert!(h.contains(default_hint), "{tool} {args}: {h}");
+        }
+        drop(s);
+        let w = world.borrow();
+        assert!(w.sent.is_empty() && w.focus_calls.is_empty() && w.capture_calls == 0);
+    }
+
+    /// shot オブジェクトの説明が、window の類は撮る窓で操作の対象の指定ではないと言う (D-188)
+    #[test]
+    fn shot_object_description_says_window_is_capture_target() {
+        let d = schema_shot()["description"].as_str().unwrap().to_string();
+        assert!(d.contains("この道具の操作の対象の指定ではない"), "{d}");
     }
 }
