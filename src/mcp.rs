@@ -45,7 +45,7 @@ use crate::jsonrpc::{
 };
 use crate::policy::Policy;
 use crate::run::ImageWriter;
-use crate::runner::{DeviceFactory, load_policy, require_dpi, sentinel_paths};
+use crate::runner::{DeviceFactory, InputSession, load_policy, require_dpi, sentinel_paths};
 use crate::script::{
     Action, ActionKind, Button, ClickModifier, DEFAULT_DRAG_MS, DEFAULT_DRAG_STEPS,
     DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS,
@@ -939,7 +939,7 @@ pub fn tools() -> Vec<Value> {
             "close",
             "ウィンドウを閉じる",
             &format!(
-                "許可されたアプリのウィンドウに WM_CLOSE を 1 回置いて閉じる (× ボタンと同じ。Alt+F4 は使えない)。前面は変えず、前面でなくても届くので、あなたの端末が前面のままでよい。title は必須 (windows で題名を確かめる) で、撮影の許可 (general.capture_enabled と actions の screenshot) も要る (無いと policy_denied)。見つからなければ window_not_found。対象が前面で人が操作中なら user_active。閉じるか (保存の確認を出すか) はアプリが決める。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理される。run の操作列で自分の入力の後に置いた close は、送り終えてから 200 ms 空けて置く (待つ間も停止を見る。dry_run の計画には出ない) が、別の呼び出し (type の直後のこの道具など) の直後や応答の遅いアプリでは、打った字が届く前に閉じうる。打った字が残るかを確かめるなら × の位置を click するか、前に wait を置く。結果の closed[].gone は見える窓から消えたか (破棄とは限らない)。closed[].hidden が true なら窓は隠れただけでプロセスは動いている (トレイに入るアプリ)。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら確認が出ていることが多いので撮って確かめ、保存するかは人間に聞く。{STEP_NOTE}。{LEAD_NOTE}"
+                "許可されたアプリのウィンドウに WM_CLOSE を 1 回置いて閉じる (× ボタンと同じ。Alt+F4 は使えない)。前面は変えず、前面でなくても届くので、あなたの端末が前面のままでよい。title は必須 (windows で題名を確かめる) で、撮影の許可 (general.capture_enabled と actions の screenshot) も要る (無いと policy_denied)。見つからなければ window_not_found。対象が前面で人が操作中なら user_active (前の呼び出しを含む ai-cu 自身の入力は人の操作に数えない)。閉じるか (保存の確認を出すか) はアプリが決める。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理される。run の操作列で自分の入力の後に置いた close は、送り終えてから 200 ms 空けて置き、前の呼び出し (type の直後のこの道具など) の自分の入力の後も同じく空ける (待つ間も停止を見る。dry_run の計画には出ない) が、前の呼び出しが人の入力を見たときや応答の遅いアプリでは、打った字が届く前に閉じうる。打った字が残るかを確かめるなら × の位置を click するか、前に wait を置く。結果の closed[].gone は見える窓から消えたか (破棄とは限らない)。closed[].hidden が true なら窓は隠れただけでプロセスは動いている (トレイに入るアプリ)。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら確認が出ていることが多いので撮って確かめ、保存するかは人間に聞く。{STEP_NOTE}。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_close_title(), "hwnd": schema_hwnd() })), "required": ["process", "title"] }),
             input_tool(false),
@@ -1583,7 +1583,7 @@ fn frame_value(f: &FrameState) -> Value {
 /// `status` の読み方 (固定の文)。どの道具が断られるかは列挙せず、終了コードと guide の表に任せる
 fn status_note() -> String {
     format!(
-        "user_active が真なら、無操作を求める道具が 10 (user_active) で断られる (どれかは guide の終了コードの表の 10)。cooldown も真なら、次の実入力も無操作が足りるまで 10。retry_after_ms だけ待ってから status で確かめ直す (下限。人が触り続けると延びる。ai-cu 自身の操作の直後も user_active になる)。keys_held が空でなければ、{}。desktop.state が available でない、stop_files に present: true がある、input_refused がある (code の意味は guide の終了コードの表) ときは、待っても直らないので人間に頼む。unreadable の項目は読めなかった (null)。indicator.frame.state が start_failed か rebuild_failed なら枠は出ていない (予告の間は待つ。error が理由。start_failed は retry_in_ms 後の次の画面を変える操作で立て直し、retry_in_ms が null なら、時間切れで止まった枠のスレッドが片付くまで立て直さない (片付かなければ MCP の再接続で戻る))。not_started はこのプロセスがまだ枠を出していないだけ (画面を変える道具を呼んでいないか、enabled が false)。前面を保ったかは foreground.since_ms (since_start が真なら MCP の起動より前から。少なくともこの長さ)、どこへ移ったかは foreground_history (MCP が立ってからの切り替わり、古い順に {cap} 件まで。題名は出さず、許可の外は process が null。前面が無い間が 500 ms より短いと見落としうる)。foreground_history が null (unreadable に foreground_history) なら見張りが止まっていて、読み直しても戻らない (MCP の再接続で戻る)。foreground_history があって since_ms が null なら、記録が今の前面に追いついていないので、少し待ってもう一度読む",
+        "user_active が真なら、無操作を求める道具が 10 (user_active) で断られる (どれかは guide の終了コードの表の 10)。cooldown も真なら、次の実入力も無操作が足りるまで 10。retry_after_ms だけ待ってから status で確かめ直す (下限。人が触り続けると延びる。ai-cu 自身の操作の直後も user_active になる。ただし close・resize・minimize・restore は、前の呼び出しを含む ai-cu 自身の入力の後に人の入力が無ければ 10 にしない (D-186))。keys_held が空でなければ、{}。desktop.state が available でない、stop_files に present: true がある、input_refused がある (code の意味は guide の終了コードの表) ときは、待っても直らないので人間に頼む。unreadable の項目は読めなかった (null)。indicator.frame.state が start_failed か rebuild_failed なら枠は出ていない (予告の間は待つ。error が理由。start_failed は retry_in_ms 後の次の画面を変える操作で立て直し、retry_in_ms が null なら、時間切れで止まった枠のスレッドが片付くまで立て直さない (片付かなければ MCP の再接続で戻る))。not_started はこのプロセスがまだ枠を出していないだけ (画面を変える道具を呼んでいないか、enabled が false)。前面を保ったかは foreground.since_ms (since_start が真なら MCP の起動より前から。少なくともこの長さ)、どこへ移ったかは foreground_history (MCP が立ってからの切り替わり、古い順に {cap} 件まで。題名は出さず、許可の外は process が null。前面が無い間が 500 ms より短いと見落としうる)。foreground_history が null (unreadable に foreground_history) なら見張りが止まっていて、読み直しても戻らない (MCP の再接続で戻る)。foreground_history があって since_ms が null なら、記録が今の前面に追いついていないので、少し待ってもう一度読む",
         crate::hint::MCP_KEYS_HELD_RETRY,
         cap = crate::foreground_log::CAP,
     )
@@ -1707,6 +1707,9 @@ pub struct Server<'a> {
     initialized: bool,
     /// 直前の実行を人か停止の仕組みが止めた。人が離れる (無操作) まで実入力の道具を断る
     cooldown: bool,
+    /// 呼び出しをまたいで持ち越す自分の入力の記録と時計の基準 (D-186)。close・resize・minimize・restore の
+    /// 無操作の判定 (D-172) で、前の呼び出しの自分の入力を人の操作に数えないため
+    input_session: InputSession,
 }
 
 impl<'a> Server<'a> {
@@ -1734,6 +1737,7 @@ impl<'a> Server<'a> {
             foreground_log: None,
             initialized: false,
             cooldown: false,
+            input_session: InputSession::default(),
         }
     }
 
@@ -2159,6 +2163,7 @@ impl<'a> Server<'a> {
                         id: id.clone(),
                         fired: fired.clone(),
                     })],
+                    session: Some(&mut self.input_session),
                 };
                 run_tool(name, &args, &self.paths, &mut ctx)
             }
@@ -3572,6 +3577,41 @@ mod tests {
         // _meta の progressToken など、封筒の未知のキーは無視する
         let line = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "guide", "arguments": {}, "_meta": { META_VERSION: MODERN_VERSION, META_CLIENT_CAPS: {}, "progressToken": "p1", "traceparent": "00-x" } } }).to_string();
         assert_eq!(reply(&mut s, &line)["result"]["isError"], false);
+    }
+
+    /// 入力の道具の呼び出しは、サーバーが持つセッションの持ち越しに自分の入力の時刻を書く (session が実行器まで渡る)。
+    /// 実行器を通るが入力を送らない呼び出し (wait だけの run) は持ち越しを変えない (D-186)。close の免除そのものは
+    /// 模擬の時計で決まる実行器の層のテスト (run.rs) で撃つ (この経路の実行器は実の時計)
+    #[test]
+    fn mcp_input_call_records_session_carry() {
+        let dir = unique_temp_dir("mcp-carry");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        assert_eq!(s.input_session.carry(), Default::default());
+        let r = reply(&mut s, &call(1, "type", json!({ "text": "a" })));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(world.borrow().sent.len(), 1);
+        let after_type = s.input_session.carry();
+        assert!(after_type.end_ms.is_some(), "{after_type:?}");
+        assert!(!after_type.human_input_seen);
+        let r = reply(
+            &mut s,
+            &call(
+                2,
+                "run",
+                json!({ "actions": [{ "type": "wait", "ms": 1 }] }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(text_json(&r)["executed"], 1, "{r}");
+        assert_eq!(world.borrow().sent.len(), 1, "送っていない");
+        assert_eq!(
+            s.input_session.carry(),
+            after_type,
+            "入力の無い実行は変えない"
+        );
     }
 
     #[test]
@@ -7295,6 +7335,15 @@ mod tests {
         });
         let note = v["note"].as_str().unwrap();
         assert!(note.contains(crate::hint::MCP_KEYS_HELD_RETRY), "{note}");
+        // user_active は自分の入力も数えたままだが、close などは前の呼び出しの自分の入力を数えない (D-186)
+        assert!(
+            note.contains("自身の操作の直後も user_active になる"),
+            "{note}"
+        );
+        assert!(
+            note.contains("前の呼び出しを含む ai-cu 自身の入力"),
+            "{note}"
+        );
         assert!(
             hint(Hint::KeysHeld, Surface::Mcp).contains(crate::hint::MCP_KEYS_HELD_RETRY),
             "10 の keys_held の MCP の次の手も同じ文"
@@ -8473,7 +8522,8 @@ mod tests {
         assert!(!v["error"]["hint"].as_str().unwrap().contains("`ai-cu"));
     }
 
-    /// close の道具の説明は、run の自分の入力の後に空ける間と、別の呼び出しの直後の限界を書く (D-174)
+    /// close の道具の説明は、run の自分の入力の後に空ける間と、前の呼び出しの自分の入力の後も空けること、
+    /// 残る限界を書く (D-174、D-186)
     #[test]
     fn close_tool_description_explains_wait_after_own_input() {
         let t = tools();
@@ -8483,6 +8533,9 @@ mod tests {
         assert!(d.contains(&ms), "{d}");
         assert!(d.contains("dry_run の計画には出ない"), "{d}");
         assert!(d.contains("届く前に閉じうる"), "{d}");
+        assert!(d.contains("前の呼び出しを含む ai-cu 自身の入力"), "{d}");
+        assert!(d.contains("前の呼び出しが人の入力を見たとき"), "{d}");
+        assert!(!d.contains("別の呼び出し"), "{d}");
         assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 

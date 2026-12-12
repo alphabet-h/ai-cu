@@ -66,7 +66,7 @@ OS の呼び出しの失敗 (`SendInput`、撮影、保存)。UIA の読み取�
 
 ### `user_active`
 
-人が操作中 (最後の入力から `capture.min_idle_ms` 未満) なので、`shot` を撮らなかった、`pixel` で色を読まなかった (D-146)、`focus` で前面にしなかった、または前面にある対象を `close` で閉じなかった、`resize` で大きさを変えなかった、`minimize` で最小化しなかった (対象かその所有するダイアログが前面のときだけ判定する。D-150、D-182)、`restore` で戻さなかった (前面によらず判定する。D-182) (`close`、`resize`、`minimize`、`restore` は、同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (D-172))。`reason` が `keys_held` なら、キーかマウスのボタンが押されたままなので、操作列の入力を何も送らなかった (押されたままのキーを人に確かめる。D-066)。`reason` が `lead_input` なら、操作の前の予告の間 (画面の縁に枠を出してから動かすまで) に人のマウスかキーボードの入力が続き、上限 (`indicator.lead_max_ms`) まで静かにならなかったので、何も送らずに止めた (`detail` に `idle_ms`、`lead_ms`、`quiet_ms`、`min_idle_ms`、`lead_max_ms`、`waited_ms`。意味は [CLI](cli.md)。人が離れるのを待って 1 回だけやり直す。MCP では `status` の `retry_after_ms`。D-093、D-184)
+人が操作中 (最後の入力から `capture.min_idle_ms` 未満) なので、`shot` を撮らなかった、`pixel` で色を読まなかった (D-146)、`focus` で前面にしなかった、または前面にある対象を `close` で閉じなかった、`resize` で大きさを変えなかった、`minimize` で最小化しなかった (対象かその所有するダイアログが前面のときだけ判定する。D-150、D-182)、`restore` で戻さなかった (前面によらず判定する。D-182) (`close`、`resize`、`minimize`、`restore` は、同じ操作列 (MCP では前の呼び出しを含む) の ai-cu の入力の後に人の入力が無ければ断らない (D-172、D-186))。`reason` が `keys_held` なら、キーかマウスのボタンが押されたままなので、操作列の入力を何も送らなかった (押されたままのキーを人に確かめる。D-066)。`reason` が `lead_input` なら、操作の前の予告の間 (画面の縁に枠を出してから動かすまで) に人のマウスかキーボードの入力が続き、上限 (`indicator.lead_max_ms`) まで静かにならなかったので、何も送らずに止めた (`detail` に `idle_ms`、`lead_ms`、`quiet_ms`、`min_idle_ms`、`lead_max_ms`、`waited_ms`。意味は [CLI](cli.md)。人が離れるのを待って 1 回だけやり直す。MCP では `status` の `retry_after_ms`。D-093、D-184)
 
 `clipboard` は前面によらず判定し、人が操作中ならクリップボードに置かずに 10 で止まる。ai-cu 自身の入力の直後も操作中に数えるので、置く順は `[clipboard, click 欄, key ctrl+v]` にする (入力の後に置くなら 3 秒以上の `wait` を挟むか、呼び出しを分ける。D-157)
 

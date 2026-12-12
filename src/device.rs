@@ -640,6 +640,12 @@ impl SystemClock {
             start: std::time::Instant::now(),
         }
     }
+
+    /// 与えた時刻から数える時計 (D-186)。MCP の常駐で、呼び出しをまたいで同じ基準の時刻を持ち越すのに使う
+    /// (`runner::InputSession`)。呼び出しごとの `new` は 0 から数えるので、前の呼び出しの時刻を引けない
+    pub fn starting_at(start: std::time::Instant) -> Self {
+        SystemClock { start }
+    }
 }
 
 impl Default for SystemClock {
@@ -661,6 +667,18 @@ impl Clock for SystemClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 与えた時刻から数える (D-186): 10 秒前を渡すと、作った直後でも 10000 ms 以上を返す (0 から数え直さない)
+    #[test]
+    fn starting_at_counts_from_given_instant() {
+        let start = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .expect("10 秒前の時刻");
+        let clock = SystemClock::starting_at(start);
+        assert!(clock.now_ms() >= 10_000, "{}", clock.now_ms());
+        // 対照: new は 0 から数える
+        assert!(SystemClock::new().now_ms() < 10_000);
+    }
 
     fn top(hwnd: usize, process: &str, title: &str) -> TopWindow {
         TopWindow {

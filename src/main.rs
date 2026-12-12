@@ -77,6 +77,7 @@ fn real_main() -> i32 {
         host_pids: host_pids.clone(),
         surface: ai_cu::hint::Surface::Cli,
         stops: Vec::new(),
+        session: None,
     };
     match dispatch(cli, &mut ctx) {
         Outcome::Json {

@@ -1198,6 +1198,39 @@ fn own_input_is_last(idle_ms: u64, since_own_ms: u64) -> bool {
     idle_ms.saturating_add(OWN_INPUT_SLACK_MS) >= since_own_ms
 }
 
+/// 自分の入力の後に人の入力があったか (D-172、D-186): `capture.min_idle_ms` の内に入力があり (`user_active`)、
+/// その最後の入力が自分の入力の束ではない (`own_input_is_last` が偽)。`since_own_ms` は自分の入力の束を送り終えた
+/// 時刻からの経過で、None (自分の入力が無い、または免除しない) なら `user_active` と同じ。close・resize・minimize・
+/// restore の無操作の判定と、実行の最初の束の前の人の入力の読みが共有する
+fn human_input_after_own(idle_ms: u64, min_idle_ms: u64, since_own_ms: Option<u64>) -> bool {
+    user_active(idle_ms, min_idle_ms)
+        && !since_own_ms.is_some_and(|since| own_input_is_last(idle_ms, since))
+}
+
+/// 実行をまたいで持ち越す、自分の入力の束の記録 (D-186)。MCP の常駐の間だけ持ち (`runner::InputSession`)、
+/// CLI と TUI は持たない (`Executor::carry` が None)。時刻は実行器の `Clock` の基準のミリ秒で、持ち越す実行どうしは
+/// 同じ基準の時計を使う (MCP はセッションの開始時刻から数える)
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OwnInputCarry {
+    /// 最後に自分の入力の束を送り終えた時刻
+    pub end_ms: Option<u64>,
+    /// その時刻を記録した実行で人の入力を見たか (人か停止の仕組みに止められた実行も含む)。真なら次の実行は取り込まない
+    pub human_input_seen: bool,
+}
+
+/// 実行の終わり (成功も失敗も) に持ち越しを書き戻す (D-186)。`stopped` は人か停止の仕組みに止められた実行
+/// (`execute_on` の判定)。止められた実行は、送ったかによらず人の入力を見たとして書く (送っていれば時刻も今の
+/// 実行の値にする)。止められず束を送った実行は、時刻と人の入力を見たかを書く。どちらでもなければ変えない
+/// (入力の無い実行が持ち越しを消さない)
+fn write_back_carry(carry: &mut OwnInputCarry, state: &State, stopped: bool) {
+    if state.sent_own_batch {
+        carry.end_ms = state.own_input_end_ms;
+        carry.human_input_seen = state.human_input_seen || stopped;
+    } else if stopped {
+        carry.human_input_seen = true;
+    }
+}
+
 pub fn backend_error(e: BackendError) -> AppError {
     let kind = match &e {
         BackendError::Forbidden(_) => ErrorKind::ForbiddenDevEnv,
@@ -1420,11 +1453,16 @@ struct State {
     expected: Option<Point>,
     /// この実行で移動 (MoveTo) を含む束を送ったか。送った後のずれだけをカーソルの動く範囲への寄せと読む (D-151)
     sent_move: bool,
-    /// この実行で最後に入力の束を送り終えた (`send` が Ok の直後の) 時計の時刻 (D-172)。後始末の束では更新しない
+    /// この実行で最後に入力の束を送り終えた (`send` が Ok の直後の) 時計の時刻 (D-172)。後始末の束では更新しない。
+    /// 同じ実行か、MCP では持ち越した前の呼び出しの時刻 (実行の始めに `OwnInputCarry` から取り込む。D-186)
     own_input_end_ms: Option<u64>,
-    /// この実行で人の入力を見たか (D-172)。入力の束を送る直前の読みで、実行の前の `capture.min_idle_ms` の内か、
-    /// 前の束の後に入力があった (または読めなかった) なら立てる。立てば close と resize の免除をしない
+    /// この実行で人の入力を見たか (D-172)。入力の束を送る直前の読みで、実行の前の `capture.min_idle_ms` の内
+    /// (取り込んだ時刻があれば、その後の入力に限る。D-186) か、前の束の後に入力があった (または読めなかった) なら
+    /// 立てる。立てば close と resize の免除をしない
     human_input_seen: bool,
+    /// この実行で入力の束を送ったか (D-186)。持ち越しの書き戻しと、最初の束の前の読みの判定に使う (時刻の比較では
+    /// 同じミリ秒に送ったときに見落とすので、真偽で持つ)。後始末の束では立てない
+    sent_own_batch: bool,
 }
 
 /// 束 `events` を送った後に押されたままのボタン。`held` は送る前に押されたままのボタン。
@@ -1562,7 +1600,8 @@ fn hold_click_shape(steps: &[Step]) -> bool {
 }
 
 impl State {
-    /// close と resize の無操作の判定で、自分の入力の後とみなす起点 (D-172)。人の入力を見た実行では None
+    /// close と resize の無操作の判定で、自分の入力の後とみなす起点 (D-172)。同じ実行か、MCP では持ち越した前の
+    /// 呼び出しの時刻 (D-186)。人の入力を見た実行では None
     fn own_input_exemption(&self) -> Option<u64> {
         if self.human_input_seen {
             None
@@ -1699,6 +1738,9 @@ pub struct Executor<'a> {
     pub indicator: &'a mut dyn Indicator,
     /// プロセスをまたいだ入力の排他 (D-113)。錠の装置を持たない経路は `NoInputLock`
     pub input_lock: &'a mut dyn InputLock,
+    /// 実行をまたいで持ち越す自分の入力の記録 (D-186)。MCP の常駐だけが Some を渡す。CLI と TUI は None
+    /// (同じ実行の中だけで見る。D-172)。実行の始めに取り込み、終わりに書き戻す (`execute_on`)
+    pub carry: Option<&'a mut OwnInputCarry>,
 }
 
 /// 1 回の実行の呼ばれ方 (`execute_on` の引数。D-093 でまとめた)
@@ -1983,10 +2025,27 @@ impl Executor<'_> {
         });
         // 内側が枠を自分で解いたか、操作の後に止められたか (枠の後始末を 1 回にする)
         let mut cleanup = Cleanup::default();
+        // 実行の状態は、持ち越しの取り込みと書き戻しをどの出口でも通すようにここで持つ (D-186)
+        let mut state = State::default();
+        // 持ち越し (前の呼び出しの自分の入力の時刻) は、その実行が人の入力を見ていないときだけ取り込む。
+        // 見ていれば取り込まず、D-172 のとおり最初の束の前に `user_active` で見る (D-186)
+        if let Some(carry) = self.carry.as_deref()
+            && !carry.human_input_seen
+        {
+            state.own_input_end_ms = carry.end_ms;
+        }
         let result = if changes_screen {
             match self.acquire_input_lock(opts.surface) {
                 Ok(waited) => {
-                    let r = self.execute_checked(screen, &v, opts, true, waited, &mut cleanup);
+                    let r = self.execute_checked(
+                        screen,
+                        &v,
+                        opts,
+                        true,
+                        waited,
+                        &mut state,
+                        &mut cleanup,
+                    );
                     // 押したままのキーとボタンを離し、枠を解いた後に解く (成否によらず)
                     self.input_lock.release();
                     r
@@ -1995,7 +2054,7 @@ impl Executor<'_> {
                 Err(e) => Err(e),
             }
         } else {
-            self.execute_checked(screen, &v, opts, false, false, &mut cleanup)
+            self.execute_checked(screen, &v, opts, false, false, &mut state, &mut cleanup)
         };
         // 止められた実行の後は枠を残さない。枠を出していない実行 (読み取りの wait_for、画面を変えない run、錠の待ちの 6) でも、
         // 前の呼び出しが残した自分の枠を消す (次の入力が予告と人の入力の判定を省かないように。D-093、D-107、D-113)。
@@ -2005,6 +2064,9 @@ impl Executor<'_> {
             cleanup.stopped_after || result.as_ref().is_err_and(AppError::stopped_by_user);
         if !cleanup.frame_released && stopped {
             self.indicator.release(0);
+        }
+        if let Some(carry) = self.carry.as_deref_mut() {
+            write_back_carry(carry, &state, stopped);
         }
         result
     }
@@ -2043,7 +2105,9 @@ impl Executor<'_> {
     /// `execute_on` の本体 (検証の後、錠を取った後): 操作の前の判定、枠と予告の間、操作の実行、押したままを離す、
     /// 枠を解く。`changes_screen` は画面を変える操作を含むか (`execute_on` が検証の直後に決める)、`waited` は錠を
     /// 待ったか (待った実行は予告の間を縮めない。D-113)。枠を出して自分で解いたら `cleanup.frame_released` を、
-    /// 操作に入った後に止められて終わったら (on_error の 1 枚の撮影の停止を含む。D-158) `cleanup.stopped_after` を真にする
+    /// 操作に入った後に止められて終わったら (on_error の 1 枚の撮影の停止を含む。D-158) `cleanup.stopped_after` を真にする。
+    /// `state` は `execute_on` が持ち越しを取り込んで渡し、終わりに書き戻す (どの出口でも通すため。D-186)
+    #[allow(clippy::too_many_arguments)]
     fn execute_checked(
         &mut self,
         screen: Rect,
@@ -2051,6 +2115,7 @@ impl Executor<'_> {
         opts: &ExecOptions<'_>,
         changes_screen: bool,
         waited: bool,
+        state: &mut State,
         cleanup: &mut Cleanup,
     ) -> Result<RunReport, AppError> {
         let ExecOptions {
@@ -2083,7 +2148,6 @@ impl Executor<'_> {
             // 実行の最初に 1 回だけ (バッチごとに見ると、drag や key の組み合わせで自分の押下に引っかかる)
             self.check_keys_held(surface)?;
         }
-        let mut state = State::default();
         match self.desktop.cursor_pos() {
             Ok(cursor) => {
                 state.prev = Some(cursor);
@@ -2132,8 +2196,7 @@ impl Executor<'_> {
                 // 予告の間の失敗 (6、10。keys_held の 10 を含む) は何も送る前なので、進み具合 (D-065) を付けない。
                 // 枠は種類によらず残さない (残すと次の呼び出しが予告と静かさの判定を省き、人が離した直後に動ける。D-184)
                 let input = has_input(steps());
-                if let Err(e) = self.lead(wait_ms, give_up_ms, lead_ms, input, &mut state, surface)
-                {
+                if let Err(e) = self.lead(wait_ms, give_up_ms, lead_ms, input, state, surface) {
                     self.indicator.release(0);
                     cleanup.frame_released = true;
                     return Err(e);
@@ -2163,14 +2226,14 @@ impl Executor<'_> {
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
         };
-        let result = self.run_plans(&v.plans, &mut state, &mut ctx);
+        let result = self.run_plans(&v.plans, state, &mut ctx);
         // 失敗や停止の後でも、押したままのキーとボタンを必ず離す
         for batch in state.release_batches() {
             let _ = self.sink.send(&batch);
         }
         // 失敗のとき撮る 1 枚 (D-158)。押したままを離した後、枠を解く前 (錠は持ったまま)
         let error_shot = match &result {
-            Err(e) => self.error_shot(e, v, &mut state, &ctx),
+            Err(e) => self.error_shot(e, v, state, &ctx),
             Ok(()) => None,
         };
         let stopped = result.as_ref().is_err_and(AppError::stopped_by_user)
@@ -2396,8 +2459,10 @@ impl Executor<'_> {
                             }
                             return Err(backend_error(e).at(i));
                         }
-                        // 送り終えた時刻 (close と resize の無操作の判定で、自分の入力の後を見分ける。D-172)
+                        // 送り終えた時刻 (close と resize の無操作の判定で、自分の入力の後を見分ける。D-172)。
+                        // 送ったことは真偽でも持つ (持ち越しの書き戻し。D-186)
                         state.own_input_end_ms = Some(self.clock.now_ms());
+                        state.sent_own_batch = true;
                         ctx.partial = true;
                         ctx.batches_sent += 1;
                         state.apply(events);
@@ -2746,18 +2811,26 @@ impl Executor<'_> {
 
     /// 入力の束を送る直前に、人の入力を見たかを記録する (D-172)。`GetLastInputInfo` は最新の入力だけを返し、
     /// 後に続く自分の束が人の入力を上書きするので、束ごとに読む。実行の最初の束の前は `capture.min_idle_ms` の内の
-    /// 入力 (`user_active`)、2 つ目以降は前の束を送り終えた後の入力 (`own_input_is_last` が偽) を人の入力とみなす。
-    /// 読みの失敗 (Err) でも立てる (安全側。入力の経路は止めない)。既に立っていれば読まない
+    /// 入力 (`user_active`。MCP で前の呼び出しの自分の入力の時刻を取り込んだなら、その後の入力に限る:
+    /// `human_input_after_own`。D-186)、2 つ目以降は前の束を送り終えた後の入力 (`own_input_is_last` が偽) を
+    /// 人の入力とみなす。読みの失敗 (Err) でも立てる (安全側。入力の経路は止めない)。既に立っていれば読まない
     fn note_human_input_before_batch(&self, state: &mut State) {
         if state.human_input_seen {
             return;
         }
         // 無操作を先に読み、時計を後に読む (読みの間の分は経過を長く見る側 = 人の入力とみなす側に倒れる)
         state.human_input_seen = match self.desktop.idle_ms() {
-            Ok(idle) => match state.own_input_end_ms {
-                Some(end) => !own_input_is_last(idle, self.clock.now_ms().saturating_sub(end)),
-                None => user_active(idle, self.policy.capture_min_idle_ms()),
-            },
+            Ok(idle) => {
+                let since_own = state
+                    .own_input_end_ms
+                    .map(|end| self.clock.now_ms().saturating_sub(end));
+                if state.sent_own_batch {
+                    // 同じ実行の前の束の後に入力があったか (min_idle によらない。D-172)
+                    !since_own.is_some_and(|since| own_input_is_last(idle, since))
+                } else {
+                    human_input_after_own(idle, self.policy.capture_min_idle_ms(), since_own)
+                }
+            }
             Err(_) => true,
         };
     }
@@ -3284,7 +3357,8 @@ impl Executor<'_> {
     /// 取り上げないよう 10 で断る。置いた後は消えるのを短く (`CLOSE_SETTLE_MS`) 待ち、見える窓から消えたか (`gone`) と、
     /// 破棄されず同じプロセスのまま隠れただけか (`hidden`。トレイに入るアプリ) を `closed` に残す (消えなくても成功。
     /// 保存の確認が出ていることが多い)。壊れたら待たずに抜け、隠れている間は上限まで待ってから決める (D-096)。
-    /// 同じ実行で自分の入力を送った後なら、置く前に送り終えてから `CLOSE_AFTER_OWN_INPUT_MS` を空ける (D-174)。
+    /// 同じ実行 (MCP では持ち越した前の呼び出しも。D-186) で自分の入力を送った後なら、置く前に送り終えてから
+    /// `CLOSE_AFTER_OWN_INPUT_MS` を空ける (D-174)。
     fn close(
         &mut self,
         i: usize,
@@ -3323,8 +3397,8 @@ impl Executor<'_> {
         self.check_window(&w.info, ctx, "閉じる対象", Hint::CloseDenied)?;
         // 撮影の許可が無ければ題名を外す (D-152。今は入口で断るので、守りの重ね)
         let describe = target_label(policy, &w.info);
-        // 同じ実行で自分の入力を送ったなら、送り終えてから `CLOSE_AFTER_OWN_INPUT_MS` 経つまで待つ。置いた
-        // WM_CLOSE は入力の列に残る打鍵より先に取り出される (GetMessage の順。D-174)。人の入力を見たかによらず
+        // 同じ実行 (MCP では取り込んだ前の呼び出しも。D-186) で自分の入力を送ったなら、送り終えてから
+        // `CLOSE_AFTER_OWN_INPUT_MS` 経つまで待つ。置いた WM_CLOSE は入力の列に残る打鍵より先に取り出される (GetMessage の順。D-174)。人の入力を見たかによらず
         // 生の時刻を見る。wait と同じく停止と人のマウスを見て、止まれば置かない。待つ間の人のキー入力は、この後の
         // 操作中の判定が拾う
         if let Some(end) = state.own_input_end_ms {
@@ -3388,8 +3462,9 @@ impl Executor<'_> {
     /// 窓に触れる操作 (close、resize) の前の 2 つの判定 (D-062、D-150)。無効な窓 (モーダルのダイアログを開いている。
     /// 人も閉じるボタンや縁を押せない) は 7 (`target_disabled`)。対象か、対象に所有されたダイアログが前面で、人が
     /// 操作中 (`capture.min_idle_ms`) なら 10。`refusal` は文の結び (「閉じない」など)、`hints` は (無効, 操作中) の次の手。
-    /// `own_input_end_ms` は同じ実行で自分の入力の束を送り終えた時刻 (人の入力を見た実行では None。
-    /// `State::own_input_exemption`)。その後に入力が無ければ (`own_input_is_last`) 操作中に数えない (D-172)。
+    /// `own_input_end_ms` は同じ実行か、MCP では持ち越した前の呼び出しで自分の入力の束を送り終えた時刻 (人の入力を
+    /// 見た実行では None。`State::own_input_exemption`)。その後に入力が無ければ (`own_input_is_last`) 操作中に数えない
+    /// (D-172、D-186)。
     /// 2 つの判定は `refuse_if_disabled` と `refuse_if_user_active` で、minimize は前面の読みを自分で持ち、restore は無操作を
     /// 前面によらず掛けるので、それらを直に呼ぶ (D-182)
     fn refuse_if_disabled_or_active(
@@ -3456,10 +3531,10 @@ impl Executor<'_> {
             return Ok(());
         }
         let idle = self.desktop.idle_ms().map_err(backend_error)?;
-        // 最後の入力が同じ実行の自分の入力の束なら、人の操作に数えない (D-172)
-        let own_last = own_input_end_ms
-            .is_some_and(|end| own_input_is_last(idle, self.clock.now_ms().saturating_sub(end)));
-        if user_active(idle, min_idle) && !own_last {
+        // 最後の入力が同じ実行 (MCP では持ち越した前の呼び出しも) の自分の入力の束なら、人の操作に数えない
+        // (D-172、D-186)
+        let since_own = own_input_end_ms.map(|end| self.clock.now_ms().saturating_sub(end));
+        if human_input_after_own(idle, min_idle, since_own) {
             let front = if in_front {
                 format!("対象 ({describe}) が前面にあり、")
             } else {
@@ -4768,6 +4843,7 @@ mod tests {
             images: &mut images,
             indicator: &mut MockIndicator(world.clone()),
             input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
         }
         .execute_with(s, self_window, host_pids);
         (r, images)
@@ -4809,6 +4885,7 @@ mod tests {
             images: &mut images,
             indicator: &mut MockIndicator(world.clone()),
             input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
         }
         .execute_on(s, opts)
     }
@@ -5028,6 +5105,7 @@ mod tests {
             images: &mut images,
             indicator: &mut MockIndicator(world.clone()),
             input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
         }
         .execute(&script(r#"{"type":"key","keys":"ctrl+a"}"#));
         assert_eq!(r.unwrap_err().kind, ErrorKind::OsError);
@@ -5068,6 +5146,7 @@ mod tests {
             images: &mut images,
             indicator: &mut MockIndicator(world.clone()),
             input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
         }
         .execute(&script(
             r#"{"type":"click","x":10,"y":10},{"type":"click","x":500,"y":400}"#,
@@ -5235,6 +5314,7 @@ mod tests {
             images: &mut images,
             indicator: &mut MockIndicator(world.clone()),
             input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
         }
         .execute(&script(
             r#"{"type":"click","x":30,"y":40,"modifiers":["alt","shift"]}"#,
@@ -6209,6 +6289,321 @@ mod tests {
         let w = world.borrow();
         assert_eq!(w.sent.len(), 2, "読みの失敗で入力を止めない");
         assert!(w.close_calls.is_empty());
+    }
+
+    // --- 実行をまたいだ自分の入力の持ち越し (D-186) ---
+
+    /// D-186: 持ち越し `carry` を渡して実行する。時計と装置は `world` を共有するので、2 回以上の実行で同じ基準の
+    /// 時刻を持ち越せる (MCP のセッションの時計の代わり)。方針は `policy` (枠なし)
+    fn exec_carry(
+        world: &Rc<RefCell<World>>,
+        policy: &Policy,
+        actions: &str,
+        carry: Option<&mut OwnInputCarry>,
+    ) -> Result<RunReport, AppError> {
+        exec_carry_stops(world, policy, actions, carry, &mut StopSet::new())
+    }
+
+    /// D-186: `exec_carry` に停止の仕組み `stops` を渡す形
+    fn exec_carry_stops(
+        world: &Rc<RefCell<World>>,
+        policy: &Policy,
+        actions: &str,
+        carry: Option<&mut OwnInputCarry>,
+        stops: &mut StopSet,
+    ) -> Result<RunReport, AppError> {
+        let mut sink = MockSink(world.clone());
+        let desktop = MockDesktop(world.clone());
+        let mut clock = MockClock(world.clone());
+        let mut images = MemoryImages::default();
+        Executor {
+            policy,
+            sink: &mut sink,
+            desktop: &desktop,
+            clock: &mut clock,
+            stops,
+            images: &mut images,
+            indicator: &mut MockIndicator(world.clone()),
+            input_lock: &mut MockInputLock(world.clone()),
+            carry,
+        }
+        .execute_with(&script(actions), None, &[])
+    }
+
+    const TYPE_AB: &str = r#"{"type":"type","text":"ab"}"#;
+
+    /// D-186: 持ち越しのある実行で前面の対象へ `type` し、持ち越しを返す (人の入力は見ていない)
+    fn carry_after_type(world: &Rc<RefCell<World>>) -> OwnInputCarry {
+        let mut carry = OwnInputCarry::default();
+        exec_carry(world, &policy(ENABLED), TYPE_AB, Some(&mut carry)).unwrap();
+        assert!(carry.end_ms.is_some(), "{carry:?}");
+        assert!(!carry.human_input_seen, "{carry:?}");
+        carry
+    }
+
+    /// D-186: 自分の入力の後に人の入力があったか。since が None なら user_active と同じ。自分の入力が最後、
+    /// min_idle の外、min_idle が 0 なら偽
+    #[test]
+    fn human_input_after_own_cases() {
+        assert!(human_input_after_own(100, 3000, None));
+        assert!(!human_input_after_own(5000, 3000, None));
+        assert!(!human_input_after_own(500, 3000, Some(500)));
+        assert!(human_input_after_own(100, 3000, Some(500)));
+        assert!(!human_input_after_own(5000, 3000, Some(10_000)));
+        assert!(!human_input_after_own(0, 0, Some(1000)));
+    }
+
+    /// D-186: 前の実行の type の後、人の入力が無ければ、次の実行の close だけの操作列は 10 で断らずに閉じる。
+    /// 入力を送らない close の実行は持ち越しを変えない
+    #[test]
+    fn carried_own_input_lets_close_in_next_run() {
+        let world = own_input_world().shared();
+        let mut carry = carry_after_type(&world);
+        let after_first = carry;
+        world.borrow_mut().now_ms += 500;
+        let report = exec_carry(&world, &policy(ENABLED), CLOSE_A, Some(&mut carry)).unwrap();
+        assert!(report.closed[0].gone);
+        assert_eq!(world.borrow().close_calls, vec![0x20]);
+        assert_eq!(carry, after_first);
+    }
+
+    /// D-186: 前の実行の後、次の close の前 (min_idle の内) に人の入力があれば、今までどおり 10 (detail も同じ形)
+    #[test]
+    fn carried_own_input_then_human_input_refuses_close() {
+        let world = own_input_world().shared();
+        let mut carry = carry_after_type(&world);
+        {
+            let mut w = world.borrow_mut();
+            w.now_ms += 500;
+            let t = w.now_ms;
+            w.inputs_at_ms.push(t);
+            w.now_ms += 200;
+        }
+        let e = exec_carry(&world, &policy(ENABLED), CLOSE_A, Some(&mut carry)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.action_index, Some(0));
+        assert_eq!(
+            e.detail.as_deref(),
+            Some(&serde_json::json!({"idle_ms": 200, "min_idle_ms": 3000}))
+        );
+        assert!(world.borrow().close_calls.is_empty());
+    }
+
+    /// D-186: 最初の束の前 min_idle の内に人の入力を見た実行の持ち越しは取り込まない。次の close は 10
+    #[test]
+    fn carry_not_imported_after_human_input_seen() {
+        let mut w = own_input_world();
+        w.now_ms = 10_000;
+        w.last_input_at_ms = Some(9_000);
+        let world = w.shared();
+        let mut carry = OwnInputCarry::default();
+        exec_carry(&world, &policy(ENABLED), TYPE_AB, Some(&mut carry)).unwrap();
+        assert!(carry.end_ms.is_some(), "{carry:?}");
+        assert!(carry.human_input_seen, "{carry:?}");
+        world.borrow_mut().now_ms += 500;
+        let e = exec_carry(&world, &policy(ENABLED), CLOSE_A, Some(&mut carry)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert!(world.borrow().close_calls.is_empty());
+    }
+
+    /// D-186: 束を 1 つ送った後に人がカーソルを動かして止められた (6) 実行は、人の入力を見たとして書き戻す。
+    /// 次の close (前の束から min_idle の内) は 10
+    #[test]
+    fn carry_marked_after_stopped_run() {
+        let world = own_input_world().shared();
+        // 最初の束 (send 0) を送り終えた後に人がカーソルを遠くへ動かす
+        world
+            .borrow_mut()
+            .user_moves
+            .push((0, Point::new(3000, 2000)));
+        let mut carry = OwnInputCarry::default();
+        let e = exec_carry(&world, &policy(ENABLED), TYPE_AB, Some(&mut carry)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(
+            world.borrow().sent.len(),
+            1,
+            "束を 1 つ送ってから止められた"
+        );
+        assert!(carry.end_ms.is_some(), "{carry:?}");
+        assert!(carry.human_input_seen, "{carry:?}");
+        world.borrow_mut().now_ms += 500;
+        let e = exec_carry(&world, &policy(ENABLED), CLOSE_A, Some(&mut carry)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert!(world.borrow().close_calls.is_empty());
+    }
+
+    /// D-186: 束を送る前に停止の仕組み (人のマウスではない) で止められた実行も、人の入力を見たとして書き戻す。
+    /// 時刻は前の実行の値のまま。次の close は 10
+    #[test]
+    fn carry_marked_after_stopped_run_without_sending() {
+        let world = own_input_world().shared();
+        let mut carry = carry_after_type(&world);
+        let after_first = carry;
+        let sent_before = world.borrow().sent.len();
+        world.borrow_mut().now_ms += 500;
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterPolls(0)));
+        let e = exec_carry_stops(
+            &world,
+            &policy(ENABLED),
+            TYPE_AB,
+            Some(&mut carry),
+            &mut stops,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(
+            world.borrow().sent.len(),
+            sent_before,
+            "束を送る前に止められた"
+        );
+        assert_eq!(carry.end_ms, after_first.end_ms);
+        assert!(carry.human_input_seen, "{carry:?}");
+        let e = exec_carry(&world, &policy(ENABLED), CLOSE_A, Some(&mut carry)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert!(world.borrow().close_calls.is_empty());
+    }
+
+    /// D-186: 入力を送らない実行 (wait だけ) を挟んでも、持ち越しは消えず変わらない。その後の close は閉じる
+    #[test]
+    fn run_without_input_keeps_carry() {
+        let world = own_input_world().shared();
+        let mut carry = carry_after_type(&world);
+        let after_first = carry;
+        exec_carry(
+            &world,
+            &policy(ENABLED),
+            r#"{"type":"wait","ms":300}"#,
+            Some(&mut carry),
+        )
+        .unwrap();
+        assert_eq!(carry, after_first);
+        let report = exec_carry(&world, &policy(ENABLED), CLOSE_A, Some(&mut carry)).unwrap();
+        assert!(report.closed[0].gone);
+        assert_eq!(world.borrow().close_calls, vec![0x20]);
+    }
+
+    /// D-186: 次の実行の最初の束の前の読みは、取り込んだ時刻の後の人の入力を見る。[type, close] の close は 10、
+    /// 書き戻した持ち越しは人の入力を見た
+    #[test]
+    fn carried_end_used_for_first_batch_check() {
+        let world = own_input_world().shared();
+        let mut carry = carry_after_type(&world);
+        {
+            let mut w = world.borrow_mut();
+            w.now_ms += 500;
+            let t = w.now_ms;
+            w.inputs_at_ms.push(t);
+        }
+        let e = exec_carry(
+            &world,
+            &policy(ENABLED),
+            &format!("{TYPE_AB},{CLOSE_A}"),
+            Some(&mut carry),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.action_index, Some(1));
+        assert!(world.borrow().close_calls.is_empty());
+        assert!(carry.human_input_seen, "{carry:?}");
+    }
+
+    /// D-186: 前の実行の後、人の入力なしで次の実行の [type, close] は閉じ、書き戻した持ち越しは人の入力を見ていない
+    #[test]
+    fn carried_own_input_lets_type_then_close_in_next_run() {
+        let world = own_input_world().shared();
+        let mut carry = carry_after_type(&world);
+        world.borrow_mut().now_ms += 500;
+        let report = exec_carry(
+            &world,
+            &policy(ENABLED),
+            &format!("{TYPE_AB},{CLOSE_A}"),
+            Some(&mut carry),
+        )
+        .unwrap();
+        assert!(report.closed[0].gone);
+        assert_eq!(world.borrow().close_calls, vec![0x20]);
+        assert!(!carry.human_input_seen, "{carry:?}");
+        assert_eq!(carry.end_ms, world.borrow().sent_at_ms.last().copied());
+    }
+
+    /// D-186 (D-172 から狭めない): 前の実行の後の、min_idle より古い人の入力は、次の実行の [type, close] の免除を外さない
+    #[test]
+    fn old_human_input_after_carry_keeps_same_run_exemption() {
+        let world = own_input_world().shared();
+        let mut carry = carry_after_type(&world);
+        {
+            let mut w = world.borrow_mut();
+            w.now_ms += 30_000;
+            let t = w.now_ms;
+            w.inputs_at_ms.push(t);
+            w.now_ms += 30_000;
+        }
+        let report = exec_carry(
+            &world,
+            &policy(ENABLED),
+            &format!("{TYPE_AB},{CLOSE_A}"),
+            Some(&mut carry),
+        )
+        .unwrap();
+        assert!(report.closed[0].gone);
+        assert_eq!(world.borrow().close_calls, vec![0x20]);
+        assert!(!carry.human_input_seen, "{carry:?}");
+    }
+
+    /// D-186: 書き戻しは送ったかの真偽で決める。前の実行と同じミリ秒に送った束 (最初の束の前の無操作の読みが失敗して
+    /// 人の入力を見た) でも書き戻す
+    #[test]
+    fn carry_written_back_by_sent_flag_not_time() {
+        let world = own_input_world().shared();
+        let mut carry = OwnInputCarry::default();
+        exec_carry(
+            &world,
+            &policy(ENABLED),
+            r#"{"type":"type","text":"a"}"#,
+            Some(&mut carry),
+        )
+        .unwrap();
+        let after_first = carry;
+        assert!(!after_first.human_input_seen);
+        // 次の実行の最初の束の前の読みを失敗させる。時計は進めない (同じミリ秒に送る)
+        world.borrow_mut().idle_ms_err = Some(BackendError::Os("x".into()));
+        exec_carry(
+            &world,
+            &policy(ENABLED),
+            r#"{"type":"type","text":"a"}"#,
+            Some(&mut carry),
+        )
+        .unwrap();
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2, "読みの失敗で入力を止めない");
+        assert_eq!(w.sent_at_ms[0], w.sent_at_ms[1], "同じミリ秒に送った");
+        assert_eq!(carry.end_ms, after_first.end_ms);
+        assert!(carry.human_input_seen, "{carry:?}");
+    }
+
+    /// D-186 (D-174): 取り込んだ時刻にも、close の前の CLOSE_AFTER_OWN_INPUT_MS の間が効く
+    #[test]
+    fn close_waits_after_carried_own_input() {
+        let world = own_input_world().shared();
+        let mut carry = carry_after_type(&world);
+        let report = exec_carry(&world, &policy(ENABLED), CLOSE_A, Some(&mut carry)).unwrap();
+        assert!(report.closed[0].gone);
+        let w = world.borrow();
+        assert_eq!(w.close_calls, vec![0x20]);
+        let gap = close_gap_after_last_send(&w);
+        assert!(gap >= CLOSE_AFTER_OWN_INPUT_MS, "{gap}");
+    }
+
+    /// D-186: 持ち越しの無い実行器 (CLI と TUI) は今どおり。前の実行の type の後の close は 10
+    #[test]
+    fn no_carry_still_refuses_close_after_previous_run() {
+        let world = own_input_world().shared();
+        exec_carry(&world, &policy(ENABLED), TYPE_AB, None).unwrap();
+        world.borrow_mut().now_ms += 500;
+        let e = exec_carry(&world, &policy(ENABLED), CLOSE_A, None).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert!(world.borrow().close_calls.is_empty());
     }
 
     /// D-172: resize も同じ。type の直後は大きさを変え、自分の入力の後の人の入力を挟むと 10 で要求を置かない
@@ -8080,6 +8475,7 @@ mod tests {
             images: &mut images,
             indicator: &mut MockIndicator(world.clone()),
             input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
         }
         .execute_on(s, &opts(None, host_pids, surface))
     }
@@ -8501,6 +8897,7 @@ mod tests {
                     images: &mut images,
                     indicator: &mut MockIndicator(world.clone()),
                     input_lock: &mut MockInputLock(world.clone()),
+                    carry: None,
                 }
                 .execute_on(s, &opts(None, &[1], surface))
                 .unwrap_err();
@@ -8621,6 +9018,7 @@ mod tests {
                 images: &mut images,
                 indicator: &mut MockIndicator(world.clone()),
                 input_lock: &mut MockInputLock(world.clone()),
+                carry: None,
             }
             .execute_on(&s, &opts(None, &[], surface))
             .unwrap_err();
@@ -9637,6 +10035,7 @@ mod tests {
                     images: &mut images,
                     indicator: &mut indicator,
                     input_lock: &mut input_lock,
+                    carry: None,
                 };
                 let ctx = Ctx {
                     screen: world.borrow().screen,
@@ -11168,6 +11567,7 @@ mod tests {
             images: &mut images,
             indicator: &mut MockIndicator(world.clone()),
             input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
         }
         .execute(&script(r#"{"type":"type","text":"ab"}"#))
         .unwrap_err();
@@ -12859,6 +13259,7 @@ mod tests {
             images: &mut images,
             indicator: &mut indicator,
             input_lock: &mut input_lock,
+            carry: None,
         };
         let ctx = Ctx {
             screen: world.borrow().screen,
@@ -15185,6 +15586,7 @@ mod tests {
             images: &mut images,
             indicator: &mut indicator,
             input_lock: &mut input_lock,
+            carry: None,
         };
         let mut ctx = Ctx {
             screen: world.borrow().screen,
@@ -16490,6 +16892,7 @@ mod tests {
             images: &mut images,
             indicator: &mut MockIndicator(world.clone()),
             input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
         }
         .execute_on(
             &script(&screen_json("wait_stable", r#","timeout_ms":300"#)),
@@ -18445,6 +18848,7 @@ mod tests {
                 images: &mut images,
                 indicator: &mut MockIndicator(world.clone()),
                 input_lock: &mut MockInputLock(world.clone()),
+                carry: None,
             }
             .execute_checked(
                 screen,
@@ -18452,6 +18856,7 @@ mod tests {
                 &opts(None, &[], Surface::Cli),
                 true,
                 false,
+                &mut State::default(),
                 &mut cleanup,
             )
             .unwrap_err();
