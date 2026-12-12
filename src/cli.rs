@@ -2372,17 +2372,35 @@ mod tests {
         Cli::try_parse_from(std::iter::once("ai-cu").chain(args.iter().copied())).unwrap()
     }
 
-    /// 手引きの全文は上限 48000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す。上限は
-    /// minimize と restore の小見出しを足すときに 45000 から 48000 にした。D-182)
+    /// 手引きの全文は上限 49000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す。上限は
+    /// minimize と restore の小見出しを足すときに 45000 から 48000 にした (D-182)。windows の前面の class の
+    /// 項目を足すときに 48000 から 49000 にした。D-187)
     #[test]
     fn guide_full_keeps_summary_first_and_stays_within_size_budget() {
         assert!(
-            GUIDE.len() <= 48_000,
-            "手引きの全文が {} バイトになった。D-097 と D-182 を見直す",
+            GUIDE.len() <= 49_000,
+            "手引きの全文が {} バイトになった。D-097、D-182、D-187 を見直す",
             GUIDE.len()
         );
         let headings: Vec<&str> = GUIDE.lines().filter(|l| l.starts_with("## ")).collect();
         assert_eq!(headings.first(), Some(&"## 要点"));
+    }
+
+    /// 全文の「一手ずつ操作する (押して、撮る)」の節は、操作で OS が開いた許可の外の窓を `windows` の
+    /// `foreground` の `class` で確かめることを 1 行で言う。要点版には入れない (D-187)
+    #[test]
+    fn guide_full_says_how_to_check_window_opened_outside_allow() {
+        let head = "## 一手ずつ操作する (押して、撮る)\n";
+        let start = GUIDE.find(head).expect("節がある") + head.len();
+        let rest = &GUIDE[start..];
+        let section = &rest[..rest.find("\n## ").unwrap_or(rest.len())];
+        assert!(
+            section.lines().any(|l| l.contains("CabinetWClass")
+                && l.contains("`class`")
+                && l.contains("foreground")),
+            "{section}"
+        );
+        assert!(!guide_summary().contains("CabinetWClass"));
     }
 
     /// 要点版は上限 21000 バイトに収め、前書き・断り書き・一覧の節を含み、一覧に無い節を含まず、

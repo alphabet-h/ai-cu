@@ -12,7 +12,7 @@ ai-cu guide                   AI 向けの使い方の手引きの要点版 (Mar
 ai-cu guide --full            手引きの全文 (基本の流れ、一手ずつの操作、find と text、操作列 JSON を含む)
 ai-cu guide --setup           人間向けの導入の文例 (この実行ファイルのパスを埋める)
 ai-cu windows [--include-hidden]
-                              許可されたアプリのウィンドウの一覧 (矩形、前面か、前面にできるクリック点。撮影の許可が要る)。--include-hidden で許可済みのプロセスの隠れた窓 (hidden_windows) も返す (読むだけ。D-099)
+                              許可されたアプリのウィンドウの一覧 (矩形、前面か、前面にできるクリック点。撮影の許可が要る)。最上位の foreground は {process, class, allowed} で、許可の外の前面も題名なしで出す (D-187)。--include-hidden で許可済みのプロセスの隠れた窓 (hidden_windows) も返す (読むだけ。D-099)
 ai-cu schema                  操作列 JSON の書式を JSON で出す
 ai-cu shot --out <PNG> [--region X,Y,W,H] [--window PROCESS [--window-title TEXT] [--window-hwnd N]] [--scale F] [--max-edge N]
                               画面の矩形、または対象のウィンドウを png に撮る (どちらも省略 = 全画面は、既定の設定では拒否)。両方なら --region (画面の座標) は窓の中の撮る範囲で、窓に収まらなければ 12 (reason region_outside_window。D-178)

@@ -811,7 +811,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "windows",
             "ウィンドウの一覧",
-            "許可されたアプリの見えているウィンドウの一覧 (hwnd、process、title、rect、minimized、foreground、content_point) と、いま前面のプロセスと、許可済みで窓が隠れたプロセス (hidden_allowed。一覧が空なら hint が理由を言う。ただし include_hidden で隠れた窓が出て hidden_allowed が空なら出さない)。include_hidden: true で、許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked。最大 200 件で、超えたら hidden_windows_truncated が true) も返す。見えているが題名の無い窓やツールウィンドウ、ai-cu 自身の窓は出ない。隠れた窓は操作の対象にならない。座標は物理ピクセル。撮影の許可 (capture_enabled) が要る。読むだけ",
+            "許可されたアプリの見えているウィンドウの一覧 (hwnd、process、class、title、rect、minimized、foreground、content_point) と、いま前面のプロセスとクラス (最上位の foreground。許可の外でも。題名は出さない。操作で OS が開いた許可の外の窓 (エクスプローラのフォルダは CabinetWClass) は中身を読めないが、開いたことはこれで分かる) と、許可済みで窓が隠れたプロセス (hidden_allowed。一覧が空なら hint が理由を言う。ただし include_hidden で隠れた窓が出て hidden_allowed が空なら出さない)。include_hidden: true で、許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked。最大 200 件で、超えたら hidden_windows_truncated が true) も返す。見えているが題名の無い窓やツールウィンドウ、ai-cu 自身の窓は出ない。隠れた窓は操作の対象にならない。座標は物理ピクセル。撮影の許可 (capture_enabled) が要る。読むだけ",
             json!({ "type": "object", "additionalProperties": false, "properties": { "include_hidden": { "type": "boolean", "description": "許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked) も返す。既定 false。読むだけで操作の対象にはならない" } } }),
             read_only(),
         ),
@@ -5105,6 +5105,18 @@ mod tests {
             "{v}"
         );
         assert!(world.borrow().sent.is_empty());
+    }
+
+    /// 道具 windows の説明は、最上位の foreground がクラスを持つことと、操作で OS が開いた許可の外の窓
+    /// (エクスプローラのフォルダ) をそれで確かめられることを言う (D-187)
+    #[test]
+    fn mcp_windows_tool_description_mentions_foreground_class() {
+        let t = tools();
+        let w = t.iter().find(|t| t["name"] == "windows").unwrap();
+        let d = w["description"].as_str().unwrap();
+        assert!(d.contains("CabinetWClass"), "{d}");
+        assert!(d.contains("クラス"), "{d}");
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 
     /// wait_for の foreground (D-167) は、道具 wait_for の inputSchema と run の操作列の schema の両方にある
