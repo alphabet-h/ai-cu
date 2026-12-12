@@ -59,6 +59,7 @@ ai-cu double-click X Y / ai-cu drag X1 Y1 X2 Y2 / ai-cu move X Y / ai-cu scroll 
 - 文字が複数行、または引用符を含むなら、`ai-cu type -` で標準入力から読む。座標は負でもよい (複数モニタ)
 - 引数の書き方は `ai-cu click --help` のように各サブコマンドの `--help` で見る
 - 操作が決まった長い手順は、操作列 JSON の `run` のほうが速い (起動が 1 回で済む)。一手ずつは、画面を見ながら次を決める場面に向く
+- 操作で OS が開いた許可の外の窓 (エクスプローラのフォルダ (`CabinetWClass`) など) は中身を読めないが、開いたことは `windows` の最上位の `foreground` (`process` と `class`) で分かる。その窓が対象を覆うと、`--shot` に `--window` を付けた撮影 (MCP は shot の `window`) は上の隠れの 7 になる (次の手は上の項目のとおり)
 
 ## 要素を探す (find) と文字列を読む (text)
 
