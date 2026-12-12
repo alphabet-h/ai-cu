@@ -85,7 +85,7 @@ pub enum Hint {
     /// 右クリックかドロップの点の下の要素がパスワード欄で、`general.password_input` が許していない (4。D-149)。
     /// 何も押していない。左クリックは断らない
     PasswordFieldMouse,
-    /// 予告の間 (枠を出してから動かすまで) に人の入力があった (10。`reason: lead_input`。D-093)
+    /// 予告の間に人の入力が続き、上限 (lead_max_ms) まで静かにならなかった (10。`reason: lead_input`。D-093、D-184)
     LeadUserActive,
     /// 1 つの操作のキーの束の途中で、前面が別のプロセスに変わった (7。`reason: target_changed`。D-100)。
     /// 途中まで送ってあるので「何も送っていない」とは言わない

@@ -135,7 +135,7 @@ ai-cu: [foreground_guard] actions[1]: 前面のウィンドウ (process="Windows
 
 1. メモ帳を開いて、空のタブを用意する
 2. 端末に戻って次を実行し、5 秒以内に **Alt+Tab (キーボードで)** メモ帳へ切り替える。マウスには触れない (触れると手順 8 の緊急停止が働く)
-   - 画面の縁に青い枠が出てから約 3 秒 (予告の間。D-093) はキーにも触れない。その間に Alt+Tab を押すと、何も送らずに終了コード 10 (`reason: lead_input`) で止まる。枠が出て 3 秒ほど待ってから、続く 5 秒の待ちの間に Alt+Tab で切り替える (手順 8 も同じ)
+   - 画面の縁に青い枠が出てから約 3 秒は予告の間 (D-093)。その間に Alt+Tab を押しても止まらず、人の入力が 3 秒 (`indicator.quiet_ms` と `capture.min_idle_ms` の長い方) 途切れるまで動き始めが延びる (D-184)。枠が出てから 10 秒 (`indicator.lead_max_ms`) まで触れ続けると、何も送らずに終了コード 10 (`reason: lead_input`) で止まる。枠が出て 3 秒ほど待ってから、続く 5 秒の待ちの間に Alt+Tab で切り替えるのが基本 (手順 8 も同じ)
 
 ```powershell
 & $cu run "$dir\sample.json"; $LASTEXITCODE
@@ -160,7 +160,7 @@ Hello, notepad! 日本語と絵文字 😀 も入ります。
 
 ## 8. 緊急停止 (マウスを動かす)
 
-1. 端末で次を実行し、5 秒以内に Alt+Tab でメモ帳へ切り替える (枠が出てから約 3 秒の予告の間はキーに触れない。手順 7 と同じ)
+1. 端末で次を実行し、5 秒以内に Alt+Tab でメモ帳へ切り替える (予告の間の扱いは手順 7 と同じ。予告の間に押しても止まらず、静かになるまで動き始めが延びる)
 2. 「緊急停止の確認 1」が入ったら、マウスを大きく動かす
 
 ```powershell
@@ -854,15 +854,15 @@ AI のセッションの Bash ツールで打つときは、`$cu` の代わり�
 
 ## 29. 操作の前の枠と予告の間 (D-093)
 
-手順 0 の設定 (基本の層) のまま。基本の層の `allow.actions` を書いているなら、`focus`、`type`、`key`、`wait_for`、`wait_change`、`screenshot` が並んでいることを `config show` で確かめる (無ければ 4 になる。AI は設定を書き換えず、そのまま記録して止まる)。基本の層に `[indicator]` を書いていなければ既定 (`enabled = true`、`lead_ms = 3000`、`sound = false`) になる。
+手順 0 の設定 (基本の層) のまま。基本の層の `allow.actions` を書いているなら、`focus`、`type`、`key`、`wait_for`、`wait_change`、`screenshot` が並んでいることを `config show` で確かめる (無ければ 4 になる。AI は設定を書き換えず、そのまま記録して止まる)。基本の層に `[indicator]` を書いていなければ既定 (`enabled = true`、`lead_ms = 3000`、`quiet_ms = 3000`、`lead_max_ms = 10000`、`sound = false`) になる。
 準備と GO と背景での起動の書き方は手順 21 と同じ: `AI_CU_MANUAL_CHECK=1` のセッションで、release のパスを文字どおり書き、GO を 1 回もらってから行う。
-枠は撮影に写らない作りなので、枠と札が出たか、いつ消えたかは人が目で見て AI に伝える (AI は画像で確かめられない)。人は GO の後、マウスとキーに触れない ((e) でメモ帳を前面にする動きを除く。予告の間に触れて止まることは (b) のとおり実機テストが確かめる)。
+枠は撮影に写らない作りなので、枠と札が出たか、いつ消えたかは人が目で見て AI に伝える (AI は画像で確かめられない)。人は GO の後、マウスとキーに触れない ((e) でメモ帳を前面にする動きを除く。予告の間に触れたときの扱い (静かになるまで延び、上限まで触れ続けると止まる) は (b) のとおり実機テストが確かめる)。
 送る入力はメモ帳の中だけ (`focus`、`type`「枠」と改行、`key end`)。撮った PNG は `Read` で開かず、終了コードと出力の JSON だけを記録する。
 
 準備:
 - 人が空の新しいメモ帳のウィンドウを開く (`windows` にメモ帳が 1 つも無ければ、AI が `Start-Process notepad` で開いてよい)。題名「タイトルなし」のウィンドウが 1 つだけであることを `windows` で確かめる。メモ帳は前回のタブを復元して起動することがあるので、そのときは人がタブの並びの「＋」で空のタブを作って選ぶ (Ctrl+N では新しいタブにならず、復元したタブの題名に `*` が付いたことがある。2026-10-29)
 - 以下の `focus` は題名を「メモ帳」で探す (メモ帳のウィンドウが 1 つだけなので、これで同じ窓に当たる)。今のメモ帳は「枠」を入れた後に題名が `*枠 - メモ帳` に変わり、`タイトルなし - メモ帳` に戻ることもあるので、「タイトルなし」で探すと 12 になる
-- AI が `target/release/ai-cu.exe config show` を打つ。終了コード `0` で、各層の `indicator` が `{"enabled": true, "lead_ms": 3000, "sound": false}` (基本の層に `[indicator]` を書いてあれば、その値と層の合成 ([設定ファイルの詳細](../reference/config.md) の `[indicator]` の行) を記録し、以下の 3000 をその `lead_ms` に読み替える)
+- AI が `target/release/ai-cu.exe config show` を打つ。終了コード `0` で、各層の `indicator` が `{"enabled": true, "lead_ms": 3000, "quiet_ms": 3000, "lead_max_ms": 10000, "sound": false}` (基本の層に `[indicator]` を書いてあれば、その値と層の合成 ([設定ファイルの詳細](../reference/config.md) の `[indicator]` の行) を記録し、以下の 3000 をその `lead_ms` に読み替える)
 - 操作列 `target/manual-check/s29-a.json` は `{"version": 1, "actions": [{"type": "focus", "process": "notepad.exe", "title": "メモ帳"}, {"type": "type", "text": "枠\n"}]}`
 
 (a) CLI の `run` で、枠と札が出て約 3 秒後に動き、終わるとすぐ消える:
@@ -874,14 +874,14 @@ s=$(date +%s%N); target/release/ai-cu.exe run target/manual-check/s29-a.json; ec
 - [ ] (人の目) 起動の直後に、モニターの縁の四辺に青い枠 (内側に向けて薄くなる) と、上の中央に札「ai-cu が操作中 — マウスを動かすと止まる」が出た。複数のモニターがあれば、すべてのモニターに出た。約 3 秒たってからメモ帳が前面になって「枠」が入り、終わるとすぐ (1 秒もかからずに) 枠と札が消えた
 - [ ] (人の目) 枠が出ている間、端末のフォーカスは奪われなかった (メモ帳が前面になるのは `focus` の後)
 
-(b) 予告の間に人が触れると何も送らずに止まり、枠がすぐ消えることは、実機テスト `fixture_real_lead_stops_on_injected_mouse_move` (6) と `fixture_real_lead_stops_on_injected_key_with_lead_input` (10 `lead_input`) が `python scripts/verify.py --ignored` で確かめる (フィクスチャの上に別のスレッドから入力を送り、枠が消えたことも機械で見る。D-095)。手順 29 では行わない (人がマウスやキーに触れる項目は無い)
+(b) 予告の間に人が触れても止まらず、静かになってから動くこと (b1) と、上限 (`lead_max_ms`) まで触れ続けると何も送らずに止まり、枠がすぐ消えること (b2) は、実機テスト `fixture_real_lead_mouse_move_delays_then_runs` (マウスを 1 回動かす。0 でクリックが届く) と `fixture_real_lead_gives_up_with_lead_input_while_keys_continue` (Shift を打ち続ける。10 `lead_input`) が `python scripts/verify.py --ignored` で確かめる (フィクスチャの上に別のスレッドから入力を送り、枠が残るか消えたかも機械で見る。D-095、D-184)。手順 29 では行わない (人がマウスやキーに触れる項目は無い)
 
 (c) 常駐の MCP は枠を最後の呼び出しから 30 秒残し、出ている枠は読み取りの呼び出しでも延びる。その間の次の呼び出しは予告なしで続く (D-107): `mcp-requests-indicator.jsonl` は `status`、`focus`、`key end`、読むだけの `wait_for` (無い題名を 20 秒待つ) を 2 本、`key end`、読むだけの `wait_for` (40 秒)、`key end` の順 (id 1〜9)。`--log` の行の「(… ms)」で呼び出しごとの時間 (予告の間を含む) を見る。`mcp_client.py` の `--timeout` は要求ごとの応答の待ち (秒) なので、40 秒の `wait_for` に足りる 60 にする:
 
 ```
 python <repo>/docs/manual-check/mcp_client.py <repo>/target/release/ai-cu.exe mcp --log <repo>/target/manual-check/mcp-indicator.log -- <repo>/docs/manual-check/mcp-requests-indicator.jsonl --timeout 60
 ```
-- [ ] id 2 (`status`): `indicator` が `{"enabled": true, "lead_ms": 3000, "sound": <基本の層の値>, "frame": {"state": "not_started", "error": null, "retry_in_ms": null}}` (`sound` は基本の層の `[indicator] sound` の値。利用者は意図して true にしている (2026-11-04)。このプロセスはまだ画面を変える道具を呼んでいないので `not_started`。D-103)
+- [ ] id 2 (`status`): `indicator` が `{"enabled": true, "lead_ms": 3000, "quiet_ms": 3000, "lead_max_ms": 10000, "sound": <基本の層の値>, "frame": {"state": "not_started", "error": null, "retry_in_ms": null}}` (`sound` は基本の層の `[indicator] sound` の値。利用者は意図して true にしている (2026-11-04)。このプロセスはまだ画面を変える道具を呼んでいないので `not_started`。D-103)
 - [ ] id 3 (`focus`): `isError` が false。ログの `tools/call focus → ok` の時間が 3000 ms 以上 (予告の間)
 - [ ] id 4 (`key`): `isError` が false。ログの時間が 1000 ms 未満 (枠が 3 秒以上前から出ているので予告を省いた)
 - [ ] id 5・6 (`wait_for`): どちらも `exit_code` 15 (読むだけなので枠を新しくは出さない)。(人の目) 2 本の待ち (合わせて約 40 秒。id 4 の終わりから 30 秒を超える) の間、枠が出続けた (読み取りの呼び出しの始めと終わりで延びた)
@@ -1043,7 +1043,7 @@ GO の前に `target/release/ai-cu.exe config show` で確かめる (読むだ�
 準備:
 - 人が空の新しいメモ帳のウィンドウを開く (手順 31 と同じ。題名「タイトルなし」のウィンドウが 1 つだけであることを `windows` で確かめる)。`focus` は題名を「メモ帳」で探す
 - 人がそのメモ帳を前面にして、タスクバーの IME の表示 (「あ」か「A」) を読み、確認の前の状態として AI に伝える (AI は記録する。後片付けで戻す)
-- 人は GO と区切りごとの返事のほかは、マウスとキーに触れない (マウスを動かすと 6、予告の間にキーを押すと 10 で止まる)。返事を打つと前面が端末に戻り、最後の入力も更新されるので、各区切りの先頭で `focus` を打つ。`focus` が 10 (`user_active`) なら何も送っていないので、数秒待って打ち直す
+- 人は GO と区切りごとの返事のほかは、マウスとキーに触れない (動き始めた後にマウスを動かすと 6 で止まる。予告の間に触れると静かになるまで動き始めが延び、上限まで触れ続けると 10 で止まる)。返事を打つと前面が端末に戻り、最後の入力も更新されるので、各区切りの先頭で `focus` を打つ。`focus` が 10 (`user_active`) なら何も送っていないので、数秒待って打ち直す
 - 各コマンドの終了コードは、期待の書いていないものも `0` のはず。違えばそのまま記録して止まる
 
 (a) `kanji` で IME のオンとオフが切り替わる。次の 2 行を打ち、人にタスクバーの IME の表示を聞く:
