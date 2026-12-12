@@ -2720,13 +2720,16 @@ mod tests {
         assert!(!GUIDE.contains("この値を見ない"), "{GUIDE}");
     }
 
-    /// 全文の `find` の節は、起動の直後の空の結果を「無い」と決めず `wait_for` で待つよう書く (D-135)
+    /// 全文の `find` の節は、起動の直後の空の結果を「無い」と決めず `wait_for` で待つよう書き、
+    /// 空なら読み直す間合いを定数と同じ長さで書く (D-135、D-185)
     #[test]
     fn guide_says_find_empty_right_after_launch_is_not_absent() {
         let lines: Vec<&str> = GUIDE.lines().filter(|l| l.contains("起動の直後")).collect();
         assert!(!lines.is_empty(), "全文に「起動の直後」の行が無い");
+        let pause = format!("{} ms", crate::elements::FIND_REREAD_PAUSE_MS);
         for line in lines {
             assert!(line.contains("wait_for"), "{line}");
+            assert!(line.contains(&pause), "{pause} が無い: {line}");
         }
     }
 

@@ -78,7 +78,7 @@ ai-cu text --window notepad.exe --type document    # 文書の本文を読む
 - 要素の名前は表示言語に依る (「保存」/ "Save")。`find` で実際の名前を見てから使う
 - 対象のウィンドウが見つからない / 最小化なら 12。別のウィンドウに隠れていても読める (撮影と違う)
 - 窓の名指し (`--window`、`focus` / `close` / `resize` / `minimize` / `wait_for` の対象) は、`windows` に出る窓だけから探す。一致する窓のうち、ツールチップなどのポップアップらしい窓は後に回す (D-143)。ポップアップの中身 (メニューなどの項目) を読むときと、狙いを確かにするときは `--window-title` (focus / close / resize / minimize / wait-for では `--title`、操作列では `title`。例 PopupHost) で絞り、同じ題名の窓が複数なら `windows` の hwnd を `hwnd` / `window_hwnd` (CLI は `--hwnd` / `--window-hwnd`) で渡す。許可の外と ai-cu を起動した側の窓は、あっても無いときと同じ 12 (`focus` は 11 の `not_found`) で、`wait_for` では無いと数える (待つと 15)。12 が続くなら `windows` に対象が出ているか確かめ、無ければ人間に許可を頼む。実行ファイル名が許可の外なら、窓が無くても 4
-- 起動の直後の窓や scroll の直後では、`find` が `ok: true` の空の結果を返し、待つか別の部分文字列で引き直すと取れた事例がある (原因は未確認)。空を「無い」と決めず、`wait_for` の `element` で待つか、読み直すか別の部分文字列や種類で引き直す (`focused` で絞った問い合わせを除き、空の結果の `note` の頭にも同じことが出る)
+- 起動の直後の窓や scroll・前面化の直後では、`find` が `ok: true` の空の結果を返し、待つか別の部分文字列で引き直すと取れた事例がある (原因は未確認)。`find` は空なら 500 ms 置いて 1 回読み直し、`note` の頭にその結果を書く。それでも空なら「無い」と決めず、`wait_for` の `element` で待つか、別の部分文字列や種類で引き直す (`focused` で絞った問い合わせは読み直さない)
 
 条件がそろうまで待つなら `wait_for` (読むだけ。許可は `find` と同じ撮影の許可に加え、`allow.actions` を書いた設定では `wait_for` も要る。D-153)。
 
