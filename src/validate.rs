@@ -4,13 +4,16 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::device::InputEvent;
 use crate::error::ErrorKind;
 use crate::geometry::{Point, Rect};
 use crate::image;
-use crate::keys::KeyCombo;
-use crate::plan::{self, Step};
+use crate::keys::{Key, KeyCombo, Modifier};
+use crate::plan::{self, Step, Target};
 use crate::policy::{Policy, RULE_SAVE_PATH};
-use crate::script::{Action, INLINE_PATH, Region, Script, WindowTarget, shape_issue};
+use crate::script::{
+    Action, INLINE_PATH, MAX_HELD_KEYS, Region, Script, WindowTarget, shape_issue,
+};
 
 /// 待ちの合計に足す、実行の余裕 (送信、ガードの確認、撮影の時間)
 pub const DEADLINE_MARGIN_MS: u64 = 1000;
@@ -183,6 +186,20 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
         total_sleep = total_sleep.saturating_add(plan::time_budget_ms(&steps));
         plans.push(steps);
     }
+    // 押したまま (key_down / key_up) の対と、押したままの間に送れない操作 (D-189)。操作列を通しで 1 回見る
+    // 操作ごとの問題は添字の順に積んである。押したままの問題も添字の位置に差し込み、最初の問題 (first_issue) が
+    // 操作列の前の側を指すようにする (D-189)
+    let mut holds = Vec::new();
+    check_key_holds(&script.actions, &plans, &mut holds);
+    for issue in holds {
+        let at = issue.action_index.map_or(issues.len(), |k| {
+            issues
+                .iter()
+                .position(|i| i.action_index.is_some_and(|j| j > k))
+                .unwrap_or(issues.len())
+        });
+        issues.insert(at, issue);
+    }
     // 失敗のとき撮る 1 枚 (D-158): 同じ 1 操作の検査に screenshot として通す。誤りは操作列全体の誤り
     // (action_index なし) にし、文の頭に ON_ERROR_PREFIX を付ける。次の操作は無いので settle_before_next は呼ばない
     let mut on_error = None;
@@ -291,8 +308,9 @@ fn check_action_policy(
         }
     }
     match action {
-        // 組み合わせで 1 回判定する (repeat で変わらない。D-168)
-        Action::Key { keys, .. } => {
+        // 組み合わせで 1 回判定する (repeat で変わらない。D-168)。key_down はその 1 キーの組み合わせとして同じ判定を
+        // 掛ける (押すことで初めて起きる作用に掛ける)。key_up には掛けない (離しを断ると押したままが残る。D-189)
+        Action::Key { keys, .. } | Action::KeyDown { keys } => {
             if let Ok(combo) = keys.parse::<KeyCombo>()
                 && let Err(d) = policy.check_key(&combo)
             {
@@ -369,6 +387,134 @@ fn check_action_policy(
             }
         }
         _ => {}
+    }
+}
+
+/// 押したまま (`key_down` / `key_up`) の通しの検査 (D-189)。`plans` は `validate` が積む操作ごとの手順
+/// (形の誤りの操作は空)。押したままの集合 (主キーの vk と、押した `key_down` の添字) をたどり、次を形の誤りにする:
+/// - `key_up` のキーが押したままに無い
+/// - 押したままが `MAX_HELD_KEYS` を超える `key_down` (断ったキーも集合に入れ、後の `key_up` と閉じ忘れの判定を
+///   連鎖させない)
+/// - 押したままの間の `key` で Alt を含む組 (alt+tab など。前面を移しうる)
+/// - 押したままの間の、前面を変える・窓を消す・押した窓を移しうる操作 (focus、close、resize、minimize、restore、
+///   click、double_click、drag)
+/// - 押したままの間の操作の手順に、押したままのキーの押下がある (key_down の重ね、key の主キー、type の改行と
+///   タブを 1 つの判定で見る)
+/// - 操作列の終わりで押したままが残る (添字は残ったキーの `key_down`)
+///
+/// 読めない keys の `key_down` / `key_up` (形の誤りは操作ごとの検査が出す) は飛ばす
+fn check_key_holds(actions: &[Action], plans: &[Vec<Step>], issues: &mut Vec<Issue>) {
+    let name = |vk: u16| Key { vk }.name();
+    let mut held: Vec<(u16, usize)> = Vec::new();
+    for (i, action) in actions.iter().enumerate() {
+        let kind = action.type_name();
+        if !held.is_empty() {
+            let names = held
+                .iter()
+                .map(|&(vk, _)| name(vk))
+                .collect::<Vec<_>>()
+                .join(", ");
+            match action {
+                Action::Focus { .. }
+                | Action::Close { .. }
+                | Action::Resize { .. }
+                | Action::Minimize { .. }
+                | Action::Restore { .. }
+                | Action::Click { .. }
+                | Action::DoubleClick { .. }
+                | Action::Drag { .. } => issues.push(Issue::shape(
+                    Some(i),
+                    format!("{names} を押したままの間は {kind} を送れない (先に key_up する)"),
+                )),
+                Action::Key { keys, .. }
+                    if keys
+                        .parse::<KeyCombo>()
+                        .is_ok_and(|c| c.has(Modifier::Alt)) =>
+                {
+                    issues.push(Issue::shape(
+                        Some(i),
+                        format!(
+                            "{names} を押したままの間は Alt を含む key ({keys}) を送れない (前面が移りうる。先に key_up する)"
+                        ),
+                    ))
+                }
+                _ => {}
+            }
+            let pressed = plans.get(i).into_iter().flatten().find_map(|s| match s {
+                Step::Batch {
+                    target: Target::Keyboard,
+                    events,
+                } => events.iter().find_map(|e| match *e {
+                    InputEvent::Key { vk, down: true, .. }
+                        if held.iter().any(|&(h, _)| h == vk) =>
+                    {
+                        Some(vk)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            });
+            if let Some(vk) = pressed {
+                let what = match action {
+                    Action::Type { .. } => "type の改行かタブ",
+                    _ => kind,
+                };
+                issues.push(Issue::shape(
+                    Some(i),
+                    format!(
+                        "{} を押したままの間に {what} で同じキーを押せない (先に key_up する)",
+                        name(vk)
+                    ),
+                ));
+            }
+        }
+        match action {
+            Action::KeyDown { keys } => {
+                let Ok(combo) = keys.parse::<KeyCombo>() else {
+                    continue;
+                };
+                let vk = combo.key.vk;
+                // 重ねた key_down は上の押下の判定が断った。集合には 1 つだけ持つ
+                if held.iter().any(|&(h, _)| h == vk) {
+                    continue;
+                }
+                if held.len() >= MAX_HELD_KEYS {
+                    issues.push(Issue::shape(
+                        Some(i),
+                        format!("同時に押したままにできるのは {MAX_HELD_KEYS} キーまで"),
+                    ));
+                }
+                held.push((vk, i));
+            }
+            Action::KeyUp { keys } => {
+                let Ok(combo) = keys.parse::<KeyCombo>() else {
+                    continue;
+                };
+                let vk = combo.key.vk;
+                match held.iter().position(|&(h, _)| h == vk) {
+                    Some(pos) => {
+                        held.remove(pos);
+                    }
+                    None => issues.push(Issue::shape(
+                        Some(i),
+                        format!(
+                            "key_up の {} は押したままでない (先に key_down が要る)",
+                            name(vk)
+                        ),
+                    )),
+                }
+            }
+            _ => {}
+        }
+    }
+    for (vk, i) in held {
+        issues.push(Issue::shape(
+            Some(i),
+            format!(
+                "key_down の {} が操作列の終わりまでに key_up されていない",
+                name(vk)
+            ),
+        ));
     }
 }
 
@@ -1699,5 +1845,123 @@ mod tests {
             )
             .ok()
         );
+    }
+
+    const KD_ENTER: &str = r#"{"type":"key_down","keys":"enter"}"#;
+    const KU_ENTER: &str = r#"{"type":"key_up","keys":"enter"}"#;
+
+    /// 押したままの間に type、key、move、wait を挟み、最後に離す操作列は通る (D-189)
+    #[test]
+    fn validate_key_hold_pairs_pass() {
+        let v = validate(
+            &script(&format!(
+                r#"{KD_ENTER},{{"type":"type","text":"a"}},{{"type":"key","keys":"k"}},{{"type":"move","x":1,"y":1}},{{"type":"wait","ms":10}},{KU_ENTER}"#
+            )),
+            &policy(ENABLED),
+            None,
+        );
+        assert!(v.ok(), "{:?}", v.issues);
+        assert_eq!(v.plans.len(), 6);
+    }
+
+    /// 対の崩れ、閉じ忘れ、押したままの間に送れない操作は形の誤り (3) で、添字は断った操作 (D-189)
+    #[test]
+    fn validate_key_hold_shape_errors() {
+        let kd = |k: &str| format!(r#"{{"type":"key_down","keys":"{k}"}}"#);
+        let ku = |k: &str| format!(r#"{{"type":"key_up","keys":"{k}"}}"#);
+        let five_down = ["a", "b", "c", "d", "e"].map(kd).join(",");
+        let five_up = ["e", "d", "c", "b", "a"].map(ku).join(",");
+        let cases: Vec<(String, usize, &str)> = vec![
+            (KU_ENTER.to_string(), 0, "押したままでない"),
+            (format!("{KD_ENTER},{KD_ENTER},{KU_ENTER}"), 1, "同じキー"),
+            (format!("{five_down},{five_up}"), 4, "4 キーまで"),
+            (
+                format!(r#"{KD_ENTER},{{"type":"focus","process":"target.exe"}},{KU_ENTER}"#),
+                1,
+                "focus を送れない",
+            ),
+            (
+                format!(r#"{KD_ENTER},{{"type":"click","x":1,"y":1}},{KU_ENTER}"#),
+                1,
+                "click を送れない",
+            ),
+            (
+                format!(r#"{KD_ENTER},{{"type":"key","keys":"enter"}},{KU_ENTER}"#),
+                1,
+                "key で同じキー",
+            ),
+            (
+                format!(r#"{KD_ENTER},{{"type":"type","text":"a\nb"}},{KU_ENTER}"#),
+                1,
+                "type の改行かタブ",
+            ),
+            (
+                format!(
+                    r#"{},{{"type":"type","text":"a\tb"}},{}"#,
+                    kd("tab"),
+                    ku("tab")
+                ),
+                1,
+                "type の改行かタブ",
+            ),
+            (
+                format!(r#"{KD_ENTER},{{"type":"key","keys":"alt+tab"}},{KU_ENTER}"#),
+                1,
+                "Alt を含む",
+            ),
+            (KD_ENTER.to_string(), 0, "key_up されていない"),
+        ];
+        for (actions, index, word) in cases {
+            let v = validate(&script(&actions), &policy(ENABLED), None);
+            assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript), "{actions}");
+            let shape: Vec<&Issue> = v
+                .issues
+                .iter()
+                .filter(|i| i.code == ErrorKind::InvalidScript.code())
+                .collect();
+            assert_eq!(shape.len(), 1, "{actions}: {shape:?}");
+            assert_eq!(shape[0].action_index, Some(index), "{actions}: {shape:?}");
+            assert!(shape[0].message.contains(word), "{word}: {shape:?}");
+        }
+    }
+
+    /// 押したままの問題は添字の位置に差し込む。後ろの操作に形の誤りがあっても、最初の問題は前の key_up を指す (D-189)
+    #[test]
+    fn validate_key_hold_issue_keeps_index_order() {
+        let actions = format!(r#"{KU_ENTER},{{"type":"key","keys":"nosuchkey"}}"#);
+        let v = validate(&script(&actions), &policy(ENABLED), None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript), "{actions}");
+        let indices: Vec<Option<usize>> = v.issues.iter().map(|i| i.action_index).collect();
+        assert_eq!(indices, vec![Some(0), Some(1)], "{:?}", v.issues);
+        let first = v.first_issue().unwrap();
+        assert_eq!(first.action_index, Some(0), "{first:?}");
+        assert!(first.message.contains("押したままでない"), "{first:?}");
+    }
+
+    /// key_down には deny.keys が掛かり (4)、key_up には掛からない (D-189)
+    #[test]
+    fn validate_key_down_obeys_deny_keys() {
+        let p = policy(&format!("{ENABLED}[deny]\nkeys = [\"enter\"]\n"));
+        let v = validate(&script(&format!("{KD_ENTER},{KU_ENTER}")), &p, None);
+        assert_eq!(
+            v.error_kind(),
+            Some(ErrorKind::PolicyDenied),
+            "{:?}",
+            v.issues
+        );
+        assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+        assert_eq!(v.issues[0].action_index, Some(0));
+        // 許可の名前は key (D-189): actions に key が無ければ key_down も key_up も断る
+        let no_key = policy(&format!("{ENABLED}[allow]\nactions = [\"type\"]\n"));
+        let v = validate(&script(&format!("{KD_ENTER},{KU_ENTER}")), &no_key, None);
+        assert_eq!(
+            v.error_kind(),
+            Some(ErrorKind::PolicyDenied),
+            "{:?}",
+            v.issues
+        );
+        let with_key = policy(&format!("{ENABLED}[allow]\nactions = [\"key\"]\n"));
+        let v = validate(&script(&format!("{KD_ENTER},{KU_ENTER}")), &with_key, None);
+        assert!(v.ok(), "{:?}", v.issues);
     }
 }

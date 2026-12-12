@@ -519,6 +519,33 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             out.push(Step::Sleep { ms: KEY_SETTLE_MS });
             out
         }
+        // 押下 1 つの束だけ (D-189)。後の待ちは足さない (押してから次の打鍵までを短くする)
+        Action::KeyDown { keys } => {
+            let key = keys.parse::<KeyCombo>()?.key;
+            vec![Step::Batch {
+                target: Target::Keyboard,
+                events: vec![InputEvent::Key {
+                    vk: key.vk,
+                    down: true,
+                    extended: key.is_extended(),
+                }],
+            }]
+        }
+        // 離し 1 つの束と、key と同じ後の待ち (D-189)
+        Action::KeyUp { keys } => {
+            let key = keys.parse::<KeyCombo>()?.key;
+            vec![
+                Step::Batch {
+                    target: Target::Keyboard,
+                    events: vec![InputEvent::Key {
+                        vk: key.vk,
+                        down: false,
+                        extended: key.is_extended(),
+                    }],
+                },
+                Step::Sleep { ms: KEY_SETTLE_MS },
+            ]
+        }
         Action::Wait { ms } => vec![Step::Sleep { ms: *ms }],
         Action::Screenshot {
             path,
@@ -646,10 +673,18 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
 }
 
 /// 操作列で `action` の次が `next` のとき、`action` の手順の後に足す待ち。クリックの直後にキーか文字が続くなら
-/// `CLICK_SETTLE_MS` (D-059)。次が `wait` なら、書いた待ちを尊重して足さない。
+/// `CLICK_SETTLE_MS` (D-059。キーには `key_down` と `key_up` も数える。D-189)。次が `wait` なら、書いた待ちを尊重して足さない。
 pub fn settle_before_next(action: &Action, next: Option<&Action>) -> Option<Step> {
     let clicked = matches!(action, Action::Click { .. } | Action::DoubleClick { .. });
-    let keys_next = matches!(next, Some(Action::Type { .. } | Action::Key { .. }));
+    let keys_next = matches!(
+        next,
+        Some(
+            Action::Type { .. }
+                | Action::Key { .. }
+                | Action::KeyDown { .. }
+                | Action::KeyUp { .. }
+        )
+    );
     (clicked && keys_next).then_some(Step::Sleep {
         ms: CLICK_SETTLE_MS,
     })
@@ -1157,6 +1192,67 @@ mod tests {
         assert_eq!(settle_before_next(&click, None), None);
         assert_eq!(settle_before_next(&key, Some(&text)), None);
         assert_eq!(settle_before_next(&text, Some(&text)), None);
+    }
+
+    /// クリックの直後の key_down / key_up の前にも待ちを足す (D-059、D-189)
+    #[test]
+    fn click_then_key_down_waits() {
+        let click = Action::Click {
+            x: 1,
+            y: 2,
+            button: Button::Left,
+            modifiers: vec![],
+            hold_ms: 0,
+        };
+        let settle = Some(Step::Sleep {
+            ms: CLICK_SETTLE_MS,
+        });
+        for next in [
+            Action::KeyDown {
+                keys: "enter".into(),
+            },
+            Action::KeyUp {
+                keys: "enter".into(),
+            },
+        ] {
+            assert_eq!(settle_before_next(&click, Some(&next)), settle, "{next:?}");
+        }
+    }
+
+    /// key_down は押下 1 つの束だけ (待ちなし)、key_up は離し 1 つの束と KEY_SETTLE_MS (D-189)
+    #[test]
+    fn plan_key_down_up_are_single_event_batches() {
+        let key = |down| Step::Batch {
+            target: Target::Keyboard,
+            events: vec![InputEvent::Key {
+                vk: VK_RETURN,
+                down,
+                extended: false,
+            }],
+        };
+        assert_eq!(
+            plan(&Action::KeyDown {
+                keys: "enter".into()
+            })
+            .unwrap(),
+            vec![key(true)]
+        );
+        assert_eq!(
+            plan(&Action::KeyUp {
+                keys: "enter".into()
+            })
+            .unwrap(),
+            vec![key(false), Step::Sleep { ms: KEY_SETTLE_MS }]
+        );
+        // 拡張キーの印は key と同じ
+        let down = plan(&Action::KeyDown {
+            keys: "left".into(),
+        })
+        .unwrap();
+        assert!(
+            matches!(&down[..], [Step::Batch { events, .. }] if events == &[InputEvent::Key { vk: 0x25, down: true, extended: true }]),
+            "{down:?}"
+        );
     }
 
     #[test]

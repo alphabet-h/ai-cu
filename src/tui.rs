@@ -2454,7 +2454,8 @@ pub fn hold_input_lock(app: &mut App, lock: &mut dyn InputLock) -> bool {
 
 /// 操作の 1 行要約 (結果の画面で、失敗した操作の中身を見せる)。
 pub fn action_summary(a: &Action) -> String {
-    let kind = a.kind().name();
+    // 押したまま (D-189) は許可の名前が key なので、型の名前 (key_down / key_up) を出す
+    let kind = a.type_name();
     match a {
         Action::Click {
             x,
@@ -2501,6 +2502,7 @@ pub fn action_summary(a: &Action) -> String {
         // 回数は 2 以上のときだけ添える (D-168)
         Action::Key { keys, repeat, .. } if *repeat >= 2 => format!("{kind} {keys} ×{repeat}"),
         Action::Key { keys, .. } => format!("{kind} {keys}"),
+        Action::KeyDown { keys } | Action::KeyUp { keys } => format!("{kind} {keys}"),
         Action::Wait { ms } => format!("{kind} {ms} ms"),
         Action::Screenshot { path, .. } => format!("{kind} → {path}"),
         // 名指しの hwnd があれば添える (実行の確認で狙いが見える。D-180)
@@ -7162,6 +7164,19 @@ mod tests {
         };
         assert_eq!(action_summary(&key(20)), "key down ×20");
         assert_eq!(action_summary(&key(1)), "key down");
+        // 押したまま (D-189) は型の名前で出す
+        assert_eq!(
+            action_summary(&Action::KeyDown {
+                keys: "enter".into()
+            }),
+            "key_down enter"
+        );
+        assert_eq!(
+            action_summary(&Action::KeyUp {
+                keys: "enter".into()
+            }),
+            "key_up enter"
+        );
     }
 
     /// 撮る対象の要約: window と region が両方あれば「プロセス (題名) 矩形」(D-178)。片方だけと省略は今のまま
