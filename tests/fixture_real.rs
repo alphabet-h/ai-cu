@@ -396,6 +396,7 @@ impl Fixture {
             indicator: &mut NoIndicator,
             // 実機の錠 (D-113) は錠の実機テストだけが使う
             input_lock: &mut NoInputLock,
+            carry: None,
         }
         .execute(&script)
     }
@@ -437,6 +438,7 @@ impl Fixture {
             images: &mut images,
             indicator,
             input_lock,
+            carry: None,
         }
         .execute_on(
             &script,

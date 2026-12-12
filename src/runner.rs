@@ -206,6 +206,8 @@ pub fn execute(
         images,
         indicator: indicator.as_mut(),
         input_lock: input_lock.as_mut(),
+        // 実行をまたいだ持ち越しはしない (D-186)
+        carry: None,
     }
     .execute_on(
         script,
