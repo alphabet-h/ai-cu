@@ -5504,18 +5504,33 @@ fn fixture_real_fixture_frame_follows_open_and_drop() {
     );
 }
 
-// ---- 予告の間の人の入力 (D-093、D-095) ----
+// ---- 予告の間の人の入力 (D-093、D-095、D-184) ----
 //
-// 予告の間に人がマウスかキーに触れると、何も送らずに 6 / 10 `lead_input` で止まり、枠がすぐ消えることを確かめる
+// 予告の間の人の入力では即座に止まらず、静かさ (`indicator.quiet_ms`) がそろうまで待ってから動き、上限
+// (`indicator.lead_max_ms`) まで静かにならなければ何も送らずに 10 `lead_input` で止まり、枠がすぐ消えることを確かめる
 // (手順 29 の (b) の置き換え)。人の手の代わりに、別スレッドからフィクスチャの中へ `SendInput` で入力を送る。
 // 実行器には `RealIndicator` を渡し、フィクスチャは枠なしで開く (フィクスチャの枠が出ていると予告の間が縮む)。
 
 /// 予告の間の長さ (設定の `indicator.lead_ms`)。方針・断言・時刻はこれから導く
 const LEAD_MS: u64 = 1500;
-/// 自分の枠が見えてから入力を送るまで (猶予の 400 ms 後。予告の終わりの 800 ms 前)
-const LEAD_SEND_AFTER_MS: u64 = 700;
+/// 始める直前に要る静かな長さ (設定の `indicator.quiet_ms`。`capture.min_idle_ms` は 0 にして、これが実効の静かさになる)
+const LEAD_QUIET_MS: u64 = 700;
+/// 静かになるのを待つ上限 (設定の `indicator.lead_max_ms`。延びは `LEAD_MAX_MS - LEAD_MS` の 2000 ms)
+const LEAD_MAX_MS: u64 = 3500;
 /// 実行の後に枠を残す時間 (止められた実行はすぐ消え、ふつうの終わりは残るのを見分ける)
 const LEAD_LINGER_MS: u64 = 5000;
+/// マウスのテスト: 自分の枠が見えてから 1 回動かすまで (予告の後半。終わりの 400 ms 前に動かし、静かさが
+/// そろうのを予告の終わりより後にする。そろう前に終わる時刻だと、動きを無視する実装でも通ってしまう)
+const LEAD_MOUSE_AFTER_MS: u64 = 1100;
+/// マウスのテストで静かさが予告の終わりより後にそろう分 (`LEAD_MOUSE_AFTER_MS + LEAD_QUIET_MS - LEAD_MS` の 300 ms)
+const LEAD_MOUSE_EXTEND_MS: u64 = LEAD_MOUSE_AFTER_MS + LEAD_QUIET_MS - LEAD_MS;
+/// キーのテスト: 自分の枠が見えてから Shift を打つ間隔と、打ち続ける長さ (上限の 3500 ms を越えて打つ)
+const LEAD_KEY_EVERY_MS: u64 = 200;
+const LEAD_KEY_UNTIL_MS: u64 = 4000;
+/// `detail.waited_ms` が上限を越えてよい幅 (眠りの刻みと負荷のずれ)
+const LEAD_GIVE_UP_SLACK_MS: u64 = 500;
+/// 静かさの比較で見込むずれ (`GetLastInputInfo` の刻みと、送り終えた時刻を入力の時刻より後に取る分)
+const LEAD_QUIET_SLACK_MS: u64 = 50;
 
 /// 見えている ai-cu の枠 (どのプロセスでも) の pid
 fn visible_overlay_pids() -> Vec<u32> {
@@ -5545,41 +5560,73 @@ fn lead_preflight() {
     assert_no_own_overlay_shown();
 }
 
+/// 入力を送るスレッドの送り方
+struct LeadSchedule {
+    /// 自分の枠が見えてから最初に送るまで
+    after_ms: u64,
+    /// 2 回目からの間隔と、枠が見えてから打ち続ける長さ (None なら 1 回だけ)
+    repeat: Option<(u64, u64)>,
+}
+
 /// 入力を送るスレッドの結果
 struct LeadInput {
     /// 自分の枠が見えた (見えなければ送らない)
     seen: bool,
-    /// 送った結果と、送り終えた時刻
-    sent: Option<(Result<(), BackendError>, Instant)>,
+    /// 最初に送り終えた時刻 (送れていなければ None)
+    first_sent: Option<Instant>,
+    /// 送った回数
+    sends: u32,
+    /// 最初の送信の失敗 (あれば以後は送らない)
+    error: Option<BackendError>,
 }
 
-/// 自分の枠が見えるまで 2 秒まで待ち、見えてから `LEAD_SEND_AFTER_MS` 後に `events` をフィクスチャへ送るスレッド
+/// 自分の枠が見えるまで 2 秒まで待ち、見えてから `schedule` のとおりに `events` をフィクスチャへ送るスレッド
 fn spawn_lead_input(
     scope: FixtureScope,
     events: Vec<InputEvent>,
+    schedule: LeadSchedule,
 ) -> std::thread::JoinHandle<LeadInput> {
     std::thread::spawn(move || {
+        let mut out = LeadInput {
+            seen: false,
+            first_sent: None,
+            sends: 0,
+            error: None,
+        };
         if wait_own_overlay(true, Duration::from_secs(2)).is_none() {
-            return LeadInput {
-                seen: false,
-                sent: None,
-            };
+            return out;
         }
-        std::thread::sleep(Duration::from_millis(LEAD_SEND_AFTER_MS));
-        let r = RealSink::for_fixture(scope).send(&events);
-        LeadInput {
-            seen: true,
-            sent: Some((r, Instant::now())),
+        out.seen = true;
+        let seen_at = Instant::now();
+        let mut next = Duration::from_millis(schedule.after_ms);
+        loop {
+            std::thread::sleep(next.saturating_sub(seen_at.elapsed()));
+            if let Err(e) = RealSink::for_fixture(scope).send(&events) {
+                out.error = Some(e);
+                return out;
+            }
+            out.first_sent.get_or_insert_with(Instant::now);
+            out.sends += 1;
+            match schedule.repeat {
+                Some((every, until))
+                    if next + Duration::from_millis(every) <= Duration::from_millis(until) =>
+                {
+                    next += Duration::from_millis(every);
+                }
+                _ => return out,
+            }
         }
     })
 }
 
 /// 予告の間を撃った 1 回の結果
 struct LeadOutcome {
-    error: AppError,
+    result: Result<RunReport, AppError>,
     /// 実行を呼んでから返るまで
     returned: Duration,
-    /// 入力を送り終えてから返るまで (送れていなければ None)
+    /// 実行を呼んでから最初の入力を送り終えるまで (送れていなければ None)
+    call_to_sent: Option<Duration>,
+    /// 最初の入力を送り終えてから返るまで (送れていなければ None)
     sent_to_return: Option<Duration>,
     /// 返ってから自分の枠が見えなくなるまで (500 ms 以内に消えなければ None)
     hidden_in: Option<Duration>,
@@ -5590,18 +5637,62 @@ struct LeadOutcome {
     events: Vec<FixtureEvent>,
 }
 
+impl LeadOutcome {
+    /// 失敗を期待するテスト用 (成功していれば落とす)
+    fn error(&self) -> &AppError {
+        match &self.result {
+            Ok(rep) => panic!("予告の間で止まらず実行した: {rep:?}"),
+            Err(e) => e,
+        }
+    }
+
+    /// 成功を期待するテスト用 (失敗していれば落とす)
+    fn report(&self) -> &RunReport {
+        match &self.result {
+            Ok(rep) => rep,
+            Err(e) => panic!("予告の間の後に実行しなかった: {e}"),
+        }
+    }
+
+    /// 予告の間に待った長さ (呼んでから返るまで − 実行の `elapsed_ms`。`elapsed_ms` は予告の後から数える。D-093)。
+    /// 実行が失敗していれば None
+    fn waited_before_run(&self) -> Option<Duration> {
+        self.result.as_ref().ok().map(|r| {
+            self.returned
+                .saturating_sub(Duration::from_millis(r.elapsed_ms))
+        })
+    }
+
+    /// フィクスチャにボタンが届いたか
+    fn clicked(&self) -> bool {
+        self.events.iter().any(|x| {
+            matches!(
+                x,
+                FixtureEvent::ButtonDown { .. }
+                    | FixtureEvent::ButtonUp { .. }
+                    | FixtureEvent::DoubleClick { .. }
+            )
+        })
+    }
+}
+
 /// 入力のスレッドを立て、直前に他の枠を確かめてから、`RealIndicator` でフィクスチャの中心の click を実行する。
-/// 実行は失敗するはず (成功すれば落とす)
-fn run_lead(f: &Fixture, events: Vec<InputEvent>) -> LeadOutcome {
-    let policy = fixture_policy(f.client, |c| c.indicator.lead_ms = LEAD_MS);
+/// 方針は `lead_ms` 1500・`quiet_ms` 700・`lead_max_ms` 3500・`capture.min_idle_ms` 0
+fn run_lead(f: &Fixture, events: Vec<InputEvent>, schedule: LeadSchedule) -> LeadOutcome {
+    let policy = fixture_policy(f.client, |c| {
+        c.indicator.lead_ms = LEAD_MS;
+        c.indicator.quiet_ms = LEAD_QUIET_MS;
+        c.indicator.lead_max_ms = LEAD_MAX_MS;
+        c.capture.min_idle_ms = 0;
+    });
     let c = f.client.center();
     assert_no_overlay_shown_anywhere();
     let other_shown_ms = overlay_shown_for_ms();
-    let input = spawn_lead_input(f.scope(), events);
+    let input = spawn_lead_input(f.scope(), events, schedule);
     // `ind` は枠が消えたかを読み終えるまで drop しない (Drop が窓を壊すと、消えたかの断言が常に通る)
     let mut ind = RealIndicator::new();
     let start = Instant::now();
-    let r = f.execute_lead(
+    let result = f.execute_lead(
         &policy,
         &format!(r#"{{"type":"click","x":{},"y":{}}}"#, c.x, c.y),
         &mut ind,
@@ -5612,19 +5703,18 @@ fn run_lead(f: &Fixture, events: Vec<InputEvent>) -> LeadOutcome {
     let hidden_in = wait_own_overlay(false, Duration::from_millis(500));
     drop(ind);
     let input = input.join().expect("入力のスレッド");
+    let call_to_sent = input
+        .first_sent
+        .map(|at| at.saturating_duration_since(start));
     let sent_to_return = input
-        .sent
-        .as_ref()
-        .map(|(_, at)| returned_at.saturating_duration_since(*at));
+        .first_sent
+        .map(|at| returned_at.saturating_duration_since(at));
     std::thread::sleep(Duration::from_millis(200));
     let events = f.win.events();
-    let error = match r {
-        Ok(rep) => panic!("予告の間で止まらず実行した: {rep:?}"),
-        Err(e) => e,
-    };
     LeadOutcome {
-        error,
+        result,
         returned,
+        call_to_sent,
         sent_to_return,
         hidden_in,
         input,
@@ -5633,46 +5723,32 @@ fn run_lead(f: &Fixture, events: Vec<InputEvent>) -> LeadOutcome {
     }
 }
 
-/// 両方のテストに共通の断言: 何も送る前の失敗で、入力のスレッドが枠を見て送れ、返った後すぐ枠が消え、
-/// フィクスチャにボタンが届いていない
-fn assert_lead_common(o: &LeadOutcome) {
-    let e = &o.error;
-    assert!(e.progress.is_none(), "何も送る前の失敗: {e}");
-    assert_eq!(e.action_index, None, "{e}");
-    assert!(e.to_json().get("executed").is_none(), "{}", e.to_json());
+/// 両方のテストに共通の断言: 入力のスレッドが枠を見て送れた
+fn assert_lead_input_sent(o: &LeadOutcome) {
     assert!(o.input.seen, "予告の間に自分の枠が見えなかった");
-    match &o.input.sent {
-        Some((Ok(()), _)) => {}
-        other => panic!(
-            "枠を見て入力を送れなかった: {:?}",
-            other.as_ref().map(|(r, _)| r)
-        ),
-    }
     assert!(
-        o.hidden_in.is_some(),
-        "返った後 500 ms 以内に自分の枠が消えない: {:?}",
-        own_overlays()
+        o.input.error.is_none(),
+        "枠を見て入力を送れなかった: {:?}",
+        o.input.error
     );
-    assert!(
-        !o.events.iter().any(|x| matches!(
-            x,
-            FixtureEvent::ButtonDown { .. }
-                | FixtureEvent::ButtonUp { .. }
-                | FixtureEvent::DoubleClick { .. }
-        )),
-        "クリックは届いていない: {:?}",
-        o.events
-    );
+    assert!(o.input.sends > 0, "入力を 1 回も送っていない");
 }
 
 /// `FIXTURE lead ...` の 1 行 (重い検査のログから値を拾う)
 fn print_lead(what: &str, o: &LeadOutcome, idle_ms: Option<u64>) {
     let opt = |v: Option<u128>| v.map_or("-".to_string(), |v| v.to_string());
+    let exit = match &o.result {
+        Ok(_) => 0,
+        Err(e) => e.kind.exit_code(),
+    };
+    let waited = o.waited_before_run();
     println!(
-        "FIXTURE lead {what} exit={} returned_ms={} sent_to_return_ms={} idle_ms={} hidden_in_ms={} seen_overlay={} other_shown_ms={}",
-        o.error.kind.exit_code(),
+        "FIXTURE lead {what} exit={exit} returned_ms={} waited_before_run_ms={} call_to_sent_ms={} sent_to_return_ms={} sends={} idle_ms={} hidden_in_ms={} seen_overlay={} other_shown_ms={}",
         o.returned.as_millis(),
+        opt(waited.map(|d| d.as_millis())),
+        opt(o.call_to_sent.map(|d| d.as_millis())),
         opt(o.sent_to_return.map(|d| d.as_millis())),
+        o.input.sends,
         opt(idle_ms.map(u128::from)),
         opt(o.hidden_in.map(|d| d.as_millis())),
         o.input.seen,
@@ -5680,10 +5756,11 @@ fn print_lead(what: &str, o: &LeadOutcome, idle_ms: Option<u64>) {
     );
 }
 
-/// 予告の間にフィクスチャの上でマウスを 200 px 動かすと、何も送らずに 6 で止まり、枠がすぐ消える (手順 29 の (b1))
+/// 予告の間にフィクスチャの上でマウスを 1 回 200 px 動かしても止まらず、静かさ (`quiet_ms`) の分だけ遅れてから
+/// クリックを送り、枠は残す時間で残る (手順 29 の (b1)。D-184)
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
-fn fixture_real_lead_stops_on_injected_mouse_move() {
+fn fixture_real_lead_mouse_move_delays_then_runs() {
     lead_preflight();
     let f = Fixture::open_without_frame("lead-mouse");
     let c = f.client.center();
@@ -5701,31 +5778,48 @@ fn fixture_real_lead_stops_on_injected_mouse_move() {
             x: c.x + 100,
             y: c.y,
         }],
+        LeadSchedule {
+            after_ms: LEAD_MOUSE_AFTER_MS,
+            repeat: None,
+        },
     );
     print_lead("mouse", &o, None);
-    assert_lead_common(&o);
-    let e = &o.error;
-    assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
-    assert_eq!(e.kind.exit_code(), 6, "{e}");
-    assert!(e.message.contains("マウス"), "{e}");
+    assert_lead_input_sent(&o);
+    let rep = o.report();
     assert!(
-        o.returned < Duration::from_millis(LEAD_MS),
-        "マウスはその場で止まる (予告の間より短い): {:?}",
-        o.returned
+        rep.elapsed_ms < LEAD_MS,
+        "実行の長さ (予告の後から数える) は click 1 つ分: {rep:?}"
+    );
+    let waited = o.waited_before_run().expect("成功している");
+    let call_to_sent = o.call_to_sent.expect("送れている");
+    assert!(
+        waited + Duration::from_millis(LEAD_QUIET_SLACK_MS)
+            >= Duration::from_millis(LEAD_MS + LEAD_MOUSE_EXTEND_MS),
+        "静かさを待って lead_ms {LEAD_MS} より {LEAD_MOUSE_EXTEND_MS} ms 以上延びる (動きを無視すると lead_ms で始まる): {waited:?}"
     );
     assert!(
-        o.returned >= Duration::from_millis(LEAD_SEND_AFTER_MS),
-        "送る前の別の原因で止まった: {:?}",
-        o.returned
+        waited + Duration::from_millis(LEAD_QUIET_SLACK_MS)
+            >= call_to_sent + Duration::from_millis(LEAD_QUIET_MS),
+        "動きの後、静かさ (quiet_ms {LEAD_QUIET_MS}) を待ってから動く (待った {waited:?}、呼んでから動かすまで {call_to_sent:?})"
+    );
+    assert!(
+        o.clicked(),
+        "クリックがフィクスチャに届いていない: {:?}",
+        o.events
+    );
+    assert!(
+        o.hidden_in.is_none(),
+        "ふつうの終わりの後は枠が残す時間で残る (500 ms 以内に消えた: {:?})",
+        o.hidden_in
     );
 }
 
-/// 予告の間にフィクスチャを前面にして Shift を 1 打すると、何も送らずに 10 `lead_input` で止まり、枠がすぐ消える
-/// (手順 29 の (b2))。無操作の長さが注入した Shift から来たことも確かめる (`SendInput` が `GetLastInputInfo` を
-/// 更新する実測)
+/// 予告の間に Shift を打ち続けると、上限 (`lead_max_ms`) まで待ってから何も送らずに 10 `lead_input` で止まり、
+/// 枠がすぐ消える (手順 29 の (b2)。D-184)。無操作の長さが注入した Shift から来たことも確かめる (`SendInput` が
+/// `GetLastInputInfo` を更新する実測)
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
-fn fixture_real_lead_stops_on_injected_key_with_lead_input() {
+fn fixture_real_lead_gives_up_with_lead_input_while_keys_continue() {
     lead_preflight();
     let f = Fixture::open_without_frame("lead-key");
     f.activate();
@@ -5735,27 +5829,51 @@ fn fixture_real_lead_stops_on_injected_key_with_lead_input() {
         down,
         extended: false,
     };
-    let o = run_lead(&f, vec![shift(true), shift(false)]);
-    let e = &o.error;
+    let o = run_lead(
+        &f,
+        vec![shift(true), shift(false)],
+        LeadSchedule {
+            after_ms: LEAD_KEY_EVERY_MS,
+            repeat: Some((LEAD_KEY_EVERY_MS, LEAD_KEY_UNTIL_MS)),
+        },
+    );
+    let e = o.error();
     let detail = e.detail.as_deref().cloned().unwrap_or_default();
     let idle_ms = detail["idle_ms"].as_u64();
     print_lead("key", &o, idle_ms);
-    assert_lead_common(&o);
+    assert_lead_input_sent(&o);
+    assert!(e.progress.is_none(), "何も送る前の失敗: {e}");
+    assert_eq!(e.action_index, None, "{e}");
+    assert!(e.to_json().get("executed").is_none(), "{}", e.to_json());
     assert_eq!(e.kind.exit_code(), 10, "{e}");
     assert_eq!(e.reason, Some("lead_input"), "{e}");
-    assert_eq!(detail["lead_ms"].as_u64(), Some(LEAD_MS), "{detail}");
     assert_eq!(e.hint.as_deref(), Some(LEAD_USER_ACTIVE_HINT), "{e}");
-    assert!(
-        o.returned >= Duration::from_millis(LEAD_MS - 100),
-        "キーは予告の間の終わりに判定する: {:?}",
-        o.returned
+    assert_eq!(detail["lead_ms"].as_u64(), Some(LEAD_MS), "{detail}");
+    assert_eq!(detail["quiet_ms"].as_u64(), Some(LEAD_QUIET_MS), "{detail}");
+    assert_eq!(detail["min_idle_ms"].as_u64(), Some(0), "{detail}");
+    assert_eq!(
+        detail["lead_max_ms"].as_u64(),
+        Some(LEAD_MAX_MS),
+        "{detail}"
     );
-    let idle = i128::from(idle_ms.unwrap_or_else(|| panic!("detail に idle_ms が無い: {detail}")));
-    let s2r = o.sent_to_return.expect("送れている").as_millis() as i128;
+    let waited_ms = detail["waited_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("detail に waited_ms が無い: {detail}"));
     assert!(
-        s2r - 200 <= idle && idle <= s2r + 50,
-        "無操作が注入した Shift から来ていない (idle_ms={idle}、送ってから返るまで {s2r} ms)"
+        (LEAD_MAX_MS..=LEAD_MAX_MS + LEAD_GIVE_UP_SLACK_MS).contains(&waited_ms),
+        "上限 (lead_max_ms {LEAD_MAX_MS}) まで待ってから止める: waited_ms={waited_ms}"
     );
+    let idle = idle_ms.unwrap_or_else(|| panic!("detail に idle_ms が無い: {detail}"));
+    assert!(
+        idle < LEAD_QUIET_MS,
+        "無操作が注入した Shift から来ていない (idle_ms={idle}、{LEAD_KEY_EVERY_MS} ms ごとに打っている)"
+    );
+    assert!(
+        o.hidden_in.is_some(),
+        "返った後 500 ms 以内に自分の枠が消えない: {:?}",
+        own_overlays()
+    );
+    assert!(!o.clicked(), "クリックは届いていない: {:?}", o.events);
 }
 
 /// `cond` が真になるまで `limit` の間 10 ms ごとに見る。なれば true
