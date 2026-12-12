@@ -254,7 +254,46 @@ pub const CLIPPED_NOTE: &str = "clipped は要素の中心が祖先 (スクロ�
 
 /// `find` の結果が空のとき (focused の問い合わせを除く)、`note` の頭に置く文 (D-183)。
 /// 空を「要素が無い」と読み違えないための手がかり。CLI と MCP で同じ文なので、コマンドの書き方を含まない
-pub const FIND_EMPTY_NOTE: &str = "一致する要素が今の木に無かっただけで、無いとは限らない。起動や scroll の直後に空になり、待つか別の部分文字列や種類で引き直すと取れた事例がある (原因は未確認)。現れるのを待つなら wait_for (要素の name か type を条件に)、何があるかは tree で見る。名前は大文字小文字だけを無視した部分一致。";
+pub const FIND_EMPTY_NOTE: &str = "一致する要素が今の木に無かっただけで、無いとは限らない。起動・scroll・前面化の直後に空になり、待つか別の部分文字列や種類で引き直すと取れた事例がある (原因は未確認)。現れるのを待つなら wait_for (要素の name か type を条件に)、何があるかは tree で見る。名前は大文字小文字だけを無視した部分一致。";
+
+/// `find` の 1 回目の読みが空 (focused の問い合わせを除く) のとき、2 回目の読みの前に置く間 (D-185)。
+/// 入力や前面化の直後の UIA の木の組み直しを待つ見込みの長さ (足りるかは未確認)
+pub const FIND_REREAD_PAUSE_MS: u64 = 500;
+
+/// `find` の 1 回目の読みにこれ以上かかったら、空でも読み直さない (D-185)。
+/// 最悪の長さを 1 回目 + 間 + 2 回目の上限 (UIA の 30 秒。D-104) に収めるため
+pub const FIND_REREAD_MAX_FIRST_MS: u64 = 5000;
+
+/// 1 回目の読みが空で、読み直すと取れたときに `note` の頭に置く文 (D-185)。「500 ms」は
+/// `FIND_REREAD_PAUSE_MS` の値 (テストで照らす)
+pub const FIND_REREAD_HIT_NOTE: &str = "1 回目の読みは空で、500 ms 置いて読み直すと取れた (入力や前面化の直後は木が組み直しの途中のことがある。原因は未確認)。";
+
+/// 読み直しても空だったときに、`FIND_EMPTY_NOTE` の前に置く文 (D-185)。「500 ms」は `FIND_REREAD_PAUSE_MS` の値
+pub const FIND_REREAD_EMPTY_NOTE: &str = "500 ms 置いて 1 回読み直したが空だった。";
+
+/// 空の結果に手がかりが要るか (空で、focused の問い合わせでない。focused の空は正常な結果。D-183、D-185)
+fn empty_needs_hint(empty: bool, focused: bool) -> bool {
+    empty && !focused
+}
+
+/// `find` の 1 回目の読みの後に読み直すか (D-185)。空で focused でなく、1 回目の読みが
+/// `FIND_REREAD_MAX_FIRST_MS` より短いときだけ真
+pub fn should_reread(empty: bool, focused: bool, first_read_ms: u64) -> bool {
+    empty_needs_hint(empty, focused) && first_read_ms < FIND_REREAD_MAX_FIRST_MS
+}
+
+/// `find` の `note` の頭の文 (D-183、D-185)。`reread_empty` は、読み直したなら 2 回目が空か、
+/// 読み直さなければ `None`。読み直して取れた → `FIND_REREAD_HIT_NOTE`、読み直して空 →
+/// `FIND_REREAD_EMPTY_NOTE` + `FIND_EMPTY_NOTE`、読み直さずに空 (focused を除く) → `FIND_EMPTY_NOTE`、
+/// それ以外 → 空の文字列
+pub fn find_note_head(first_empty: bool, focused: bool, reread_empty: Option<bool>) -> String {
+    match reread_empty {
+        Some(false) => FIND_REREAD_HIT_NOTE.to_string(),
+        Some(true) => format!("{FIND_REREAD_EMPTY_NOTE}{FIND_EMPTY_NOTE}"),
+        None if empty_needs_hint(first_empty, focused) => FIND_EMPTY_NOTE.to_string(),
+        None => String::new(),
+    }
+}
 
 /// 要素の矩形の中心が、空でない祖先の矩形のどれかの外にあるか (D-176)。矩形が無ければ偽。
 /// 大きさ 0 の祖先 (配置だけの入れ物) は判定に使わない
@@ -679,6 +718,50 @@ mod tests {
         for not in ["--", "ai-cu "] {
             assert!(!FIND_EMPTY_NOTE.contains(not), "{not}: {FIND_EMPTY_NOTE}");
         }
+        // 3 件目の観測 (前面化の直後) と、読み直しの文の待ちの長さは定数と一致する (D-185)
+        assert!(FIND_EMPTY_NOTE.contains("前面化"), "{FIND_EMPTY_NOTE}");
+        let pause = format!("{FIND_REREAD_PAUSE_MS} ms");
+        for note in [FIND_REREAD_HIT_NOTE, FIND_REREAD_EMPTY_NOTE] {
+            assert!(note.contains(&pause), "{pause}: {note}");
+        }
+        for note in [
+            FIND_EMPTY_NOTE,
+            FIND_REREAD_HIT_NOTE,
+            FIND_REREAD_EMPTY_NOTE,
+        ] {
+            for not in ["--", "ai-cu "] {
+                assert!(!note.contains(not), "{not}: {note}");
+            }
+        }
+    }
+
+    /// 読み直すのは、速い 1 回目の、focused でない空だけ (D-185)
+    #[test]
+    fn should_reread_only_for_fast_empty_non_focused() {
+        assert!(should_reread(true, false, 0));
+        assert!(should_reread(true, false, FIND_REREAD_MAX_FIRST_MS - 1));
+        assert!(!should_reread(true, false, FIND_REREAD_MAX_FIRST_MS));
+        assert!(!should_reread(false, false, 0));
+        assert!(!should_reread(true, true, 0));
+    }
+
+    /// note の頭の 4 つの場合 (D-185)
+    #[test]
+    fn find_note_head_covers_four_cases() {
+        assert_eq!(
+            find_note_head(true, false, Some(false)),
+            FIND_REREAD_HIT_NOTE
+        );
+        assert_eq!(
+            find_note_head(true, false, Some(true)),
+            format!("{FIND_REREAD_EMPTY_NOTE}{FIND_EMPTY_NOTE}")
+        );
+        // 1 回目が遅くて読み直さなかった空は、D-183 の文だけ
+        let slow = find_note_head(true, false, None);
+        assert_eq!(slow, FIND_EMPTY_NOTE);
+        assert!(!slow.contains(FIND_REREAD_EMPTY_NOTE), "{slow}");
+        assert_eq!(find_note_head(false, false, None), "");
+        assert_eq!(find_note_head(true, true, None), "");
     }
 
     #[test]

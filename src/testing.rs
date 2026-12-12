@@ -151,6 +151,8 @@ pub struct World {
     pub top_after_finds: Option<(usize, Vec<TopWindow>)>,
     /// `ui_elements` が呼ばれた回数 (失敗した読みも数える。D-068)
     pub ui_element_calls: usize,
+    /// 各 `ui_elements` の呼び出しの時点の `now_ms` (呼ばれた順。失敗した読みも積む。D-185)。既定は空
+    pub ui_element_read_at: Vec<u64>,
     /// `(n, list)`: n 回の `ui_elements` の後 (0 始まりで n 番目の呼び出しの前) に `elements` をこの一覧に置き換える
     /// (待っている間に要素が現れる / 消えるのを模す。D-068)
     pub elements_after_reads: Option<(usize, Vec<(usize, crate::elements::UiElement)>)>,
@@ -413,6 +415,7 @@ impl World {
             find_window_calls: 0,
             top_after_finds: None,
             ui_element_calls: 0,
+            ui_element_read_at: Vec::new(),
             elements_after_reads: None,
             elements_seq: Vec::new(),
             top_seq: Vec::new(),
@@ -1063,6 +1066,8 @@ impl Desktop for MockDesktop {
         query: &crate::elements::ElementQuery,
     ) -> Result<crate::elements::Elements, BackendError> {
         let mut w = self.0.borrow_mut();
+        let now = w.now_ms;
+        w.ui_element_read_at.push(now);
         let n = w.ui_element_calls;
         w.ui_element_calls += 1;
         if let Some(one) = w.elements_after_reads.take() {
@@ -1197,6 +1202,11 @@ impl Desktop for MockDesktop {
             Some((after, r)) if n >= *after => r.clone(),
             _ => w.point_password.clone(),
         }
+    }
+
+    fn pause_ms(&self, ms: u64) {
+        // 眠らずに時計だけを進める (D-185)
+        self.0.borrow_mut().now_ms += ms;
     }
 }
 
