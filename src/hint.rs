@@ -250,8 +250,8 @@ pub const MINIMIZE_DISABLED_HINT: &str = "窓は最小化していない。対�
 const MCP_MINIMIZE_DISABLED_HINT: &str = "窓は最小化していない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) で、人も最小化のボタンを押せない状態なので最小化しなかった。windows の道具と撮影でダイアログを確かめ、どう答えるかは人間に聞く";
 /// minimize: 対象が前面で人が操作中 (10。CLI。D-182)。resize の文 (D-172) の型
 pub const MINIMIZE_USER_ACTIVE_HINT: &str = "窓は最小化していない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので最小化しなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず minimize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
-/// minimize: 対象が前面で人が操作中 (10。MCP。D-182)
-const MCP_MINIMIZE_USER_ACTIVE_HINT: &str = "窓は最小化していない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので最小化しなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず minimize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
+/// minimize: 対象が前面で人が操作中 (10。MCP。D-182、D-186)
+const MCP_MINIMIZE_USER_ACTIVE_HINT: &str = "窓は最小化していない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので最小化しなかった。この MCP の ai-cu の入力 (前の呼び出しを含む) の後に人の入力が無ければ断らない (別のプロセスの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に人の入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず minimize だけを別の呼び出しで再試行する。人の入力の後 capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
 /// restore: 応答しない窓 (7、`reason: not_responding`。CLI。D-182)。minimize の文の型 (最小化の窓は撮れないので
 /// 撮影は勧めない)
 pub const RESTORE_NOT_RESPONDING_HINT: &str = "窓は戻していない。対象のウィンドウが応答していない (メッセージを処理していない) ので、要求を置くと後から効いて重なりうるため送らなかった。数秒待って `ai-cu windows` で窓があるかを確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
@@ -273,8 +273,8 @@ pub const RESTORE_DISABLED_HINT: &str = "窓は戻していない。対象のウ
 const MCP_RESTORE_DISABLED_HINT: &str = "窓は戻していない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) なので戻さなかった。windows の道具でダイアログを確かめ、どう答えるかは人間に聞く";
 /// restore: 人が操作中 (10。前面によらない。CLI。D-182)。minimize の文 (D-172) の型
 pub const RESTORE_USER_ACTIVE_HINT: &str = "窓は戻していない。人がマウスやキーボードを使っている最中なので、画面に窓を出さないよう戻さなかった (restore は対象が前面に無くても人の操作中は断る)。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず restore だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
-/// restore: 人が操作中 (10。MCP。D-182)
-const MCP_RESTORE_USER_ACTIVE_HINT: &str = "窓は戻していない。人がマウスやキーボードを使っている最中なので、画面に窓を出さないよう戻さなかった (restore は対象が前面に無くても人の操作中は断る)。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず restore だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
+/// restore: 人が操作中 (10。MCP。D-182、D-186)
+const MCP_RESTORE_USER_ACTIVE_HINT: &str = "窓は戻していない。人がマウスやキーボードを使っている最中なので、画面に窓を出さないよう戻さなかった (restore は対象が前面に無くても人の操作中は断る)。この MCP の ai-cu の入力 (前の呼び出しを含む) の後に人の入力が無ければ断らない (別のプロセスの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に人の入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず restore だけを別の呼び出しで再試行する。人の入力の後 capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
 /// restore: 前面が起動した側でも対象と同じプロセスでもない (7、`reason: front_elsewhere`。CLI。D-182)
 pub const RESTORE_FRONT_ELSEWHERE_HINT: &str = "窓は戻していない。前面が ai-cu を起動した側 (端末) でも対象と同じアプリでもない (人が別のアプリを使っているか、前面が無い) ので、人の作業中に窓を出さないよう戻さなかった。error.detail.window が今の前面、foreground_is_host が前面が起動した側か。人間に窓を戻してもらう (タスクバーのボタンのクリックでよい) か、端末か同じアプリが前面のときに 1 回だけやり直す。人間が戻したら `ai-cu windows` で minimized が false になったかを確かめてから focus する。前面を移そうとして click、Alt+Tab、他のツールを使わない";
 /// restore: 前面が起動した側でも対象と同じプロセスでもない (MCP。D-182)
@@ -326,8 +326,8 @@ pub const RESIZE_DISABLED_HINT: &str = "窓の大きさは変えていない。�
 const MCP_RESIZE_DISABLED_HINT: &str = "窓の大きさは変えていない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) で、人も縁を掴めない状態なので変えなかった。windows の道具と撮影でダイアログを確かめ、どう答えるかは人間に聞く";
 /// resize: 対象が前面で人が操作中 (CLI。D-150、D-172)
 pub const RESIZE_USER_ACTIVE_HINT: &str = "窓の大きさは変えていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので変えなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず resize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
-/// resize: 対象が前面で人が操作中 (MCP。D-073、D-150、D-172)。待つ時間は `status` の `retry_after_ms`
-const MCP_RESIZE_USER_ACTIVE_HINT: &str = "窓の大きさは変えていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので変えなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず resize だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
+/// resize: 対象が前面で人が操作中 (MCP。D-073、D-150、D-172、D-186)。待つ時間は `status` の `retry_after_ms`
+const MCP_RESIZE_USER_ACTIVE_HINT: &str = "窓の大きさは変えていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので変えなかった。この MCP の ai-cu の入力 (前の呼び出しを含む) の後に人の入力が無ければ断らない (別のプロセスの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に人の入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず resize だけを別の呼び出しで再試行する。人の入力の後 capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
 /// resize: 最小化か最大化 (CLI と MCP で同じ文。コマンドの書き方を含まない。D-150)。次の手は reason で書き分ける
 /// (最小化は restore、最大化は人間。D-182)
 pub const RESIZE_WINDOW_STATE_HINT: &str = "窓の大きさは変えていない。対象は最小化か最大化されている (どちらかは error.reason)。resize は元に戻さない (元に戻すと前面が変わりうるため)。minimized なら restore で前面を変えずに戻してから、maximized なら人間に元に戻してもらってから 1 回だけ再試行する";
@@ -410,8 +410,8 @@ const MCP_CLOSE_NOT_FOUND_HINT: &str = "何も閉じていない。その実行�
 const MCP_KEYS_HELD_HINT: &str = "何も送っていない。キー (Shift、Ctrl、Alt、Win) かマウスのボタンが押されたままなので、入力に混ざらないよう断った (どれかは error.detail)。少し後に status の道具の keys_held を読み直し、空になってから 1 回だけ再試行する。空にならなければ、キーが押されたままになっていないか人間に確かめてもらう。代わりに離す操作を送らない";
 /// focus: 人が操作中 (MCP。D-073)。待つ時間は `status` の `retry_after_ms`
 const MCP_FOCUS_USER_ACTIVE_HINT: &str = "何も送っていない。人がマウスやキーボードを使っている最中なので、対象を前面にしなかった (ai-cu 自身の run の直後も含む)。status の道具の retry_after_ms だけ待って 1 回だけ再試行し、だめなら人間に確かめる";
-/// close: 対象が前面で人が操作中 (MCP。D-073、D-172)
-const MCP_CLOSE_USER_ACTIVE_HINT: &str = "何も閉じていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので閉じなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず close だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
+/// close: 対象が前面で人が操作中 (MCP。D-073、D-172、D-186)
+const MCP_CLOSE_USER_ACTIVE_HINT: &str = "何も閉じていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので閉じなかった。この MCP の ai-cu の入力 (前の呼び出しを含む) の後に人の入力が無ければ断らない (別のプロセスの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に人の入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず close だけを別の呼び出しで再試行する。人の入力の後 capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
 /// 10 の既定 (MCP。D-073)
 const MCP_USER_ACTIVE_HINT: &str = "何もしていない (shot は撮らず、focus は前面にしていない)。人がマウスやキーボードを使っている最中 (ai-cu 自身の run の直後も含む)。status の道具の retry_after_ms だけ待って 1 回だけ再試行し、だめなら人間に確かめる";
 const MCP_CLOSE_DISABLED_HINT: &str = "何も閉じていない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) で、閉じるボタンが押せない状態なので閉じなかった。windows の道具と撮影でダイアログを確かめ、どう答えるかは人間に聞く";
@@ -1377,8 +1377,9 @@ mod tests {
         assert_eq!(Hint::ALL.len(), 62);
     }
 
-    /// close と resize の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、前の wait を
-    /// 勧めない。残る 10 の次の手 (入力を打ち直さずにその手だけを別の呼び出しで、直前の呼び出しの後は始まる前に待つ) を書く
+    /// close、resize、minimize、restore の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、
+    /// 前の wait を勧めない。残る 10 の次の手 (入力を打ち直さずにその手だけを別の呼び出しで) を書く。CLI は直前の
+    /// 呼び出しの後は始まる前に待つと言い、MCP は前の呼び出しの自分の入力も数えないと言う (D-186)
     #[test]
     fn close_and_resize_user_active_hints_exempt_own_input_in_same_script() {
         for s in SURFACES {
@@ -1396,6 +1397,31 @@ mod tests {
                 for word in ["人の入力が無ければ", "打ち直さず", "最初の入力の前"]
                 {
                     assert!(text.contains(word), "{h:?} {word}: {text}");
+                }
+                // MCP は前の呼び出しの自分の入力も数えない (D-186)。CLI は呼び出しごとに別のプロセスなので
+                // 別の呼び出しの入力を人の操作に数えるまま
+                if s == Surface::Mcp {
+                    for word in [
+                        "前の呼び出しを含む",
+                        "人の入力があった実行",
+                        "retry_after_ms",
+                    ] {
+                        assert!(text.contains(word), "{h:?} {word}: {text}");
+                    }
+                    for word in [
+                        "別の呼び出しの ai-cu の入力は人の操作に数える",
+                        "直前の呼び出しから",
+                    ] {
+                        assert!(!text.contains(word), "{h:?} {word}: {text}");
+                    }
+                } else {
+                    for word in [
+                        "別の呼び出しの ai-cu の入力は人の操作に数える",
+                        "直前の呼び出しから",
+                    ] {
+                        assert!(text.contains(word), "{h:?} {word}: {text}");
+                    }
+                    assert!(!text.contains("前の呼び出しを含む"), "{h:?}: {text}");
                 }
             }
         }
