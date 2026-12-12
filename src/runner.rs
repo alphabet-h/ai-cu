@@ -2,6 +2,7 @@
 //! 装置は `DeviceFactory` 越しにだけ作る (テストはモック)。
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::backend::{RealIndicator, RealInputLock, RealSink, Win32Desktop};
 use crate::config::{ConfigPaths, ENV_STOP_FILE, EnvLookup, load_layers};
@@ -14,7 +15,9 @@ use crate::geometry::Rect;
 use crate::hint::Surface;
 use crate::plan::{Step, Target};
 use crate::policy::Policy;
-use crate::run::{ExecOptions, Executor, ImageWriter, RunReport, backend_error, validation_error};
+use crate::run::{
+    ExecOptions, Executor, ImageWriter, OwnInputCarry, RunReport, backend_error, validation_error,
+};
 use crate::script::Script;
 use crate::validate::{Validation, validate};
 
@@ -159,6 +162,9 @@ pub struct RunOptions<'a> {
     pub linger_ms: u64,
     /// 予告の間を省く (TUI はカウントダウンを持つので。D-093)。枠は出す。既定 false
     pub skip_lead: bool,
+    /// 実行をまたいで自分の入力の時刻を持ち越すセッション (D-186)。MCP の常駐だけが Some を渡す。
+    /// CLI と TUI は None (実行ごとに 0 から数える時計で、持ち越さない)
+    pub session: Option<&'a mut InputSession>,
 }
 
 impl RunOptions<'_> {
@@ -170,7 +176,38 @@ impl RunOptions<'_> {
             extra_stops: Vec::new(),
             linger_ms: 0,
             skip_lead: false,
+            session: None,
         }
+    }
+}
+
+/// MCP の常駐の間、実行をまたいで持つ自分の入力の記録と時計の基準 (D-186)。
+/// 各実行の `SystemClock` をセッションの開始時刻から数えるので、前の実行で記録した時刻 (`OwnInputCarry::end_ms`)
+/// を次の実行の時刻から引ける (呼び出しごとに 0 から数える時計では引けない)
+#[derive(Debug)]
+pub struct InputSession {
+    start: Instant,
+    carry: OwnInputCarry,
+}
+
+impl InputSession {
+    /// 与えた時刻を開始時刻にする (テストで過去の開始を作るため)
+    pub fn starting_at(start: Instant) -> Self {
+        InputSession {
+            start,
+            carry: OwnInputCarry::default(),
+        }
+    }
+
+    /// 今の持ち越し (読み取りだけ)
+    pub fn carry(&self) -> OwnInputCarry {
+        self.carry
+    }
+}
+
+impl Default for InputSession {
+    fn default() -> Self {
+        Self::starting_at(Instant::now())
     }
 }
 
@@ -192,7 +229,15 @@ pub fn execute(
     let mut sink = devices.input(env).map_err(backend_error)?;
     // 枠と入力の錠は入力の装置を作れた (開発シェルで断られなかった) 後に借りる (D-093、D-113)
     let (mut indicator, mut input_lock) = devices.indicator_and_lock();
-    let mut clock = SystemClock::new();
+    // MCP の常駐 (session あり) はセッションの開始時刻から数え、持ち越しを実行器に渡す。CLI と TUI は
+    // 実行ごとに 0 から数え、持ち越さない (D-186)
+    let (mut clock, carry) = match opts.session {
+        Some(session) => (
+            SystemClock::starting_at(session.start),
+            Some(&mut session.carry),
+        ),
+        None => (SystemClock::new(), None),
+    };
     let mut stops = stop_set(policy, env);
     for s in opts.extra_stops {
         stops.push(s);
@@ -206,8 +251,7 @@ pub fn execute(
         images,
         indicator: indicator.as_mut(),
         input_lock: input_lock.as_mut(),
-        // 実行をまたいだ持ち越しはしない (D-186)
-        carry: None,
+        carry,
     }
     .execute_on(
         script,
@@ -424,6 +468,8 @@ impl ScriptRunner for RealRunner<'_> {
                 // TUI は実行前のカウントダウン (D-043) を持つので、枠は出すが予告の間は省く。枠は残さない (D-093)
                 linger_ms: 0,
                 skip_lead: true,
+                // TUI は人が操作する道具で、自分の入力の時刻を持ち越さない (D-186)
+                session: None,
             },
             self.env,
             self.devices,
@@ -659,6 +705,52 @@ mod tests {
         assert_eq!(world.borrow().sent.len(), 1, "増えていない");
         // 前面の取得は読み取りだけで、装置の観測をそのまま返す
         assert_eq!(r.foreground(), Some(me));
+    }
+
+    /// MCP のセッションを渡した実行は、時計をセッションの開始時刻から数え、自分の入力の時刻を持ち越しに書く (D-186)。
+    /// 開始を 10 秒前にしたセッションで type を 1 回送ると、持ち越しの時刻は 10000 ms 以上 (実行ごとに 0 から数えない)
+    #[test]
+    fn session_clock_counts_from_session_start() {
+        let dir = unique_temp_dir("runner-session");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::default();
+        let world = World::new().shared();
+        let mut devices = MockDevices(world.clone());
+        let mut images = MemoryImages::default();
+        let policy = load_policy(&paths(&floor)).unwrap();
+        let desktop = devices.desktop();
+        let start = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .expect("10 秒前の時刻");
+        let mut session = InputSession::starting_at(start);
+        assert_eq!(session.carry(), OwnInputCarry::default());
+        let script =
+            Script::from_json(r#"{"version":1,"actions":[{"type":"type","text":"a"}]}"#).unwrap();
+        let report = execute(
+            &script,
+            &policy,
+            desktop.as_ref(),
+            RunOptions {
+                session: Some(&mut session),
+                ..RunOptions::none()
+            },
+            &env,
+            &mut devices,
+            &mut images,
+        )
+        .unwrap();
+        assert_eq!(report.executed, 1);
+        assert_eq!(world.borrow().sent.len(), 1, "type を送った");
+        let carry = session.carry();
+        let end = carry.end_ms.expect("自分の入力の時刻を持ち越しに書く");
+        assert!(end >= 10_000, "セッションの開始から数える: {end}");
+        assert!(!carry.human_input_seen);
+    }
+
+    /// session の無い実行 (CLI と TUI) の既定は None (D-186)
+    #[test]
+    fn run_options_none_has_no_session() {
+        assert!(RunOptions::none().session.is_none());
     }
 
     /// TUI からの実行は枠を出すが予告の間を省く (カウントダウン D-043 がある)。枠の見え方を読まず、音も鳴らさず、

@@ -45,7 +45,7 @@ use crate::jsonrpc::{
 };
 use crate::policy::Policy;
 use crate::run::ImageWriter;
-use crate::runner::{DeviceFactory, load_policy, require_dpi, sentinel_paths};
+use crate::runner::{DeviceFactory, InputSession, load_policy, require_dpi, sentinel_paths};
 use crate::script::{
     Action, ActionKind, Button, ClickModifier, DEFAULT_DRAG_MS, DEFAULT_DRAG_STEPS,
     DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS,
@@ -1707,6 +1707,9 @@ pub struct Server<'a> {
     initialized: bool,
     /// 直前の実行を人か停止の仕組みが止めた。人が離れる (無操作) まで実入力の道具を断る
     cooldown: bool,
+    /// 呼び出しをまたいで持ち越す自分の入力の記録と時計の基準 (D-186)。close・resize・minimize・restore の
+    /// 無操作の判定 (D-172) で、前の呼び出しの自分の入力を人の操作に数えないため
+    input_session: InputSession,
 }
 
 impl<'a> Server<'a> {
@@ -1734,6 +1737,7 @@ impl<'a> Server<'a> {
             foreground_log: None,
             initialized: false,
             cooldown: false,
+            input_session: InputSession::default(),
         }
     }
 
@@ -2159,6 +2163,7 @@ impl<'a> Server<'a> {
                         id: id.clone(),
                         fired: fired.clone(),
                     })],
+                    session: Some(&mut self.input_session),
                 };
                 run_tool(name, &args, &self.paths, &mut ctx)
             }
@@ -3572,6 +3577,41 @@ mod tests {
         // _meta の progressToken など、封筒の未知のキーは無視する
         let line = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "guide", "arguments": {}, "_meta": { META_VERSION: MODERN_VERSION, META_CLIENT_CAPS: {}, "progressToken": "p1", "traceparent": "00-x" } } }).to_string();
         assert_eq!(reply(&mut s, &line)["result"]["isError"], false);
+    }
+
+    /// 入力の道具の呼び出しは、サーバーが持つセッションの持ち越しに自分の入力の時刻を書く (session が実行器まで渡る)。
+    /// 実行器を通るが入力を送らない呼び出し (wait だけの run) は持ち越しを変えない (D-186)。close の免除そのものは
+    /// 模擬の時計で決まる実行器の層のテスト (run.rs) で撃つ (この経路の実行器は実の時計)
+    #[test]
+    fn mcp_input_call_records_session_carry() {
+        let dir = unique_temp_dir("mcp-carry");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        assert_eq!(s.input_session.carry(), Default::default());
+        let r = reply(&mut s, &call(1, "type", json!({ "text": "a" })));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(world.borrow().sent.len(), 1);
+        let after_type = s.input_session.carry();
+        assert!(after_type.end_ms.is_some(), "{after_type:?}");
+        assert!(!after_type.human_input_seen);
+        let r = reply(
+            &mut s,
+            &call(
+                2,
+                "run",
+                json!({ "actions": [{ "type": "wait", "ms": 1 }] }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(text_json(&r)["executed"], 1, "{r}");
+        assert_eq!(world.borrow().sent.len(), 1, "送っていない");
+        assert_eq!(
+            s.input_session.carry(),
+            after_type,
+            "入力の無い実行は変えない"
+        );
     }
 
     #[test]

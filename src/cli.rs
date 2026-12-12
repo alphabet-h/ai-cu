@@ -1047,6 +1047,9 @@ pub struct Context<'a> {
     pub surface: Surface,
     /// この呼び出しに足す停止要因 (MCP の取り消しなど。D-055)。実行のときに取り出す
     pub stops: Vec<Box<dyn StopSource>>,
+    /// 呼び出しをまたいで自分の入力の時刻を持ち越すセッション (D-186)。MCP の常駐だけが Some を渡す。
+    /// CLI と TUI は None
+    pub session: Option<&'a mut crate::runner::InputSession>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1560,6 +1563,8 @@ fn run_real(
                 0
             },
             skip_lead: false,
+            // MCP の常駐は自分の入力の時刻を呼び出しをまたいで持ち越す。CLI は None (D-186)
+            session: ctx.session.as_deref_mut(),
         },
         ctx.env,
         ctx.devices,
@@ -3159,6 +3164,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         dispatch(parse(args), &mut ctx)
     }
@@ -3184,6 +3190,7 @@ mod tests {
             host_pids,
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         dispatch(parse(args), &mut ctx)
     }
@@ -3555,6 +3562,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         match dispatch(parse(&["validate", "-"]), &mut ctx) {
             Outcome::Json { code, value, .. } => {
@@ -3619,6 +3627,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         assert_eq!(dispatch(parse(&["run", "-"]), &mut ctx).code(), Some(4));
         assert!(world.borrow().sent.is_empty());
@@ -3651,6 +3660,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         let o = dispatch(parse(&["run", "-"]), &mut ctx);
         assert_eq!(o.code(), Some(0), "{o:?}");
@@ -3678,6 +3688,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         let o = dispatch(parse(&["run", "-"]), &mut ctx);
         assert_eq!(o.code(), Some(0), "{o:?}");
@@ -3706,6 +3717,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         let o = dispatch(parse(&["run", "-"]), &mut ctx);
         assert_eq!(o.code(), Some(0), "{o:?}");
@@ -3743,6 +3755,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         match dispatch(parse(&["run", "-"]), &mut ctx) {
             Outcome::Json { code: 7, value, .. } => {
@@ -3782,6 +3795,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         assert_eq!(dispatch(parse(&["run", "-"]), &mut ctx).code(), Some(8));
         assert!(world.borrow().sent.is_empty());
@@ -4074,6 +4088,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         let o = dispatch(parse(args), &mut ctx);
         (o, images.written.len())
@@ -4667,6 +4682,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         assert_eq!(dispatch(parse(&["windows"]), &mut ctx).code(), Some(8));
     }
@@ -4734,6 +4750,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         match dispatch(parse(&["run", "-"]), &mut ctx) {
             Outcome::Json { code: 7, value, .. } => {
@@ -6241,6 +6258,7 @@ mod tests {
             host_pids: vec![],
             surface,
             stops: vec![],
+            session: None,
         };
         pixel(&policy, points, &mut ctx)
     }
@@ -6470,6 +6488,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         assert_eq!(dispatch(parse(&["pixel", "1,2"]), &mut ctx).code(), Some(8));
         assert!(world.borrow().capture_rects.is_empty());
@@ -6751,6 +6770,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         let args = [
             "click",
@@ -6804,6 +6824,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         let o = dispatch(parse(args), &mut ctx);
         (o, images)
@@ -7162,6 +7183,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         match dispatch(parse(&["run", "-"]), &mut ctx) {
             Outcome::Json { code: 0, value, .. } => {
@@ -8443,6 +8465,7 @@ mod tests {
                 host_pids: vec![],
                 surface: Surface::Cli,
                 stops: vec![],
+                session: None,
             };
             dispatch(parse(args), &mut ctx)
         };
@@ -8496,6 +8519,7 @@ mod tests {
             host_pids: vec![],
             surface: Surface::Cli,
             stops: vec![],
+            session: None,
         };
         let args = [
             "click",
