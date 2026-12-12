@@ -2300,6 +2300,13 @@ const HWND_NOTE: &str = "省略可。windows が返した hwnd (1 以上の整�
 /// `key` の記号のキーの 1 句 (D-171)。`ai-cu schema` と MCP の `key` と `run` の `key` の説明が使う
 pub(crate) const KEY_SYMBOL_NOTE: &str = "記号のキーは仮想キーの名前で書く: plus、minus、comma、period (どの配列でもその記号の刻印のあるキー)、oem1〜oem8、oem102 (配列で字が変わる)、テンキーの add、subtract、multiply、divide。plus は Shift なしでは US で =、JIS で ; を打つので、字の + は shift+plus か type で入れる (組み合わせの + のキーは ctrl+plus のように書き、ctrl++ とは書けない)";
 
+/// `key_down` / `key_up` の `keys` の説明 (D-189)。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
+pub(crate) const KEY_HOLD_NOTE: &str = "修飾キーを含まない 1 キー (例 enter)。run の中だけ。同じ run の key_up で離す (終わり・失敗・停止でも離す)";
+
+/// `key_down` で押したままの間に書けない操作の列 (D-189)。正は `validate` の `check_key_holds`。
+/// `ai-cu schema` の備考と MCP の `run` の `key_down` の説明が使う (1 か所)
+pub(crate) const KEY_HOLD_BLOCKED_NOTE: &str = "同じキーの押下 (key、type の改行・タブ)、Alt を含む key、focus・close・resize・minimize・restore・click・double_click・drag";
+
 /// `click` / `double_click` の `modifiers` の但し書き (D-137)。`ai-cu schema` と MCP の `modifiers` の説明が使う (1 か所)
 pub(crate) const CLICK_MODIFIERS_NOTE: &str =
     "修飾キーは前面の窓に届くので、前面も許可された窓であること。ctrl と alt の組は断る";
@@ -2329,6 +2336,8 @@ pub fn schema() -> Value {
             "scroll": { "clicks": "0 以外で絶対値 100 以下の整数。正で上 / 右 (1 = 1 ノッチ。1 ノッチずつ 20 ミリ秒空けて送る)", "horizontal": "真偽 (既定 false)", "x": "省略可 (y と組で、先にそこへ移動)", "y": "省略可" },
             "type": { "text": format!("文字列 (改行は Enter、タブは Tab、その他は KEYEVENTF_UNICODE)。{TYPE_IME_NOTE}"), "interval_ms": "文字と文字の間の待ち (既定 20、最大 1000。1 文字ずつ送る。0 は受け手が文字を落としうる)" },
             "key": { "keys": format!("組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)。{KEY_SYMBOL_NOTE}"), "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS) },
+            "key_down": { "keys": format!("押したままにするキー。{KEY_HOLD_NOTE}"), "備考": format!("押下 1 つを送り、後の待ちは無い。操作の種類 (許可の名前) は key で、deny.keys / allow.keys と組み込みの拒否はこのキーに掛かる。同時に {} キーまで。押したままの間は、{KEY_HOLD_BLOCKED_NOTE} を書けず、閉じ忘れ・重ねとともに検証で 3。押したままの間のキーの束は、key_down のときの前面のプロセスにだけ送る (違えば 7 target_changed)。止まったら後始末で離し、失敗の出力の最上位の released_keys に離したキーが入る (続けるなら残りの操作の先頭に key_down を足して送る)。強制終了と panic では離せない (D-189)", crate::script::MAX_HELD_KEYS), "例": { "type": "key_down", "keys": "enter" } },
+            "key_up": { "keys": format!("離すキー。{KEY_HOLD_NOTE}"), "備考": format!("key_down で押したままのキーを離す (押したままでなければ 3)。離しは許可のキーの規則に掛けない。後に {} ミリ秒待つ (D-189)", crate::plan::KEY_SETTLE_MS) },
             "wait": { "ms": "待つミリ秒 (最大 600000)" },
             "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と一緒なら region はその窓の中の撮る範囲 (画面の座標)。窓に収まらなければ終了コード 12 (reason region_outside_window))", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": format!("保存する画像の縮尺 (0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数。既定 1)。2 以上は最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)"), "max_edge": format!("長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る。拡大 (scale が 2 以上) は、長辺が max_edge (無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない"), "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下)。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
             "focus": { "process": "実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回す。権限で断られれば 7) を SetForegroundWindow で前面にする。既に前面なら何もしない。最小化は復元しない (restore で戻してから focus する)。人が操作中 (capture.min_idle_ms) なら 10。できなければ終了コード 11 (何も送らない)。成功の出力の focused に、前面にしたウィンドウが入る。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、focused の title は null", "hwnd": HWND_NOTE },
@@ -4965,6 +4974,32 @@ mod tests {
         // restore の項目の例も 1 操作として読める (D-182)
         let restore = json!({ "version": 1, "actions": [s["actions"]["restore"]["例"].clone()] });
         assert!(Script::from_json(&restore.to_string()).is_ok(), "{restore}");
+    }
+
+    /// key_down / key_up (D-189) は操作の種類 (ActionKind) に無い型の名前なので、別に見る。keys の説明は
+    /// 修飾キーを含まないことと run の中だけであることを言い、key_down の例と key_up の対は操作列として読める
+    #[test]
+    fn schema_lists_key_down_and_key_up() {
+        let s = schema();
+        for name in ["key_down", "key_up"] {
+            let keys = s["actions"][name]["keys"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{name} が無い"));
+            assert!(keys.contains("修飾キー"), "{name}: {keys}");
+            assert!(keys.contains("run の中だけ"), "{name}: {keys}");
+        }
+        let down = s["actions"]["key_down"]["例"].clone();
+        let pair =
+            json!({ "version": 1, "actions": [down, { "type": "key_up", "keys": "enter" }] });
+        let script = Script::from_json(&pair.to_string()).unwrap();
+        assert_eq!(
+            script
+                .actions
+                .iter()
+                .map(|a| a.type_name())
+                .collect::<Vec<_>>(),
+            ["key_down", "key_up"]
+        );
     }
 
     /// 一手ずつの操作 (D-052): 操作ごとのサブコマンドは、1 操作の操作列に組み立てられる (JSON の書式と同じ意味)
