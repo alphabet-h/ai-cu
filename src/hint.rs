@@ -353,10 +353,10 @@ pub const TARGET_CHANGED_HINT: &str = "途中まで送った。入力の途中�
 /// 操作の途中で前面が別のプロセスに変わった (MCP。D-100)
 const MCP_TARGET_CHANGED_HINT: &str = "途中まで送った。入力の途中で前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、最初の窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、focus の道具で対象を前面にしてから残りだけを送る (run なら先頭に focus)。操作ごと送り直すと二重に入る";
 
-/// 予告の間に人の入力があった (CLI。D-093)
-pub const LEAD_USER_ACTIVE_HINT: &str = "何も送っていない。予告の間 (画面の縁に枠を出してから動かすまで) に人がマウスかキーボードに触れたので止めた。人が離れるのを数秒待って 1 回だけやり直し、続くなら人間に確かめる";
-/// 予告の間に人の入力があった (MCP。D-093)。待つ時間は `status` の `retry_after_ms`
-const MCP_LEAD_USER_ACTIVE_HINT: &str = "何も送っていない。予告の間 (画面の縁に枠を出してから動かすまで) に人がマウスかキーボードに触れたので止めた。status の道具の retry_after_ms だけ待って 1 回だけやり直し、だめなら人間に確かめる";
+/// 予告の間に人の入力が続き、上限まで静かにならなかった (CLI。D-093、D-184)
+pub const LEAD_USER_ACTIVE_HINT: &str = "何も送っていない。予告の間 (画面の縁に枠を出してから動かすまで) に人のマウスかキーボードの入力が続き、上限 (indicator.lead_max_ms) まで静かにならなかったので止めた。人が離れてから 1 回だけやり直し、続くなら人間に確かめる";
+/// 予告の間に人の入力が続き、上限まで静かにならなかった (MCP。D-093、D-184)。待つ時間は `status` の `retry_after_ms`
+const MCP_LEAD_USER_ACTIVE_HINT: &str = "何も送っていない。予告の間 (画面の縁に枠を出してから動かすまで) に人のマウスかキーボードの入力が続き、上限 (indicator.lead_max_ms) まで静かにならなかったので止めた。status の道具の retry_after_ms だけ待って 1 回だけやり直し、だめなら人間に確かめる";
 
 /// フォーカスがパスワード欄 (CLI。D-090)
 pub const PASSWORD_FIELD_HINT: &str = "何も送っていない。キーと文字の届く先 (フォーカス) がパスワード欄なので断った。パスワードは AI が打たず、人間に打ってもらう。Enter や Tab などのキーもこの欄では断るので、送信やフォーカスの移動はボタンや別の要素をクリックして行う (位置は `ai-cu find` で確かめる)。打たせてよいなら、人間が設定の general.password_input を true にする (error.fix の文をそのまま人間に伝える。設定は自分で書き換えない)";

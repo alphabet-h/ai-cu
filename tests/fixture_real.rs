@@ -5513,7 +5513,7 @@ fn fixture_real_fixture_frame_follows_open_and_drop() {
 /// 予告の間の長さ (設定の `indicator.lead_ms`)。方針・断言・時刻はこれから導く
 const LEAD_MS: u64 = 1500;
 /// 自分の枠が見えてから入力を送るまで (猶予の 400 ms 後。予告の終わりの 800 ms 前)
-const LEAD_SEND_AFTER_MS: u64 = run::LEAD_INPUT_GRACE_MS + 400;
+const LEAD_SEND_AFTER_MS: u64 = 700;
 /// 実行の後に枠を残す時間 (止められた実行はすぐ消え、ふつうの終わりは残るのを見分ける)
 const LEAD_LINGER_MS: u64 = 5000;
 

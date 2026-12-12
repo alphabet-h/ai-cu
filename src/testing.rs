@@ -224,9 +224,9 @@ pub struct World {
     pub windows_at_after_point_read: Option<Vec<(Rect, WindowInfo)>>,
     /// Some(t) なら、`idle_ms` は固定の `idle_ms` の代わりに `now_ms - t` を返す (最後の入力の時刻。D-093)
     pub last_input_at_ms: Option<u64>,
-    /// Some(t) なら、時計が t を過ぎた後の `idle_ms` の読みで `last_input_at_ms` を t にする
-    /// (予告の間に人が触れたことを模す。t はモックの時計の時刻。D-093)
-    pub input_at_lead_ms: Option<u64>,
+    /// 人の入力の時刻の列 (モックの時計の時刻。順は問わない)。`idle_ms` の読みで、今の時刻以前で最も新しい時刻が
+    /// `last_input_at_ms` より新しければそれにする (予告の間に人が触れ続けることを模す。D-093、D-184)
+    pub inputs_at_ms: Vec<u64>,
     /// `MockIndicator::shown_for_ms` が返すもの (D-093)。既定は `Some(u64::MAX)` (枠が十分前から出ている = 予告を省く)
     pub indicator_shown_for: Option<u64>,
     /// `shown_for_ms` が読まれた回数
@@ -444,7 +444,7 @@ impl World {
             point_password_after_calls: None,
             windows_at_after_point_read: None,
             last_input_at_ms: None,
-            input_at_lead_ms: None,
+            inputs_at_ms: Vec::new(),
             indicator_shown_for: Some(u64::MAX),
             indicator_reads: 0,
             shows: Vec::new(),
@@ -741,9 +741,9 @@ impl Desktop for MockDesktop {
         if let Some(e) = &w.idle_ms_err {
             return Err(e.clone());
         }
-        // 予告の間の人の入力 (D-093): 時計がその時刻を過ぎていれば、最後の入力をその時刻にする
-        if let Some(t) = w.input_at_lead_ms
-            && w.now_ms >= t
+        // 人の入力の列 (D-093、D-184): 今の時刻以前で最も新しい時刻を最後の入力にする (古くは戻さない)
+        let now = w.now_ms;
+        if let Some(t) = w.inputs_at_ms.iter().copied().filter(|&t| t <= now).max()
             && w.last_input_at_ms.is_none_or(|last| last < t)
         {
             w.last_input_at_ms = Some(t);
