@@ -355,6 +355,7 @@ impl Desktop for Win32Desktop {
         process: &str,
         title: Option<&str>,
         admit: &dyn Fn(&WindowInfo) -> bool,
+        prefer_minimized: bool,
     ) -> Result<Option<TopWindow>, BackendError> {
         focus_allowed(self.fixture_hwnd, &ProcessEnv)?;
         // フィクスチャ専用では候補をフィクスチャだけにする (ツールウィンドウなので一覧には出ない)
@@ -369,6 +370,7 @@ impl Desktop for Win32Desktop {
             title,
             admit,
             &|w| win32::window::looks_popup(w.info.hwnd),
+            prefer_minimized,
         ))
     }
 

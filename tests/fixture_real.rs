@@ -1855,6 +1855,142 @@ fn fixture_real_minimize_front_minimizes() {
     );
 }
 
+/// `restore` の操作 1 つの JSON (D-182)。題名の一部 `fixture {name}` で名指しする
+fn restore_action(name: &str) -> String {
+    let exe_name = test_exe_name();
+    format!(r#"{{"type":"restore","process":"{exe_name}","title":"fixture {name}"}}"#)
+}
+
+/// フィクスチャを `minimize` で最小化し、最小化に届いたことを確かめる (restore の実機テストの前提)
+fn minimize_fixture(f: &Fixture, name: &str) {
+    let r = f.execute(&minimize_action(name)).expect("前提の minimize");
+    assert_eq!(r.minimized.len(), 1, "{:?}", r.minimized);
+    assert!(fixture_minimized(f), "前提: 最小化された (IsIconic)");
+}
+
+/// 実装置の `show_window` の `SW_SHOWNOACTIVATE` (D-182) の配線を通す: restore は前面を変えずに戻す。
+/// 同じプロセスの 2 つのフィクスチャ A と B を開き、A を最小化して B を前面にする (同じプロセスなので restore の前面の
+/// 条件を通る)。A を `restore` すると A は最小化でなくなり、前面は B のまま。続く `focus` で A を前面にできる。入力は送らない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_restore_restores_without_changing_foreground() {
+    let a = Fixture::open("restore-a");
+    let b = Fixture::open_at("restore-b", 700);
+    minimize_fixture(&a, "restore-a");
+    b.activate();
+    assert!(b.is_foreground(), "B が前面");
+    a.win.clear_events();
+    let r = a
+        .execute(&restore_action("restore-a"))
+        .expect("最小化の窓の restore");
+    assert_eq!(r.executed, 1);
+    assert_eq!(r.restored.len(), 1, "{:?}", r.restored);
+    let info = &r.restored[0];
+    assert_eq!(info.hwnd, a.win.hwnd());
+    let minimized = fixture_minimized(&a);
+    let fg_same = b.is_foreground();
+    println!(
+        "FIXTURE restore changed={} reached={} minimized={minimized} fg_same={fg_same}",
+        info.changed, info.reached
+    );
+    assert!(info.changed && info.reached, "{info:?}");
+    assert!(!minimized, "A は最小化でない (IsIconic が偽)");
+    assert!(
+        fg_same,
+        "前面は B のまま (SW_SHOWNOACTIVATE は前面を変えない)"
+    );
+    assert!(
+        a.win.events().is_empty(),
+        "入力は送らない: {:?}",
+        a.win.events()
+    );
+    // 前面にするのは続く focus
+    let exe_name = test_exe_name();
+    let r = a
+        .execute(&format!(
+            r#"{{"type":"focus","process":"{exe_name}","title":"fixture restore-a"}}"#
+        ))
+        .expect("戻した窓の focus");
+    assert_eq!(r.focused.len(), 1, "{:?}", r.focused);
+    assert!(
+        a.wait_foreground(Duration::from_secs(1)),
+        "focus の後は A が前面"
+    );
+    println!("FIXTURE restore focus foreground={}", a.is_foreground());
+}
+
+/// 最大化から最小化された窓を `restore` (`SW_SHOWNOACTIVATE`) で戻すと、最大化に戻るかを測る (D-182)。
+/// 断言は最小化でないことだけ。結果の `maximized` と `IsZoomed` の読みを println する。
+/// 最大化したフィクスチャは主画面を覆うので、テストの終わりに閉じる (drop)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_restore_from_maximized() {
+    let a = Fixture::open("restore-max-a");
+    let b = Fixture::open_at("restore-max-b", 700);
+    assert!(a.win.maximize(), "前提: A が最大化された (IsZoomed)");
+    minimize_fixture(&a, "restore-max-a");
+    b.activate();
+    assert!(b.is_foreground(), "B が前面");
+    let r = a
+        .execute(&restore_action("restore-max-a"))
+        .expect("最大化から最小化された窓の restore");
+    assert_eq!(r.restored.len(), 1, "{:?}", r.restored);
+    let info = &r.restored[0];
+    let g = window::geometry(a.win.hwnd())
+        .expect("窓の読み")
+        .expect("窓がある");
+    println!(
+        "FIXTURE restore-max maximized={} zoomed={} minimized={} changed={} reached={} fg_same={} fg_a={}",
+        info.maximized,
+        g.maximized,
+        g.minimized,
+        info.changed,
+        info.reached,
+        b.is_foreground(),
+        a.is_foreground()
+    );
+    assert!(info.changed && info.reached, "{info:?}");
+    assert!(!g.minimized, "A は最小化でない (IsIconic が偽)");
+    drop(b);
+    drop(a);
+}
+
+/// 前面がフィクスチャのプロセス以外 (テストを走らせる端末など) のとき、`restore` は送らずに 7 `front_elsewhere` で断る
+/// (D-182)。A を最小化して B を閉じ、前面がこのプロセスの窓でなくなった状態で restore する。前面がこのプロセスの
+/// 窓のまま (前面を作れない環境) なら、その旨を println して通す
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_restore_refuses_when_front_is_other_app() {
+    let a = Fixture::open("restore-else-a");
+    let b = Fixture::open_at("restore-else-b", 700);
+    b.activate();
+    minimize_fixture(&a, "restore-else-a");
+    drop(b);
+    // B を閉じた後の前面の移りは非同期でありうるので、少し待つ
+    let own = std::process::id();
+    let front_is_own = || window::foreground().is_some_and(|w| w.pid == own);
+    let start = Instant::now();
+    while front_is_own() && start.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if front_is_own() {
+        println!("FIXTURE restore-else skipped: 前面がこのプロセスの窓のまま (前面を作れない環境)");
+        return;
+    }
+    let e = a
+        .execute(&restore_action("restore-else-a"))
+        .expect_err("別のアプリが前面なら断る");
+    let minimized = fixture_minimized(&a);
+    println!(
+        "FIXTURE restore-else exit={} reason={:?} minimized={minimized}",
+        e.kind.exit_code(),
+        e.reason
+    );
+    assert_eq!(e.kind.exit_code(), 7, "{e}");
+    assert_eq!(e.reason, Some(reason::FRONT_ELSEWHERE), "{e}");
+    assert!(minimized, "A は最小化のまま");
+}
+
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_screenshot_of_fixture_region_only() {
@@ -4374,7 +4510,7 @@ fn fixture_real_wait_for_sees_fixture_window_and_element_and_times_out_on_absenc
     let desktop = Win32Desktop::for_fixture(f.scope());
     let started = Instant::now();
     let w = desktop
-        .find_window(&exe_name, Some(title), &|_| true)
+        .find_window(&exe_name, Some(title), &|_| true, false)
         .expect("find_window")
         .expect("フィクスチャ");
     let q = ElementQuery {

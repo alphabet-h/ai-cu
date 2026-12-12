@@ -232,6 +232,8 @@ pub enum FirstBatch {
     Resize,
     /// 先頭が `minimize` (対象を最小化する。対象が前面なら前面が次の窓に移る。D-182)
     Minimize,
+    /// 先頭が `restore` (前面は変えず、最小化の窓を戻す。前面が起動した側か対象と同じアプリのときだけ。D-182)
+    Restore,
 }
 
 /// 事前検査の結果 (TUI の確認の画面の材料)。装置には触れていない。
@@ -252,6 +254,8 @@ pub struct PreflightReport {
     pub resizes: usize,
     /// `minimize` の数 (窓を最小化する。D-182)
     pub minimizes: usize,
+    /// `restore` の数 (最小化の窓を戻す。D-182)
+    pub restores: usize,
     /// `clipboard` の数 (クリップボードに文字を置く。D-157)
     pub clipboards: usize,
     /// 判定に使った層の出所 (床と追加の層)
@@ -279,6 +283,7 @@ impl PreflightReport {
         let closes = count(|s| matches!(s, Step::Close { .. }));
         let resizes = count(|s| matches!(s, Step::Resize { .. }));
         let minimizes = count(|s| matches!(s, Step::Minimize { .. }));
+        let restores = count(|s| matches!(s, Step::Restore { .. }));
         let clipboards = count(|s| matches!(s, Step::Clipboard { .. }));
         PreflightReport {
             path: path.to_path_buf(),
@@ -291,6 +296,7 @@ impl PreflightReport {
             closes,
             resizes,
             minimizes,
+            restores,
             clipboards,
             layer_sources: policy.layers.iter().map(|l| l.source.clone()).collect(),
             max_duration_ms: policy.max_duration_ms(),
@@ -359,6 +365,7 @@ fn summarize(v: &Validation) -> (usize, Option<FirstBatch>, u64, usize) {
         Step::Close { .. } => Some(FirstBatch::Close),
         Step::Resize { .. } => Some(FirstBatch::Resize),
         Step::Minimize { .. } => Some(FirstBatch::Minimize),
+        Step::Restore { .. } => Some(FirstBatch::Restore),
         // clipboard は前面にも束の届く先にも関わらないので読み飛ばし、続く束を first_batch にする (勧める順
         // [clipboard, key ctrl+v] でもキーの注意を消さない。D-157)
         Step::Clipboard { .. } => None,

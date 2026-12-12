@@ -35,8 +35,8 @@ pub const ELEVATED_HINT: &str = "何も送っていない。管理者権限の�
 pub const SELF_WINDOW_HINT: &str = "何も送っていない。届く先が ai-cu を動かしている端末のウィンドウなので送らない。カウントダウンの間に対象のウィンドウを前面にするか、操作列の先頭に対象への focus を入れる";
 /// focus: 対象が見つからない (D-050)
 pub const FOCUS_NOT_FOUND_HINT: &str = "何も送っていない。その実行ファイル名 (と題名) の見えているウィンドウが無い。`ai-cu windows` で名前と題名を確かめる。起動した直後なら数秒待って `windows` を見直す";
-/// focus: 対象が最小化されている (復元はしない)
-pub const FOCUS_MINIMIZED_HINT: &str = "何も送っていない。対象は最小化されている。ai-cu は復元しない (人が別のアプリを使っていても前面を奪えてしまうため)。人間に復元してもらう";
+/// focus: 対象が最小化されている (focus は復元しない。次の手は restore してから focus。D-182)
+pub const FOCUS_MINIMIZED_HINT: &str = "何も送っていない。対象は最小化されている。focus は復元しない (人が別のアプリを使っていても前面を奪えてしまうため)。restore で前面を変えずに戻してから focus し直す。restore が front_elsewhere で断られたら、人間に戻してもらい、windows で確かめてから focus し直す";
 /// focus: Windows が前面の切り替えを断った
 pub const FOCUS_REFUSED_HINT: &str = "何も送っていない。Windows が前面の切り替えを断った (人が別のアプリを使っている)。繰り返さず、人間に対象を前面に出してもらう。タスクバーや Alt+Tab、他のツールで前面にしようとしない";
 /// focus: 対象が許可されていない
@@ -621,9 +621,12 @@ fn resolve_capture_window_parts(
     let shown = capture_target_shown(target);
     // 述語を通る窓だけから探す (D-139)。通らない窓の有無と題名は、結果に表れない
     let w = desktop
-        .find_window(&target.process, target.title.as_deref(), &|w| {
-            named_target_admitted(policy, w, host_pids, self_hwnd, target.hwnd)
-        })
+        .find_window(
+            &target.process,
+            target.title.as_deref(),
+            &|w| named_target_admitted(policy, w, host_pids, self_hwnd, target.hwnd),
+            false,
+        )
         .map_err(backend_error)?
         .ok_or_else(|| {
             AppError::new(
@@ -641,7 +644,9 @@ fn resolve_capture_window_parts(
         _ => {
             let err = AppError::new(
                 ErrorKind::WindowNotFound,
-                format!("撮る対象のウィンドウは最小化されている ({shown})。ai-cu は復元しない"),
+                format!(
+                    "撮る対象のウィンドウは最小化されている ({shown})。撮影は復元しない (restore で戻せる)"
+                ),
             );
             return Err(if allowed.is_ok() {
                 err.with_detail(found())
@@ -923,6 +928,9 @@ pub struct RunReport {
     /// `minimize` で最小化したウィンドウ (操作の順。D-182)。無ければ出力に出さない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub minimized: Vec<ShowInfo>,
+    /// `restore` で最小化から戻したウィンドウ (操作の順。D-182)。無ければ出力に出さない
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restored: Vec<ShowInfo>,
     /// `clipboard` で文字を置いた記録 (操作の順。D-157)。無ければ出力に出さない。置いた文は入れない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub clipboard: Vec<ClipboardInfo>,
@@ -1031,7 +1039,7 @@ pub struct ShowInfo {
     pub title: Option<String>,
     /// 要求を送ったか。偽なら、もう目的の状態だったので何も送っていない
     pub changed: bool,
-    /// 最後の読みで目的の状態 (minimize なら最小化) か。偽ならアプリが拒んだか、上限 (1000 ms) までに届かなかった
+    /// 最後の読みで目的の状態 (minimize なら最小化、restore なら最小化でない) か。偽ならアプリが拒んだか、上限 (1000 ms) までに届かなかった
     pub reached: bool,
     /// 最後の読みで最大化されているか (`IsZoomed`)
     pub maximized: bool,
@@ -1736,6 +1744,7 @@ struct Ctx<'h> {
     waited: Vec<WaitInfo>,
     resized: Vec<ResizeInfo>,
     minimized: Vec<ShowInfo>,
+    restored: Vec<ShowInfo>,
     clipboard: Vec<ClipboardInfo>,
     /// run の残りの `trace` の名前の文字数 (始めは `MAX_TRACE_CHARS`)。trace つきの wait_for が記録を返すたびに、
     /// 残した件の名前の文字数を引く (D-169)
@@ -1755,6 +1764,7 @@ impl Ctx<'_> {
             waited: std::mem::take(&mut self.waited),
             resized: std::mem::take(&mut self.resized),
             minimized: std::mem::take(&mut self.minimized),
+            restored: std::mem::take(&mut self.restored),
             clipboard: std::mem::take(&mut self.clipboard),
             elapsed_ms: now_ms.saturating_sub(self.start_ms),
             error_shot: None,
@@ -1774,7 +1784,7 @@ struct ResizeSpec<'a> {
     area: ResizeArea,
 }
 
-/// `minimize` (と `restore`) の名指し (`Step::Minimize` のフィールドの借用。D-182)
+/// `minimize` と `restore` の名指し (`Step::Minimize` / `Step::Restore` のフィールドの借用。D-182)
 struct NamedTarget<'a> {
     process: &'a str,
     title: Option<&'a str>,
@@ -1939,7 +1949,7 @@ impl Executor<'_> {
     /// `execute_with` に加えて、失敗の次の手 (hint) の文を `opts.surface` (CLI か MCP か) で選び (D-056)、
     /// 画面を変える操作の前に枠と予告の間を入れる (D-093。残す時間と予告の省略は `opts`)。
     /// 判定と送るものは `surface` に依らない。
-    /// 画面を変える操作 (入力のバッチ、focus、close、resize、minimize、clipboard) を含む実行は、検証の後で入力の錠 (別の ai-cu との排他) を取ってから
+    /// 画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard) を含む実行は、検証の後で入力の錠 (別の ai-cu との排他) を取ってから
     /// 操作の前の判定に進み、成否によらず終わりに解く (D-113)
     pub fn execute_on(
         &mut self,
@@ -1961,6 +1971,7 @@ impl Executor<'_> {
                     | Step::Close { .. }
                     | Step::Resize { .. }
                     | Step::Minimize { .. }
+                    | Step::Restore { .. }
                     | Step::Clipboard { .. }
             )
         });
@@ -2045,14 +2056,16 @@ impl Executor<'_> {
         } = *opts;
         // 操作に入る前の読み取りの判定 (D-066)。順は ロック・セーバー (14) → 押されたままのキー (10) → カーソル。
         // ここの失敗は何も送る前なので、進み具合 (D-065) は付けない。入力デスクトップの判定は、途中の撮影と
-        // focus のステップの直前にも同じ関数で通す (run_plans。D-067)
+        // focus と restore のステップの直前にも同じ関数で通す (run_plans。D-067、D-182)
         let steps = || v.plans.iter().flatten();
-        // 画面の待ち (D-081) は撮影の仲間: ロック中に走らせるとロック画面を撮り続けて落ち着いたと返る
+        // 画面の待ち (D-081) は撮影の仲間: ロック中に走らせるとロック画面を撮り続けて落ち着いたと返る。
+        // restore は前面を読んで判定するので、ロック中は待てる 14 にする (前面が読めず front_elsewhere の誤った理由にしない。D-182)
         let needs_desktop = steps().any(|s| {
             matches!(
                 s,
                 Step::Batch { .. }
                     | Step::Focus { .. }
+                    | Step::Restore { .. }
                     | Step::Capture { .. }
                     | Step::WaitScreen { .. }
             )
@@ -2070,13 +2083,13 @@ impl Executor<'_> {
                 state.prev = Some(cursor);
                 state.expected = Some(cursor);
             }
-            // close、resize、clipboard、wait、wait_for だけの操作列は、入力デスクトップが使えない (ロック中) ときもマウスの監視なしで進む。
+            // close、resize、minimize、clipboard、wait、wait_for だけの操作列は、入力デスクトップが使えない (ロック中) ときもマウスの監視なしで進む。
             // 読めるようになったら check_stop が監視を始める (D-066、D-068)
             Err(BackendError::DesktopUnavailable(_)) if !needs_desktop => {}
             Err(e) => return Err(backend_error(e)),
         }
-        // 枠と予告の間 (D-093)。画面を変える操作 (入力のバッチ、focus、close、resize、clipboard) があり、始めのカーソルが読めた
-        // (マウスの監視がある) ときだけ。ロック中に監視なしで始まる close や resize や clipboard だけの操作列では出さない
+        // 枠と予告の間 (D-093)。画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard) があり、始めのカーソルが読めた
+        // (マウスの監視がある) ときだけ。ロック中に監視なしで始まる close や resize や minimize や clipboard だけの操作列では出さない
         let shown = changes_screen && self.policy.indicator_enabled() && state.prev.is_some();
         if shown {
             let lead_ms = self.policy.indicator_lead_ms();
@@ -2128,6 +2141,7 @@ impl Executor<'_> {
             waited: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
+            restored: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -2393,6 +2407,21 @@ impl Executor<'_> {
                         };
                         self.minimize(i, &target, state, ctx).map_err(|e| e.at(i))?
                     }
+                    Step::Restore {
+                        process,
+                        title,
+                        hwnd,
+                    } => {
+                        // ロックの幕の間の restore が前面の読みで 7 (front_elsewhere) にならないよう、focus と同じく
+                        // 直前にも判定を通す (D-067、D-182)
+                        self.check_input_desktop().map_err(|e| e.at(i))?;
+                        let target = NamedTarget {
+                            process,
+                            title: title.as_deref(),
+                            hwnd: *hwnd,
+                        };
+                        self.restore(i, &target, state, ctx).map_err(|e| e.at(i))?
+                    }
                     // close と同じく入力を送らないので、入力デスクトップの判定は通さない (D-157)
                     Step::Clipboard { text, chars, lines } => self
                         .clipboard(i, text, (*chars, *lines), state, ctx)
@@ -2458,7 +2487,7 @@ impl Executor<'_> {
     }
 
     /// 入力デスクトップが使えなければ 14 (D-066、D-067)。読み取りの失敗は `backend_error` (多くは 8)。
-    /// 操作に入る前の 1 回と、途中の撮影と focus のステップの直前に呼ぶ (入力のバッチと停止の確認では呼ばない)
+    /// 操作に入る前の 1 回と、途中の撮影と focus と restore のステップの直前に呼ぶ (入力のバッチと停止の確認では呼ばない)
     fn check_input_desktop(&self) -> Result<(), AppError> {
         let state = self.desktop.input_desktop().map_err(backend_error)?;
         match input_desktop_error(&state) {
@@ -2928,7 +2957,7 @@ impl Executor<'_> {
         let admit = |w: &WindowInfo| named_target_admitted(policy, w, host_pids, self_hwnd, hwnd);
         let Some(w) = self
             .desktop
-            .find_window(process, title, &admit)
+            .find_window(process, title, &admit, false)
             .map_err(backend_error)?
         else {
             return Err(AppError::new(
@@ -2949,7 +2978,9 @@ impl Executor<'_> {
         if w.minimized {
             return Err(AppError::new(
                 ErrorKind::FocusFailed,
-                format!("対象 ({describe}) は最小化されている。ai-cu は復元しない"),
+                format!(
+                    "対象 ({describe}) は最小化されている。focus は復元しない (restore で戻せる)"
+                ),
             )
             .with_reason(reason::MINIMIZED)
             .with_hint(hint(Hint::FocusMinimized, ctx.surface)));
@@ -2978,7 +3009,7 @@ impl Executor<'_> {
         // 補助プロセスを使ったときは、その後にもう一度確かめる (補助の間に閉じられることがある)
         // 取り直しも同じ述語で探す (前に出てきた許可の外の窓を「対象が閉じられた」の根拠にしない。D-139)
         let still_there = |d: &dyn Desktop| -> Result<bool, AppError> {
-            Ok(d.find_window(process, title, &admit)
+            Ok(d.find_window(process, title, &admit, false)
                 .map_err(backend_error)?
                 .is_some_and(|again| {
                     again.info.hwnd == w.info.hwnd && again.info.pid == w.info.pid
@@ -3189,9 +3220,12 @@ impl Executor<'_> {
         let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
         let Some(w) = self
             .desktop
-            .find_window(process, Some(title), &|w| {
-                named_target_admitted(policy, w, host_pids, self_hwnd, hwnd)
-            })
+            .find_window(
+                process,
+                Some(title),
+                &|w| named_target_admitted(policy, w, host_pids, self_hwnd, hwnd),
+                false,
+            )
             .map_err(backend_error)?
         else {
             return Err(not_found(format!(
@@ -3271,8 +3305,8 @@ impl Executor<'_> {
     /// 操作中 (`capture.min_idle_ms`) なら 10。`refusal` は文の結び (「閉じない」など)、`hints` は (無効, 操作中) の次の手。
     /// `own_input_end_ms` は同じ実行で自分の入力の束を送り終えた時刻 (人の入力を見た実行では None。
     /// `State::own_input_exemption`)。その後に入力が無ければ (`own_input_is_last`) 操作中に数えない (D-172)。
-    /// 2 つの判定は `refuse_if_disabled` と `refuse_if_user_active` で、minimize は前面の読みを自分で持つので
-    /// それらを直に呼ぶ (D-182)
+    /// 2 つの判定は `refuse_if_disabled` と `refuse_if_user_active` で、minimize は前面の読みを自分で持ち、restore は無操作を
+    /// 前面によらず掛けるので、それらを直に呼ぶ (D-182)
     fn refuse_if_disabled_or_active(
         &self,
         w: &WindowInfo,
@@ -3360,7 +3394,7 @@ impl Executor<'_> {
 
     /// 許可されたウィンドウの大きさを変える (D-150)。入力は送らず、前面も Z 順も変えないので、前面のガードは掛けない。
     /// close と同じ順で探して判定し (名指しの候補、`check_window`、無効、無操作)、最小化・最大化の窓は 7 で断る
-    /// (ai-cu は元に戻さない)。大きさの読みが壊れている (中身か枠が外側より大きい) か、論理の指定で画面の DPI が
+    /// (resize は元に戻さない。最小化は restore で戻せる。D-182)。大きさの読みが壊れている (中身か枠が外側より大きい) か、論理の指定で画面の DPI が
     /// 読めなければ 8、換算後が上限を超えれば 3 で、どれも何も送らない。外側の大きさは今の実測の差
     /// (外側 − 基準) を狙いに足して逆算する。要求を置いた後は `RESIZE_SETTLE_MS` まで `STOP_POLL_MS` ごとに読み直し、
     /// 基準が狙いに届けば抜ける。届かなくても成功のまま `exact: false` で、最後の読みを `resized` に残す
@@ -3384,9 +3418,12 @@ impl Executor<'_> {
         let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
         let Some(w) = self
             .desktop
-            .find_window(process, title, &|w| {
-                named_target_admitted(policy, w, host_pids, self_hwnd, hwnd)
-            })
+            .find_window(
+                process,
+                title,
+                &|w| named_target_admitted(policy, w, host_pids, self_hwnd, hwnd),
+                false,
+            )
             .map_err(backend_error)?
         else {
             return Err(not_found(format!(
@@ -3406,7 +3443,9 @@ impl Executor<'_> {
         // 最小化の判定は focus と同じ場所 (`TopWindow::minimized`)
         if w.minimized {
             return Err(window_state(
-                format!("対象 ({describe}) は最小化されている。ai-cu は元に戻さない"),
+                format!(
+                    "対象 ({describe}) は最小化されている。resize は元に戻さない (restore で戻せる)"
+                ),
                 reason::MINIMIZED,
             ));
         }
@@ -3422,7 +3461,9 @@ impl Executor<'_> {
         // 探した後に最小化された窓へは送らない (上の `TopWindow::minimized` と 2 重の確認)
         if g.minimized {
             return Err(window_state(
-                format!("対象 ({describe}) は最小化されている。ai-cu は元に戻さない"),
+                format!(
+                    "対象 ({describe}) は最小化されている。resize は元に戻さない (restore で戻せる)"
+                ),
                 reason::MINIMIZED,
             ));
         }
@@ -3574,9 +3615,12 @@ impl Executor<'_> {
         let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
         let Some(w) = self
             .desktop
-            .find_window(process, title, &|w| {
-                named_target_admitted(policy, w, host_pids, self_hwnd, hwnd)
-            })
+            .find_window(
+                process,
+                title,
+                &|w| named_target_admitted(policy, w, host_pids, self_hwnd, hwnd),
+                false,
+            )
             .map_err(backend_error)?
         else {
             return Err(not_found(format!(
@@ -3685,6 +3729,160 @@ impl Executor<'_> {
         };
         ctx.minimized
             .push(info(true, last.minimized, last.maximized));
+        Ok(())
+    }
+
+    /// 最小化された許可のウィンドウを、前面を変えずに戻す (`SW_SHOWNOACTIVATE`。D-182)。入力は送らない。minimize と
+    /// 同じ順で探して判定する (名指しの候補は最小化の窓を先に選ぶ)。最小化でなければ何も送らず成功 (`changed: false`。
+    /// 最大化は解かない)。前面が ai-cu を起動した側 (`host_pids`) か対象と同じプロセスの窓でなければ (前面が無いときも)
+    /// 7 (`front_elsewhere`)。応答しない窓は 7 (`not_responding`)、無効な窓は 7 (`target_disabled`)、人が操作中なら
+    /// 前面によらず 10。要求を置いた後は `SHOW_SETTLE_MS` まで `STOP_POLL_MS` ごとに読み直し、最小化でなくなれば抜ける。
+    /// 届かなくても成功のまま `reached: false`
+    fn restore(
+        &mut self,
+        i: usize,
+        target: &NamedTarget<'_>,
+        state: &mut State,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), AppError> {
+        let surface = ctx.surface;
+        let not_found = |message: String| {
+            AppError::new(ErrorKind::WindowNotFound, message)
+                .with_hint(hint(Hint::RestoreNotFound, surface))
+        };
+        let (process, title, hwnd) = (target.process, target.title, target.hwnd);
+        // 題名での名指しは撮影の許可が要る (検証の守りの重ね。探す前に断る。D-152)
+        refuse_title_naming(self.policy, title.is_some())?;
+        // 名指しの候補は minimize と同じ (D-139、D-180)。同じプロセスに見える窓と最小化の窓があれば最小化の窓を選ぶ
+        let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
+        let Some(w) = self
+            .desktop
+            .find_window(
+                process,
+                title,
+                &|w| named_target_admitted(policy, w, host_pids, self_hwnd, hwnd),
+                true,
+            )
+            .map_err(backend_error)?
+        else {
+            return Err(not_found(format!(
+                "戻す対象が見つからない (process={process:?}, title={title:?}{})。{NAMED_WINDOW_SCOPE_NOTE}",
+                hwnd_shown(hwnd)
+            )));
+        };
+        // 戻してよい相手か。minimize と同じ判定 (設定、自分の端末、起動した側、管理者権限)
+        self.check_window(&w.info, ctx, "戻す対象", Hint::RestoreDenied)?;
+        // 撮影の許可が無ければ題名を外す (D-152)
+        let describe = target_label(policy, &w.info);
+        let Some(g) = self
+            .desktop
+            .window_geometry(w.info.hwnd)
+            .map_err(backend_error)?
+        else {
+            return Err(not_found(format!(
+                "対象 ({describe}) の状態を読む前に窓が消えた"
+            )));
+        };
+        let info = |changed: bool, reached: bool, maximized: bool| ShowInfo {
+            action_index: i,
+            hwnd: w.info.hwnd,
+            process: w.info.process.clone(),
+            title: shown_title(policy, &w.info),
+            changed,
+            reached,
+            maximized,
+        };
+        // 最小化でなければ何も送らない (べき等。最大化は解かない)
+        if !g.minimized {
+            ctx.restored.push(info(false, true, g.maximized));
+            return Ok(());
+        }
+        // 人が別のアプリを使っている間は窓を出さない。前面が起動した側 (端末) か、対象と同じプロセスの窓のときだけ
+        // 戻す (どちらも前面ロックの境界を越えない。D-050、D-182)。前面が無いときも断る
+        let fg = self.desktop.foreground_window().map_err(backend_error)?;
+        let front_ok = fg
+            .as_ref()
+            .is_some_and(|f| f.pid != 0 && (host_pids.contains(&f.pid) || f.pid == w.info.pid));
+        if !front_ok {
+            let is_host = fg.as_ref().is_some_and(|f| host_pids.contains(&f.pid));
+            let now = fg
+                .as_ref()
+                .map(|f| f.process.clone())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "(無し)".into());
+            return Err(AppError::new(
+                ErrorKind::ForegroundGuard,
+                format!(
+                    "前面 ({now}) が ai-cu を起動した側でも対象と同じプロセスでもないので、対象 ({describe}) を戻さない (人が別のアプリを使っている間に窓を出さない)"
+                ),
+            )
+            .with_reason(reason::FRONT_ELSEWHERE)
+            .with_detail(serde_json::json!({
+                "window": fg.as_ref().map(window_detail),
+                "foreground_is_host": is_host,
+            }))
+            .with_hint(hint(Hint::RestoreFrontElsewhere, surface)));
+        }
+        // 応答しない窓へ置いた要求は列に残り、後から効いて送り直しと重なるので送らない (minimize と同じ)
+        if g.hung {
+            return Err(AppError::new(
+                ErrorKind::ForegroundGuard,
+                format!("対象 ({describe}) は応答していない。戻す要求を送っていない"),
+            )
+            .with_reason(reason::NOT_RESPONDING)
+            .with_hint(hint(Hint::RestoreNotResponding, surface)));
+        }
+        // モーダルのダイアログを開いている窓は戻さない
+        self.refuse_if_disabled(
+            &w.info,
+            &describe,
+            "戻さない",
+            Hint::RestoreDisabled,
+            surface,
+        )?;
+        // 前面に無い窓を画面に出すので、無操作の判定は前面によらず常に掛ける (文は前面のことを言わない)
+        self.refuse_if_user_active(
+            &describe,
+            "戻さない",
+            Hint::RestoreUserActive,
+            surface,
+            state.own_input_exemption(),
+            false,
+        )?;
+        if !self
+            .desktop
+            .show_window(w.info.hwnd, ShowCmd::ShowNoActivate)
+            .map_err(backend_error)?
+        {
+            return Err(not_found(format!(
+                "対象 ({describe}) に戻す要求を置けなかった (窓が閉じられた)"
+            )));
+        }
+        // 要求を置いた (この後の待ちで止まっても、戻す要求は届いている。D-065)
+        ctx.partial = true;
+        let mut waited = 0;
+        let last = loop {
+            let Some(now) = self
+                .desktop
+                .window_geometry(w.info.hwnd)
+                .map_err(backend_error)?
+            else {
+                // 要求は置いてあるので、「戻していない」で始まる RestoreNotFound の文は使わない
+                return Err(AppError::new(
+                    ErrorKind::WindowNotFound,
+                    format!("対象 ({describe}) は、戻す要求を置いた後に窓が消えた"),
+                )
+                .with_hint(hint(Hint::RestoreGoneAfterRequest, surface)));
+            };
+            if !now.minimized || waited >= SHOW_SETTLE_MS {
+                break now;
+            }
+            self.clock.sleep_ms(STOP_POLL_MS);
+            waited += STOP_POLL_MS;
+            self.check_stop(state, ctx)?;
+        };
+        ctx.restored
+            .push(info(true, !last.minimized, last.maximized));
         Ok(())
     }
 
@@ -3953,9 +4151,12 @@ impl Executor<'_> {
         let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
         Ok(self
             .desktop
-            .find_window(spec.process, spec.title, &|w| {
-                named_target_admitted(policy, w, host_pids, self_hwnd, spec.hwnd)
-            })
+            .find_window(
+                spec.process,
+                spec.title,
+                &|w| named_target_admitted(policy, w, host_pids, self_hwnd, spec.hwnd),
+                false,
+            )
             .map_err(backend_error)?
             .filter(|w| !w.minimized))
     }
@@ -7293,6 +7494,474 @@ mod tests {
         assert!(w.sent.is_empty());
     }
 
+    // --- restore (D-182) ---
+
+    /// 戻す対象の最小化したメモ帳 (0x20) がある world。前面は端末 (Zed.exe、pid 1。起動した側にするのは `restore_exec`)
+    fn restore_world() -> World {
+        let mut w = resize_world(Some(96));
+        w.geometry.get_mut(&0x20).unwrap().minimized = true;
+        w.top[0].minimized = true;
+        w.top[0].rect = None;
+        w
+    }
+
+    fn restore_json(extra: &str) -> Script {
+        script(&format!(
+            r#"{{"type":"restore","process":"notepad.exe","title":"a.txt"{extra}}}"#
+        ))
+    }
+
+    fn restore_hint(h: Hint) -> Option<&'static str> {
+        Some(hint(h, Surface::Cli))
+    }
+
+    /// 端末 (pid 1) を起動した側として実行する
+    fn restore_exec(
+        world: &Rc<RefCell<World>>,
+        p: &Policy,
+        s: &Script,
+    ) -> Result<RunReport, AppError> {
+        exec_with(world, p, &mut StopSet::new(), s, None, &[TERMINAL_PID]).0
+    }
+
+    const TERMINAL_PID: u32 = 1;
+
+    /// 前面が起動した側 (端末) なら、SW_SHOWNOACTIVATE を 1 つ送って戻す。前面は変えず、入力も focus も送らない。
+    /// 届けば待たない。結果の restored に changed と reached (無ければ出力に出ない)
+    #[test]
+    fn restore_restores_minimized_window_without_focus_or_input() {
+        let world = restore_world().shared();
+        let report = restore_exec(&world, &policy(ENABLED), &restore_json("")).unwrap();
+        assert_eq!(
+            report.restored,
+            vec![ShowInfo {
+                action_index: 0,
+                hwnd: 0x20,
+                process: "notepad.exe".into(),
+                title: Some("a.txt - メモ帳".into()),
+                changed: true,
+                reached: true,
+                maximized: false,
+            }]
+        );
+        assert!(report.minimized.is_empty());
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["restored"][0]["changed"], true);
+        assert_eq!(json["restored"][0]["reached"], true);
+        let w = world.borrow();
+        assert_eq!(w.show_calls, vec![(0x20, ShowCmd::ShowNoActivate)]);
+        assert_eq!(
+            w.foreground.as_ref().unwrap().hwnd,
+            0x10,
+            "前面は端末のまま"
+        );
+        assert!(w.sent.is_empty(), "入力を送らない: {:?}", w.sent);
+        assert!(w.focus_calls.is_empty());
+        assert!(w.now_ms < SHOW_SETTLE_MS, "届けば待たない: {}", w.now_ms);
+        drop(w);
+        // restore の無い操作列の出力には restored を出さない
+        let r = restore_exec(
+            &world,
+            &policy(ENABLED),
+            &script(r#"{"type":"wait","ms":1}"#),
+        );
+        assert!(
+            serde_json::to_value(r.unwrap())
+                .unwrap()
+                .get("restored")
+                .is_none()
+        );
+    }
+
+    /// 前面が対象と同じプロセスの窓 (同じ pid の別の窓) なら、起動した側でなくても戻す
+    #[test]
+    fn restore_allows_front_of_same_process() {
+        let mut w = restore_world();
+        let mut sibling = w.top[0].info.clone();
+        sibling.hwnd = 0x21;
+        sibling.title = "b.txt - メモ帳".into();
+        w.foreground = Some(sibling);
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &restore_json(""),
+        );
+        assert!(r.unwrap().restored[0].reached);
+        assert_eq!(
+            world.borrow().show_calls,
+            vec![(0x20, ShowCmd::ShowNoActivate)]
+        );
+    }
+
+    /// 前面が別のアプリなら送らずに 7 (front_elsewhere)。detail は前面の window (題名なし) と foreground_is_host。
+    /// 端末が前面でも起動した側に数えられなければ (D-056 の穴) 同じく断り、foreground_is_host は false
+    #[test]
+    fn restore_refuses_when_other_app_in_front_without_sending() {
+        let mut w = restore_world();
+        w.foreground = Some(chrome());
+        let world = w.shared();
+        let e = restore_exec(&world, &policy(ENABLED), &restore_json("")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.kind.exit_code(), 7);
+        assert_eq!(e.reason, Some(reason::FRONT_ELSEWHERE));
+        assert_eq!(e.hint.as_deref(), restore_hint(Hint::RestoreFrontElsewhere));
+        let d = e.detail.clone().unwrap();
+        assert_eq!(d["window"]["process"], "chrome.exe", "{d}");
+        assert_eq!(d["window"]["hwnd"], 0x11, "{d}");
+        assert!(d["window"].get("title").is_none(), "{d}");
+        assert_eq!(d["foreground_is_host"], false, "{d}");
+        assert!(e.message.contains("chrome.exe"), "{}", e.message);
+        assert_eq!(progress(&e)["executed"], 0);
+        assert_eq!(progress(&e)["partial"], false);
+        assert!(world.borrow().show_calls.is_empty());
+        // 端末が前面でも、起動した側に数えられなければ断る
+        let world = restore_world().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &restore_json(""),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.reason, Some(reason::FRONT_ELSEWHERE));
+        assert_eq!(e.detail.as_ref().unwrap()["window"]["process"], "Zed.exe");
+        assert_eq!(e.detail.as_ref().unwrap()["foreground_is_host"], false);
+        assert!(world.borrow().show_calls.is_empty());
+    }
+
+    /// 前面が無いときも送らずに 7 (front_elsewhere)。detail の window は null
+    #[test]
+    fn restore_refuses_when_no_foreground_window() {
+        let mut w = restore_world();
+        w.foreground = None;
+        let world = w.shared();
+        let e = restore_exec(&world, &policy(ENABLED), &restore_json("")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.reason, Some(reason::FRONT_ELSEWHERE));
+        let d = e.detail.clone().unwrap();
+        assert_eq!(d["window"], serde_json::Value::Null, "{d}");
+        assert_eq!(d["foreground_is_host"], false, "{d}");
+        assert!(world.borrow().show_calls.is_empty());
+    }
+
+    /// 同じプロセスに見える窓 (Z 順で前) と最小化の窓があれば、最小化の窓を戻す (D-182)
+    #[test]
+    fn restore_prefers_minimized_window_among_matches() {
+        let mut w = restore_world();
+        let shown = top(0x21, "notepad.exe", "b.txt - メモ帳");
+        w.top.insert(0, shown);
+        w.geometry
+            .insert(0x21, geometry(Rect::new(100, 100, 800, 600), Some(96)));
+        let world = w.shared();
+        let s = script(r#"{"type":"restore","process":"notepad.exe"}"#);
+        let report = restore_exec(&world, &policy(ENABLED), &s).unwrap();
+        assert_eq!(report.restored[0].hwnd, 0x20);
+        assert!(report.restored[0].changed);
+        assert_eq!(
+            world.borrow().show_calls,
+            vec![(0x20, ShowCmd::ShowNoActivate)]
+        );
+    }
+
+    /// ロック中は 14 で、窓を探さず要求も置かない (前面が読めず front_elsewhere の誤った理由にしない)。
+    /// 開始時の判定 (needs_desktop) で断るので、action_index も進み具合も無い
+    #[test]
+    fn restore_refuses_while_locked_with_14() {
+        let mut w = restore_world();
+        w.input_desktop = Ok(lock_curtain());
+        let world = w.shared();
+        let e = restore_exec(&world, &policy(ENABLED), &restore_json("")).unwrap_err();
+        assert_desktop_refused(&world, &e, reason::LOCKED);
+        let w = world.borrow();
+        assert!(w.show_calls.is_empty());
+        assert_eq!(w.find_window_calls, 0);
+    }
+
+    /// [wait, restore] の途中でロックになれば、restore の直前の判定で 14 (action_index 1)。要求を置かない
+    #[test]
+    fn restore_after_wait_refuses_when_locked_midway() {
+        let mut w = restore_world();
+        w.input_desktop_after_reads = Some((1, Ok(InputDesktop::Locked { name: None })));
+        let world = w.shared();
+        let s = script(
+            r#"{"type":"wait","ms":10},{"type":"restore","process":"notepad.exe","title":"a.txt"}"#,
+        );
+        let e = restore_exec(&world, &policy(ENABLED), &s).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::DesktopUnavailable, "{e}");
+        assert_eq!(e.action_index, Some(1));
+        let w = world.borrow();
+        assert!(w.show_calls.is_empty());
+        assert_eq!(w.input_desktop_reads, 2, "開始時と restore の直前");
+    }
+
+    /// 最小化でない窓 (最大化を含む) には何も送らず成功 (changed: false、reached: true)。最大化は解かない。
+    /// 前面の判定より前なので、前面が別のアプリでも成功する
+    #[test]
+    fn restore_not_minimized_sends_nothing() {
+        let mut w = restore_world();
+        w.geometry.get_mut(&0x20).unwrap().minimized = false;
+        w.top[0].minimized = false;
+        w.foreground = Some(chrome());
+        let world = w.shared();
+        let report = restore_exec(&world, &policy(ENABLED), &restore_json("")).unwrap();
+        let info = &report.restored[0];
+        assert!(!info.changed);
+        assert!(info.reached);
+        assert!(!info.maximized);
+        assert!(world.borrow().show_calls.is_empty(), "送った呼びが 0 回");
+        assert_eq!(world.borrow().now_ms, 0);
+        // 最大化の窓
+        let mut w = restore_world();
+        let g = w.geometry.get_mut(&0x20).unwrap();
+        g.minimized = false;
+        g.maximized = true;
+        w.top[0].minimized = false;
+        let world = w.shared();
+        let report = restore_exec(&world, &policy(ENABLED), &restore_json("")).unwrap();
+        let info = &report.restored[0];
+        assert!(!info.changed && info.reached && info.maximized);
+        assert!(world.borrow().show_calls.is_empty());
+    }
+
+    /// 前面が対象でなくても (端末)、人が操作中なら 10 で送らない。文は前面のことを言わない
+    #[test]
+    fn restore_requires_idle_even_when_target_not_front() {
+        let mut w = restore_world();
+        w.idle_ms = 1000;
+        let world = w.shared();
+        let e = restore_exec(&world, &policy(ENABLED), &restore_json("")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.hint.as_deref(), restore_hint(Hint::RestoreUserActive));
+        assert!(
+            e.message.starts_with("人が操作中なので戻さない"),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains("前面にあり"), "{}", e.message);
+        assert_eq!(
+            e.detail.as_deref(),
+            Some(&serde_json::json!({"idle_ms": 1000, "min_idle_ms": 3000}))
+        );
+        assert!(world.borrow().show_calls.is_empty());
+    }
+
+    /// D-172: 同じ操作列の自分の入力 (前面の同じアプリへの type) の直後は人の操作に数えず戻す
+    #[test]
+    fn restore_idle_exempts_own_input_in_same_run() {
+        let mut w = restore_world();
+        let mut sibling = w.top[0].info.clone();
+        sibling.hwnd = 0x21;
+        sibling.title = "b.txt - メモ帳".into();
+        w.foreground = Some(sibling);
+        w.input_resets_idle = true;
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(
+                r#"{"type":"type","text":"ab"},{"type":"restore","process":"notepad.exe","title":"a.txt"}"#,
+            ),
+        );
+        assert!(r.unwrap().restored[0].reached);
+        assert_eq!(
+            world.borrow().show_calls,
+            vec![(0x20, ShowCmd::ShowNoActivate)]
+        );
+    }
+
+    /// minimize と同じ守り: 見つからない・設定の deny・自分の端末・起動した側は 12、管理者権限は 7、無効な窓は 7
+    /// (target_disabled)。どれも要求を置かない
+    #[test]
+    fn restore_refuses_missing_denied_and_disabled_targets() {
+        let s = restore_json("");
+        let world = restore_world().shared();
+        let not_found = |e: AppError| {
+            assert_eq!(e.kind, ErrorKind::WindowNotFound, "{e}");
+            assert_eq!(e.hint.as_deref(), restore_hint(Hint::RestoreNotFound));
+            assert!(
+                e.message.ends_with(NAMED_WINDOW_SCOPE_NOTE),
+                "{}",
+                e.message
+            );
+        };
+        let e = restore_exec(
+            &world,
+            &policy(ENABLED),
+            &script(r#"{"type":"restore","process":"notepad.exe","title":"b.txt"}"#),
+        )
+        .unwrap_err();
+        not_found(e);
+        let p = policy(&format!("{ENABLED}[deny]\nclasses=[\"TargetClass\"]\n"));
+        not_found(restore_exec(&world, &p, &s).unwrap_err());
+        let me = world.borrow().top[0].info.clone();
+        let (r, _) = exec_with(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &s,
+            Some(&me),
+            &[TERMINAL_PID],
+        );
+        not_found(r.unwrap_err());
+        let (r, _) = exec_with(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &s,
+            None,
+            &[TERMINAL_PID, me.pid],
+        );
+        not_found(r.unwrap_err());
+        world.borrow_mut().disabled = vec![0x20];
+        let e = restore_exec(&world, &policy(ENABLED), &s).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard);
+        assert_eq!(e.reason, Some(reason::TARGET_DISABLED));
+        assert_eq!(e.hint.as_deref(), restore_hint(Hint::RestoreDisabled));
+        assert!(e.message.ends_with("なので戻さない"), "{}", e.message);
+        world.borrow_mut().disabled.clear();
+        world.borrow_mut().top[0].info.elevated = Some(true);
+        let e = restore_exec(&world, &policy(ENABLED), &s).unwrap_err();
+        assert_eq!(e.kind.exit_code(), 7);
+        assert_eq!(e.hint.as_deref(), Some(ELEVATED_HINT));
+        assert!(
+            world.borrow().show_calls.is_empty(),
+            "どの拒否でも要求を置かない"
+        );
+    }
+
+    /// 最大化のまま最小化された窓を戻すと、結果の maximized は真 (モックは最大化に戻す。実機はステップ 9 で測る)
+    #[test]
+    fn restore_reports_maximized_after_restore() {
+        let mut w = resize_world(Some(96));
+        w.geometry.get_mut(&0x20).unwrap().maximized = true;
+        let world = w.shared();
+        let s = script(
+            r#"{"type":"minimize","process":"notepad.exe"},{"type":"restore","process":"notepad.exe"}"#,
+        );
+        let report = restore_exec(&world, &policy(ENABLED), &s).unwrap();
+        assert!(!report.minimized[0].maximized);
+        let r = &report.restored[0];
+        assert_eq!(r.action_index, 1);
+        assert!(r.changed && r.reached && r.maximized, "{r:?}");
+        assert_eq!(
+            world.borrow().show_calls,
+            vec![
+                (0x20, ShowCmd::MinimizeNoActivate),
+                (0x20, ShowCmd::ShowNoActivate)
+            ]
+        );
+        // 最大化に戻った窓は前面にもなる (実機の測り。利用者が許した。D-182)。ai-cu は入力を送っていない
+        let w = world.borrow();
+        assert_eq!(w.foreground.as_ref().map(|f| f.hwnd), Some(0x20));
+        assert!(w.sent.is_empty());
+    }
+
+    /// 応答しない窓には要求を置かず 7 (`not_responding`)
+    #[test]
+    fn restore_refuses_hung_window_without_sending() {
+        let mut w = restore_world();
+        w.geometry.get_mut(&0x20).unwrap().hung = true;
+        let world = w.shared();
+        let e = restore_exec(&world, &policy(ENABLED), &restore_json("")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard);
+        assert_eq!(e.reason, Some(reason::NOT_RESPONDING));
+        assert_eq!(e.hint.as_deref(), restore_hint(Hint::RestoreNotResponding));
+        assert_eq!(progress(&e)["executed"], 0);
+        assert_eq!(progress(&e)["partial"], false);
+        assert!(world.borrow().show_calls.is_empty());
+    }
+
+    /// 要求を置いた後の読み直しで窓が消えたら、partial を立てたまま 12。要求を置けなければ partial なしの 12
+    #[test]
+    fn restore_window_gone_after_request_is_12_with_partial() {
+        let mut w = restore_world();
+        w.show_gone = true;
+        let world = w.shared();
+        let e = restore_exec(&world, &policy(ENABLED), &restore_json("")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WindowNotFound);
+        let h = e.hint.as_deref().unwrap_or_default();
+        assert!(
+            h.ends_with(hint(Hint::RestoreGoneAfterRequest, Surface::Cli)),
+            "{h}"
+        );
+        assert!(!h.contains("戻していない"), "{h}");
+        assert!(
+            e.message.contains("要求を置いた後に窓が消えた"),
+            "{}",
+            e.message
+        );
+        assert_eq!(progress(&e)["partial"], true);
+        assert_eq!(world.borrow().show_calls.len(), 1);
+        let mut w = restore_world();
+        w.show_fails = true;
+        let world = w.shared();
+        let e = restore_exec(&world, &policy(ENABLED), &restore_json("")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WindowNotFound);
+        assert_eq!(e.hint.as_deref(), restore_hint(Hint::RestoreNotFound));
+        assert_eq!(progress(&e)["partial"], false);
+    }
+
+    /// アプリが拒んだら、上限まで読み直して成功のまま reached: false
+    #[test]
+    fn restore_reports_not_reached_when_app_ignores() {
+        let mut w = restore_world();
+        w.show_ignored = true;
+        let world = w.shared();
+        let report = restore_exec(&world, &policy(ENABLED), &restore_json("")).unwrap();
+        assert!(report.restored[0].changed);
+        assert!(!report.restored[0].reached);
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["restored"][0]["reached"],
+            false
+        );
+        let waited = world.borrow().now_ms;
+        assert!(
+            (SHOW_SETTLE_MS..SHOW_SETTLE_MS + 200).contains(&waited),
+            "上限まで読み直す: {waited}"
+        );
+    }
+
+    /// D-152: 撮影の許可が無ければ、process だけの restore は成功し、結果の title は null
+    #[test]
+    fn restore_hides_title_without_capture() {
+        let s = script(r#"{"type":"restore","process":"notepad.exe"}"#);
+        let world = restore_world().shared();
+        let report = restore_exec(&world, &policy(NO_CAPTURE), &s).unwrap();
+        assert_eq!(report.restored[0].hwnd, 0x20);
+        assert_eq!(report.restored[0].title, None);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["restored"][0].get("title"),
+            Some(&serde_json::Value::Null),
+            "{json}"
+        );
+        assert!(!json.to_string().contains("メモ帳"), "{json}");
+        // 断りの文にも題名を出さない
+        let mut w = restore_world();
+        w.foreground = Some(chrome());
+        let world = w.shared();
+        let e = restore_exec(&world, &policy(NO_CAPTURE), &s).unwrap_err();
+        assert_eq!(e.reason, Some(reason::FRONT_ELSEWHERE));
+        assert!(!e.message.contains("メモ帳"), "{}", e.message);
+    }
+
+    /// restore だけの操作列でも入力の錠と予告の枠を取る (D-093、D-113。`changes_screen`)
+    #[test]
+    fn input_lock_and_overlay_taken_for_restore_only() {
+        let world = restore_world().shared();
+        let r = restore_exec(&world, &notepad_policy(), &restore_json(""));
+        assert_eq!(r.unwrap().restored.len(), 1);
+        let w = world.borrow();
+        assert_eq!(w.lock_try_calls, 1, "restore だけ");
+        assert_eq!(lock_releases(&w), 1);
+        assert_eq!(w.shows.len(), 1, "枠を出す");
+        assert_eq!(w.releases, vec![0]);
+        assert!(w.sent.is_empty());
+    }
+
     fn exec_on(
         world: &Rc<RefCell<World>>,
         stops: &mut StopSet,
@@ -8900,6 +9569,7 @@ mod tests {
                     waited: Vec::new(),
                     resized: Vec::new(),
                     minimized: Vec::new(),
+                    restored: Vec::new(),
                     clipboard: Vec::new(),
                     trace_chars_left: MAX_TRACE_CHARS,
                     trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -12121,6 +12791,7 @@ mod tests {
             waited: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
+            restored: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -14446,6 +15117,7 @@ mod tests {
             waited: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
+            restored: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: chars_left,
             trace_entries_left: entries_left,

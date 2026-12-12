@@ -71,6 +71,10 @@ class Denied(unittest.TestCase):
         "ai-cu minimize notepad.exe",
         "& $exe minimize notepad.exe",
         "python tools/client.py $cu minimize notepad.exe",
+        # restore は最小化の窓を戻す (D-182)。minimize と同じく、変数の形は ACTIONS に要る
+        "ai-cu restore notepad.exe",
+        "& $exe restore notepad.exe",
+        "python tools/client.py $cu restore notepad.exe",
         # pixel は読み取り (D-162) だが、同じ行の実入力は止める
         "ai-cu pixel 1,2; ai-cu click 1,2",
         # python の客 (docs/manual-check/mcp_client.py) の引数に ai-cu があれば、その起動として見る

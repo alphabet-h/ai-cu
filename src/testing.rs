@@ -788,6 +788,7 @@ impl Desktop for MockDesktop {
         process: &str,
         title: Option<&str>,
         admit: &dyn Fn(&WindowInfo) -> bool,
+        prefer_minimized: bool,
     ) -> Result<Option<TopWindow>, BackendError> {
         let mut w = self.0.borrow_mut();
         let n = w.find_window_calls;
@@ -805,6 +806,7 @@ impl Desktop for MockDesktop {
             title,
             admit,
             &|t| popup.contains(&t.info.hwnd),
+            prefer_minimized,
         ))
     }
 
@@ -933,7 +935,8 @@ impl Desktop for MockDesktop {
     /// 呼びを記録し、`geometry` と top window の `minimized` と `rect` を変える (D-182。top window の `rect` は
     /// 最小化で None にして `minimized_rects` に覚え、戻すときに戻す)。`Minimize` と `MinimizeNoActivate` は
     /// 最小化 (`maximized` は偽にし、元が最大化なら `was_maximized` に覚える)、`ShowNoActivate` は最小化を解く (覚えて
-    /// いれば `maximized` を真に戻す)。前面は変えない (`Minimize` で前面が移る模擬は、テストが `foreground` を置く)
+    /// いれば `maximized` を真に戻し、実機と同じく前面もその窓にする)。それ以外では前面は変えない (`Minimize` で前面が
+    /// 移る模擬は、テストが `foreground` を置く)
     fn show_window(&self, hwnd: usize, cmd: ShowCmd) -> Result<bool, BackendError> {
         let mut w = self.0.borrow_mut();
         w.show_calls.push((hwnd, cmd));
@@ -972,6 +975,10 @@ impl Desktop for MockDesktop {
             } else if let Some(r) = w.minimized_rects.remove(&hwnd) {
                 t.rect = Some(r);
             }
+        }
+        // 最大化のまま最小化された窓は、SW_SHOWNOACTIVATE でも最大化に戻り前面にもなる (フィクスチャで測った。D-182)
+        if restore_max && let Some(t) = w.top.iter().find(|t| t.info.hwnd == hwnd) {
+            w.foreground = Some(t.info.clone());
         }
         Ok(true)
     }

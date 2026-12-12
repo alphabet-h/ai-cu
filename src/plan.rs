@@ -170,6 +170,16 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hwnd: Option<u64>,
     },
+    /// 最小化された許可のアプリのウィンドウを、前面を変えずに戻す (D-182)。入力は送らない。前面が起動した側か
+    /// 対象と同じプロセスのときだけ
+    Restore {
+        process: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// 名指しの hwnd (D-180)。指定したときだけ出力に出す
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
+    },
 }
 
 /// 単独の LF と単独の CR を CRLF にそろえる (既にある CRLF はそのまま。D-157)
@@ -623,6 +633,15 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             title: title.clone(),
             hwnd: *hwnd,
         }],
+        Action::Restore {
+            process,
+            title,
+            hwnd,
+        } => vec![Step::Restore {
+            process: process.clone(),
+            title: title.clone(),
+            hwnd: *hwnd,
+        }],
     })
 }
 
@@ -663,7 +682,7 @@ pub fn total_sleep_ms(steps: &[Step]) -> u64 {
 
 /// 時間の予算 (ミリ秒): 待ちの合計に、`focus` が前面になるのを待つ上限、`close` で消えるのを待つ上限と
 /// 自分の入力の後に置く前の間 (`CLOSE_AFTER_OWN_INPUT_MS`。前に入力があるかによらず常に。D-174)、`resize` で狙いの大きさに届くのを待つ上限、
-/// `minimize` で最小化に届くのを待つ上限 (D-182)、`clipboard` を開き直す上限、
+/// `minimize` で最小化に届くのを待つ上限と `restore` で戻るのを待つ上限 (D-182)、`clipboard` を開き直す上限、
 /// `wait_for`、`wait_stable`、`wait_change` と screenshot の `settle` の `timeout_ms` (全額) を足したもの。実行時の期限の検証に使う。
 pub fn time_budget_ms(steps: &[Step]) -> u64 {
     steps
@@ -673,7 +692,7 @@ pub fn time_budget_ms(steps: &[Step]) -> u64 {
             Step::Focus { .. } => FOCUS_SETTLE_MS,
             Step::Close { .. } => CLOSE_SETTLE_MS + CLOSE_AFTER_OWN_INPUT_MS,
             Step::Resize { .. } => RESIZE_SETTLE_MS,
-            Step::Minimize { .. } => SHOW_SETTLE_MS,
+            Step::Minimize { .. } | Step::Restore { .. } => SHOW_SETTLE_MS,
             Step::Clipboard { .. } => CLIPBOARD_OPEN_MS,
             Step::WaitFor { timeout_ms, .. } | Step::WaitScreen { timeout_ms, .. } => *timeout_ms,
             Step::Capture {
@@ -1253,6 +1272,14 @@ mod tests {
                 "minimize",
             ),
             (
+                Action::Restore {
+                    process: "a".into(),
+                    title: None,
+                    hwnd: Some(48),
+                },
+                "restore",
+            ),
+            (
                 Action::WaitFor {
                     process: "a".into(),
                     title: None,
@@ -1417,6 +1444,29 @@ mod tests {
                 process: "notepad.exe".into(),
                 title: Some("メモ".into()),
                 hwnd: None,
+            }]
+        );
+        assert!(mouse_points(&steps).is_empty());
+        assert_eq!(total_sleep_ms(&steps), 0, "待ちではない");
+        assert_eq!(time_budget_ms(&steps), SHOW_SETTLE_MS);
+    }
+
+    /// restore は minimize と同じく 1 ステップで、入力のバッチにならず、点も待ちも持たない。予算には読み直しの
+    /// 上限を数える (D-182)
+    #[test]
+    fn plan_restore_is_single_step_without_input() {
+        let steps = plan(&Action::Restore {
+            process: "notepad.exe".into(),
+            title: Some("メモ".into()),
+            hwnd: Some(48),
+        })
+        .unwrap();
+        assert_eq!(
+            steps,
+            vec![Step::Restore {
+                process: "notepad.exe".into(),
+                title: Some("メモ".into()),
+                hwnd: Some(48),
             }]
         );
         assert!(mouse_points(&steps).is_empty());

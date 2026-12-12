@@ -323,7 +323,7 @@ impl Field {
             Field::CaptureIdleMs => vec![
                 "shot、pixel、focus (操作列でウィンドウを前面にする) の直前に、人の最後の入力からこれ以上の無操作を求める (ミリ秒)。",
                 "満たさなければ撮らず、色も読まず、前面にもせずに終了コード 10 で断る。0 なら求めない。ai-cu 自身の run の直後も数える。",
-                "clipboard (クリップボードに文字を置く) の直前にも、前面によらず求める (満たさなければ置かずに 10)。",
+                "restore (最小化の窓を戻す) と clipboard (クリップボードに文字を置く) の直前にも、前面によらず求める (満たさなければ戻さず、置かずに 10)。",
             ],
             Field::CaptureSaveDirs => vec![
                 "撮影の保存先を、このフォルダのどれかの下に限る。",
@@ -336,7 +336,7 @@ impl Field {
                 "道具の名前を , で区切る。",
             ],
             Field::IndicatorEnabled => vec![
-                "有効にすると、画面を変える操作 (マウス、キー、文字入力、focus、close、resize、minimize、clipboard) の前に、画面の縁に青い枠と案内の札を出す。",
+                "有効にすると、画面を変える操作 (マウス、キー、文字入力、focus、close、resize、minimize、restore、clipboard) の前に、画面の縁に青い枠と案内の札を出す。",
                 "枠が出ていなければ予告の間を待ってから動かす。無効なら予告の間も音も無い。",
                 "どれかの層で有効なら出す (追加の層 (--config など) に [indicator] が無ければ、その層は既定の有効で加わる)。",
             ],
@@ -1380,6 +1380,25 @@ impl App {
                     if !m.reached {
                         lines.push(format!(
                             "⚠ actions[{}]: 最小化に届かなかった (アプリが拒んだなど。windows で minimized を確かめる)",
+                            m.action_index
+                        ));
+                    }
+                }
+                for m in &r.restored {
+                    lines.push(format!(
+                        "最小化から戻した actions[{}]: {} {}{}",
+                        m.action_index,
+                        m.process,
+                        result_title(m.title.as_deref()),
+                        if m.changed {
+                            ""
+                        } else {
+                            " (最小化ではなかった)"
+                        }
+                    ));
+                    if !m.reached {
+                        lines.push(format!(
+                            "⚠ actions[{}]: 戻らなかった (アプリが拒んだなど。windows で minimized を確かめる)",
                             m.action_index
                         ));
                     }
@@ -2534,6 +2553,11 @@ pub fn action_summary(a: &Action) -> String {
             process,
             title,
             hwnd,
+        }
+        | Action::Restore {
+            process,
+            title,
+            hwnd,
         } => {
             let h = hwnd_label(*hwnd);
             match title {
@@ -2568,7 +2592,7 @@ fn hwnd_label(hwnd: Option<u64>) -> String {
     hwnd.map(|h| format!(" hwnd={h:#x}")).unwrap_or_default()
 }
 
-/// 結果の行に出す窓の題名 (close、resize、minimize)。撮影の許可が無く実行器が伏せた (None) なら「(題名は伏せた)」(D-152)
+/// 結果の行に出す窓の題名 (close、resize、minimize、restore)。撮影の許可が無く実行器が伏せた (None) なら「(題名は伏せた)」(D-152)
 fn result_title(title: Option<&str>) -> String {
     match title {
         Some(t) => format!("\"{t}\""),
@@ -2695,6 +2719,9 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
         Some(FirstBatch::Minimize) => {
             "最初の操作は minimize: 対象の窓を最小化する (対象が前面なら前面は次の窓に移る。無効か応答しなければ 7、前面で人が使っていれば 10、見つからなければ 12 で止まる)".into()
         }
+        Some(FirstBatch::Restore) => {
+            "最初の操作は restore: 最小化の窓を前面を変えずに戻す (前面が端末か同じアプリでなければ 7、無効か応答しなければ 7、人が使っていれば 10、見つからなければ 12、ロック中は 14 で止まる)".into()
+        }
         // clipboard はバッチを作らない (D-157)。clipboard を含むなら「待ちと撮影だけ」と書かない
         None if r.clipboards > 0 => "入力のバッチは無い (待ち、撮影、clipboard だけ)".into(),
         None => "入力のバッチは無い (待ちと撮影だけ)".into(),
@@ -2715,6 +2742,12 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
         lines.push(format!(
             "⚠ minimize が {} 件: 窓を最小化する (対象が前面なら前面が移る)",
             r.minimizes
+        ));
+    }
+    if r.restores > 0 {
+        lines.push(format!(
+            "⚠ restore が {} 件: 最小化の窓を画面に戻す (前面は変えない)",
+            r.restores
         ));
     }
     if r.clipboards > 0 {
@@ -6215,6 +6248,7 @@ mod tests {
                 waited: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
+                restored: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1,
                 error_shot: None,
@@ -6291,6 +6325,7 @@ mod tests {
                 waited: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
+                restored: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -6367,6 +6402,7 @@ mod tests {
                 waited: Vec::new(),
                 resized: vec![z],
                 minimized: Vec::new(),
+                restored: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -6435,6 +6471,7 @@ mod tests {
                 waited: Vec::new(),
                 resized: Vec::new(),
                 minimized: vec![m],
+                restored: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -6462,6 +6499,86 @@ mod tests {
         );
         assert!(has(&text, "(題名は伏せた)"), "{text}");
         assert!(!has(&text, "メモ帳"), "{text}");
+    }
+
+    /// restore (D-182): 確認の画面は前面を変えずに戻すことと前面の条件を言い、結果の画面は戻した窓と、最小化では
+    /// なかったこと、戻らなかったことを出す
+    #[test]
+    fn tui_confirm_and_result_describe_restore() {
+        let r = report(
+            r#"{"type":"restore","process":"notepad.exe","title":"a.txt"}"#,
+            ENABLED,
+        );
+        assert_eq!(r.first_batch, Some(FirstBatch::Restore));
+        assert_eq!(r.restores, 1);
+        assert_eq!(r.minimizes, 0);
+        let lines = confirm_lines(&r).join("\n");
+        assert!(lines.contains("最初の操作は restore"), "{lines}");
+        assert!(lines.contains("前面を変えずに戻す"), "{lines}");
+        assert!(lines.contains("restore が 1 件"), "{lines}");
+        assert!(!lines.contains("待ちと撮影だけ"), "{lines}");
+        let mut a = app();
+        a.on_preflight(Ok(r));
+        a.update(&press(KeyCode::Char('y')));
+        a.set_self_window(Some(me()));
+        a.tick(RUN_COUNTDOWN_MS);
+        let info = |changed, reached| crate::run::ShowInfo {
+            action_index: 0,
+            hwnd: 0x20,
+            process: "notepad.exe".into(),
+            title: Some("a.txt - メモ帳".into()),
+            changed,
+            reached,
+            maximized: false,
+        };
+        let finish = |a: &mut App, m: crate::run::ShowInfo| {
+            a.on_run_finished(Ok(crate::run::RunReport {
+                executed: 1,
+                screenshots: Vec::new(),
+                focused: Vec::new(),
+                closed: Vec::new(),
+                waited: Vec::new(),
+                resized: Vec::new(),
+                minimized: Vec::new(),
+                restored: vec![m],
+                clipboard: Vec::new(),
+                elapsed_ms: 1000,
+                error_shot: None,
+            }));
+            draw(a, 160, 32)
+        };
+        let text = finish(&mut a, info(true, true));
+        assert!(has(&text, "最小化から戻した actions[0]"), "{text}");
+        assert!(has(&text, "\"a.txt - メモ帳\""), "{text}");
+        assert!(!has(&text, "戻らなかった"), "{text}");
+        assert!(!has(&text, "最小化ではなかった"), "{text}");
+        let text = finish(&mut a, info(false, true));
+        assert!(has(&text, "最小化ではなかった"), "{text}");
+        // アプリが拒んだ: 成功のまま、戻らなかったことを出す
+        let text = finish(&mut a, info(true, false));
+        assert!(has(&text, "最小化から戻した actions[0]"), "{text}");
+        assert!(has(&text, "戻らなかった"), "{text}");
+        // 題名を伏せた (None。D-152)
+        let text = finish(
+            &mut a,
+            crate::run::ShowInfo {
+                title: None,
+                ..info(true, true)
+            },
+        );
+        assert!(has(&text, "(題名は伏せた)"), "{text}");
+        assert!(!has(&text, "メモ帳"), "{text}");
+        // restore の 1 行要約は minimize と同じ形
+        let restore = |title: Option<&str>, hwnd: Option<u64>| Action::Restore {
+            process: "notepad.exe".to_string(),
+            title: title.map(str::to_string),
+            hwnd,
+        };
+        assert_eq!(action_summary(&restore(None, None)), "restore notepad.exe");
+        assert_eq!(
+            action_summary(&restore(Some("メモ帳"), Some(0x30))),
+            "restore notepad.exe \"メモ帳\" hwnd=0x30"
+        );
     }
 
     /// minimize の 1 行要約は process と、あれば題名と hwnd を出す (D-182)
@@ -6530,6 +6647,7 @@ mod tests {
             waited: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
+            restored: Vec::new(),
             clipboard: vec![crate::run::ClipboardInfo {
                 action_index: 0,
                 chars: 8,
@@ -6577,8 +6695,10 @@ mod tests {
                 text.lines().any(|l| l.contains("[ ] minimize")),
                 "minimize は出す\n{text}"
             );
-            // minimize は ALL の末尾。先頭から上へ 1 つ (末尾へ回る) で選ぶ
-            assert_eq!(checklist_kinds().last(), Some(&ActionKind::Minimize));
+            // minimize は ALL の末尾から 2 つ目 (末尾は restore)。先頭から上へ 2 つ (末尾へ回る) で選ぶ
+            let kinds = checklist_kinds();
+            assert_eq!(kinds[kinds.len() - 2], ActionKind::Minimize);
+            a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Char(' ')));
             a.update(&press(KeyCode::Enter));
@@ -6592,6 +6712,39 @@ mod tests {
                 Side::Deny => &a.config.deny.actions,
             };
             assert_eq!(list, &vec!["minimize".to_string()], "{side:?}");
+        }
+    }
+
+    /// allow.actions と deny.actions のチェックリストに restore が並び (ActionKind::ALL から出る。D-182)、
+    /// 選ぶと設定の語 "restore" で入る
+    #[test]
+    fn tui_actions_checklist_lists_restore() {
+        for side in [Side::Allow, Side::Deny] {
+            let mut a = app();
+            select(&mut a, Field::List(side, ListKind::Actions));
+            a.update(&press(KeyCode::Enter));
+            a.update(&press(KeyCode::Enter));
+            assert!(matches!(a.overlay, Overlay::Checklist { .. }));
+            let text = draw(&a, 120, 40);
+            assert!(
+                text.lines().any(|l| l.contains("[ ] restore")),
+                "restore は出す\n{text}"
+            );
+            // restore は ALL の末尾。先頭から上へ 1 つ (末尾へ回る) で選ぶ
+            assert_eq!(checklist_kinds().last(), Some(&ActionKind::Restore));
+            a.update(&press(KeyCode::Up));
+            a.update(&press(KeyCode::Char(' ')));
+            a.update(&press(KeyCode::Enter));
+            if side == Side::Allow {
+                // 許可リストを使い始めるときは確かめの画面が出る
+                assert!(matches!(a.overlay, Overlay::Confirm { .. }));
+                a.update(&press(KeyCode::Char('y')));
+            }
+            let list = match side {
+                Side::Allow => &a.config.allow.actions,
+                Side::Deny => &a.config.deny.actions,
+            };
+            assert_eq!(list, &vec!["restore".to_string()], "{side:?}");
         }
     }
 
@@ -6712,6 +6865,7 @@ mod tests {
             waited: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
+            restored: Vec::new(),
             clipboard: Vec::new(),
             elapsed_ms: 1234,
             error_shot: None,
