@@ -450,6 +450,9 @@ pub trait Desktop {
     /// 点 `p` (物理ピクセルの画面座標) の下の UIA の要素がパスワードの要素か。`Ok(None)` は読めなかった。
     /// 入力の判定の一部で画面の情報は返さない (D-149)。読み取りだけ
     fn point_is_password(&self, p: Point) -> Result<Option<bool>, BackendError>;
+    /// 読み取りの道具が短い間合い (UIA の木の組み直しを待つ) を置くための待ち。停止の要因を見ない。
+    /// 実行器 (`run`) は停止を見ながら `Clock::sleep_ms` で待ち、これを使わない (D-185)
+    fn pause_ms(&self, ms: u64);
 }
 
 /// `find_window` の一致の規則 (純関数。実装置もモックもこれを使う)。

@@ -508,6 +508,11 @@ impl Desktop for Win32Desktop {
         uia_allowed(self.fixture_hwnd, win32::window::root_at(p), &ProcessEnv)?;
         win32::uia::point_is_password(p).map_err(uia_error)
     }
+
+    fn pause_ms(&self, ms: u64) {
+        // 読み取りの道具の短い間合い (D-185)。停止の要因は見ない
+        std::thread::sleep(Duration::from_millis(ms));
+    }
 }
 
 /// UIA の層の誤りを装置の層の誤りに写す (D-104)。時間切れは `TimedOut`、他は今までどおり `Os`
