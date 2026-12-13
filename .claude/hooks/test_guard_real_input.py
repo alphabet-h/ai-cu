@@ -249,7 +249,8 @@ def _touch(path):
 
 class PathsNamedAiCu(unittest.TestCase):
     """1 段のコマンドで、python の引数の ai-cu という名前のフォルダの絶対パスは起動と見ない (D-165)。
-    隣に起動できるファイルがある、実在しない、相対、繋ぎがある、シェルの中、の形は今までどおり止める。"""
+    隣に起動できるファイルがある、実在しない、相対、前の段がある繋ぎ (cd … &&、cp …;)、シェルの中、の形は今までどおり止める。
+    先頭の段の広げ方は LeadingSegment (D-192)。"""
 
     @classmethod
     def setUpClass(cls):
@@ -325,6 +326,96 @@ class PathsNamedAiCu(unittest.TestCase):
                 cmd = f"python probe.py {d}/ai-cu mcp"
                 with self.subTest(cmd=cmd):
                     self.assertTrue(g.violation(cmd, environ={}), cmd)
+
+
+class LeadingSegment(unittest.TestCase):
+    """先頭の段の python の引数の、ai-cu という名前のフォルダの絶対パスは、後ろの繋ぎが ; && || 改行なら起動と見ない (D-192)。
+    パイプ・単独の &・置き換え・前の段・代入でない前置き・閉じていない引用符の形は止める。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="guard-d192-")
+        t = cls.tmp.replace("\\", "/")
+        cls.base, cls.side = t + "/base", t + "/side"
+        for d in (cls.base, cls.side):
+            os.makedirs(d + "/ai-cu")
+        _touch(cls.side + "/ai-cu.exe")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def allowed(self):
+        b = self.base
+        return [
+            f"python probe.py {b}/ai-cu rescale out.log; grep x out.log; git -C {b}/ai-cu diff --stat",
+            f"python probe.py {b}/ai-cu rescale && echo ok",
+            f"python probe.py {b}/ai-cu rescale || echo ng",
+            f"python probe.py {b}/ai-cu rescale\ngrep x out.log",
+            f"python probe.py {b}/ai-cu rescale > out.log 2>&1; tail -n 5 out.log",
+            f'python probe.py "{b}/ai-cu" rescale; echo done',
+            f"AI_CU_X=1 python probe.py {b}/ai-cu rescale; echo x",  # 代入の前置き
+            f"python probe.py {b}/ai-cu rescale && echo ok | tail -n 1",  # && の後ろのパイプは python の後に走る
+        ]
+
+    def denied(self):
+        b = self.base
+        return [
+            f"python probe.py {b}/ai-cu mcp | tail -n 5",  # パイプ
+            f"python probe.py {b}/ai-cu mcp & echo bg",  # 裏で走らせる
+            f"python probe.py {b}/ai-cu mcp |& tail",
+            f"python probe.py {b}/ai-cu mcp &> out.log; echo x",
+            f"python probe.py {b}/ai-cu mcp $(cp x {b}/ai-cu.exe); echo x",  # 置き換え
+            f"python probe.py {b}/ai-cu mcp `cp x {b}/ai-cu.exe`; echo x",
+            f"python probe.py {b}/ai-cu mcp\recho x",  # 単独の CR
+            f"python probe.py {b}/ai-cu mcp > {b}/ai-cu.cmd; echo x",  # 隣を作るリダイレクト
+            f"echo a; python probe.py {b}/ai-cu mcp",  # 2 段目
+            f"python probe.py {b}/ai-cu rescale; python probe.py {b}/ai-cu mcp",  # 2 段目の python
+            f"python probe.py {b}/ai-cu rescale; target/debug/ai-cu.exe run a.json",  # 後ろの本物の起動
+            f"(python probe.py {b}/ai-cu mcp); echo x",  # かっこ
+            f"{{ python probe.py {b}/ai-cu mcp; }}; echo x",  # 波かっこ
+            f"python probe.py {self.side}/ai-cu mcp; echo x",  # 隣に exe
+            f'bash -c "python probe.py {b}/ai-cu mcp; echo x"',  # シェルの中
+            "python probe.py ./ai-cu mcp; echo x",  # 相対
+            f"while ! python probe.py {b}/ai-cu mcp; do echo x; done",  # ループ
+            f"start python probe.py {b}/ai-cu mcp; echo x",  # 待たない起動
+            f"time python probe.py {b}/ai-cu mcp; echo x",  # 代入でない前置き
+            f'python probe.py {b}/ai-cu mcp; echo "x',  # 閉じていない引用符
+            f'python probe.py {b}/ai-cu mcp "',  # 閉じていない引用符の 1 段 (D-165 から厳しくなる側)
+            f"python probe.py {b}/ai-cu mcp <(cp x {b}/ai-cu.exe); echo x",  # プロセス置換
+            f"python probe.py {b}/ai-cu mcp }} ; echo x",
+            "python probe.py 2>&1 target/debug/ai-cu.exe run a.json",  # 2>&1 の & で段を切らない
+            "target/debug/ai-cu.exe 2>&1 run a.json",
+            f"python probe.py {b}/ai-cu mcp && echo ok & cp x {b}/ai-cu.exe",  # && は & より強く結び付く
+            f"python probe.py {b}/ai-cu mcp || echo ng & cp x {b}/ai-cu.exe",
+            f"python probe.py {b}/ai-cu mcp |(cp x {b}/ai-cu.exe); echo x",  # パイプの先がサブシェル
+            f"python probe.py {b}/ai-cu mcp |\ncp x {b}/ai-cu.exe",  # 改行をまたぐパイプ
+            f"python probe.py {b}/ai-cu mcp <<EOF\n$(cp x {b}/ai-cu.exe)\nEOF",  # ヒアドキュメントの本文の置き換え
+            f"python probe.py {b}/ai-cu mcp <<EOF\n`cp x {b}/ai-cu.exe`\nEOF",
+            f"python probe.py {b}/ai-cu mcp `\ncp -t {b} target/debug/ai-cu.exe\n`; echo x",  # ` + 改行の置き換え
+        ]
+
+    def test_allowed(self):
+        for cmd in self.allowed():
+            with self.subTest(cmd=cmd):
+                self.assertFalse(g.violation(cmd, environ={}), cmd)
+                self.assertIsNone(g.decide(event(cmd), environ={}))
+
+    def test_allowed_powershell(self):
+        cmd = f"python probe.py {self.base}/ai-cu rescale; Get-Content out.log"
+        self.assertFalse(g.violation(cmd, environ={}, tool="PowerShell"), cmd)
+        self.assertIsNone(g.decide(event(cmd, tool="PowerShell"), environ={}))
+
+    def test_denied(self):
+        for cmd in self.denied():
+            with self.subTest(cmd=cmd):
+                self.assertTrue(g.violation(cmd, environ={}), cmd)
+
+    def test_fd_dup_is_a_redirect(self):
+        # 2>&1 を取り除いてから段を分けるので、2> を未知のサブコマンドと読んで偶然止めていた形が通る (D-192)
+        for cmd in ("ai-cu 2>&1 shot", "ai-cu run 2>&1 --dry-run", "cargo run 2>&1 -- shot"):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(g.violation(cmd, environ={}), cmd)
 
 
 class ManifestPath(unittest.TestCase):
