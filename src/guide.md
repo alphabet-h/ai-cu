@@ -89,7 +89,7 @@ ai-cu wait-for notepad.exe --title "保存の確認" --absent                   
 ```
 
 - 操作列では `{"type": "wait_for", "process": "notepad.exe", "element": {"name": "保存", "type": "button"}}`。条件は一番細かい指定で決まる (`text` > `element` > ウィンドウ)。`absent` は「無くなるまで」
-- `foreground: true` (CLI は `--foreground`) は対象の窓が前面になるまで待つ (`absent` なら前面でなくなるまで。対象が開いたダイアログが前面でも前面と数える)。`element` / `text` と使えない。focus が断られて人に前面にしてもらうときに使い、待つ間は人のマウスで止めない。満たされない段は `unmet` の `foreground` で、時間切れなら同じ条件で待ち直してよい (D-167)
+- `foreground: true` (CLI は `--foreground`) は対象の窓が前面になるまで待つ (`absent` なら前面でなくなるまで。対象が開いたダイアログが前面でも前面と数える)。`element` / `text` と使えない。focus が断られて人に前面にしてもらうときに使い、待つ間は人のマウスで止めない。満たされない段は `unmet` の `foreground` で、時間切れなら同じ条件で待ち直してよい (D-167)。人がいつ戻るか分からず MCP の呼び出しの制限時間を越えて待つなら、この待ちだけをシェルから `ai-cu wait-for <exe> --hwnd <n> --foreground --timeout-ms 599000` で裏で回す (`<n>` は 15 の `error.detail.window.hwnd`。道具 config の `paths.env_overlay` / `paths.cli_overlay` に値があれば、それぞれ `AI_CU_CONFIG` と `--config` で CLI にも付ける。上限は 600000 と `limits.max_duration_ms` から 1000 を引いた値の小さい方)。0 なら前面、15 で `error.detail` の `unmet` が `foreground` なら打ち直し、`window` なら窓が無いか最小化なので打ち直さず windows で見直す (D-190)
 - 250 ミリ秒の待ちを挟んで確かめ、`timeout_ms` (既定 10 秒。MCP ではクライアントの制限時間より短く) を超えると終了コード 15。満たされると `waited[].element.center` をそのまま `click` に渡せる。`absent` が即時に満たされたら `note` を読む
 - `text` は値 (入力欄の値、文書の本文) を持つ要素だけを見る。名前に状態を出すアプリでは `text` を使わず、待つ字を `element.name` (CLI は `--name`) に入れる。値を持たない要素だけなら 15 の `unmet` は `text` で、message に数が出る (D-154)
 - `trace` (語の配列) を付けると、名前がどれかの語を含む要素の名前の移り変わりを `waited[].trace` (15 なら `error.detail.trace`) に時刻つきで返す。終わりの条件は完了の印にする (D-169)
