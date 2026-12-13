@@ -434,6 +434,9 @@ class EscapesAndContinuations(unittest.TestCase):
             ("Bash", 'echo "\\"" ; ' + t + ' ; echo \\"'),  # 二重引用符の中の規則だけが止める形
             ("Bash", "echo $'\\''; " + t + "\necho '"),  # 片側だけの $'\'' (ANSI-C の引用)
             ("Bash", 'ai-cu run "a\\"b"'),
+            # PowerShell は ‘ ’ ‚ ‛ “ ” „ も引用符として読む。中の ' で対がずれる
+            ("PowerShell", "echo “'” ; " + t + " ; echo “'”"),
+            ("PowerShell", "echo ‘\"’ ; " + t + " ; echo ‘\"’"),
         ]
 
     def allowed(self):
@@ -442,14 +445,46 @@ class EscapesAndContinuations(unittest.TestCase):
             ("Bash", 'echo \\"hi\\"'),
         ]
 
+    def denied_continuations(self):
+        """行の継続は道具ごとに、そのシェルが消す場所でだけ消す (D-193)。"""
+        t = self.T
+        return [
+            ("PowerShell", "echo x \\\n" + t),  # PowerShell の \ + 改行は文の切れ目
+            ("Bash", "echo x `\n" + t + "\n`"),  # bash のバッククォートは置き換えの開き
+            ("Bash", "powershell -Command 'echo x \\\n" + t + "'"),  # 単引用符の中は外では消さない
+            ("PowerShell", "bash -c 'echo x `\n" + t + "\n`'"),
+            ("Bash", "target/debug/ai-cu.exe\\\n  run a.json"),  # 前に空白の無い継続
+            ("Monitor", "target/debug/ai-cu.exe\\\n  run a.json"),
+            ("PowerShell", "target/debug/ai-cu.exe `\nrun a.json"),  # 消さないと引数なしの段に分かれる
+            ("Bash", "cargo \\\nrun -- click 1,2"),  # 消さないと `cargo \` と頭が run の段に分かれる
+            ("Monitor", "cargo \\\nrun -- click 1,2"),
+            ("Bash", 'powershell -Command "target/debug/ai-cu.exe\\\n run a.json"'),  # bash は二重引用符の中も消す
+            ("Bash", "echo a\\\\\n" + t),  # 偶数の \ の後の改行は文の切れ目
+            ("Monitor", "echo a\\\\\n" + t),
+            ("Bash", 'powershell -Command "x\\\\\n' + t + '"'),
+            ("PowerShell", "echo a``\n" + t),  # 偶数のバッククォート
+            ("PowerShell", "target/debug/ai-cu.exe `\r\nrun a.json"),  # CR LF の継続
+            ("Bash", "cargo \\\r\nrun -- click 1,2"),
+            ("Bash", "echo \\'; powershell -Command 'x \\\n" + t + "'"),  # 決められない形: 消さない側で止まる
+            ("PowerShell", 'echo `"; target/debug/ai-cu.exe `\nrun a.json'),  # 決められない形: 消した側で止まる
+            ("Bash", "powershell -Command 'target/debug/ai-cu.exe `\nrun a.json'"),  # 入れ子は PowerShell として読む
+        ]
+
+    def allowed_continuations(self):
+        return [
+            # 緩む側: bash では `…` の置き換えで、ai-cu.exe は置き換えの出力を引数に受ける (引数の置き換えは範囲の外)
+            ("Bash", "target/debug/ai-cu.exe `\nrun a.json"),
+            ("Bash", "ai-cu run a.json \\\n--dry-run"),  # 決められる形では消さない文字列を読まない
+        ]
+
     def test_denied(self):
-        for tool, cmd in self.denied():
+        for tool, cmd in self.denied() + self.denied_continuations():
             with self.subTest(tool=tool, cmd=cmd):
                 self.assertTrue(g.violation(cmd, environ={}, tool=tool), cmd)
                 self.assertIsNotNone(g.decide(event(cmd, tool=tool), environ={}))
 
     def test_allowed(self):
-        for tool, cmd in self.allowed():
+        for tool, cmd in self.allowed() + self.allowed_continuations():
             with self.subTest(tool=tool, cmd=cmd):
                 self.assertFalse(g.violation(cmd, environ={}, tool=tool), cmd)
                 self.assertIsNone(g.decide(event(cmd, tool=tool), environ={}))
