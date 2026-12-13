@@ -468,6 +468,25 @@ class EscapesAndContinuations(unittest.TestCase):
             ("Bash", "echo \\'; powershell -Command 'x \\\n" + t + "'"),  # 決められない形: 消さない側で止まる
             ("PowerShell", 'echo `"; target/debug/ai-cu.exe `\nrun a.json'),  # 決められない形: 消した側で止まる
             ("Bash", "powershell -Command 'target/debug/ai-cu.exe `\nrun a.json'"),  # 入れ子は PowerShell として読む
+            # コメントの中の \ / バッククォートは継続にならない: 消した文字列と消さない文字列の両方を読む
+            ("Bash", "echo a # x \\\n" + t),
+            ("Bash", "echo a # x\\\n" + t),
+            ("PowerShell", "echo a # x `\n" + t),
+            ("Bash", "echo x \\\r\n" + t),  # bash の \ + CR は CR のエスケープで、改行は文の切れ目
+        ]
+
+    def denied_cut_args(self):
+        """決められない形は、素朴な分け方と近似の走査 (エスケープを普通の字と読む) の両方で読む。
+        素朴な分け方だけだと、引用した値 (--config "a;b.toml") の中の区切りで ai-cu の引数が切れて通る (D-193)。"""
+        return [
+            ("Bash", 'target/debug/ai-cu.exe --config "D:/cfg (old)/c.toml" click 1 1; echo \\"done\\"'),
+            ("Bash", 'echo "say \\"hi\\""; target/debug/ai-cu.exe --config "a;b.toml" click 1 1'),
+            ("PowerShell", 'Write-Host "say `"hi`""; target/debug/ai-cu.exe --config "D:/x (1)/c.toml" click 1 1'),
+            ("Bash", 'cargo run --manifest-path "D:/x (1)/Cargo.toml" -- click 1 1; echo \\"x\\"'),
+            ("Bash", 'echo "C:\\\\"; target/debug/ai-cu.exe --config "a;b.toml" click 1 1'),
+            ("PowerShell", 'ls "D:\\x\\"; target/debug/ai-cu.exe --config "D:/x (1)/c.toml" click 1 1'),
+            ("Bash", "echo \\\"x\\\"; bash -c \"target/debug/ai-cu.exe --config 'a;b' click 1 1\""),
+            ("PowerShell", "Write-Host \u201cok\u201d; target/debug/ai-cu.exe --config \"D:/x (1)/c.toml\" click 1 1"),
         ]
 
     def allowed_continuations(self):
@@ -478,7 +497,7 @@ class EscapesAndContinuations(unittest.TestCase):
         ]
 
     def test_denied(self):
-        for tool, cmd in self.denied() + self.denied_continuations():
+        for tool, cmd in self.denied() + self.denied_continuations() + self.denied_cut_args():
             with self.subTest(tool=tool, cmd=cmd):
                 self.assertTrue(g.violation(cmd, environ={}, tool=tool), cmd)
                 self.assertIsNotNone(g.decide(event(cmd, tool=tool), environ={}))

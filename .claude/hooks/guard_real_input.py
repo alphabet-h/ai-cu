@@ -191,13 +191,14 @@ def _naive_split(command):
     return re.split(r"[;&|\n(){}`]+|\$\(", command)
 
 
-def _quote_states(command):
+def _quote_states(command, strict=True):
     """各位置の字を読む前の引用符の状態 (None・'・") の並び。引用符の走査はここ 1 か所 (D-193)。
     開閉を字面から決められない形は None: 閉じていない引用符、エスケープした引用符 (引用符の外の \\" \\' `" `'、
     二重引用符の中の \\" `")、引用符の外の $' (bash の ANSI-C の引用。中の \\' がエスケープになる)。
     エスケープの字は道具を問わず \\ とバッククォートの両方を見る (決められない側に倒れるだけ)。
-    PowerShell が引用符として読む Unicode の引用符 (‘ ’ ‚ ‛ “ ” „) がどこかにあれば None。"""
-    if any(ch in UNICODE_QUOTES for ch in command):
+    PowerShell が引用符として読む Unicode の引用符 (‘ ’ ‚ ‛ “ ” „) がどこかにあれば None。
+    strict が偽なら近似の走査 (D-192 までの読み): エスケープと Unicode の引用符を普通の字と読み、閉じていないときだけ None。"""
+    if strict and any(ch in UNICODE_QUOTES for ch in command):
         return None
     states, q, n = [], None, len(command)
     for i, c in enumerate(command):
@@ -207,21 +208,21 @@ def _quote_states(command):
             if c == "'":
                 q = None
         elif q == '"':
-            if c in ESCAPES and nxt == '"':
+            if strict and c in ESCAPES and nxt == '"':
                 return None
             if c == '"':
                 q = None
-        elif (c in ESCAPES and nxt in "'\"") or (c == "$" and nxt == "'"):
+        elif strict and ((c in ESCAPES and nxt in "'\"") or (c == "$" and nxt == "'")):
             return None
         elif c in "'\"":
             q = c
     return None if q is not None else states
 
 
-def _scan(command):
+def _scan(command, strict=True):
     """引用符の外で ; & | 改行 ( ) { } ` $( を境に分け、(段, その後ろの区切り) の並びを返す (最後の段の区切りは None)。
     "..." の中では ` と $( だけで分ける。区切りは 1 文字か `$(`。引用符の開閉を決められなければ (_quote_states) None。"""
-    states = _quote_states(command)
+    states = _quote_states(command, strict)
     if states is None:
         return None
     segs, cur, i, n = [], [], 0, len(command)
@@ -251,12 +252,19 @@ def _scan(command):
     return segs
 
 
-def split_segments(command):
-    """引用符の外で ; & | 改行 ( ) { } ` $( を境に分ける。"..." の中では ` と $( だけで分ける。"""
+def segmentations(command):
+    """段の分け方の並び。引用符の外で ; & | 改行 ( ) { } ` $( を境に分ける。"..." の中では ` と $( だけで分ける。
+    引用符の開閉を決められない (閉じていない、エスケープした引用符、$'、Unicode の引用符) ときは推測せず、
+    全部の区切りで分ける素朴な分け方と、近似の走査 (エスケープを普通の字と読む) の両方を返す。素朴な分け方だけだと、
+    引用した値 (--config "a;b.toml") の中の区切りで ai-cu の引数が切れて通る (D-193)。"""
     scan = _scan(command)
-    if scan is None:  # 引用符の開閉を決められない (閉じていない、エスケープした引用符、$'): 推測せず、全部で分ける (fail-safe)
-        return _naive_split(command)
-    return [s for s, _ in scan]
+    if scan is not None:
+        return [[s for s, _ in scan]]
+    out = [_naive_split(command)]
+    approx = _scan(command, strict=False)
+    if approx is not None:
+        out.append([s for s, _ in approx])
+    return out
 
 
 def _connectors(scan):
@@ -501,22 +509,28 @@ def _cargo_run_args(rest, relax=False, tool=None):
 def _join_continuations(command, tool):
     """行の継続を道具の規則で消し、読む文字列のリストを返す (D-193)。引用符の開閉を決められれば、そのシェルが消す
     場所 (CONT_RULES の状態) でだけ消した 1 つ。決められなければ、全体で消したものと消さないものの 2 つ
-    (どちらで読んでも起動があれば止める。全体で消すだけだと単引用符の中の継続が、消さないだけだと継続そのものが見えない)。"""
+    (どちらで読んでも起動があれば止める。全体で消すだけだと単引用符の中の継続が、消さないだけだと継続そのものが見えない)。
+    決められても、引用符の外のコメント (語の頭の #) があるか、\\ + CR があれば、消したものと消さないものの 2 つ。
+    コメントの中の \\ やバッククォートは継続にならず、bash の \\ + CR は CR のエスケープで改行は文の切れ目になる。"""
     rules = CONT_RULES.get(tool, (_BASH_CONT, _PWSH_CONT))
-    if _quote_states(command) is None:
+    states = _quote_states(command)
+    if states is None:
         joined = command
         for pat, repl, _ in rules:
             joined = pat.sub(lambda m, r=repl: m.group(1) + r, joined)
         return [joined] if joined == command else [joined, command]
+    unsure = "\\\r" in command or any(
+        c == "#" and states[i] is None and (i == 0 or command[i - 1].isspace()) for i, c in enumerate(command)
+    )
     text = command
     for pat, repl, where in rules:
-        states = _quote_states(text)
+        cur = _quote_states(text)
 
-        def sub(m, r=repl, w=where, s=states):
+        def sub(m, r=repl, w=where, s=cur):
             return m.group(1) + r if s is None or s[m.end(1)] in w else m.group(0)
 
         text = pat.sub(sub, text)
-    return [text]
+    return [text, command] if unsure and text != command else [text]
 
 
 def invocations(command, depth=0, tool=None):
@@ -536,8 +550,10 @@ def _invocations_in(command, depth, tool):
         found.append(("wrapped", []))
     relax = depth == 0 and _single_segment(command)  # シェルの中の段では緩めない (D-165)
     relax_first = depth == 0 and _leading_segment_relaxable(command)  # 先頭の段の python だけ (D-192)
-    # 段は 2>&1 などを取り除いてから分ける。_leading_segment_relaxable と同じ分け方で、段の番号をそろえる (D-192)
-    for idx, seg in enumerate(split_segments(_strip_fd_dup(command))):
+    # 段は 2>&1 などを取り除いてから分ける。_leading_segment_relaxable と同じ分け方で、段の番号をそろえる (D-192)。
+    # 分け方が 2 つ (決められない形。D-193) のときは、緩めは当たらないので段の番号は使われない
+    pairs = [(idx, seg) for segs in segmentations(_strip_fd_dup(command)) for idx, seg in enumerate(segs)]
+    for idx, seg in pairs:
         toks = _tokens(seg)
         i = _skip_prefix(toks)
         if i >= len(toks):
