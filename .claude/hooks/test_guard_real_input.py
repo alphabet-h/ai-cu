@@ -418,6 +418,101 @@ class LeadingSegment(unittest.TestCase):
                 self.assertFalse(g.violation(cmd, environ={}), cmd)
 
 
+class EscapesAndContinuations(unittest.TestCase):
+    """エスケープした引用符と $' は、引用符の開閉を決められない形として素朴に分ける (D-193)。"""
+
+    T = "target/debug/ai-cu.exe run a.json"
+
+    def denied(self):
+        t = self.T
+        return [
+            ("Bash", 'echo \\"; ' + t + '; echo \\"'),
+            ("Bash", "echo \\'; " + t + "; echo \\'"),
+            ("PowerShell", 'echo `"; ' + t + '; echo `"'),
+            ("Bash", 'echo "a\\"" ; ' + t + ' ; echo "\\""'),  # 外の規則でも止まる
+            ("Bash", "echo $'\\''; " + t + "; echo $'\\''"),
+            ("Bash", 'echo "\\"" ; ' + t + ' ; echo \\"'),  # 二重引用符の中の規則だけが止める形
+            ("Bash", "echo $'\\''; " + t + "\necho '"),  # 片側だけの $'\'' (ANSI-C の引用)
+            ("Bash", 'ai-cu run "a\\"b"'),
+            # PowerShell は ‘ ’ ‚ ‛ “ ” „ も引用符として読む。中の ' で対がずれる
+            ("PowerShell", "echo “'” ; " + t + " ; echo “'”"),
+            ("PowerShell", "echo ‘\"’ ; " + t + " ; echo ‘\"’"),
+        ]
+
+    def allowed(self):
+        return [
+            ("Bash", 'grep "a\\"b" f; echo ok'),
+            ("Bash", 'echo \\"hi\\"'),
+        ]
+
+    def denied_continuations(self):
+        """行の継続は道具ごとに、そのシェルが消す場所でだけ消す (D-193)。"""
+        t = self.T
+        return [
+            ("PowerShell", "echo x \\\n" + t),  # PowerShell の \ + 改行は文の切れ目
+            ("Bash", "echo x `\n" + t + "\n`"),  # bash のバッククォートは置き換えの開き
+            ("Bash", "powershell -Command 'echo x \\\n" + t + "'"),  # 単引用符の中は外では消さない
+            ("PowerShell", "bash -c 'echo x `\n" + t + "\n`'"),
+            ("Bash", "target/debug/ai-cu.exe\\\n  run a.json"),  # 前に空白の無い継続
+            ("Monitor", "target/debug/ai-cu.exe\\\n  run a.json"),
+            ("PowerShell", "target/debug/ai-cu.exe `\nrun a.json"),  # 消さないと引数なしの段に分かれる
+            ("Bash", "cargo \\\nrun -- click 1,2"),  # 消さないと `cargo \` と頭が run の段に分かれる
+            ("Monitor", "cargo \\\nrun -- click 1,2"),
+            ("Bash", 'powershell -Command "target/debug/ai-cu.exe\\\n run a.json"'),  # bash は二重引用符の中も消す
+            ("Bash", "echo a\\\\\n" + t),  # 偶数の \ の後の改行は文の切れ目
+            ("Monitor", "echo a\\\\\n" + t),
+            ("Bash", 'powershell -Command "x\\\\\n' + t + '"'),
+            ("PowerShell", "echo a``\n" + t),  # 偶数のバッククォート
+            ("PowerShell", "target/debug/ai-cu.exe `\r\nrun a.json"),  # CR LF の継続
+            ("Bash", "cargo \\\r\nrun -- click 1,2"),
+            ("Bash", "echo \\'; powershell -Command 'x \\\n" + t + "'"),  # 決められない形: 消さない側で止まる
+            ("PowerShell", 'echo `"; target/debug/ai-cu.exe `\nrun a.json'),  # 決められない形: 消した側で止まる
+            ("Bash", "powershell -Command 'target/debug/ai-cu.exe `\nrun a.json'"),  # 入れ子は PowerShell として読む
+            # コメントの中の \ / バッククォートは継続にならない: 消した文字列と消さない文字列の両方を読む
+            ("Bash", "echo a # x \\\n" + t),
+            ("Bash", "echo a # x\\\n" + t),
+            ("PowerShell", "echo a # x `\n" + t),
+            ("Bash", "echo x \\\r\n" + t),  # bash の \ + CR は CR のエスケープで、改行は文の切れ目
+        ]
+
+    def denied_cut_args(self):
+        """決められない形は、素朴な分け方と近似の走査 (エスケープを普通の字と読む) の両方で読む。
+        素朴な分け方だけだと、引用した値 (--config "a;b.toml") の中の区切りで ai-cu の引数が切れて通る (D-193)。"""
+        return [
+            ("Bash", 'target/debug/ai-cu.exe --config "D:/cfg (old)/c.toml" click 1 1; echo \\"done\\"'),
+            ("Bash", 'echo "say \\"hi\\""; target/debug/ai-cu.exe --config "a;b.toml" click 1 1'),
+            ("PowerShell", 'Write-Host "say `"hi`""; target/debug/ai-cu.exe --config "D:/x (1)/c.toml" click 1 1'),
+            ("Bash", 'cargo run --manifest-path "D:/x (1)/Cargo.toml" -- click 1 1; echo \\"x\\"'),
+            ("Bash", 'echo "C:\\\\"; target/debug/ai-cu.exe --config "a;b.toml" click 1 1'),
+            ("PowerShell", 'ls "D:\\x\\"; target/debug/ai-cu.exe --config "D:/x (1)/c.toml" click 1 1'),
+            ("Bash", "echo \\\"x\\\"; bash -c \"target/debug/ai-cu.exe --config 'a;b' click 1 1\""),
+            ("PowerShell", "Write-Host \u201cok\u201d; target/debug/ai-cu.exe --config \"D:/x (1)/c.toml\" click 1 1"),
+            # 奇数のエスケープした引用符: 近似の走査も閉じないので、エスケープの字が次の 1 字を読み飛ばす走査でも読む
+            ("Bash", "echo It\\'s done; target/debug/ai-cu.exe --config \"a;b.toml\" click 1 1"),
+            ("Bash", 'echo \\"; target/debug/ai-cu.exe --config "a;b.toml" click 1 1'),
+            ("PowerShell", 'Write-Host `"; target/debug/ai-cu.exe --config "D:/x (1)/c.toml" click 1 1'),
+        ]
+
+    def allowed_continuations(self):
+        return [
+            # 緩む側: bash では `…` の置き換えで、ai-cu.exe は置き換えの出力を引数に受ける (引数の置き換えは範囲の外)
+            ("Bash", "target/debug/ai-cu.exe `\nrun a.json"),
+            ("Bash", "ai-cu run a.json \\\n--dry-run"),  # 決められる形では消さない文字列を読まない
+        ]
+
+    def test_denied(self):
+        for tool, cmd in self.denied() + self.denied_continuations() + self.denied_cut_args():
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertTrue(g.violation(cmd, environ={}, tool=tool), cmd)
+                self.assertIsNotNone(g.decide(event(cmd, tool=tool), environ={}))
+
+    def test_allowed(self):
+        for tool, cmd in self.allowed() + self.allowed_continuations():
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertFalse(g.violation(cmd, environ={}, tool=tool), cmd)
+                self.assertIsNone(g.decide(event(cmd, tool=tool), environ={}))
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""

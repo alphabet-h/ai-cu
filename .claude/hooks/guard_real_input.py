@@ -42,6 +42,11 @@ python の引数のうち、ai-cu という名前のフォルダ (リポジト�
 実在するフォルダで、隣に起動できるファイル (`<パス>.exe` など) が無いときだけ起動と見ない (フォルダは起動できない。
 前の段があるコマンド、パイプや & の繋ぎ、相対のパス、シェルの中の段では今までどおり止める。D-165、D-192)。
 段は `2>&1` などの記述子の写しを取り除いてから分ける (D-192)。
+引用符の開閉を字面から決められない形 (閉じていない引用符、エスケープした引用符 \\" \\' `" `'、bash の $'…') は、
+推測せず引用符を無視して全部の区切りで分け、1 段と先頭の段の緩めは当てない (D-193)。PowerShell が引用符として読む
+Unicode の引用符 (‘ ’ “ ” など) も同じ。行の継続は道具ごとに読む: PowerShell はバッククォート + 改行 (引用符の外)、
+Bash と Monitor は \\ + 改行 (引用符の外と二重引用符の中)。どちらも直前のエスケープの字が奇数のときだけ。
+シェルの中 (bash -c、powershell -Command) は、そのシェルの規則で読み直す (D-193)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python だけ。D-192)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -102,8 +107,11 @@ LAUNCHERS = {
 }
 # launcher の値付きオプション (timeout -s KILL 5 ai-cu ...、xargs -a FILE ai-cu ... など)
 LAUNCHER_VALUE_OPTS = {"-s", "-k", "-a", "-i", "-I", "-n", "-P", "-d", "-t", "--signal", "--kill-after"}
-# 引数がコマンドラインそのものになるシェル: 中身を再帰して見る
-SHELLS = {"cmd", "powershell", "pwsh", "bash", "sh", "zsh", "wsl", "invoke-expression", "iex"}
+# 引数がコマンドラインそのものになるシェル: 中身を再帰して見る。値は中身を読む道具 (行の継続の読み。D-193)
+SHELLS = {
+    "cmd": None, "powershell": "PowerShell", "pwsh": "PowerShell", "invoke-expression": "PowerShell", "iex": "PowerShell",
+    "bash": "Bash", "sh": "Bash", "zsh": "Bash", "wsl": "Bash",
+}
 # 引数を解釈できない包み。本文のどこかに ai-cu があれば止める
 TEXT_WRAPPERS = {"start-process", "saps"}
 # スクリプトの実行器。引数のどこかにある ai-cu のパス (手動確認の客 docs/manual-check/mcp_client.py が
@@ -128,11 +136,20 @@ OPT_IN_ENV = "AI_CU_MANUAL_CHECK"
 PATHLIKE = re.compile(r"[./\\:\d]")
 AI_CU_IN_TEXT = re.compile(r"(?:^|[\s\"'\\/(`{=])ai-cu(?:\.exe)?(?=[\s\"')`};,|&]|$)", re.I)
 DYNAMIC_CALL = re.compile(r"(?<!&)&(?!&)\s*\([^)]{0,300}ai-cu", re.I)
-LINE_CONT = re.compile(r"(?:`|(?<=\s)\\)\r?\n")  # 行末の PowerShell の ` / bash の \
+# 行の継続 (D-193)。改行の直前に続くエスケープの字が奇数のときだけ継続で、最後の 1 字と改行を消す (group 1 は残す)
+CONT_BASH = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")  # bash の \ + 改行: 前後の字を繋ぐ
+CONT_PWSH = re.compile(r"(?<!`)((?:``)*)`\r?\n")  # PowerShell のバッククォート + 改行: 語の切れ目は残す
+# 道具ごとの (形, 置き換え, 消す場所の引用符の状態)。bash は二重引用符の中の \ + 改行も消し、PowerShell は引用符の外だけ。
+# 道具が分からない (None。cmd の中など) ときは両方。Monitor は Bash と同じシェルの環境で走る
+_BASH_CONT = (CONT_BASH, "", (None, '"'))
+_PWSH_CONT = (CONT_PWSH, " ", (None,))
+CONT_RULES = {"Bash": (_BASH_CONT,), "Monitor": (_BASH_CONT,), "PowerShell": (_PWSH_CONT,)}
 # ai-cu という名前のフォルダの判定 (D-165)。拡張子の無い名前に OS やシェルが補いうる拡張子 (PATHEXT も足す)
 LAUNCH_EXTS = (".exe", ".com", ".bat", ".cmd", ".ps1")
 FD_DUP = re.compile(r"[0-9]?>&[0-9]")  # 2>&1 などの記述子の写し (段の繋ぎではない)
 REDIRECT_TARGET = re.compile(r">>?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
+ESCAPES = "\\`"  # bash の \ と PowerShell のバッククォート。引用符の走査で道具を問わず見る (D-193)
+UNICODE_QUOTES = "‘’‚‛“”„"  # PowerShell は引用符として読む (D-193)
 DRIVE_ABS = re.compile(r"^[A-Za-z]:[\\/]")
 GIT_BASH_DRIVE = re.compile(r"^/([A-Za-z])(?=/|$)")
 
@@ -174,30 +191,60 @@ def _naive_split(command):
     return re.split(r"[;&|\n(){}`]+|\$\(", command)
 
 
-def _scan(command):
-    """引用符の外で ; & | 改行 ( ) { } ` $( を境に分け、(段, その後ろの区切り) の並びを返す (最後の段の区切りは None)。
-    "..." の中では ` と $( だけで分ける。区切りは 1 文字か `$(`。引用符が閉じていなければ None。"""
-    segs, cur, q, i, n = [], [], None, 0, len(command)
-    while i < n:
-        c = command[i]
+def _quote_states(command, strict=True, escape=False):
+    """各位置の字を読む前の引用符の状態 (None・'・") の並び。引用符の走査はここ 1 か所 (D-193)。
+    開閉を字面から決められない形は None: 閉じていない引用符、エスケープした引用符 (引用符の外の \\" \\' `" `'、
+    二重引用符の中の \\" `")、引用符の外の $' (bash の ANSI-C の引用。中の \\' がエスケープになる)。
+    エスケープの字は道具を問わず \\ とバッククォートの両方を見る (決められない側に倒れるだけ)。
+    PowerShell が引用符として読む Unicode の引用符 (‘ ’ ‚ ‛ “ ” „) がどこかにあれば None。
+    strict が偽なら近似の走査 (D-192 までの読み): エスケープと Unicode の引用符を普通の字と読み、閉じていないときだけ None。
+    escape が真なら (strict は偽として) 単引用符の外のエスケープの字が次の 1 字を読み飛ばす近似の走査 (奇数のエスケープした
+    引用符で D-192 までの読みが閉じないときのため。D-193)。"""
+    if strict and not escape and any(ch in UNICODE_QUOTES for ch in command):
+        return None
+    strict = strict and not escape
+    states, q, n, skip = [], None, len(command), False
+    for i, c in enumerate(command):
         nxt = command[i + 1] if i + 1 < n else ""
-        if q == "'":
-            cur.append(c)
+        states.append(q)
+        if skip:
+            skip = False
+        elif escape and q != "'" and c in ESCAPES:
+            skip = True
+        elif q == "'":
             if c == "'":
                 q = None
         elif q == '"':
+            if strict and c in ESCAPES and nxt == '"':
+                return None
             if c == '"':
                 q = None
-                cur.append(c)
-            elif c == "`" or (c == "$" and nxt == "("):
+        elif strict and ((c in ESCAPES and nxt in "'\"") or (c == "$" and nxt == "'")):
+            return None
+        elif c in "'\"":
+            q = c
+    return None if q is not None else states
+
+
+def _scan(command, strict=True, escape=False):
+    """引用符の外で ; & | 改行 ( ) { } ` $( を境に分け、(段, その後ろの区切り) の並びを返す (最後の段の区切りは None)。
+    "..." の中では ` と $( だけで分ける。区切りは 1 文字か `$(`。引用符の開閉を決められなければ (_quote_states) None。"""
+    states = _quote_states(command, strict, escape)
+    if states is None:
+        return None
+    segs, cur, i, n = [], [], 0, len(command)
+    while i < n:
+        c, q = command[i], states[i]
+        nxt = command[i + 1] if i + 1 < n else ""
+        if q == "'" or (q is None and c in "'\""):
+            cur.append(c)
+        elif q == '"':
+            if c == "`" or (c == "$" and nxt == "("):
                 segs.append(("".join(cur), "$(" if c == "$" else c))
                 cur = []
                 i += 1 if c == "$" else 0
             else:
                 cur.append(c)
-        elif c in "'\"":
-            q = c
-            cur.append(c)
         elif c in ";&|\n(){}`":
             segs.append(("".join(cur), c))
             cur = []
@@ -208,18 +255,25 @@ def _scan(command):
         else:
             cur.append(c)
         i += 1
-    if q is not None:
-        return None
     segs.append(("".join(cur), None))
     return segs
 
 
-def split_segments(command):
-    """引用符の外で ; & | 改行 ( ) { } ` $( を境に分ける。"..." の中では ` と $( だけで分ける。"""
+def segmentations(command):
+    """段の分け方の並び。引用符の外で ; & | 改行 ( ) { } ` $( を境に分ける。"..." の中では ` と $( だけで分ける。
+    引用符の開閉を決められない (閉じていない、エスケープした引用符、$'、Unicode の引用符) ときは推測せず、
+    全部の区切りで分ける素朴な分け方と、近似の走査 (エスケープを普通の字と読む) の両方を返す。素朴な分け方だけだと、
+    引用した値 (--config "a;b.toml") の中の区切りで ai-cu の引数が切れて通る (D-193)。"""
     scan = _scan(command)
-    if scan is None:  # 引用符が閉じていない: 推測せず、全部で分ける (fail-safe)
-        return _naive_split(command)
-    return [s for s, _ in scan]
+    if scan is not None:
+        return [[s for s, _ in scan]]
+    out = [_naive_split(command)]
+    # 近似の走査は 2 つ: エスケープを普通の字と読むもの (D-192 までの読み) と、エスケープの字が次の 1 字を読み飛ばすもの
+    # (奇数のエスケープした引用符 `It\'s` で前者が閉じないとき)。読めたものをすべて足す
+    for approx in (_scan(command, strict=False), _scan(command, escape=True)):
+        if approx is not None:
+            out.append([s for s, _ in approx])
+    return out
 
 
 def _connectors(scan):
@@ -461,17 +515,54 @@ def _cargo_run_args(rest, relax=False, tool=None):
     return prog if prog is not None else pos
 
 
+def _join_continuations(command, tool):
+    """行の継続を道具の規則で消し、読む文字列のリストを返す (D-193)。引用符の開閉を決められれば、そのシェルが消す
+    場所 (CONT_RULES の状態) でだけ消した 1 つ。決められなければ、全体で消したものと消さないものの 2 つ
+    (どちらで読んでも起動があれば止める。全体で消すだけだと単引用符の中の継続が、消さないだけだと継続そのものが見えない)。
+    決められても、引用符の外のコメント (語の頭の #) があるか、\\ + CR があれば、消したものと消さないものの 2 つ。
+    コメントの中の \\ やバッククォートは継続にならず、bash の \\ + CR は CR のエスケープで改行は文の切れ目になる。"""
+    rules = CONT_RULES.get(tool, (_BASH_CONT, _PWSH_CONT))
+    states = _quote_states(command)
+    if states is None:
+        joined = command
+        for pat, repl, _ in rules:
+            joined = pat.sub(lambda m, r=repl: m.group(1) + r, joined)
+        return [joined] if joined == command else [joined, command]
+    unsure = "\\\r" in command or any(
+        c == "#" and states[i] is None and (i == 0 or command[i - 1].isspace()) for i, c in enumerate(command)
+    )
+    text = command
+    for pat, repl, where in rules:
+        cur = _quote_states(text)
+
+        def sub(m, r=repl, w=where, s=cur):
+            return m.group(1) + r if s is None or s[m.end(1)] in w else m.group(0)
+
+        text = pat.sub(sub, text)
+    return [text, command] if unsure and text != command else [text]
+
+
 def invocations(command, depth=0, tool=None):
     """command 中の ai-cu 起動を (kind, args) で列挙する。kind: 'direct' | 'release' | 'wrapped'。
-    'release' は検証済みの release ビルドのパスからの起動 (D-051)。tool は Bash / PowerShell などの道具の名前。"""
+    'release' は検証済みの release ビルドのパスからの起動 (D-051)。tool は Bash / PowerShell などの道具の名前
+    (シェルの中は、そのシェルの道具で読み直す。D-193)。"""
     found = []
-    command = LINE_CONT.sub(" ", command or "")
+    for text in _join_continuations(command or "", tool):
+        found.extend(_invocations_in(text, depth, tool))
+    return found
+
+
+def _invocations_in(command, depth, tool):
+    """行の継続を消した後の 1 つの文字列の ai-cu 起動を列挙する (invocations の本体)。"""
+    found = []
     if depth == 0 and DYNAMIC_CALL.search(command):
         found.append(("wrapped", []))
     relax = depth == 0 and _single_segment(command)  # シェルの中の段では緩めない (D-165)
     relax_first = depth == 0 and _leading_segment_relaxable(command)  # 先頭の段の python だけ (D-192)
-    # 段は 2>&1 などを取り除いてから分ける。_leading_segment_relaxable と同じ分け方で、段の番号をそろえる (D-192)
-    for idx, seg in enumerate(split_segments(_strip_fd_dup(command))):
+    # 段は 2>&1 などを取り除いてから分ける。_leading_segment_relaxable と同じ分け方で、段の番号をそろえる (D-192)。
+    # 分け方が 2 つ (決められない形。D-193) のときは、緩めは当たらないので段の番号は使われない
+    pairs = [(idx, seg) for segs in segmentations(_strip_fd_dup(command)) for idx, seg in enumerate(segs)]
+    for idx, seg in pairs:
         toks = _tokens(seg)
         i = _skip_prefix(toks)
         if i >= len(toks):
@@ -494,7 +585,7 @@ def invocations(command, depth=0, tool=None):
             while payload and re.match(r"^[-/][A-Za-z]+$", _unquote(payload[0])):
                 payload.pop(0)  # -lc、-Command、/c など
             inner = " ".join(_unquote(t) for t in payload)
-            found.extend(invocations(inner, depth + 1, tool))
+            found.extend(invocations(inner, depth + 1, SHELLS[head]))
         elif head in TEXT_WRAPPERS and AI_CU_IN_TEXT.search(seg):
             found.append(("wrapped", []))
         elif head in SCRIPT_RUNNERS:
@@ -521,7 +612,7 @@ def _redirects_to_ai_cu(text):
 
 def _single_segment(command):
     """繋ぎ (; && || | 改行 $( など) の無い 1 段のコマンドか (D-165)。`2>&1` のような記述子の写しは数えない。
-    1 段でも、リダイレクトの先が ai-cu の名前 (拡張子を除く) なら偽。引用符が閉じていなければ偽 (D-192)。"""
+    1 段でも、リダイレクトの先が ai-cu の名前 (拡張子を除く) なら偽。引用符の開閉を決められなければ偽 (閉じていない (D-192)、エスケープした引用符や $' (D-193))。"""
     text = _prepare(command)
     scan = None if text is None else _scan(text)
     if scan is None or len([s for s, _ in scan if s.strip()]) != 1:
@@ -533,9 +624,10 @@ def _leading_segment_relaxable(command):
     """先頭の段 (文字列の頭から最初の繋ぎまで) が空でなく、その後ろの繋ぎが ; 改行 && || のどれかか、繋ぎが無いか (D-192)。
     順に実行する繋ぎなら、python が走る前に後ろの段は何もしない。パイプ・& は後ろの段と同時に、置き換え・かっこは
     先に走りうるので偽。&& と || は & より強く結び付く (a && b & c は python ごと裏で走る) ので、どこかに単独の &
-    (|& の & を含む) があれば偽。CR、閉じていない引用符、ai-cu の名前へのリダイレクトも偽。
+    (|& の & を含む) があれば偽。CR、開閉を決められない引用符 (閉じていない、エスケープした引用符、$'。D-193)、ai-cu の名前へのリダイレクトも偽。
     先頭の段のヒアドキュメント (<<、<<<) は本文の置き換えが python より先に走り、改行が繋ぎに見えるので偽。
-    バッククォートの区切りがどこかにあれば偽 (bash の置き換えの開きが LINE_CONT で消えると、中身が後ろの段に化ける)。"""
+    バッククォートの区切りがどこかにあれば偽 (bash の置き換えは python より先に走る。D-193 で bash のバッククォート +
+    改行を継続として消さなくなったので、理由はこちらだけになった)。"""
     text = _prepare(command)
     scan = None if text is None else _scan(text)
     if scan is None or not scan[0][0].strip() or "<<" in scan[0][0] or _redirects_to_ai_cu(text):
