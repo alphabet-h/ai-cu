@@ -593,7 +593,7 @@ fn schema_wait_absent() -> Value {
 
 /// `wait_for` の `foreground` (D-167)
 fn schema_wait_foreground() -> Value {
-    json!({ "type": "boolean", "description": "true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。element / text と一緒に使えない。人に前面にしてもらうのを待つときに使う (待つ間は人のマウスで止めない)" })
+    json!({ "type": "boolean", "description": "true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。element / text と一緒に使えない。人に前面にしてもらうのを待つときに使う (待つ間は人のマウスで止めない)。呼び出しの制限時間を越えて人を待つなら、guide の全文 (full: true) の wait_for の項の、シェルから裏で待つ書き方を使う (D-190)" })
 }
 
 /// `wait_for` の `trace` (D-169)。個数と文字数の上限は script の定数から作る
@@ -5095,7 +5095,8 @@ mod tests {
         assert_eq!(v["ok"], true, "{v}");
         assert_eq!(v["waited"][0]["window"]["hwnd"], 0x20, "{v}");
         assert!(v["waited"][0].get("element").is_none(), "{v}");
-        // 前面が別の窓: 15 で unmet は foreground、hint は待ち直しの文 (CLI と MCP で同じ)
+        // 前面が別の窓: 15 で unmet は foreground、hint は待ち直しの文の MCP の形 (CLI の文の後ろに、呼び出しの
+        // 制限時間を越えて待つ道を足す。D-190)
         world.borrow_mut().foreground = Some(crate::testing::window("other.exe", "OtherClass"));
         let r = reply(
             &mut s,
@@ -5110,7 +5111,11 @@ mod tests {
         let v = text_json(&r);
         assert_eq!(v["error"]["code"], "wait_timeout", "{v}");
         assert_eq!(v["error"]["detail"]["unmet"], "foreground", "{v}");
-        assert_eq!(v["error"]["hint"], crate::hint::FOREGROUND_WAIT_HINT, "{v}");
+        assert_eq!(
+            v["error"]["hint"],
+            crate::hint::hint(crate::hint::Hint::ForegroundWait, Surface::Mcp),
+            "{v}"
+        );
         // element と一緒なら形の誤り (操作列と同じ文)
         let r = reply(
             &mut s,
@@ -8653,6 +8658,26 @@ mod tests {
         }
         assert!(INSTRUCTIONS.chars().count() <= 2048);
         assert!(d.chars().count() <= 2048);
+    }
+
+    /// 道具 wait_for の foreground の説明は、呼び出しの制限時間を越えて人を待つときに guide の全文を指す。
+    /// CLI の書き方は出さない (D-056、D-190)。run の操作列の wait_for も同じ説明を共有する
+    #[test]
+    fn wait_for_foreground_description_points_to_guide_full_for_long_wait() {
+        let t = tools();
+        let wait_for = t.iter().find(|t| t["name"] == "wait_for").unwrap();
+        let d = wait_for["inputSchema"]["properties"]["foreground"]["description"]
+            .as_str()
+            .unwrap();
+        for word in ["guide", "全文", "制限時間"] {
+            assert!(d.contains(word), "{word}: {d}");
+        }
+        assert!(!d.contains("--"), "{d}");
+        assert!(!d.contains("`ai-cu"), "{d}");
+        let subcommand = d
+            .match_indices("ai-cu ")
+            .any(|(i, m)| d[i + m.len()..].starts_with(|c: char| c.is_ascii_alphabetic()));
+        assert!(!subcommand, "{d}");
     }
 
     /// focus / resize / minimize / restore / close の道具と run の操作 の title の説明は撮影の許可が要ることを書き、共有の `schema_window_title`
