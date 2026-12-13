@@ -37,10 +37,12 @@ ai-cu は本物のマウスとキーボードを動かす。開発中に AI が�
 コマンド文字列に現れる直接の起動 (`out=$(ai-cu ...)`、`time ai-cu ...`、`cargo -q run -- ...`、
 `bash -c "..."`、サブシェル、ループの本体) と、python のスクリプトの引数に書かれた ai-cu のパス
 (`python docs/manual-check/mcp_client.py target/release/ai-cu.exe mcp -- ...`。D-055 の手順 19) を見る。
-python の引数のうち、ai-cu という名前のフォルダ (リポジトリの根など) の絶対パスは、繋ぎの無い 1 段のコマンドで、
+python の引数のうち、ai-cu という名前のフォルダ (リポジトリの根など) の絶対パスは、繋ぎの無い 1 段のコマンドか、
+先頭の段で後ろの繋ぎが ; && || 改行 (単独の & を含まない。python の前は環境変数の代入だけ) のとき、
 実在するフォルダで、隣に起動できるファイル (`<パス>.exe` など) が無いときだけ起動と見ない (フォルダは起動できない。
-相対のパス、繋ぎのあるコマンド、シェルの中の段では今までどおり止める。D-165)。
-同じ条件 (1 段、絶対のパス) で、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
+前の段があるコマンド、パイプや & の繋ぎ、相対のパス、シェルの中の段では今までどおり止める。D-165、D-192)。
+段は `2>&1` などの記述子の写しを取り除いてから分ける (D-192)。
+1 段のコマンドで絶対のパスのとき (先頭の段への広げは python だけ。D-192)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
 (Claude Code の設定) からの起動も見えない (debug ビルドの `ai-cu mcp` は実入力の道具をバイナリ側で断る。D-055)。偶発の誤爆を止めるためのシートベルトであって、意図的な回避を止める
@@ -172,8 +174,9 @@ def _naive_split(command):
     return re.split(r"[;&|\n(){}`]+|\$\(", command)
 
 
-def split_segments(command):
-    """引用符の外で ; & | 改行 ( ) { } ` $( を境に分ける。"..." の中では ` と $( だけで分ける。"""
+def _scan(command):
+    """引用符の外で ; & | 改行 ( ) { } ` $( を境に分け、(段, その後ろの区切り) の並びを返す (最後の段の区切りは None)。
+    "..." の中では ` と $( だけで分ける。区切りは 1 文字か `$(`。引用符が閉じていなければ None。"""
     segs, cur, q, i, n = [], [], None, 0, len(command)
     while i < n:
         c = command[i]
@@ -187,7 +190,7 @@ def split_segments(command):
                 q = None
                 cur.append(c)
             elif c == "`" or (c == "$" and nxt == "("):
-                segs.append("".join(cur))
+                segs.append(("".join(cur), "$(" if c == "$" else c))
                 cur = []
                 i += 1 if c == "$" else 0
             else:
@@ -196,19 +199,54 @@ def split_segments(command):
             q = c
             cur.append(c)
         elif c in ";&|\n(){}`":
-            segs.append("".join(cur))
+            segs.append(("".join(cur), c))
             cur = []
         elif c == "$" and nxt == "(":
-            segs.append("".join(cur))
+            segs.append(("".join(cur), "$("))
             cur = []
             i += 1
         else:
             cur.append(c)
         i += 1
-    if q is not None:  # 引用符が閉じていない: 推測せず、全部で分ける (fail-safe)
-        return _naive_split(command)
-    segs.append("".join(cur))
+    if q is not None:
+        return None
+    segs.append(("".join(cur), None))
     return segs
+
+
+def split_segments(command):
+    """引用符の外で ; & | 改行 ( ) { } ` $( を境に分ける。"..." の中では ` と $( だけで分ける。"""
+    scan = _scan(command)
+    if scan is None:  # 引用符が閉じていない: 推測せず、全部で分ける (fail-safe)
+        return _naive_split(command)
+    return [s for s, _ in scan]
+
+
+def _connectors(scan):
+    """_scan の区切りの並びを繋ぎに組み直す。空の段を挟む同じ字の & & と | | を && と || にし、他は 1 字のまま。
+    最後の段の None も含む。先頭の繋ぎの判定と単独の & の判定はどちらもこれを使う (D-192)。"""
+    out, i = [], 0
+    while i < len(scan):
+        sep = scan[i][1]
+        if sep in ("&", "|") and i + 1 < len(scan) and scan[i + 1][0] == "" and scan[i + 1][1] == sep:
+            out.append(sep * 2)
+            i += 2
+        else:
+            out.append(sep)
+            i += 1
+    return out
+
+
+def _strip_fd_dup(command):
+    """`2>&1` などの記述子の写しを取り除く (段の繋ぎではない)。取り除く処理はここ 1 か所 (D-192)。"""
+    return FD_DUP.sub(" ", command)
+
+
+def _prepare(command):
+    """段の判定の前処理。PowerShell は単独の CR でも文を分ける (_scan は分けない) ので、CR があれば None。"""
+    if "\r" in command:
+        return None
+    return _strip_fd_dup(command)
 
 
 def _tokens(segment):
@@ -431,7 +469,9 @@ def invocations(command, depth=0, tool=None):
     if depth == 0 and DYNAMIC_CALL.search(command):
         found.append(("wrapped", []))
     relax = depth == 0 and _single_segment(command)  # シェルの中の段では緩めない (D-165)
-    for seg in split_segments(command):
+    relax_first = depth == 0 and _leading_segment_relaxable(command)  # 先頭の段の python だけ (D-192)
+    # 段は 2>&1 などを取り除いてから分ける。_leading_segment_relaxable と同じ分け方で、段の番号をそろえる (D-192)
+    for idx, seg in enumerate(split_segments(_strip_fd_dup(command))):
         toks = _tokens(seg)
         i = _skip_prefix(toks)
         if i >= len(toks):
@@ -458,22 +498,52 @@ def invocations(command, depth=0, tool=None):
         elif head in TEXT_WRAPPERS and AI_CU_IN_TEXT.search(seg):
             found.append(("wrapped", []))
         elif head in SCRIPT_RUNNERS:
-            found.extend(_script_runner_invocations(rest, relax, tool))
+            first = relax_first and _plain_prefix(toks, i)
+            found.extend(_script_runner_invocations(rest, _runner_relax(idx, relax, first), tool))
     return found
+
+
+def _runner_relax(idx, relax, relax_first):
+    """段 idx の python に、フォルダの絶対パスを起動と見ない緩めを当てるか。1 段 (relax) か、先頭の段 (D-192)。"""
+    return relax or (idx == 0 and relax_first)
+
+
+def _plain_prefix(toks, i):
+    """python の前に読み飛ばした語 (toks[:i]) が、どれも環境変数の代入か。ループ (while / until)、
+    待たない起動 (start)、time などの前置きがあれば偽: 後ろの段が python より先か同時に走りうる (D-192)。"""
+    return all(ENV_ASSIGN.match(_unquote(t)) for t in toks[:i])
+
+
+def _redirects_to_ai_cu(text):
+    """リダイレクトの先の basename (拡張子を除く) が ai-cu の名前か。起動の前に隣のファイルを作れる (D-165)。"""
+    return any(BIN_NAME.match(os.path.splitext(_basename(m.group(1)))[0]) for m in REDIRECT_TARGET.finditer(text))
 
 
 def _single_segment(command):
     """繋ぎ (; && || | 改行 $( など) の無い 1 段のコマンドか (D-165)。`2>&1` のような記述子の写しは数えない。
-    1 段でも、リダイレクトの先が ai-cu の名前 (拡張子を除く) なら、起動の前に隣のファイルを作れるので偽。"""
-    if "\r" in command:  # PowerShell は単独の CR でも文を分ける (split_segments は分けない)
+    1 段でも、リダイレクトの先が ai-cu の名前 (拡張子を除く) なら偽。引用符が閉じていなければ偽 (D-192)。"""
+    text = _prepare(command)
+    scan = None if text is None else _scan(text)
+    if scan is None or len([s for s, _ in scan if s.strip()]) != 1:
         return False
-    text = FD_DUP.sub(" ", command)
-    if len([s for s in split_segments(text) if s.strip()]) != 1:
+    return not _redirects_to_ai_cu(text)
+
+
+def _leading_segment_relaxable(command):
+    """先頭の段 (文字列の頭から最初の繋ぎまで) が空でなく、その後ろの繋ぎが ; 改行 && || のどれかか、繋ぎが無いか (D-192)。
+    順に実行する繋ぎなら、python が走る前に後ろの段は何もしない。パイプ・& は後ろの段と同時に、置き換え・かっこは
+    先に走りうるので偽。&& と || は & より強く結び付く (a && b & c は python ごと裏で走る) ので、どこかに単独の &
+    (|& の & を含む) があれば偽。CR、閉じていない引用符、ai-cu の名前へのリダイレクトも偽。
+    先頭の段のヒアドキュメント (<<、<<<) は本文の置き換えが python より先に走り、改行が繋ぎに見えるので偽。
+    バッククォートの区切りがどこかにあれば偽 (bash の置き換えの開きが LINE_CONT で消えると、中身が後ろの段に化ける)。"""
+    text = _prepare(command)
+    scan = None if text is None else _scan(text)
+    if scan is None or not scan[0][0].strip() or "<<" in scan[0][0] or _redirects_to_ai_cu(text):
         return False
-    for m in REDIRECT_TARGET.finditer(text):
-        if BIN_NAME.match(os.path.splitext(_basename(m.group(1)))[0]):
-            return False
-    return True
+    conns = _connectors(scan)
+    if "&" in conns or "`" in conns:
+        return False
+    return conns[0] in (None, ";", "\n", "&&", "||")
 
 
 def _absolute_local(tok, tool):
@@ -516,7 +586,8 @@ def _is_directory_not_binary(tok, tool):
 def _script_runner_invocations(rest, relax=False, tool=None):
     """`python client.py <ai-cu のパス> <引数...>` の形: 引数の中の ai-cu のパスを起動として見る。
     パスが変数 (`$cu mcp`) で、その後ろが実入力のサブコマンドなら、起動先が分からないので止める。
-    relax (1 段のコマンド) のときは、ai-cu という名前のフォルダの絶対パスを起動と見ずに次の語へ進む (D-165)。"""
+    relax (1 段のコマンドか、先頭の段の python。_runner_relax) のときは、ai-cu という名前のフォルダの絶対パスを
+    起動と見ずに次の語へ進む (D-165、D-192)。"""
     for idx, tok in enumerate(rest):
         raw = _unquote(tok)
         if BIN_NAME.match(_basename(tok)):
