@@ -487,6 +487,10 @@ class EscapesAndContinuations(unittest.TestCase):
             ("PowerShell", 'ls "D:\\x\\"; target/debug/ai-cu.exe --config "D:/x (1)/c.toml" click 1 1'),
             ("Bash", "echo \\\"x\\\"; bash -c \"target/debug/ai-cu.exe --config 'a;b' click 1 1\""),
             ("PowerShell", "Write-Host \u201cok\u201d; target/debug/ai-cu.exe --config \"D:/x (1)/c.toml\" click 1 1"),
+            # 奇数のエスケープした引用符: 近似の走査も閉じないので、エスケープの字が次の 1 字を読み飛ばす走査でも読む
+            ("Bash", "echo It\\'s done; target/debug/ai-cu.exe --config \"a;b.toml\" click 1 1"),
+            ("Bash", 'echo \\"; target/debug/ai-cu.exe --config "a;b.toml" click 1 1'),
+            ("PowerShell", 'Write-Host `"; target/debug/ai-cu.exe --config "D:/x (1)/c.toml" click 1 1'),
         ]
 
     def allowed_continuations(self):

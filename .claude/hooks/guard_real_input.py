@@ -191,20 +191,27 @@ def _naive_split(command):
     return re.split(r"[;&|\n(){}`]+|\$\(", command)
 
 
-def _quote_states(command, strict=True):
+def _quote_states(command, strict=True, escape=False):
     """各位置の字を読む前の引用符の状態 (None・'・") の並び。引用符の走査はここ 1 か所 (D-193)。
     開閉を字面から決められない形は None: 閉じていない引用符、エスケープした引用符 (引用符の外の \\" \\' `" `'、
     二重引用符の中の \\" `")、引用符の外の $' (bash の ANSI-C の引用。中の \\' がエスケープになる)。
     エスケープの字は道具を問わず \\ とバッククォートの両方を見る (決められない側に倒れるだけ)。
     PowerShell が引用符として読む Unicode の引用符 (‘ ’ ‚ ‛ “ ” „) がどこかにあれば None。
-    strict が偽なら近似の走査 (D-192 までの読み): エスケープと Unicode の引用符を普通の字と読み、閉じていないときだけ None。"""
-    if strict and any(ch in UNICODE_QUOTES for ch in command):
+    strict が偽なら近似の走査 (D-192 までの読み): エスケープと Unicode の引用符を普通の字と読み、閉じていないときだけ None。
+    escape が真なら (strict は偽として) 単引用符の外のエスケープの字が次の 1 字を読み飛ばす近似の走査 (奇数のエスケープした
+    引用符で D-192 までの読みが閉じないときのため。D-193)。"""
+    if strict and not escape and any(ch in UNICODE_QUOTES for ch in command):
         return None
-    states, q, n = [], None, len(command)
+    strict = strict and not escape
+    states, q, n, skip = [], None, len(command), False
     for i, c in enumerate(command):
         nxt = command[i + 1] if i + 1 < n else ""
         states.append(q)
-        if q == "'":
+        if skip:
+            skip = False
+        elif escape and q != "'" and c in ESCAPES:
+            skip = True
+        elif q == "'":
             if c == "'":
                 q = None
         elif q == '"':
@@ -219,10 +226,10 @@ def _quote_states(command, strict=True):
     return None if q is not None else states
 
 
-def _scan(command, strict=True):
+def _scan(command, strict=True, escape=False):
     """引用符の外で ; & | 改行 ( ) { } ` $( を境に分け、(段, その後ろの区切り) の並びを返す (最後の段の区切りは None)。
     "..." の中では ` と $( だけで分ける。区切りは 1 文字か `$(`。引用符の開閉を決められなければ (_quote_states) None。"""
-    states = _quote_states(command, strict)
+    states = _quote_states(command, strict, escape)
     if states is None:
         return None
     segs, cur, i, n = [], [], 0, len(command)
@@ -261,9 +268,11 @@ def segmentations(command):
     if scan is not None:
         return [[s for s, _ in scan]]
     out = [_naive_split(command)]
-    approx = _scan(command, strict=False)
-    if approx is not None:
-        out.append([s for s, _ in approx])
+    # 近似の走査は 2 つ: エスケープを普通の字と読むもの (D-192 までの読み) と、エスケープの字が次の 1 字を読み飛ばすもの
+    # (奇数のエスケープした引用符 `It\'s` で前者が閉じないとき)。読めたものをすべて足す
+    for approx in (_scan(command, strict=False), _scan(command, escape=True)):
+        if approx is not None:
+            out.append([s for s, _ in approx])
     return out
 
 
