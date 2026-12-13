@@ -495,8 +495,6 @@ class EscapesAndContinuations(unittest.TestCase):
 
     def allowed_continuations(self):
         return [
-            # 緩む側: bash では `…` の置き換えで、ai-cu.exe は置き換えの出力を引数に受ける (引数の置き換えは範囲の外)
-            ("Bash", "target/debug/ai-cu.exe `\nrun a.json"),
             ("Bash", "ai-cu run a.json \\\n--dry-run"),  # 決められる形では消さない文字列を読まない
         ]
 
@@ -511,6 +509,202 @@ class EscapesAndContinuations(unittest.TestCase):
             with self.subTest(tool=tool, cmd=cmd):
                 self.assertFalse(g.violation(cmd, environ={}, tool=tool), cmd)
                 self.assertIsNone(g.decide(event(cmd, tool=tool), environ={}))
+
+
+class Substitutions(unittest.TestCase):
+    """ai-cu の起動の段の直後が開き (バッククォート、$(、(、{) で、段の確かな部分 (最初の引用符より前。引用符が無ければ
+    開きに繋がった最後の語より前) でサブコマンドが決まっていなければ止める (D-194)。"""
+
+    D = "target/debug/ai-cu.exe"
+    R = "target/release/ai-cu.exe"
+    OPT = {"AI_CU_MANUAL_CHECK": "1"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="guard-d194-")
+        cls.base = cls.tmp.replace("\\", "/") + "/base"
+        os.makedirs(cls.base + "/ai-cu")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def denied(self):
+        d, r = self.D, self.R
+        return [
+            ("Bash", d + " $(echo run) a.json"),
+            ("Bash", d + " `echo run` a.json"),
+            ("Bash", d + " `\nrun a.json"),  # D-193 で緩んだ形 (bash では置き換えの開き)
+            ("Bash", d + ' "$(echo run)" a.json'),
+            ("Bash", d + " {run,a.json}"),  # 波かっこの展開
+            ("PowerShell", d + " (echo run) a.json"),
+            ("PowerShell", d + " {run} a.json"),  # スクリプトブロックの字が引数になる
+            ("Bash", d + '$(echo " run a.json")'),  # 起動の語が開きに繋がる
+            ("Bash", d + " --config ${CFG}/t.toml click 1 2"),
+            ("PowerShell", d + " --config ${env:TEMP}/t.toml click 1 2"),
+            ("Bash", d + " --config $(pwd)/t.toml click 1 2"),
+            ("Bash", d + " config $(echo set) allow.keys x"),
+            ("Bash", d + ' --config "a shot $(pwd)/t.toml" click 1 2'),  # 引用した値の中の字はサブコマンドでない
+            ("Bash", d + ' --config "a shot b$(pwd)/t.toml" click 1 2'),
+            ("Bash", "cargo run -- $(echo click) 1,2"),
+            ("Bash", "cargo run $(echo click) 1,2"),
+            ("Bash", "cargo $(echo run) -- click 1,2"),
+            ("Bash", "cargo +stable $(echo run) -- click 1,2"),
+            ("Bash", "cargo `echo run` click 1,2"),
+            ("Bash", "python c.py " + d + " $(echo mcp)"),
+            ("Bash", "bash -c '" + d + " $(echo run) a.json'"),  # 単引用符の中身は再帰した先で同じ規則
+            ("Bash", r + " config $(echo set) allow.keys x"),
+            ("Bash", r + " $(echo config) set allow.keys x"),
+            # 素朴な分け方だけが止める形 (近似の走査は単引用符の中と読む)
+            ("Bash", "echo \\\" ' ; " + d + " $(echo run) a.json '"),
+            ("Bash", "echo \\\" ' ; " + d + " ({run}) a.json '"),  # 区切りが続く
+            ("Bash", d + " --dry-run $(echo run) a.json"),  # 安全な印があっても、サブコマンドが決まっていなければ止める
+            ("Bash", 'X="1" cargo $(echo run) -- click 1,2'),  # 確かな部分から cargo が消えても止める
+            # $( の後ろの段は切らずに全体を読む (変更の前から止まる。引用した値の中の ) で引数を切らない)
+            ("Bash", "x=$(" + d + ' --config "a)b.toml" click 1 2)'),
+            ("Bash", "x=$(" + d + " --config 'a)b' $(echo run) a.json)"),  # ) より前に引用符があれば開きのまま
+            # ) より前に ( かエスケープがあれば、その ) は置き換えの閉じと決められない
+            ("PowerShell", '"$(' + d + ' --config (pwd) $(echo click) 1 2)"'),
+            ("Bash", 'echo "$(' + d + ' --config a\\)b $(echo run) a.json)"'),
+            ("Monitor", d + " `\nrun a.json"),  # Monitor も bash の読み
+            # 起動のパスを置き換えで前置きした形: ) より後ろに起動の語があれば、開きのまま
+            ("Bash", '"$(pwd)/' + d + '" $(echo run) a.json'),
+            ("Bash", '"$(pwd)/' + d + '" --config "$(pwd)/target/t.toml" click 100 100'),
+            ("Bash", 'python c.py "$(pwd)/' + d + '" $(echo mcp)'),
+            ("PowerShell", '& "$(Get-Location)/' + d + '" (echo run) a.json'),
+            # 引用した値の中の -h や --dry-run を、安全な印に数えない
+            ("Bash", d + ' type "df -h $(pwd)"'),
+            ("Bash", 'cargo run -- type "df -h $(pwd)"'),
+            ("Bash", d + ' click 1 2 --text "--dry-run $(echo x)"'),
+        ]
+
+    def denied_stricter(self):
+        """厳しくなる側 (偽陽性) の固定。サブコマンドを置き換え・かっこ・継続・引用した値より前に書けば通る。"""
+        d = self.D
+        return [
+            ("Bash", d + ' --config "$(pwd)/t.toml" shot'),
+            ("Bash", d + " --config=$(pwd)/t.toml shot"),
+            ("Bash", d + " --config ${CFG}/t.toml shot"),
+            ("Bash", d + ' --config "a.toml" shot --out $(pwd)/a.png'),  # 最初の引用符から後ろは確かな部分でない
+            ("Bash", "cargo ${SUB} --all"),
+            ("Bash", "python scripts/x.py " + self.base + '/ai-cu --out "$(pwd)/o.json"'),
+            ("Bash", 'echo \\"x\\"; ' + d + ' --config "D:/x (1)/c.toml" shot'),  # 決められない形: 引用符の中の ( も開き
+            ("PowerShell", d + " `\nshot --out a.png # c"),  # コメントがあると継続を消さない側も読む
+            ("PowerShell", d + " --config ${env:TEMP}/t.toml shot"),
+            ("Bash", "cargo run --manifest-path $(pwd)/x/Cargo.toml"),
+            ("Bash", "cargo run --manifest-path $(pwd)/x/Cargo.toml --example fixture_window"),  # --example を前に書けば通る
+            ("Bash", 'RUSTFLAGS="-Dwarnings" cargo build $(echo x)'),  # cargo の前の引用した代入
+            # バッククォートの閉じは開きと分けられない ($( ) で書けば通る)
+            ("Bash", "out=`" + d + " windows`"),
+            ("Bash", "x=`" + d + "`"),
+            ("Bash", "v=`cargo --version`"),
+            ("Bash", "out=`bash -c '" + d + " windows'`"),  # シェルの起動がバッククォートの中
+            ("Bash", "bash -c '" + d + " windows' $(echo x)"),  # シェルの引数の後ろに置き換えが続く
+            ("Bash", d + ' run "$(pwd)/a.json" --dry-run'),  # 安全な印が置き換えの後ろ (変更の前から止まる。前に書けば通る)
+            ("Bash", d + " --version $(echo)"),  # サブコマンドの無い印だけの起動の後ろに開き
+            ("Bash", 'echo "the `ai-cu` binary"'),  # bash では置き換えとして走る (単引用符なら通る)
+            # 起動のパスやその前の代入を引用すると、確かな部分から起動が消える (引用符を外すか、置き換えを前の文で変数に取る)
+            ("Bash", '"' + d + '" shot --out "$(pwd)/target/a.png"'),
+            ("PowerShell", '& "' + d + '" shot --out (Join-Path $PWD a.png)'),
+            ("Bash", 'AI_CU_CONFIG="target/t.toml" ' + d + " shot --out $(pwd)/a.png"),
+            ("PowerShell", 'Write-Host "uses `ai-cu` here"'),  # PowerShell ではエスケープだが、開きと分けない
+        ]
+
+    def denied_shell(self):
+        """二重引用符のシェルの中は、最後の段の起動の後ろが開きなら、サブコマンドが字面にあっても止める (D-194)。"""
+        d = self.D
+        return [
+            ("Bash", 'bash -c "' + d + ' $(echo run) a.json"'),
+            ("Bash", 'bash -c "cargo $(echo run) -- click 1,2"'),  # シェルの中でも cargo のサブコマンド無しを見る
+            ("Bash", 'powershell -Command "' + d + ' $(echo run) a.json"'),
+            ("Bash", 'bash -c "cargo run -- $(echo click) 1,2"'),
+            ("Bash", 'bash -c "' + d + " --config 'a shot $(pwd)/t.toml' click 1 2\""),
+            ("Bash", 'bash -c "' + d + ' shot --out $(pwd)/target/a.png"'),  # 厳しくなる側 (単引用符で囲めば通る)
+            # 入れ子: 中身の最後の段がまたシェルなら、印を引き継ぐ
+            ("Bash", 'wsl bash -c "' + d + ' $(echo run) a.json"'),
+            ("Bash", "bash -c \"bash -c '" + d + " $(echo run) a.json'\""),
+        ]
+
+    def denied_opt_in(self):
+        r = self.R
+        return [
+            ("Bash", r + " $(echo config) set allow.keys x"),
+            ("Bash", r + " config $(echo set) allow.keys x"),
+            ("Bash", r + " $(echo run) a.json"),
+            ("Bash", r + " con$(echo fig) set allow.keys x"),  # 開きに繋がった断片はサブコマンドでない
+            ("Bash", r + ' --config "a b $(echo x)" config set allow.keys x'),
+            ("Bash", r + " config s$(echo et) allow.keys x"),  # 変更の前から止まる
+            ("Bash", 'bash -c "' + r + ' con$(echo fig) set allow.keys x"'),
+        ]
+
+    def allowed(self):
+        d = self.D
+        return [
+            ("Bash", d + ' shot --out "$(pwd)/target/a.png"'),
+            ("Bash", d + " validate $(ls target/*.json)"),
+            ("Bash", d + " config show $(echo x)"),
+            ("Bash", "out=$(" + d + " windows)"),
+            ("Bash", "(" + d + " windows)"),
+            ("Bash", d + "; echo $(date)"),
+            ("Bash", d + " | cat"),
+            ("Bash", d + " && (echo x)"),
+            ("Bash", d + ' validate a.json && echo "ok (1)"'),
+            # 二重引用符の中の置き換えは ) で段が切れない: 隣の $( を起動の引数の開きに数えない
+            ("Bash", 'echo "$(' + d + ' windows)$(date)"'),
+            ("Bash", 'echo "$(cargo --version) $(rustc --version)"'),
+            ("Bash", "cargo run --example fixture_window $(echo x)"),
+            ("Bash", "cargo test $(echo x)"),
+            ("Bash", "cargo build $(echo --release)"),
+            ("Bash", "x=$(basename " + d + " .exe)"),
+            ("Bash", "n=$(grep ai-cu run.log)"),
+            # 厳しくなる側の対: サブコマンドを前に書けば通る
+            ("Bash", "python scripts/x.py " + self.base + "/ai-cu --out o.json"),
+            ("Bash", 'echo \\"x\\"; ' + d + ' shot --config "D:/x (1)/c.toml"'),
+            ("Bash", d + ' shot --config "a.toml" --out $(pwd)/a.png'),
+            # シェルの中: 最後の段が ai-cu でない、単引用符の中身、ai-cu の無い中身
+            ("Bash", 'bash -c "' + d + ' windows; echo $(date)"'),
+            ("Bash", "bash -c '" + d + ' shot --out "$(pwd)/target/a.png"\''),
+            ("Bash", 'bash -c "echo $(date)"'),
+            ("Bash", "out=$(bash -c '" + d + " windows')"),
+            ("Bash", d + ' run --dry-run "$(pwd)/a.json"'),
+            ("Bash", d + ' click 1 2 --dry-run --config "$(pwd)/target/t.toml"'),
+            ("Bash", 'bash -c "cargo test $(echo x)"'),
+            ("Bash", "echo 'the `ai-cu` binary'"),
+            ("Bash", "AI_CU_CONFIG=target/t.toml " + d + " shot --out $(pwd)/a.png"),
+            ("PowerShell", "& " + d + " shot --out (Join-Path $PWD a.png)"),
+            ("Bash", 'out="$(pwd)/target/a.png"; "' + d + '" shot --out "$out"'),  # 置き換えを前の文で変数に取る
+            ("Bash", "cargo run --example fixture_window --manifest-path $(pwd)/x/Cargo.toml"),
+            ("Bash", "v=$(cargo --version)"),
+        ]
+
+    def allowed_opt_in(self):
+        r = self.R
+        return [
+            ("Bash", r + ' type "$(cat target/x.txt)"'),
+            ("Bash", r + " run $(ls target/a.json)"),
+        ]
+
+    def test_denied(self):
+        for tool, cmd in self.denied() + self.denied_stricter() + self.denied_shell():
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertTrue(g.violation(cmd, environ={}, tool=tool), cmd)
+                self.assertIsNotNone(g.decide(event(cmd, tool=tool), environ={}))
+
+    def test_denied_opt_in(self):
+        for tool, cmd in self.denied_opt_in():
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertTrue(g.violation(cmd, environ=self.OPT, tool=tool), cmd)
+
+    def test_allowed(self):
+        for tool, cmd in self.allowed():
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertFalse(g.violation(cmd, environ={}, tool=tool), cmd)
+                self.assertIsNone(g.decide(event(cmd, tool=tool), environ={}))
+
+    def test_allowed_opt_in(self):
+        for tool, cmd in self.allowed_opt_in():
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertFalse(g.violation(cmd, environ=self.OPT, tool=tool), cmd)
 
 
 class ManifestPath(unittest.TestCase):

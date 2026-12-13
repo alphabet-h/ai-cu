@@ -13,6 +13,7 @@ ai-cu は本物のマウスとキーボードを動かす。開発中に AI が�
   (READ_ONLY) 以外。未知のサブコマンドは「実入力かもしれない」として止める (fail-safe)
 - `--dry-run` / `--help` / `--version` が付いていれば通す
 - 引数なしの起動は通す (端末が無ければ usage を出して終了する設計。CLAUDE.md 参照)
+- 上の 2 つは、起動の直後が置き換えやかっこの開きで、サブコマンドが字面で決まっていないときを除く (D-194)
 - `config` は下位コマンドが読み取り (show / path / get / validate / list) のときだけ通す。
   設定ファイルを書き換える下位コマンドは、実機の設定を壊しうるので止める
 - `--config` の次の語は、読み取りの語と同じ字 (`--config shot click ...`) でも常に設定のパスの値として読む
@@ -47,6 +48,10 @@ python の引数のうち、ai-cu という名前のフォルダ (リポジト�
 Unicode の引用符 (‘ ’ “ ” など) も同じ。行の継続は道具ごとに読む: PowerShell はバッククォート + 改行 (引用符の外)、
 Bash と Monitor は \\ + 改行 (引用符の外と二重引用符の中)。どちらも直前のエスケープの字が奇数のときだけ。
 シェルの中 (bash -c、powershell -Command) は、そのシェルの規則で読み直す (D-193)。
+ai-cu の起動 (直接、cargo run、python の引数のパス) の段の直後が、引数を外から足しうる開き (バッククォート、$(、(、{) のときは、
+段の確かな部分 (最初の引用符の字より前。引用符が無ければ、開きに繋がった最後の語より前) を読み直し、サブコマンド
+(config なら下位コマンドも) が決まっていなければ止める。cargo のサブコマンドが字面に無いときも同じ。二重引用符の
+シェルの中身は、最後の段に起動があって後ろが開きなら、サブコマンドが字面にあっても止める (D-194)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python だけ。D-192)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -150,6 +155,10 @@ FD_DUP = re.compile(r"[0-9]?>&[0-9]")  # 2>&1 などの記述子の写し (段�
 REDIRECT_TARGET = re.compile(r">>?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
 ESCAPES = "\\`"  # bash の \ と PowerShell のバッククォート。引用符の走査で道具を問わず見る (D-193)
 UNICODE_QUOTES = "‘’‚‛“”„"  # PowerShell は引用符として読む (D-193)
+# 引数を外から足しうる区切り (D-194): 置き換え (バッククォート、$( ))、PowerShell のかっこの式とスクリプトブロック、
+# bash の波かっこの展開と ${VAR}。走査はバッククォートの開きと閉じを分けない
+OPENERS = ("`", "$(", "(", "{")
+NAIVE_SEP = re.compile(r"([;&|\n(){}`]|\$\()")
 DRIVE_ABS = re.compile(r"^[A-Za-z]:[\\/]")
 GIT_BASH_DRIVE = re.compile(r"^/([A-Za-z])(?=/|$)")
 
@@ -162,7 +171,12 @@ REASON = (
     "session the user started with the environment variable %s set (D-051); "
     "`cargo run` and target/debug builds are denied. Otherwise use `cargo test` (mock backend), "
     "the fixture-only `cargo test -- --ignored`, or add --dry-run. Read-only subcommands allowed "
-    "for any build: %s (config: %s only). See D-006, D-013 and D-051 in docs/decisions.md."
+    "for any build: %s (config: %s only). When arguments come from $( ), backticks, ( ) or { }, "
+    "write the subcommand literally before them (and before any quoted value), do not quote the ai-cu "
+    "path or an env assignment in front of it (if you must, take the substitution into a variable in an "
+    "earlier statement), and use $( ) instead of backticks; inside bash -c / powershell -Command, "
+    "single-quote the payload (D-194). "
+    "See D-006, D-013 and D-051 in docs/decisions.md."
 ) % (OPT_IN_ENV, ", ".join(sorted(READ_ONLY)), ", ".join(sorted(CONFIG_READ)))
 
 
@@ -188,7 +202,9 @@ def _basename(tok):
 
 
 def _naive_split(command):
-    return re.split(r"[;&|\n(){}`]+|\$\(", command)
+    """引用符を無視して全部の区切りで分けた (段, その後ろの区切り) の並び。区切りごとに分ける (続く区切りの間は空の段)。"""
+    parts = NAIVE_SEP.split(command)
+    return [(parts[i], parts[i + 1] if i + 1 < len(parts) else None) for i in range(0, len(parts), 2)]
 
 
 def _quote_states(command, strict=True, escape=False):
@@ -260,19 +276,20 @@ def _scan(command, strict=True, escape=False):
 
 
 def segmentations(command):
-    """段の分け方の並び。引用符の外で ; & | 改行 ( ) { } ` $( を境に分ける。"..." の中では ` と $( だけで分ける。
+    """段の分け方の並び。分け方は (段, その後ろの区切り) の並び (最後の段の区切りは None。D-194)。
+    引用符の外で ; & | 改行 ( ) { } ` $( を境に分ける。"..." の中では ` と $( だけで分ける。
     引用符の開閉を決められない (閉じていない、エスケープした引用符、$'、Unicode の引用符) ときは推測せず、
     全部の区切りで分ける素朴な分け方と、近似の走査 (エスケープを普通の字と読む) の両方を返す。素朴な分け方だけだと、
     引用した値 (--config "a;b.toml") の中の区切りで ai-cu の引数が切れて通る (D-193)。"""
     scan = _scan(command)
     if scan is not None:
-        return [[s for s, _ in scan]]
+        return [scan]
     out = [_naive_split(command)]
     # 近似の走査は 2 つ: エスケープを普通の字と読むもの (D-192 までの読み) と、エスケープの字が次の 1 字を読み飛ばすもの
     # (奇数のエスケープした引用符 `It\'s` で前者が閉じないとき)。読めたものをすべて足す
     for approx in (_scan(command, strict=False), _scan(command, escape=True)):
         if approx is not None:
-            out.append([s for s, _ in approx])
+            out.append(approx)
     return out
 
 
@@ -361,6 +378,11 @@ def split_subcommand(args):
     return None, []
 
 
+def _config_sub(rest):
+    """`config` の後ろの下位コマンド (無ければ None)。config の下位コマンドの読みはここ 1 か所 (D-194)。"""
+    return split_subcommand(list(rest))[0]
+
+
 def args_are_safe(args):
     """ai-cu に渡される引数が、読み取り専用 (または dry-run / help) と言えるか。"""
     stripped = [_unquote(a) for a in args]
@@ -370,7 +392,7 @@ def args_are_safe(args):
     if sub is None or sub in READ_ONLY:
         return True
     if sub == "config":
-        nxt, _ = split_subcommand([a for a in rest])
+        nxt = _config_sub(rest)
         return nxt is None or nxt in CONFIG_READ
     return False
 
@@ -380,9 +402,34 @@ def release_args_ok(args):
     stripped = [_unquote(a) for a in args]
     sub, rest = split_subcommand(stripped)
     if sub == "config":
-        nxt, _ = split_subcommand([a for a in rest])
+        nxt = _config_sub(rest)
         return nxt is None or nxt in CONFIG_READ
     return True
+
+
+def _sub_undecided(args):
+    """引数の字面でサブコマンド (config なら下位コマンドも) が決まっていないか (D-194)。安全な印は見ない。"""
+    sub, rest = split_subcommand([_unquote(a) for a in args])
+    return sub is None or (sub == "config" and _config_sub(rest) is None)
+
+
+def _is_quote_char(c):
+    """引用符の字か (ASCII と Unicode。字の集合はここ 1 か所。D-193、D-194)。"""
+    return c in "'\"" or c in UNICODE_QUOTES
+
+
+def _settled(segment):
+    """後ろが開き (OPENERS) の段の「確かな部分」(D-194)。引用符の字があれば、最初の引用符の字を含む語の頭から後ろを
+    捨てる (引用した値の中の字や、開きが引用符の中にある語は、空白で区切られた語として読めない)。無ければ、空白で
+    終わっていないとき最後の語を捨てる (開きに繋がった断片)。引用符の開閉は数えない (走査は _quote_states だけ。D-193)。"""
+    cut = min((i for i, c in enumerate(segment) if _is_quote_char(c)), default=None)
+    if cut is None:
+        if not segment or segment[-1].isspace():
+            return segment
+        cut = len(segment) - 1
+    while cut > 0 and not segment[cut - 1].isspace():
+        cut -= 1
+    return segment[:cut]
 
 
 def _names_ai_cu(name):
@@ -457,9 +504,8 @@ def _manifest_is_other_crate(path):
         return False
 
 
-def _cargo_run_args(rest, relax=False, tool=None):
-    """`cargo [global opts] run ...` のプログラム引数。ai-cu の cargo run でなければ None。
-    relax (1 段のコマンド) で `--manifest-path` が別のクレートの絶対パスなら None (D-165)。"""
+def _cargo_sub_index(rest):
+    """cargo の `+toolchain` とグローバルのオプションを読み飛ばした、サブコマンドの位置 (無ければ len(rest))。"""
     i = 0
     while i < len(rest):
         t = _unquote(rest[i])
@@ -469,6 +515,37 @@ def _cargo_run_args(rest, relax=False, tool=None):
             i += 2 if t in CARGO_GLOBAL_VALUE else 1
         else:
             break
+    return i
+
+
+def _cargo_sub_missing(settled):
+    """頭が cargo の段の確かな部分に、cargo のサブコマンドが字面で無いか (D-194。後ろが開きなら、置き換えが run になりうる)。
+    確かな部分の頭が cargo でなくなっている (前の代入の引用符で捨てられた) ときも真 (起動が見つからないのと同じ向き)。"""
+    toks = _tokens(settled)
+    i = _skip_prefix(toks)
+    if i >= len(toks) or _basename(toks[i]) != "cargo":
+        return True
+    return _cargo_sub_index(toks[i + 1:]) >= len(toks) - i - 1
+
+
+def _launch_before_close(seg, idx, depth, tool):
+    """$( の後ろの段の起動が、最初の ) より前の部分だけで同じ数・同じ種類に読めるか (D-194)。"""
+    def kinds(text):
+        return [kind for kind, _ in _segment_invocations(text, idx, False, False, depth, tool, False)[0]]
+    return kinds(seg.split(")", 1)[0]) == kinds(seg)
+
+
+def _closes_plainly(segment):
+    """$( の後ろの段の最初の ) が、置き換えの閉じと見てよいか (D-194)。) より前に引用符の字、(、\\、バッククォートが
+    あれば偽 (その ) は引用した値の中の字、入れ子のかっこの閉じ、エスケープした字かもしれない)。"""
+    head = segment.split(")", 1)[0]
+    return ")" in segment and not any(_is_quote_char(c) or c in "(\\`" for c in head)
+
+
+def _cargo_run_args(rest, relax=False, tool=None):
+    """`cargo [global opts] run ...` のプログラム引数。ai-cu の cargo run でなければ None。
+    relax (1 段のコマンド) で `--manifest-path` が別のクレートの絶対パスなら None (D-165)。"""
+    i = _cargo_sub_index(rest)
     if i >= len(rest) or _unquote(rest[i]) not in ("run", "r"):
         return None
     opts = rest[i + 1:]
@@ -542,18 +619,21 @@ def _join_continuations(command, tool):
     return [text, command] if unsure and text != command else [text]
 
 
-def invocations(command, depth=0, tool=None):
+def invocations(command, depth=0, tool=None, open_tail=False):
     """command 中の ai-cu 起動を (kind, args) で列挙する。kind: 'direct' | 'release' | 'wrapped'。
     'release' は検証済みの release ビルドのパスからの起動 (D-051)。tool は Bash / PowerShell などの道具の名前
-    (シェルの中は、そのシェルの道具で読み直す。D-193)。"""
+    (シェルの中は、そのシェルの道具で読み直す。D-193)。open_tail は、シェルの中身の最後の段の後ろが開きだった印 (D-194)。"""
     found = []
     for text in _join_continuations(command or "", tool):
-        found.extend(_invocations_in(text, depth, tool))
+        found.extend(_invocations_in(text, depth, tool, open_tail))
     return found
 
 
-def _invocations_in(command, depth, tool):
-    """行の継続を消した後の 1 つの文字列の ai-cu 起動を列挙する (invocations の本体)。"""
+def _invocations_in(command, depth, tool, open_tail=False):
+    """行の継続を消した後の 1 つの文字列の ai-cu 起動を列挙する (invocations の本体)。
+    起動の段の直後が開き (OPENERS) なら、段の確かな部分 (_settled) を緩めなしで読み直し、起動が無いかサブコマンドが
+    決まっていなければ wrapped を足す。読み直した起動も足す (安全な印は確かな部分にあるものだけを数える)。
+    開きの判定はここ 1 か所 (D-194)。"""
     found = []
     if depth == 0 and DYNAMIC_CALL.search(command):
         found.append(("wrapped", []))
@@ -561,37 +641,74 @@ def _invocations_in(command, depth, tool):
     relax_first = depth == 0 and _leading_segment_relaxable(command)  # 先頭の段の python だけ (D-192)
     # 段は 2>&1 などを取り除いてから分ける。_leading_segment_relaxable と同じ分け方で、段の番号をそろえる (D-192)。
     # 分け方が 2 つ (決められない形。D-193) のときは、緩めは当たらないので段の番号は使われない
-    pairs = [(idx, seg) for segs in segmentations(_strip_fd_dup(command)) for idx, seg in enumerate(segs)]
-    for idx, seg in pairs:
-        toks = _tokens(seg)
-        i = _skip_prefix(toks)
-        if i >= len(toks):
-            continue
-        head_raw = _unquote(toks[i])
-        head = _basename(toks[i])
-        rest = toks[i + 1:]
-        if BIN_NAME.match(head):
-            found.append(("release" if _is_release_path(toks[i]) else "direct", rest))
-        elif BARE_VAR.match(head_raw):  # `& $exe run ...` / `$AI run ...`: 起動先が分からない
-            sub, _ = split_subcommand([_unquote(a) for a in rest])
-            if sub in ACTIONS:  # `$a -join ','` などは通す
+    for segs in segmentations(_strip_fd_dup(command)):
+        prev = None
+        for idx, (seg, sep) in enumerate(segs):
+            # 二重引用符の中の置き換えは ) で段が切れない。$( の後ろの段に ) があれば、置き換えは段の中で閉じていて、
+            # 後ろの区切りは起動の引数の開きではない (echo "$(cargo --version) $(rustc --version)")。段は切らずに
+            # 全体を読む (切ると引用した値の中の ) で引数が切れる)。) より前に引用符の字があれば、その ) は値の中の
+            # 字かもしれないので、開きに数えたままにする。起動の語が ) より後ろにある段 ("$(pwd)/target/debug/ai-cu.exe")
+            # は、置き換えの中の起動ではないので、これも開きのまま
+            opens = sep in OPENERS and not (prev == "$(" and _closes_plainly(seg) and _launch_before_close(seg, idx, depth, tool))
+            tail = sep is None and open_tail  # シェルの中身の最後の段
+            prev = sep
+            inv, head = _segment_invocations(seg, idx, relax, relax_first, depth, tool, opens or tail)
+            found.extend(inv)
+            if head in SHELLS or not (opens or tail):
+                continue  # シェルの段は、再帰した先が中身の最後の段を見る
+            live = [args for kind, args in inv if kind != "wrapped"]
+            if tail:
+                # 中身は引用符を剥いで組み直してあり、語が開きに繋がっていたかも引用符の中だったかも分からない。
+                # 起動があれば、サブコマンドが字面にあっても止める
+                if live or (head == "cargo" and _cargo_sub_missing(seg)):
+                    found.append(("wrapped", []))
+                continue
+            settled = _settled(seg)
+            if live:
+                reread = [pair for pair in _segment_invocations(settled, idx, False, False, depth, tool, False)[0] if pair[0] != "wrapped"]
+                if not reread or any(_sub_undecided(args) for _, args in reread):
+                    found.append(("wrapped", []))
+                # 開いた引用符の後ろは空白で割れた語になり、値の中の -h や --dry-run が安全な印に見える
+                # (type "df -h $(pwd)")。確かな部分だけの起動も足して、そちらでも安全かを判定させる
+                found.extend(reread)
+            if head == "cargo" and _cargo_sub_missing(settled):
                 found.append(("wrapped", []))
-        elif head == "cargo":
-            args = _cargo_run_args(rest, relax, tool)
-            if args is not None:
-                found.append(("direct", args))
-        elif head in SHELLS and depth < 3:
-            payload = list(rest)
-            while payload and re.match(r"^[-/][A-Za-z]+$", _unquote(payload[0])):
-                payload.pop(0)  # -lc、-Command、/c など
-            inner = " ".join(_unquote(t) for t in payload)
-            found.extend(invocations(inner, depth + 1, SHELLS[head]))
-        elif head in TEXT_WRAPPERS and AI_CU_IN_TEXT.search(seg):
-            found.append(("wrapped", []))
-        elif head in SCRIPT_RUNNERS:
-            first = relax_first and _plain_prefix(toks, i)
-            found.extend(_script_runner_invocations(rest, _runner_relax(idx, relax, first), tool))
     return found
+
+
+def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail):
+    """1 つの段の ai-cu 起動の並びと、段の頭の語 (basename。無ければ None) を返す。段の読みはここ 1 か所 (D-194)。
+    idx は段の番号 (先頭の段の緩めの判定。D-192)。open_tail は、頭がシェルのとき再帰に渡す印。"""
+    found = []
+    toks = _tokens(seg)
+    i = _skip_prefix(toks)
+    if i >= len(toks):
+        return found, None
+    head_raw = _unquote(toks[i])
+    head = _basename(toks[i])
+    rest = toks[i + 1:]
+    if BIN_NAME.match(head):
+        found.append(("release" if _is_release_path(toks[i]) else "direct", rest))
+    elif BARE_VAR.match(head_raw):  # `& $exe run ...` / `$AI run ...`: 起動先が分からない
+        sub, _ = split_subcommand([_unquote(a) for a in rest])
+        if sub in ACTIONS:  # `$a -join ','` などは通す
+            found.append(("wrapped", []))
+    elif head == "cargo":
+        args = _cargo_run_args(rest, relax, tool)
+        if args is not None:
+            found.append(("direct", args))
+    elif head in SHELLS and depth < 3:
+        payload = list(rest)
+        while payload and re.match(r"^[-/][A-Za-z]+$", _unquote(payload[0])):
+            payload.pop(0)  # -lc、-Command、/c など
+        inner = " ".join(_unquote(t) for t in payload)
+        found.extend(invocations(inner, depth + 1, SHELLS[head], open_tail))
+    elif head in TEXT_WRAPPERS and AI_CU_IN_TEXT.search(seg):
+        found.append(("wrapped", []))
+    elif head in SCRIPT_RUNNERS:
+        first = relax_first and _plain_prefix(toks, i)
+        found.extend(_script_runner_invocations(rest, _runner_relax(idx, relax, first), tool))
+    return found, head
 
 
 def _runner_relax(idx, relax, relax_first):
