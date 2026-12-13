@@ -418,6 +418,43 @@ class LeadingSegment(unittest.TestCase):
                 self.assertFalse(g.violation(cmd, environ={}), cmd)
 
 
+class EscapesAndContinuations(unittest.TestCase):
+    """エスケープした引用符と $' は、引用符の開閉を決められない形として素朴に分ける (D-193)。"""
+
+    T = "target/debug/ai-cu.exe run a.json"
+
+    def denied(self):
+        t = self.T
+        return [
+            ("Bash", 'echo \\"; ' + t + '; echo \\"'),
+            ("Bash", "echo \\'; " + t + "; echo \\'"),
+            ("PowerShell", 'echo `"; ' + t + '; echo `"'),
+            ("Bash", 'echo "a\\"" ; ' + t + ' ; echo "\\""'),  # 外の規則でも止まる
+            ("Bash", "echo $'\\''; " + t + "; echo $'\\''"),
+            ("Bash", 'echo "\\"" ; ' + t + ' ; echo \\"'),  # 二重引用符の中の規則だけが止める形
+            ("Bash", "echo $'\\''; " + t + "\necho '"),  # 片側だけの $'\'' (ANSI-C の引用)
+            ("Bash", 'ai-cu run "a\\"b"'),
+        ]
+
+    def allowed(self):
+        return [
+            ("Bash", 'grep "a\\"b" f; echo ok'),
+            ("Bash", 'echo \\"hi\\"'),
+        ]
+
+    def test_denied(self):
+        for tool, cmd in self.denied():
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertTrue(g.violation(cmd, environ={}, tool=tool), cmd)
+                self.assertIsNotNone(g.decide(event(cmd, tool=tool), environ={}))
+
+    def test_allowed(self):
+        for tool, cmd in self.allowed():
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertFalse(g.violation(cmd, environ={}, tool=tool), cmd)
+                self.assertIsNone(g.decide(event(cmd, tool=tool), environ={}))
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""

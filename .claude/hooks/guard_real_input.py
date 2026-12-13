@@ -42,6 +42,8 @@ python の引数のうち、ai-cu という名前のフォルダ (リポジト�
 実在するフォルダで、隣に起動できるファイル (`<パス>.exe` など) が無いときだけ起動と見ない (フォルダは起動できない。
 前の段があるコマンド、パイプや & の繋ぎ、相対のパス、シェルの中の段では今までどおり止める。D-165、D-192)。
 段は `2>&1` などの記述子の写しを取り除いてから分ける (D-192)。
+引用符の開閉を字面から決められない形 (閉じていない引用符、エスケープした引用符 \\" \\' `" `'、bash の $'…') は、
+推測せず引用符を無視して全部の区切りで分け、1 段と先頭の段の緩めは当てない (D-193)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python だけ。D-192)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -133,6 +135,7 @@ LINE_CONT = re.compile(r"(?:`|(?<=\s)\\)\r?\n")  # 行末の PowerShell の ` / 
 LAUNCH_EXTS = (".exe", ".com", ".bat", ".cmd", ".ps1")
 FD_DUP = re.compile(r"[0-9]?>&[0-9]")  # 2>&1 などの記述子の写し (段の繋ぎではない)
 REDIRECT_TARGET = re.compile(r">>?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
+ESCAPES = "\\`"  # bash の \ と PowerShell のバッククォート。引用符の走査で道具を問わず見る (D-193)
 DRIVE_ABS = re.compile(r"^[A-Za-z]:[\\/]")
 GIT_BASH_DRIVE = re.compile(r"^/([A-Za-z])(?=/|$)")
 
@@ -174,30 +177,49 @@ def _naive_split(command):
     return re.split(r"[;&|\n(){}`]+|\$\(", command)
 
 
-def _scan(command):
-    """引用符の外で ; & | 改行 ( ) { } ` $( を境に分け、(段, その後ろの区切り) の並びを返す (最後の段の区切りは None)。
-    "..." の中では ` と $( だけで分ける。区切りは 1 文字か `$(`。引用符が閉じていなければ None。"""
-    segs, cur, q, i, n = [], [], None, 0, len(command)
-    while i < n:
-        c = command[i]
+def _quote_states(command):
+    """各位置の字を読む前の引用符の状態 (None・'・") の並び。引用符の走査はここ 1 か所 (D-193)。
+    開閉を字面から決められない形は None: 閉じていない引用符、エスケープした引用符 (引用符の外の \\" \\' `" `'、
+    二重引用符の中の \\" `")、引用符の外の $' (bash の ANSI-C の引用。中の \\' がエスケープになる)。
+    エスケープの字は道具を問わず \\ とバッククォートの両方を見る (決められない側に倒れるだけ)。"""
+    states, q, n = [], None, len(command)
+    for i, c in enumerate(command):
         nxt = command[i + 1] if i + 1 < n else ""
+        states.append(q)
         if q == "'":
-            cur.append(c)
             if c == "'":
                 q = None
         elif q == '"':
+            if c in ESCAPES and nxt == '"':
+                return None
             if c == '"':
                 q = None
-                cur.append(c)
-            elif c == "`" or (c == "$" and nxt == "("):
+        elif (c in ESCAPES and nxt in "'\"") or (c == "$" and nxt == "'"):
+            return None
+        elif c in "'\"":
+            q = c
+    return None if q is not None else states
+
+
+def _scan(command):
+    """引用符の外で ; & | 改行 ( ) { } ` $( を境に分け、(段, その後ろの区切り) の並びを返す (最後の段の区切りは None)。
+    "..." の中では ` と $( だけで分ける。区切りは 1 文字か `$(`。引用符の開閉を決められなければ (_quote_states) None。"""
+    states = _quote_states(command)
+    if states is None:
+        return None
+    segs, cur, i, n = [], [], 0, len(command)
+    while i < n:
+        c, q = command[i], states[i]
+        nxt = command[i + 1] if i + 1 < n else ""
+        if q == "'" or (q is None and c in "'\""):
+            cur.append(c)
+        elif q == '"':
+            if c == "`" or (c == "$" and nxt == "("):
                 segs.append(("".join(cur), "$(" if c == "$" else c))
                 cur = []
                 i += 1 if c == "$" else 0
             else:
                 cur.append(c)
-        elif c in "'\"":
-            q = c
-            cur.append(c)
         elif c in ";&|\n(){}`":
             segs.append(("".join(cur), c))
             cur = []
@@ -208,8 +230,6 @@ def _scan(command):
         else:
             cur.append(c)
         i += 1
-    if q is not None:
-        return None
     segs.append(("".join(cur), None))
     return segs
 
@@ -217,7 +237,7 @@ def _scan(command):
 def split_segments(command):
     """引用符の外で ; & | 改行 ( ) { } ` $( を境に分ける。"..." の中では ` と $( だけで分ける。"""
     scan = _scan(command)
-    if scan is None:  # 引用符が閉じていない: 推測せず、全部で分ける (fail-safe)
+    if scan is None:  # 引用符の開閉を決められない (閉じていない、エスケープした引用符、$'): 推測せず、全部で分ける (fail-safe)
         return _naive_split(command)
     return [s for s, _ in scan]
 
@@ -521,7 +541,7 @@ def _redirects_to_ai_cu(text):
 
 def _single_segment(command):
     """繋ぎ (; && || | 改行 $( など) の無い 1 段のコマンドか (D-165)。`2>&1` のような記述子の写しは数えない。
-    1 段でも、リダイレクトの先が ai-cu の名前 (拡張子を除く) なら偽。引用符が閉じていなければ偽 (D-192)。"""
+    1 段でも、リダイレクトの先が ai-cu の名前 (拡張子を除く) なら偽。引用符の開閉を決められなければ偽 (閉じていない (D-192)、エスケープした引用符や $' (D-193))。"""
     text = _prepare(command)
     scan = None if text is None else _scan(text)
     if scan is None or len([s for s, _ in scan if s.strip()]) != 1:
@@ -533,7 +553,7 @@ def _leading_segment_relaxable(command):
     """先頭の段 (文字列の頭から最初の繋ぎまで) が空でなく、その後ろの繋ぎが ; 改行 && || のどれかか、繋ぎが無いか (D-192)。
     順に実行する繋ぎなら、python が走る前に後ろの段は何もしない。パイプ・& は後ろの段と同時に、置き換え・かっこは
     先に走りうるので偽。&& と || は & より強く結び付く (a && b & c は python ごと裏で走る) ので、どこかに単独の &
-    (|& の & を含む) があれば偽。CR、閉じていない引用符、ai-cu の名前へのリダイレクトも偽。
+    (|& の & を含む) があれば偽。CR、開閉を決められない引用符 (閉じていない、エスケープした引用符、$'。D-193)、ai-cu の名前へのリダイレクトも偽。
     先頭の段のヒアドキュメント (<<、<<<) は本文の置き換えが python より先に走り、改行が繋ぎに見えるので偽。
     バッククォートの区切りがどこかにあれば偽 (bash の置き換えの開きが LINE_CONT で消えると、中身が後ろの段に化ける)。"""
     text = _prepare(command)
