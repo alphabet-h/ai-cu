@@ -132,7 +132,8 @@ pub enum Hint {
     ClipboardBusy,
     /// clipboard: 空にした後に置けず、空にして閉じた (8、partial。D-157)。人の元の中身は失われた。CLI と MCP で同じ文
     ClipboardEmptied,
-    /// wait_for の foreground: 時間切れ (15。D-167)。人に前面にしてもらう待ちの待ち直しを許す。CLI と MCP で同じ文
+    /// wait_for の foreground: 時間切れ (15。D-167)。人に前面にしてもらう待ちの待ち直しを許す。CLI の文は D-167 のまま
+    /// で、MCP は呼び出しの制限時間を越えて待つ道 (guide の全文) を後ろに足す (D-190)
     ForegroundWait,
     /// 撮影の window と一緒の region が窓の矩形に収まらない (12、`reason: region_outside_window`。D-178)。
     /// CLI と MCP で同じ文
@@ -287,8 +288,14 @@ const MCP_RESTORE_FRONT_ELSEWHERE_HINT: &str = "窓は戻していない。前�
 /// D-178)。道具やサブコマンドの名前の書き方を含まない文なので、CLI と MCP で同じ
 pub const REGION_OUTSIDE_WINDOW_HINT: &str = "何も撮っていない。region は画面の座標で、対象の窓の中に収まる必要がある (窓が動いたか大きさが変わった)。今の窓の矩形 (error.detail.window.rect) の中に region を作り直す (要素の位置は find で取り直す)";
 
-/// wait_for の foreground の時間切れ (15。D-167)。CLI と MCP で同じ文。人の操作の待ちだけ、同じ条件での待ち直しを許す
+/// wait_for の foreground の時間切れ (15。D-167)。CLI の文 (MCP は `MCP_FOREGROUND_WAIT_HINT` が後ろに 1 文足す。
+/// D-190)。人の操作の待ちだけ、同じ条件での待ち直しを許す
 pub const FOREGROUND_WAIT_HINT: &str = "対象の窓が時間内に前面にならなかった (absent なら前面のままだった)。何も送っていない。人に対象の窓を前面にしてもらうのを待っているなら、同じ条件で待ち直してよい (人の操作の待ちは「同じ条件で繰り返し待たない」の例外)。待ち直す前に、人に頼んだかと、windows の foreground で今の前面を確かめる (対象が開いたダイアログが前面なら、windows ではダイアログが foreground になるが、この待ちは前面と数える)。前面にしようとして click、Alt+Tab、他のツールを使わない";
+/// wait_for の foreground の時間切れ (15。MCP。D-190)。`FOREGROUND_WAIT_HINT` の全文 (`concat!` は const を参照
+/// できないので写して書き、始まりが同じことをテストで確かめる) の後ろに、呼び出しの制限時間を越えて待つ道を足す。
+/// コマンドの書き方は出さず、guide の全文を指す (D-056)。absent の時間切れと run の wait_for にも付くので、
+/// 「前面になるのを待っているなら」の条件と「この待ちだけを」の言い方にする (済んだ操作を打ち直させない)
+const MCP_FOREGROUND_WAIT_HINT: &str = "対象の窓が時間内に前面にならなかった (absent なら前面のままだった)。何も送っていない。人に対象の窓を前面にしてもらうのを待っているなら、同じ条件で待ち直してよい (人の操作の待ちは「同じ条件で繰り返し待たない」の例外)。待ち直す前に、人に頼んだかと、windows の foreground で今の前面を確かめる (対象が開いたダイアログが前面なら、windows ではダイアログが foreground になるが、この待ちは前面と数える)。前面にしようとして click、Alt+Tab、他のツールを使わない。前面になるのを待っていて、人がいつ戻るか分からず呼び出しの制限時間を越えて待つなら、この待ちだけを、guide の全文 (full: true) の wait_for の foreground の項にある、シェルから裏で待つ書き方に替える (windows の出力を読み続ける輪は書かない)";
 /// clipboard: 人が操作中 (CLI。D-157)。D-172 の前の close の言い方にそろえた (clipboard は同じ操作列の自分の入力も
 /// 人の操作に数えるまま。D-172 の範囲の外)
 pub const CLIPBOARD_USER_ACTIVE_HINT: &str = "クリップボードは書き換えていない。人がマウスやキーボードを使っている最中 (ai-cu 自身の入力の直後も含む) なので置かなかった (クリップボードは前面のアプリによらず 1 つなので、人のコピーと貼り付けを壊さない)。clipboard は入力の前に置く ([clipboard, click 欄, key ctrl+v])。入力の後に置くなら、前に 3 秒以上の wait を置くか、clipboard を別の呼び出しにする。そうでなければ数秒待って 1 回だけ再試行し、だめなら人間に確かめる";
@@ -533,7 +540,8 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         // 道具やサブコマンドの名前を含まない文なので、CLI と MCP で同じ (D-157)
         Hint::ClipboardBusy => CLIPBOARD_BUSY_HINT,
         Hint::ClipboardEmptied => CLIPBOARD_EMPTIED_HINT,
-        // 道具やサブコマンドの名前を含まない文なので、CLI と MCP で同じ (D-167)
+        // CLI の文は D-167 のまま。MCP だけ、呼び出しの制限時間を越えて待つ道 (guide の全文) を足す (D-190)
+        Hint::ForegroundWait if mcp => MCP_FOREGROUND_WAIT_HINT,
         Hint::ForegroundWait => FOREGROUND_WAIT_HINT,
         // 道具やサブコマンドの名前の書き方を含まない文なので、CLI と MCP で同じ (D-178)
         Hint::RegionOutsideWindow => REGION_OUTSIDE_WINDOW_HINT,
@@ -1019,6 +1027,7 @@ mod tests {
             Hint::ResizeUserActive,
             Hint::ResizeNotResponding,
             Hint::ClipboardUserActive,
+            Hint::ForegroundWait,
             Hint::MinimizeNotFound,
             Hint::MinimizeGoneAfterRequest,
             Hint::MinimizeDisabled,
@@ -1609,24 +1618,40 @@ mod tests {
         }
     }
 
-    /// 前面の待ちの 15 の文 (D-167): CLI と MCP で同じ文で、コマンド名を含まない。15 の既定の文とは違い、
-    /// 人の操作の待ちに限って待ち直しを許し、windows で前面を確かめることと、前面にする回り道をしないことを書く
+    /// 前面の待ちの 15 の文 (D-167、D-190): どちらの面もコマンド名を含まない。15 の既定の文とは違い、
+    /// 人の操作の待ちに限って待ち直しを許し、windows で前面を確かめることと、前面にする回り道をしないことを書く。
+    /// CLI の文は D-167 のまま。MCP は CLI の文で始まり、前面になるのを待っているときに限って、呼び出しの制限時間を
+    /// 越えて待つ道 (guide の全文の、シェルから裏で待つ書き方) を足す
     #[test]
-    fn foreground_wait_hint_is_same_on_both_surfaces_and_allows_rewait() {
+    fn foreground_wait_hint_mcp_adds_how_to_wait_long() {
+        let cli = hint(Hint::ForegroundWait, Surface::Cli);
         let mcp = hint(Hint::ForegroundWait, Surface::Mcp);
-        assert_eq!(mcp, hint(Hint::ForegroundWait, Surface::Cli));
-        assert_eq!(mcp, FOREGROUND_WAIT_HINT);
-        assert_ne!(mcp, ErrorKind::WaitTimeout.hint());
-        assert!(!mcp.contains("ai-cu"), "{mcp}");
-        assert!(!mcp.contains("--"), "{mcp}");
+        assert_eq!(cli, FOREGROUND_WAIT_HINT);
+        assert_ne!(mcp, cli);
+        assert!(mcp.starts_with(FOREGROUND_WAIT_HINT), "{mcp}");
+        for h in [cli, mcp] {
+            assert_ne!(h, ErrorKind::WaitTimeout.hint());
+            assert!(!h.contains("ai-cu"), "{h}");
+            assert!(!h.contains("--"), "{h}");
+            for word in [
+                "何も送っていない",
+                "待ち直してよい",
+                "windows",
+                "foreground",
+                "ダイアログ",
+            ] {
+                assert!(h.contains(word), "{word}: {h}");
+            }
+        }
         for word in [
-            "何も送っていない",
-            "待ち直してよい",
-            "windows",
-            "foreground",
-            "ダイアログ",
+            "前面になるのを待って",
+            "この待ちだけ",
+            "guide",
+            "full: true",
+            "裏",
         ] {
             assert!(mcp.contains(word), "{word}: {mcp}");
+            assert!(!cli.contains(word), "{word}: {cli}");
         }
     }
 

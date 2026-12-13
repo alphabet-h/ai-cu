@@ -2381,18 +2381,45 @@ mod tests {
         Cli::try_parse_from(std::iter::once("ai-cu").chain(args.iter().copied())).unwrap()
     }
 
-    /// 手引きの全文は上限 49000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す。上限は
+    /// 手引きの全文は上限 50000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す。上限は
     /// minimize と restore の小見出しを足すときに 45000 から 48000 にした (D-182)。windows の前面の class の
-    /// 項目を足すときに 48000 から 49000 にした。D-187)
+    /// 項目を足すときに 48000 から 49000 にした (D-187)。前面の待ちを裏で回す書き方を足すときに 49000 から
+    /// 50000 にした。D-190)
     #[test]
     fn guide_full_keeps_summary_first_and_stays_within_size_budget() {
         assert!(
-            GUIDE.len() <= 49_000,
-            "手引きの全文が {} バイトになった。D-097、D-182、D-187 を見直す",
+            GUIDE.len() <= 50_000,
+            "手引きの全文が {} バイトになった。D-097、D-182、D-187、D-190 を見直す",
             GUIDE.len()
         );
         let headings: Vec<&str> = GUIDE.lines().filter(|l| l.starts_with("## ")).collect();
         assert_eq!(headings.first(), Some(&"## 要点"));
+    }
+
+    /// 全文の wait_for の foreground の行は、MCP の呼び出しの制限時間を越えて人を待つ書き方 (シェルから CLI の
+    /// wait-for を裏で回す) を、既定の設定で通る最大の待ち (上限と max_duration_ms から余裕を引いた値の小さい方)、
+    /// 重ねた設定の渡し方、15 の読み方つきで書く。MCP の前面の待ちの 15 の hint がこの行を指す。要点版には
+    /// 入れない (D-190。文の字を書き換えたら、ここもそろえる)
+    #[test]
+    fn guide_full_says_how_to_wait_foreground_beyond_call_limit() {
+        let n = crate::script::MAX_SINGLE_WAIT_MS.min(
+            crate::config::Limits::default().max_duration_ms - crate::validate::DEADLINE_MARGIN_MS,
+        );
+        let line = GUIDE
+            .lines()
+            .find(|l| l.contains("`foreground: true`") && l.contains("前面になるまで待つ"))
+            .expect("wait_for の foreground の行がある");
+        for needle in [
+            format!("--foreground --timeout-ms {n}`"),
+            "裏で回す".to_string(),
+            "`AI_CU_CONFIG`".to_string(),
+            "`paths.cli_overlay`".to_string(),
+            "`unmet` が `foreground` なら打ち直し".to_string(),
+            "最小化".to_string(),
+        ] {
+            assert!(line.contains(&needle), "{needle}: {line}");
+        }
+        assert!(!guide_summary().contains(&format!("--timeout-ms {n}")));
     }
 
     /// 全文の「一手ずつ操作する (押して、撮る)」の節は、操作で OS が開いた許可の外の窓を `windows` の

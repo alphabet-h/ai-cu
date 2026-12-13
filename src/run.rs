@@ -16702,7 +16702,8 @@ mod tests {
                 );
                 assert_eq!(
                     e.hint.as_deref(),
-                    Some(crate::hint::FOREGROUND_WAIT_HINT),
+                    // 面ごとの文 (MCP は呼び出しの制限時間を越えて待つ道を足す。D-190)
+                    Some(crate::hint::hint(Hint::ForegroundWait, surface)),
                     "{label}"
                 );
                 assert!(!e.to_json().to_string().contains(DIALOG_TITLE), "{label}");
