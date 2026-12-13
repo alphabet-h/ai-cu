@@ -16,7 +16,9 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::layout::{Constraint, Layout, Rect as TuiRect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Widget, Wrap,
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::{self, Config, normalize_class, normalize_process};
@@ -359,8 +361,6 @@ impl Field {
                 "層の最大を使う (上の層は延ばせるが縮められない)。",
                 "TUI からの実行は枠を出すが待たず、予告の音も鳴らない (実行前のカウントダウンがあるため)。",
             ],
-            // 既知の見積もりのずれの回避: 右の枠の高さは文字幅を枠の幅で割って見積もるが、Paragraph は
-            // 空白で折り返すので行が増えうる。最後の行 (上限) が切れないよう、1 行を短く保つ
             Field::IndicatorQuietMs => vec![
                 "動き始める直前に要る、人の入力の無い長さ (ミリ秒)。",
                 "0 なら求めない。予告の間に人が触れたら、この長さだけ静かになるのを待つ。",
@@ -3413,6 +3413,31 @@ fn render_left(app: &App, frame: &mut Frame, area: TuiRect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
+/// 右の枠の上部 (項目の鍵と説明) の折り返しの設定。描画と `wrapped_height` の両方がこれを使い、
+/// 測る折り返しと描く折り返しが黙ってずれないようにする (D-191)
+const HEADER_WRAP: Wrap = Wrap { trim: false };
+
+/// `lines` を幅 `width` で `HEADER_WRAP` のとおり折り返したときの行数。見えない作業用の Buffer に
+/// 同じ Paragraph を描き、末尾に足した番兵の行の位置で測る。ratatui の折り返しの規則 (空白の境目、
+/// 長い語の分割、全角) を写さずに一致させるため (D-191)。幅 0 は 1 として扱う
+fn wrapped_height(lines: &[Line<'_>], width: u16) -> usize {
+    let w = width.max(1);
+    let cap: usize = lines.iter().map(|l| l.width().max(1)).sum::<usize>() + 2;
+    let h = u16::try_from(cap).unwrap_or(u16::MAX);
+    let mut text: Vec<Line> = lines.to_vec();
+    text.push(Line::raw("#"));
+    let area = TuiRect::new(0, 0, w, h);
+    let mut buf = Buffer::empty(area);
+    Paragraph::new(text)
+        .wrap(HEADER_WRAP)
+        .render(area, &mut buf);
+    // 番兵は最後の行なので、下から最初に空白でないセルを持つ行が番兵の行
+    (0..h)
+        .rev()
+        .find(|&y| (0..w).any(|x| !buf[(x, y)].symbol().trim().is_empty()))
+        .map_or(usize::from(h), usize::from)
+}
+
 fn render_right(app: &App, frame: &mut Frame, area: TuiRect, narrow: bool) {
     let th = app.theme();
     let f = app.field();
@@ -3452,8 +3477,7 @@ fn render_right(app: &App, frame: &mut Frame, area: TuiRect, narrow: bool) {
     };
     header.push(Line::raw(""));
     // 折り返した後の行数で高さを決める。下の一覧や入力欄のために、少なくとも 6 行は残す
-    let w = usize::from(inner.width).max(1);
-    let wrapped: usize = header.iter().map(|l| l.width().div_ceil(w).max(1)).sum();
+    let wrapped = wrapped_height(&header, inner.width);
     let header_h = u16::try_from(wrapped)
         .unwrap_or(u16::MAX)
         .min(inner.height.saturating_sub(6).max(2));
@@ -3462,7 +3486,7 @@ fn render_right(app: &App, frame: &mut Frame, area: TuiRect, narrow: bool) {
     frame.render_widget(
         Paragraph::new(header)
             .style(body_style(th))
-            .wrap(Wrap { trim: false }),
+            .wrap(HEADER_WRAP),
         head,
     );
 
@@ -5698,6 +5722,37 @@ mod tests {
             has(&text, "今の値: 制限なし"),
             "追加の最中も今の値が見える\n{text}"
         );
+    }
+
+    /// 語の境目で折り返すと、文字幅を幅で割った見積もり (2) より行が増える (D-191)
+    #[test]
+    fn wrapped_height_counts_word_wrap() {
+        assert_eq!(wrapped_height(&[Line::raw("aaaaaaa bbbbbbb ccc")], 10), 3);
+    }
+
+    /// 全角の長い連なりは幅で割った行数になり、空の行も 1 行と数える (D-191)
+    #[test]
+    fn wrapped_height_long_cjk_run_and_empty_line() {
+        let cjk = Line::raw("あ".repeat(12));
+        assert_eq!(wrapped_height(std::slice::from_ref(&cjk), 10), 3);
+        assert_eq!(wrapped_height(&[Line::raw("")], 10), 1);
+        assert_eq!(wrapped_height(&[cjk, Line::raw("")], 10), 4);
+    }
+
+    #[test]
+    fn wrapped_height_width_one() {
+        assert_eq!(wrapped_height(&[Line::raw("ab")], 1), 2);
+    }
+
+    /// 細い 1 ペインの端末でも、右の枠の説明の最後の行が切れない (D-191)
+    #[test]
+    fn tui_right_pane_description_last_line_visible_when_narrow() {
+        let mut a = app();
+        select(&mut a, Field::IndicatorQuietMs);
+        a.focus = Focus::Right;
+        let text = draw(&a, 30, 40);
+        assert!(has(&text, "上限 30000"), "{text}");
+        assert!(has(&text, "超えると保存しない"), "{text}");
     }
 
     #[test]

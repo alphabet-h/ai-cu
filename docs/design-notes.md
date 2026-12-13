@@ -179,6 +179,7 @@
 - 実行器と装置層は標準出力にも標準エラーにも書かないので、ratatui の代替画面を保ったまま同期で `Executor` を呼べる。`ratatui::restore()` と `try_init()` を往復しない (ratatui 0.30.2 は `try_init` ごとに panic フックを積む)
 - カウントダウンの間だけ `event::poll(250 ms)` でキーを待つ。残り時間は、周回ごとに `Instant` で測った実際の経過で純関数 `App::step` (`update` の後に `tick`) が減らすので、キーが届いた周回でも止まらない。ただし `update` の前からカウントダウンだった周回だけ数える (確認の画面を読んでいた時間を引かない。D-148)。それ以外は従来どおり `event::read()` でブロックする
 - 確認や結果のダイアログは、ratatui の単語単位の折り返しに頼らず、文字単位で自前で折ってから高さを決める (単語の区切りが無い長い日本語の行で、見積もりより行が増えて末尾のキーの案内が切れるため)。収まらなければ本文を省略し、キーの案内は必ず出す
+- 右の枠の上部 (項目の鍵と説明) の高さは `wrapped_height` で決める。描画と同じ折り返しの設定 (`HEADER_WRAP`) の Paragraph を作業用の Buffer に描き、末尾に足した番兵の行の位置で測る。文字幅を枠の幅で割る見積もりは、語の境目で折り返すと行が足りなくなり、最後の行が切れる。`Paragraph::line_count` は ratatui-widgets 0.3.2 では unstable の `rendered-line-info` の feature の裏にある (via: ratatui-widgets 0.3.2 の src/paragraph.rs の 329 行目付近の `cfg(feature = "rendered-line-info")` を読んだ)。ダイアログは上の項のとおり `wrap_chars` のまま (D-191)
 - 同期実行の間は `event::read` に戻らないので、raw モードの Ctrl+C (キーイベント) は読まれない。停止は D-032 の 3 要因だけ。実行後は `event::poll(150 ms)` が偽になるまで `event::read` で読み捨てる。猶予の長さは推定で、実測していない
 - 武装の瞬間の前面ウィンドウ (ルート) と、実行器が各バッチの直前に見る前面ウィンドウの一致は、同じ `GetForegroundWindow` + `GA_ROOT` で取るので整合するはずだが、Windows Terminal では未実測 (D-045 の覆る条件)
 
