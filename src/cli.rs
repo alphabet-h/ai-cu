@@ -2431,15 +2431,16 @@ mod tests {
         Cli::try_parse_from(std::iter::once("ai-cu").chain(args.iter().copied())).unwrap()
     }
 
-    /// 手引きの全文は上限 50000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す。上限は
+    /// 手引きの全文は上限 51000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す。上限は
     /// minimize と restore の小見出しを足すときに 45000 から 48000 にした (D-182)。windows の前面の class の
     /// 項目を足すときに 48000 から 49000 にした (D-187)。前面の待ちを裏で回す書き方を足すときに 49000 から
-    /// 50000 にした。D-190)
+    /// 50000 にした (D-190)。名前の完全一致と wait_for の合う要素の数を足すときに 50000 から 51000 にした。
+    /// D-195)
     #[test]
     fn guide_full_keeps_summary_first_and_stays_within_size_budget() {
         assert!(
-            GUIDE.len() <= 50_000,
-            "手引きの全文が {} バイトになった。D-097、D-182、D-187、D-190 を見直す",
+            GUIDE.len() <= 51_000,
+            "手引きの全文が {} バイトになった。D-097、D-182、D-187、D-190、D-195 を見直す",
             GUIDE.len()
         );
         let headings: Vec<&str> = GUIDE.lines().filter(|l| l.starts_with("## ")).collect();
@@ -2616,6 +2617,50 @@ mod tests {
         let s = guide_summary();
         assert!(!s.lines().any(|l| l == line), "要点版に入っている: {line}");
         assert!(!s.contains("error.detail.trace"), "{s}");
+    }
+
+    /// 手引きの全文は、名前の完全一致を find の行 (`--name-exact`。切った名前には当たらない) と wait-for の
+    /// 書式の行に書き、wait_for の節の 1 行に `element.name_exact` と `waited[].matches` の読み方 (上限は
+    /// `WAIT_MATCHES_CAP`。複数なら element は最初の要素)、tree と trace の切られた名前の扱いを書く。
+    /// find と wait_for の節は全文だけの節なので、要点版には入らない (D-195)
+    #[test]
+    fn guide_mentions_name_exact_for_find_and_wait_for() {
+        let find_lines: Vec<&str> = GUIDE
+            .lines()
+            .filter(|l| l.contains("`--name-exact` は完全一致"))
+            .collect();
+        assert_eq!(find_lines.len(), 1, "{find_lines:?}");
+        let find_line = find_lines[0];
+        assert!(find_line.contains("大文字小文字を区別"), "{find_line}");
+        assert!(
+            find_line.contains("`--name` に渡せる。`--name-exact` には当たらない"),
+            "{find_line}"
+        );
+        assert!(
+            GUIDE.contains("[--name TEXT] [--name-exact TEXT] [--type TYPE]"),
+            "{GUIDE}"
+        );
+        let wait_lines: Vec<&str> = GUIDE
+            .lines()
+            .filter(|l| l.contains("`element.name_exact`"))
+            .collect();
+        assert_eq!(wait_lines.len(), 1, "{wait_lines:?}");
+        let wait_line = wait_lines[0];
+        for want in [
+            "`--name-exact`".to_string(),
+            "`waited[].matches`".to_string(),
+            "`matches_truncated`".to_string(),
+            format!("{} まで", crate::elements::WAIT_MATCHES_CAP),
+            "複数なら `element` は最初の要素".to_string(),
+            "`tree` の行と `trace` の名前".to_string(),
+            "`name_exact` には `find` の `name` を使う".to_string(),
+        ] {
+            assert!(wait_line.contains(&want), "{want}: {wait_line}");
+        }
+        let s = guide_summary();
+        assert!(!s.contains("name_exact"), "{s}");
+        assert!(!s.contains("--name-exact"), "{s}");
+        assert!(!s.contains("matches"), "{s}");
     }
 
     /// 手引きの全文の操作列の節に、修飾キーを押したままのクリック (`modifiers`) の 1 文がある。

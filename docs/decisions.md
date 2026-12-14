@@ -3267,6 +3267,16 @@
 - 覆る条件: 前方一致・正規表現・複数語の AND の要望が重なったとき (欄を増やすより比べ方の指定に寄せるかを考え直す)。細部の覆る条件は各項の括弧の中
 - やらないこと: 前方一致・正規表現・複数語の AND、text の条件のときの数、find の結果の数の欄、大文字小文字を無視した完全一致
 - 安全への影響: 読むだけの変更。許可の判定は今の読みと同じ口を通る。数える読みは、満たした判定で許可を通した同じ窓に、同じ問い合わせをもう一度掛けるだけで、新しい窓や要素の種類を読まない。パスワードの要素の文字列は読まない (文字列を読む問い合わせでない)
+- 追記 (実装で決まった細部、2026-12-15):
+  - 変えた所: 判定は src/elements.rs (`ElementQuery` の `name_exact`、`matches_except_focus`、空の判定の `name_exact_is_empty`、上限の `WAIT_MATCHES_CAP`)。操作列の欄と形の検査は src/script.rs (`ElementFilter`)。待ちの読みと数える読みは src/run.rs (`WaitInfo` の `matches` と `matches_truncated`、問い合わせを組む `element_query`、数を決める純関数 `matches_of`)。口は src/cli.rs (`find`・`text`・`wait-for` の `--name-exact`、`schema()`) と src/mcp.rs (find・text・wait_for の inputSchema と説明)。TUI の要約は src/tui.rs、13 の hint は src/error.rs と src/hint.rs。`src/win32/` は変えていない (新しい unsafe と FFI は無い)
+  - `ElementQuery::for_text` の引数は増やさず、呼び手 (`text_cmd`、`observe_wait`) が構造体の更新の形で `name_exact` を後から入れる。形の検査の順は「name・name_exact・type のどれも無い」→「空の name_exact」→ 既存の検査で、name を併記していても空の name_exact は断る
+  - `element_query` は、要素だけの条件 (element あり・text 無し・foreground でない) のときだけ問い合わせを返し、判定の読みと数える読みの両方がその有無で分かれる (条件の式を 2 か所に書かない)。数える読みは trace の読みの後、結果を作る直前に置き、`elapsed_ms` は判定の時点の値のまま
+  - `matches` の読み方の文は `wait_matches_note()` (src/elements.rs) の 1 か所に置き、`schema()` の wait_for の備考と MCP の wait_for の道具の説明の両方が埋め込む。文には「「ある」で満たされると」と「absent の待ちと、数が確かでない回は出ない」も入れた (出ない回を道具の説明から読めるようにする)。MCP の find と text の `name_exact` の inputSchema は共通の `schema_name_exact()`
+  - guide の全文は、find の行、wait_for の節の 1 行、wait-for の書式の行に足して 50136 バイトになり、上限を 50000 から 51000 に上げた (src/cli.rs の `guide_full_keeps_summary_first_and_stays_within_size_budget`。via: `wc -c src/guide.md`)。要点版は変えていない (find と wait_for の節は全文だけの節。`guide_mentions_name_exact_for_find_and_wait_for` が要点版に `name_exact` と `matches` が無いことも見る)
+  - 文書: docs/reference/ の cli.md (find・tree・text・wait-for の行)、actions.md (wait_for の `element` と `waited[].matches`)、mcp.md (find・text・wait_for)、docs/design-notes.md (wait_for の 1 回の判定の所に、数える読みが足される回) に同じ事実を書いた。README は要素の絞り込みの細部を持たないので変えていない
+  - 実機のテスト: tests/fixture_real.rs の `fixture_real_uia_find_and_text_read_fixture_children` に、ボタンの名前をそのまま `name_exact` に渡すと当たり、先頭の一部だけと大文字小文字違いでは当たらない (同じ字は `name` なら当たる) 確かめを足した。この追記の時点では走らせていない (コンパイルだけ。走らせるのは最終の検証)
+  - 対照 (guide): src/guide.md に足した字 (find の行の `--name-exact` の説明、切った名前が当たらない旨、wait_for の節の行、wait-for の書式の行の `[--name-exact TEXT]`) を 1 つずつ消して `cargo test --lib guide_mentions_name_exact_for_find_and_wait_for` を打つと、4 回とも exit 101 で、バイト一致で書き戻すと exit 0。判定・口・数える読みの対照は、それぞれを実装した回に、条件や渡す行を一時的に壊してテストが落ちることを確かめ、書き戻している
+  - 残り: `elapsed_ms` が数える読みの時間を含まないことは、モックの読みが時計を進めないのでテストで撃てていない (実装は判定の時点の時刻を使う)。数える読みの実機での長さは測っていない
 - 状態: 採用 (D-068 の wait_for と D-089 の find の絞り込みに足す形。D-183 の空の note の末尾の文を変える)
 
 ### D-196 最適化なしのビルドの exe は、主スレッドのスタックの予約を 4 MiB にする (clap の Command の組み立てが 1 MiB 近く使う)

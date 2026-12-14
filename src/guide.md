@@ -73,7 +73,7 @@ ai-cu text --window notepad.exe --type document    # 文書の本文を読む
 ```
 
 - `elements[].center` は矩形の中心 (物理ピクセル) で、そのまま `click X Y` に渡せる。`rect` が null の要素 (画面外や大きさの無いもの) は押せない。`enabled` が false の要素は押しても効かない
-- `--name` は部分一致 (大文字小文字を無視)。`--type` は種類の名前 (`button`、`edit`、`document`、`list_item`、`check_box` など。一覧は `ai-cu find --help`)。`--automation-id` は完全一致、`--focused` はフォーカスを持つ要素だけ (窓の中のフォーカス)。絞らないと `--limit` (既定 50) で打ち切られ `truncated` が true になる。一覧の後に消えた要素 (閉じたメニューなど) は `skipped` に数える。`name` は 500 字で切り、切った要素に `name_truncated` が付く (「…」は付けないので、先頭はそのまま `--name` に渡せる)
+- `--name` は部分一致 (大文字小文字を無視)。`--name-exact` は完全一致 (大文字小文字を区別。切られた名前には使えない)。`--type` は種類の名前 (`button`、`edit`、`document`、`list_item`、`check_box` など。一覧は `ai-cu find --help`)。`--automation-id` は完全一致、`--focused` はフォーカスを持つ要素だけ (窓の中のフォーカス)。絞らないと `--limit` (既定 50) で打ち切られ `truncated` が true になる。一覧の後に消えた要素 (閉じたメニューなど) は `skipped` に数える。`name` は 500 字で切り、切った要素に `name_truncated` が付く (「…」は付けないので、先頭はそのまま `--name` に渡せる。`--name-exact` には当たらない)
 - `text` は、一致した要素のうち最初に文字列 (文書の本文、または入力欄の値) を持つものを返す。改行は LF。無ければ終了コード 13。入力の確認は撮るより `text` が確実。本文は既定 20000 字で切る (`--max-chars` は 1 から 1000000)。`truncated` が真なら `--max-chars` (MCP は `max_chars`) を上げて読み直す (元の字数は `total_chars`)
 - 何があるか分からないときは、先に `tree` で木を見る。行は `種類 "名前" @x,y` で `@x,y` は center。名前の無い入れ物と画面外は畳む (`--all` で全部)。数の読み方は出力の `note`
 - 要素の名前は表示言語に依る (「保存」/ "Save")。`find` で実際の名前を見てから使う
@@ -91,6 +91,7 @@ ai-cu wait-for notepad.exe --title "保存の確認" --absent                   
 - 操作列では `{"type": "wait_for", "process": "notepad.exe", "element": {"name": "保存", "type": "button"}}`。条件は一番細かい指定で決まる (`text` > `element` > ウィンドウ)。`absent` は「無くなるまで」
 - `foreground: true` (CLI は `--foreground`) は対象の窓が前面になるまで待つ (`absent` なら前面でなくなるまで。対象が開いたダイアログが前面でも前面と数える)。`element` / `text` と使えない。focus が断られて人に前面にしてもらうときに使い、待つ間は人のマウスで止めない。満たされない段は `unmet` の `foreground` で、時間切れなら同じ条件で待ち直してよい (D-167)。人がいつ戻るか分からず MCP の呼び出しの制限時間を越えて待つなら、この待ちだけをシェルから `ai-cu wait-for <exe> --hwnd <n> --foreground --timeout-ms 599000` で裏で回す (`<n>` は 15 の `error.detail.window.hwnd`。道具 config の `paths.env_overlay` / `paths.cli_overlay` に値があれば、それぞれ `AI_CU_CONFIG` と `--config` で CLI にも付ける。上限は 600000 と `limits.max_duration_ms` から 1000 を引いた値の小さい方)。0 なら前面、15 で `error.detail` の `unmet` が `foreground` なら打ち直し、`window` なら窓が無いか最小化なので打ち直さず windows で見直す (D-190)
 - 250 ミリ秒の待ちを挟んで確かめ、`timeout_ms` (既定 10 秒。MCP ではクライアントの制限時間より短く) を超えると終了コード 15。満たされると `waited[].element.center` をそのまま `click` に渡せる。`absent` が即時に満たされたら `note` を読む
+- 名前が別の要素の名前の一部になっているなら、`element.name_exact` (CLI は `--name-exact`) で完全一致にする。要素の条件が「ある」で満たされると `waited[].matches` に合う要素の数が出る (10 まで。超えたら `matches_truncated`。数が確かでない回は出ない)。複数なら `element` は最初の要素。`tree` の行と `trace` の名前で末尾が「…」のものは切られているので、`name_exact` には `find` の `name` を使う (それも切られていれば `name`。D-195)
 - `text` は値 (入力欄の値、文書の本文) を持つ要素だけを見る。名前に状態を出すアプリでは `text` を使わず、待つ字を `element.name` (CLI は `--name`) に入れる。値を持たない要素だけなら 15 の `unmet` は `text` で、message に数が出る (D-154)
 - `trace` (語の配列) を付けると、名前がどれかの語を含む要素の名前の移り変わりを `waited[].trace` (15 なら `error.detail.trace`) に時刻つきで返す。終わりの条件は完了の印にする (D-169)
 
@@ -264,7 +265,7 @@ ai-cu は MCP サーバー (`ai-cu mcp`) としても動く。そのときは、
 
 ## ほかのコマンド
 
-- `ai-cu wait-for PROCESS [--title TEXT] [--hwnd N] [--name TEXT] [--type TYPE] [--text TEXT] [--absent] [--foreground] [--trace NAME] [--timeout-ms MS]`: 条件がそろうまで待つ (撮影の許可が要る)
+- `ai-cu wait-for PROCESS [--title TEXT] [--hwnd N] [--name TEXT] [--name-exact TEXT] [--type TYPE] [--text TEXT] [--absent] [--foreground] [--trace NAME] [--timeout-ms MS]`: 条件がそろうまで待つ (撮影の許可が要る)
 - `ai-cu pixel X,Y [X,Y ...]`: 画面の点の色を `#RRGGBB` で読む (撮影の許可が要る。上の「要素を探す (find) と文字列を読む (text)」)
 - `ai-cu config show`: いま有効な許可と拒否
 - `ai-cu validate <file>`: 実行せずに検証する

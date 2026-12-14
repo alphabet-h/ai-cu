@@ -3657,6 +3657,40 @@ fn fixture_real_uia_find_and_text_read_fixture_children() {
     assert_eq!(named.elements.len(), 1, "{named:?}");
     assert_eq!(named.elements[0].rect, Some(button_rect), "{named:?}");
     assert!(!named.truncated, "{named:?}");
+    // (2b) 名前の完全一致 (D-195): ボタンの名前をそのまま渡すとボタンだけに当たり、名前の先頭の一部だけと
+    // 大文字小文字違いでは当たらない (同じ字は、部分一致の `name` なら (2) のとおり当たる)
+    let exact = |s: &str| ElementQuery {
+        name_exact: Some(s.into()),
+        limit: 20,
+        ..Default::default()
+    };
+    let whole = desktop
+        .ui_elements(f.win.hwnd(), &exact(FIXTURE_BUTTON_TEXT))
+        .unwrap();
+    assert_eq!(whole.elements.len(), 1, "{whole:?}");
+    assert_eq!(whole.elements[0].rect, Some(button_rect), "{whole:?}");
+    assert!(!whole.truncated, "{whole:?}");
+    let head: String = FIXTURE_BUTTON_TEXT
+        .chars()
+        .take(FIXTURE_BUTTON_TEXT.chars().count() - 1)
+        .collect();
+    assert!(
+        !head.is_empty(),
+        "ボタンの名前が 1 文字: {FIXTURE_BUTTON_TEXT:?}"
+    );
+    let upper = FIXTURE_BUTTON_TEXT.to_uppercase();
+    assert_ne!(upper, FIXTURE_BUTTON_TEXT, "大文字にしても同じ名前");
+    for part in [head.as_str(), upper.as_str()] {
+        let by_part = ElementQuery {
+            name: Some(part.into()),
+            limit: 20,
+            ..Default::default()
+        };
+        let loose = desktop.ui_elements(f.win.hwnd(), &by_part).unwrap();
+        assert_eq!(loose.elements.len(), 1, "部分一致 {part:?}: {loose:?}");
+        let none = desktop.ui_elements(f.win.hwnd(), &exact(part)).unwrap();
+        assert!(none.elements.is_empty(), "完全一致 {part:?}: {none:?}");
+    }
     let by_type = ElementQuery {
         control_type: Some(edit_type.clone()),
         limit: 20,
