@@ -24,6 +24,10 @@
 //! `Failed` (rc の誤りや、MSVC で rc.exe が無いとき) はビルドを止め、`NotAttempted` (gnu で windres や
 //! llvm-rc が無いとき) は `cargo::warning` を 1 行出して続ける。アイコンを作り直したら exe に入り直すよう、
 //! 固定の引き金に `assets` を入れる。
+//!
+//! 最適化なしのビルド (opt-level 0) の MSVC では、exe の主スレッドのスタックの予約を広げる (D-196)。
+//! clap の derive が組む `Cli::command()` が、最適化なしだと 1 回で 1 MiB 近いスタックを使い、
+//! 既定の予約 (1 MiB) では引数なしの起動 (usage を組む経路) があふれる。release は変えない。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -76,6 +80,20 @@ fn main() {
     println!("cargo::rustc-env=AI_CU_BUILD_META={meta}");
 
     embed_icon();
+    widen_main_stack_when_unoptimized();
+}
+
+/// 最適化なしのビルドで主スレッドのスタックの予約に使う大きさ (バイト。D-196)
+const UNOPTIMIZED_MAIN_STACK_BYTES: u32 = 4 * 1024 * 1024;
+
+/// 最適化なし (opt-level 0) の MSVC のときだけ、exe (bin) のリンカに `/STACK` を渡す (D-196)。
+/// テストの実行ファイルには渡らない (テストのスレッドは std が 2 MiB で作る)。release は既定のまま
+fn widen_main_stack_when_unoptimized() {
+    let unoptimized = std::env::var("OPT_LEVEL").is_ok_and(|v| v == "0");
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|v| v == "msvc");
+    if unoptimized && msvc {
+        println!("cargo::rustc-link-arg-bins=/STACK:{UNOPTIMIZED_MAIN_STACK_BYTES}");
+    }
 }
 
 /// exe にアイコンを埋め込む (D-127)。`Failed` は止め、`NotAttempted` は warning で続ける

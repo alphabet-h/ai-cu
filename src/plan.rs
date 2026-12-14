@@ -1576,6 +1576,7 @@ mod tests {
     fn plan_wait_for_is_single_step_counted_in_budget_not_in_sleep() {
         let filter = ElementFilter {
             name: Some("保存".into()),
+            name_exact: None,
             control_type: Some("button".into()),
         };
         let steps = plan(&Action::WaitFor {

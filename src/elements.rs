@@ -54,6 +54,8 @@ impl UiElement {
 pub struct ElementQuery {
     /// 名前の部分一致 (大文字小文字を無視)
     pub name: Option<String>,
+    /// 名前の完全一致 (大文字小文字を区別。出力で切る前の名前と比べる。`name` とは AND。D-195)
+    pub name_exact: Option<String>,
     /// 種類 (snake_case)
     pub control_type: Option<String>,
     /// automation_id の完全一致 (大文字小文字を区別。D-089)
@@ -73,6 +75,13 @@ pub struct ElementQuery {
     pub names_only: bool,
 }
 
+/// `name_exact` が空文字か (D-195)。空の名前の完全一致は名前の無い要素に広く当たるので、使い方の誤りとして断る。
+/// 真は `Some("")` だけで、空白だけの文字列 (名前が空白だけの要素はありうる) と None は偽。
+/// 判定はここ 1 か所に置き、終了コードと文は呼び手が決める
+pub fn name_exact_is_empty(x: Option<&str>) -> bool {
+    x == Some("")
+}
+
 impl ElementQuery {
     /// 文字列を読む問い合わせ (`text` の道具と `wait_for` の文字列の条件。D-054、D-068)。
     /// `with_text` では実装置 (src/win32/uia.rs の `consider`) もモックも `limit` を見ずに、文字列を持つ最初の要素で
@@ -81,6 +90,7 @@ impl ElementQuery {
     pub fn for_text(name: Option<String>, control_type: Option<String>) -> ElementQuery {
         ElementQuery {
             name,
+            name_exact: None,
             control_type,
             automation_id: None,
             focused: false,
@@ -91,7 +101,8 @@ impl ElementQuery {
         }
     }
 
-    /// フォーカス以外の判定: 名前の部分一致 (大文字小文字を無視)、名前のどれかの部分一致 (`name_any`。OR で、
+    /// フォーカス以外の判定: 名前の部分一致 (大文字小文字を無視)、名前の完全一致 (`name_exact`。大文字小文字を
+    /// 区別し、切る前の名前との `==`。D-195)、名前のどれかの部分一致 (`name_any`。OR で、
     /// 大文字小文字を無視。空なら判定しない。D-169)、種類の一致、automation_id の完全一致 (大文字小文字を区別) の AND。
     /// 判定の本体はここ 1 か所 (D-089)。実装置はフォーカスを読む前にこれで捨てる
     pub fn matches_except_focus(&self, e: &UiElement) -> bool {
@@ -100,6 +111,7 @@ impl ElementQuery {
             .name
             .as_deref()
             .is_none_or(|n| lower.contains(&n.to_lowercase()));
+        let exact_ok = self.name_exact.as_deref().is_none_or(|x| e.name == x);
         let any_ok = self.name_any.is_empty()
             || self
                 .name_any
@@ -113,7 +125,7 @@ impl ElementQuery {
             .automation_id
             .as_deref()
             .is_none_or(|a| e.automation_id == a);
-        name_ok && any_ok && type_ok && aid_ok
+        name_ok && exact_ok && any_ok && type_ok && aid_ok
     }
 
     /// 要素の判定 (`matches_except_focus` にフォーカスを足したもの)。実装置もモックもこれで結果に入れるかを決める
@@ -252,9 +264,21 @@ pub const CLIP_ANCESTORS_MAX: usize = 64;
 /// clipped の印の意味と次の手 (欄の形に依らない句。呼び手が読む面に埋め込む。D-176)
 pub const CLIPPED_NOTE: &str = "clipped は要素の中心が祖先 (スクロールの器、窓) か画面の矩形の外で、見えていない見込み。押す前に scroll で送って引き直すか shot で確かめる";
 
+/// `wait_for` が満たした回に数える、条件に合う要素の上限 (D-195)。超えたら結果の `matches` はこの値で、
+/// `matches_truncated` が立つ
+pub const WAIT_MATCHES_CAP: usize = 10;
+
+/// `waited[].matches` の読み方の文 (D-195)。操作列の schema の備考と MCP の wait_for の説明に同じ文を出す。
+/// 上限の数は `WAIT_MATCHES_CAP` から作る
+pub fn wait_matches_note() -> String {
+    format!(
+        "要素の条件 (text 無し) が「ある」で満たされると waited[].matches に、条件に合う要素の数が出る ({WAIT_MATCHES_CAP} まで。超えたら matches_truncated。absent の待ちと、数が確かでない回は出ない)。複数なら element は最初の要素なので、name_exact・type で絞る"
+    )
+}
+
 /// `find` の結果が空のとき (focused の問い合わせを除く)、`note` の頭に置く文 (D-183)。
 /// 空を「要素が無い」と読み違えないための手がかり。CLI と MCP で同じ文なので、コマンドの書き方を含まない
-pub const FIND_EMPTY_NOTE: &str = "一致する要素が今の木に無かっただけで、無いとは限らない。起動・scroll・前面化の直後に空になり、待つか別の部分文字列や種類で引き直すと取れた事例がある (原因は未確認)。現れるのを待つなら wait_for (要素の name か type を条件に)、何があるかは tree で見る。名前は大文字小文字だけを無視した部分一致。";
+pub const FIND_EMPTY_NOTE: &str = "一致する要素が今の木に無かっただけで、無いとは限らない。起動・scroll・前面化の直後に空になり、待つか別の部分文字列や種類で引き直すと取れた事例がある (原因は未確認)。現れるのを待つなら wait_for (要素の name か type を条件に)、何があるかは tree で見る。名前 (name) は大文字小文字だけを無視した部分一致、name_exact は完全一致。";
 
 /// `find` の 1 回目の読みが空 (focused の問い合わせを除く) のとき、2 回目の読みの前に置く間 (D-185)。
 /// 入力や前面化の直後の UIA の木の組み直しを待つ見込みの長さ (足りるかは未確認)
@@ -712,6 +736,7 @@ mod tests {
             "無いとは限らない",
             "原因は未確認",
             "引き直す",
+            "name_exact は完全一致",
         ] {
             assert!(FIND_EMPTY_NOTE.contains(want), "{want}: {FIND_EMPTY_NOTE}");
         }
@@ -845,6 +870,94 @@ mod tests {
         assert!(both.matches_element(&qe("本文", "edit", "", true)));
         assert!(!both.matches_element(&qe("本文", "edit", "", false)));
         assert!(!both.matches_element(&qe("保存", "button", "", true)));
+    }
+
+    /// name_exact は名前がそっくり同じときだけ当たる (部分文字列、空白つき、大文字小文字違いは当たらない。D-195)
+    #[test]
+    fn name_exact_matches_only_the_whole_name() {
+        let exact = |x: &str| ElementQuery {
+            name_exact: Some(x.into()),
+            ..Default::default()
+        };
+        let target = qe("読み込み", "button", "", false);
+        assert!(exact("読み込み").matches_except_focus(&target));
+        for other in ["読み込", "読み込み ", "読み込みを開く"] {
+            assert!(
+                !exact(other).matches_except_focus(&target),
+                "{other:?} は \"読み込み\" に当たらない"
+            );
+        }
+        assert!(
+            !exact("save").matches_except_focus(&qe("Save", "button", "", false)),
+            "大文字小文字を区別する"
+        );
+        assert!(exact("Save").matches_element(&qe("Save", "button", "", false)));
+    }
+
+    /// name_exact は name・name_any・種類・automation_id と AND (D-195)
+    #[test]
+    fn name_exact_is_anded_with_name_and_type() {
+        let target = qe("読み込み", "button", "101", false);
+        let base = ElementQuery {
+            name_exact: Some("読み込み".into()),
+            ..Default::default()
+        };
+        assert!(base.matches_except_focus(&target));
+        let name_off = ElementQuery {
+            name: Some("保存".into()),
+            ..base.clone()
+        };
+        assert!(!name_off.matches_except_focus(&target), "name が含まれない");
+        let type_off = ElementQuery {
+            control_type: Some("edit".into()),
+            ..base.clone()
+        };
+        assert!(!type_off.matches_except_focus(&target), "種類が違う");
+        let aid_off = ElementQuery {
+            automation_id: Some("102".into()),
+            ..base.clone()
+        };
+        assert!(
+            !aid_off.matches_except_focus(&target),
+            "automation_id が違う"
+        );
+        let any_off = ElementQuery {
+            name_any: vec!["保存".into(), "開く".into()],
+            ..base.clone()
+        };
+        assert!(
+            !any_off.matches_except_focus(&target),
+            "name_any のどれも含まない"
+        );
+        let all_on = ElementQuery {
+            name: Some("込み".into()),
+            control_type: Some("button".into()),
+            automation_id: Some("101".into()),
+            name_any: vec!["読み".into()],
+            ..base.clone()
+        };
+        assert!(all_on.matches_except_focus(&target));
+
+        // 逆向き: name (部分一致) と種類は合っているのに、name_exact だけ外れる
+        let both = ElementQuery {
+            name: Some("読み込み".into()),
+            name_exact: Some("読み込み".into()),
+            control_type: Some("button".into()),
+            ..Default::default()
+        };
+        assert!(
+            !both.matches_except_focus(&qe("読み込みを開く", "button", "", false)),
+            "name は含むが name_exact が外れる"
+        );
+        assert!(both.matches_except_focus(&qe("読み込み", "button", "", false)));
+    }
+
+    /// 空の判定は空文字だけが真 (空白だけと None は偽。D-195)
+    #[test]
+    fn name_exact_is_empty_only_for_empty_string() {
+        assert!(name_exact_is_empty(Some("")));
+        assert!(!name_exact_is_empty(Some(" ")));
+        assert!(!name_exact_is_empty(None));
     }
 
     /// name_any はどれかの部分一致 (OR、大文字小文字を無視)。空なら判定しない。name とは AND (D-169)

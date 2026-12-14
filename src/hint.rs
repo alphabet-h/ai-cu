@@ -594,7 +594,7 @@ pub fn default_hint(kind: ErrorKind, surface: Surface) -> &'static str {
             "対象のウィンドウが見つからない、最小化されている、または画面の外。撮影も読み取りもしていない (操作の後の shot オブジェクトや run の screenshot なら、それより前の操作は済んでいるので、やり直す前に状態を見る)。windows の道具で実行ファイル名と題名を確かめる。起動した直後なら数秒待つ。最小化なら restore の道具で前面を変えずに戻してからやり直す (foreground_guard の front_elsewhere なら人間に戻してもらう)"
         }
         ErrorKind::ElementNotFound => {
-            "何もしていない。その名前と種類で文字列を持つ要素が無い。find の道具で要素の名前と種類を確かめる (name は部分一致、大文字小文字を無視)"
+            "何もしていない。その名前と種類で文字列を持つ要素が無い。find の道具で要素の名前と種類を確かめる (name は部分一致 (大文字小文字を無視)、name_exact は完全一致)"
         }
         // 待つ時間を status の道具の retry_after_ms で読む (D-073。CLI には status が無いので CLI の文は変えない)
         ErrorKind::UserActive => MCP_USER_ACTIVE_HINT,
@@ -1720,6 +1720,22 @@ mod tests {
         for word in ["何も送っていない", "別の ai-cu", "1 回だけ", "人間", "TUI"] {
             assert!(mcp.contains(word), "{word}: {mcp}");
         }
+    }
+
+    /// 13 (text の要素が無い) の hint は、name の比べ方と完全一致の欄の両方を言う (D-195)。CLI の文は
+    /// `ErrorKind::hint`、MCP の文は `default_hint`
+    #[test]
+    fn element_not_found_hint_names_both_name_filters() {
+        for s in SURFACES {
+            let h = default_hint(ErrorKind::ElementNotFound, s);
+            assert!(h.starts_with("何もしていない"), "{h}");
+            assert!(h.contains("name は部分一致 (大文字小文字を無視)"), "{h}");
+            assert!(h.contains("name_exact は完全一致"), "{h}");
+        }
+        assert_eq!(
+            default_hint(ErrorKind::ElementNotFound, Surface::Cli),
+            ErrorKind::ElementNotFound.hint()
+        );
     }
 
     #[test]

@@ -165,6 +165,9 @@ pub struct World {
     pub top_seq: Vec<(usize, Vec<TopWindow>)>,
     /// `(n, e)`: n 回目 (0 始まり) の `ui_elements` だけ e で失敗する (読む直前にウィンドウが閉じられた競合を模す。D-068)
     pub ui_elements_fail_at: Option<(usize, BackendError)>,
+    /// `(n, k)` の列: n 回目 (0 始まり。`ui_element_calls` の値) の `ui_elements` の結果の `skipped` を k にする
+    /// (読めずに飛ばした要素があった回を模す。結果の要素は変えない。D-195)。既定は空
+    pub ui_elements_skipped_at: Vec<(usize, usize)>,
     /// `idle_ms` がこのエラーを返す (ロック中の読み取りの失敗を模す。D-073)。既定は None
     pub idle_ms_err: Option<BackendError>,
     /// `keys_held` がこのエラーを返す (D-073)。既定は None
@@ -420,6 +423,7 @@ impl World {
             elements_seq: Vec::new(),
             top_seq: Vec::new(),
             ui_elements_fail_at: None,
+            ui_elements_skipped_at: Vec::new(),
             idle_ms_err: None,
             keys_held_err: None,
             foreground_err: None,
@@ -1082,6 +1086,10 @@ impl Desktop for MockDesktop {
             return Err(e.clone());
         }
         let mut out = crate::elements::Elements::default();
+        // この番の読みに、読めずに飛ばした要素があったことにする (D-195)
+        if let Some((_, k)) = w.ui_elements_skipped_at.iter().find(|(at, _)| *at == n) {
+            out.skipped = *k;
+        }
         for (h, e) in &w.elements {
             if *h != hwnd || !query.matches_element(e) {
                 continue;

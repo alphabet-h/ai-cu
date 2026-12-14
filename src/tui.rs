@@ -2536,10 +2536,19 @@ pub fn action_summary(a: &Action) -> String {
             }
             s.push_str(&hwnd_label(*hwnd));
             if let Some(f) = element {
-                let parts: Vec<&str> = [f.name.as_deref(), f.control_type.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .collect();
+                // 完全一致の名前は name と見分けがつくように name_exact:"…" の形で出す (D-195)
+                let exact = f
+                    .name_exact
+                    .as_deref()
+                    .map(|x| format!("name_exact:\"{x}\""));
+                let parts: Vec<&str> = [
+                    f.name.as_deref(),
+                    exact.as_deref(),
+                    f.control_type.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
                 s.push_str(&format!(" element={}", parts.join("/")));
             }
             if let Some(t) = text {
@@ -7371,6 +7380,23 @@ mod tests {
         assert_eq!(
             action_summary(&tr.actions[0]),
             "wait_for notepad.exe element=完了 absent trace×2"
+        );
+        // 名前の完全一致 (D-195) は name の次、type の前に name_exact:"…"。name_exact だけでも要約が空にならない
+        let exact = crate::script::Script::from_json(
+            r#"{"version":1,"actions":[{"type":"wait_for","process":"notepad.exe","element":{"name_exact":"取り込み","type":"button"}},{"type":"wait_for","process":"notepad.exe","element":{"name_exact":"取り込み"}},{"type":"wait_for","process":"notepad.exe","element":{"name":"取り","name_exact":"取り込み","type":"button"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            action_summary(&exact.actions[0]),
+            "wait_for notepad.exe element=name_exact:\"取り込み\"/button"
+        );
+        assert_eq!(
+            action_summary(&exact.actions[1]),
+            "wait_for notepad.exe element=name_exact:\"取り込み\""
+        );
+        assert_eq!(
+            action_summary(&exact.actions[2]),
+            "wait_for notepad.exe element=取り/name_exact:\"取り込み\"/button"
         );
         // 画面の待ち (D-081) の要約: 撮る対象 (window、region、全画面) と主な値
         let screen = crate::script::Script::from_json(

@@ -9,8 +9,8 @@ use crate::device::{
     WindowPresence,
 };
 use crate::elements::{
-    ElementQuery, Elements, UiElement, element_json, first_text, normalize_newlines,
-    parse_control_type, short_name, textless_note,
+    ElementQuery, Elements, UiElement, WAIT_MATCHES_CAP, element_json, first_text,
+    normalize_newlines, parse_control_type, short_name, textless_note,
 };
 use crate::error::{AppError, ErrorKind, reason};
 use crate::estop::{StopReason, StopSet};
@@ -250,6 +250,63 @@ pub struct WaitInfo {
     /// 上限で捨てた古い件の数 (D-169)。捨てていなければ省く
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace_dropped: Option<usize>,
+    /// 要素の条件 (text 無し) が「ある」で満たされたときの、条件に合う要素の数 (D-195)。上限は
+    /// `WAIT_MATCHES_CAP`。数が確かでない回 (読めずに飛ばした要素があった、数える読みが失敗したか空だった) と、
+    /// ほかの条件 (text、absent、窓だけ、foreground) と画面の待ちでは省く
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matches: Option<usize>,
+    /// 合う要素が `WAIT_MATCHES_CAP` を超えた (`matches` は上限の値。D-195)。真のときだけ出す
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub matches_truncated: bool,
+}
+
+/// `waited[].matches` と `matches_truncated` を決める (D-195)。`judge_skipped` と `more` は判定の読み (`limit: 1`) の
+/// `skipped` と `truncated`、`count` は数える読みの結果 (打っていないか失敗なら None)。
+/// 判定の読みが読めずに飛ばした要素を持てば、数を言い切らない (None)。合う要素が単独 (`more` が偽) なら
+/// 読み直さずに 1。複数なら数える読みの数で、失敗・空 (満たした直後に消えた)・飛ばした要素ありは None、
+/// 上限で切れたら上限の値と打ち切りの印
+fn matches_of(judge_skipped: usize, more: bool, count: Option<&Elements>) -> (Option<usize>, bool) {
+    if judge_skipped != 0 {
+        return (None, false);
+    }
+    if !more {
+        return (Some(1), false);
+    }
+    match count {
+        Some(c) if c.skipped == 0 && !c.elements.is_empty() => {
+            if c.truncated {
+                (Some(WAIT_MATCHES_CAP), true)
+            } else {
+                (Some(c.elements.len()), false)
+            }
+        }
+        _ => (None, false),
+    }
+}
+
+/// `wait_for` の要素だけの条件 (element あり・text 無し・foreground でない) の問い合わせ (D-195)。ほかの条件では
+/// None。判定の読み (`limit` 1) と、満たした回の数える読み (`limit` は `WAIT_MATCHES_CAP`) が同じ問い合わせを
+/// 使い、「要素だけの条件か」もこの Some / None の 1 か所で決める
+fn element_query(spec: &WaitSpec<'_>, limit: usize) -> Option<ElementQuery> {
+    let f = spec.element?;
+    if spec.text.is_some() || spec.foreground {
+        return None;
+    }
+    Some(ElementQuery {
+        name: f.name.clone(),
+        name_exact: f.name_exact.clone(),
+        control_type: f
+            .control_type
+            .as_deref()
+            .and_then(parse_control_type)
+            .map(str::to_string),
+        limit,
+        automation_id: None,
+        focused: false,
+        with_text: false,
+        name_any: Vec::new(),
+        names_only: false,
+    })
 }
 
 /// `wait_for` の `trace` の 1 回の読みの要素の上限 (D-169)。超えたら件に `truncated: true`
@@ -1901,6 +1958,9 @@ impl WaitSpec<'_> {
             if let Some(n) = &f.name {
                 parts.push(format!("name={n:?}"));
             }
+            if let Some(x) = &f.name_exact {
+                parts.push(format!("name_exact={x:?}"));
+            }
             if let Some(t) = &f.control_type {
                 parts.push(format!("type={t:?}"));
             }
@@ -1976,6 +2036,11 @@ struct WaitObservation {
     /// 文字列の条件で、文字列を持つ要素が無かったときに、一致したが値を持たなかった要素の数
     /// (`Elements::textless` の写し。文字列を持つ要素があったときと他の条件では 0。D-154)
     textless: usize,
+    /// 要素だけの条件の判定の読み (`limit: 1`) の `truncated` の写し: 合う要素がほかにもある (D-195)。
+    /// ほかの条件と、読んでいない回では false
+    more: bool,
+    /// 要素だけの条件の判定の読みの `skipped` の写し (読めずに飛ばした要素の数。D-195)。ほかの条件では 0
+    skipped: usize,
 }
 
 impl Executor<'_> {
@@ -4154,6 +4219,20 @@ impl Executor<'_> {
             }
             if obs.present != spec.absent {
                 let (trace, trace_dropped) = finish_trace(trace.take(), ctx);
+                // 要素だけの条件が「ある」で満たされた回だけ、合う要素を数える (D-195)。数える読みを打つのは、
+                // 判定の読みが飛ばした要素を持たず、ほかにも合う要素があるとき (`more`) だけ。判定で
+                // `check_ui_window` を通した同じ窓に、同じ問い合わせを上限だけ変えて 1 回掛ける。失敗しても
+                // 待ちは成功のまま (`read_elements_or_vanished` を通さない)。`elapsed_ms` は判定の時点の値
+                let (matches, matches_truncated) =
+                    match (element_query(spec, WAIT_MATCHES_CAP), obs.window.as_ref()) {
+                        (Some(q), Some(w)) if !spec.absent => {
+                            let count = (obs.skipped == 0 && obs.more)
+                                .then(|| self.desktop.ui_elements(w.info.hwnd, &q).ok())
+                                .flatten();
+                            matches_of(obs.skipped, obs.more, count.as_ref())
+                        }
+                        _ => (None, false),
+                    };
                 ctx.waited.push(WaitInfo {
                     action_index: i,
                     elapsed_ms: now.saturating_sub(start),
@@ -4173,6 +4252,8 @@ impl Executor<'_> {
                         .then(|| absent_note(obs.unmet, obs.textless)),
                     trace,
                     trace_dropped,
+                    matches,
+                    matches_truncated,
                 });
                 return Ok(());
             }
@@ -4262,6 +4343,8 @@ impl Executor<'_> {
             window: None,
             element: None,
             textless: 0,
+            more: false,
+            skipped: 0,
         };
         let Some(w) = self.find_wait_window(spec, ctx)? else {
             return Ok(no_window());
@@ -4281,30 +4364,31 @@ impl Executor<'_> {
                 window: Some(w),
                 element: None,
                 textless: 0,
+                more: false,
+                skipped: 0,
             });
         }
-        let (name, control_type) = match spec.element {
-            Some(f) => (
-                f.name.clone(),
-                f.control_type
-                    .as_deref()
-                    .and_then(parse_control_type)
-                    .map(str::to_string),
-            ),
-            None => (None, None),
-        };
-        let query = if spec.text.is_some() {
-            ElementQuery::for_text(name, control_type)
-        } else if spec.element.is_some() {
+        // 要素だけの条件か (満たした回に合う要素を数えるか) は `element_query` の Some / None で決める (D-195)
+        let only_element = element_query(spec, 1);
+        let counts = only_element.is_some();
+        let query = if let Some(q) = only_element {
+            q
+        } else if spec.text.is_some() {
+            let (name, name_exact, control_type) = match spec.element {
+                Some(f) => (
+                    f.name.clone(),
+                    f.name_exact.clone(),
+                    f.control_type
+                        .as_deref()
+                        .and_then(parse_control_type)
+                        .map(str::to_string),
+                ),
+                None => (None, None, None),
+            };
+            // 文字列の条件でも、名前の完全一致で絞った要素の文字列だけを見る (D-195)
             ElementQuery {
-                name,
-                control_type,
-                limit: 1,
-                automation_id: None,
-                focused: false,
-                with_text: false,
-                name_any: Vec::new(),
-                names_only: false,
+                name_exact,
+                ..ElementQuery::for_text(name, control_type)
             }
         } else {
             return Ok(WaitObservation {
@@ -4313,6 +4397,8 @@ impl Executor<'_> {
                 window: Some(w),
                 element: None,
                 textless: 0,
+                more: false,
+                skipped: 0,
             });
         };
         // 読む直前に閉じられた (absent でダイアログが消えるのを待つときの競合) なら、その回は「無い」
@@ -4343,6 +4429,8 @@ impl Executor<'_> {
             window: Some(w),
             element,
             textless,
+            more: counts && found.truncated,
+            skipped: if counts { found.skipped } else { 0 },
         })
     }
 
@@ -4410,6 +4498,7 @@ impl Executor<'_> {
         };
         let query = ElementQuery {
             name: None,
+            name_exact: None,
             control_type: None,
             automation_id: None,
             focused: false,
@@ -4763,6 +4852,8 @@ impl Executor<'_> {
                 note: None,
                 trace: None,
                 trace_dropped: None,
+                matches: None,
+                matches_truncated: false,
             });
             return Ok(());
         }
@@ -15503,6 +15594,456 @@ mod tests {
         assert_eq!(el["type"], "list_item");
     }
 
+    /// 名前が部分文字列の関係にある二つのボタン: 「取り込みを開く」(先) と「取り込み」(後)。対象のメモ帳 0x20
+    fn import_buttons() -> Vec<(usize, UiElement)> {
+        vec![
+            (
+                0x20,
+                el(
+                    "取り込みを開く",
+                    "button",
+                    Some(Rect::new(110, 60, 80, 20)),
+                    None,
+                ),
+            ),
+            (
+                0x20,
+                el("取り込み", "button", Some(Rect::new(210, 60, 40, 20)), None),
+            ),
+        ]
+    }
+
+    /// 名前の完全一致 (D-195): 部分一致の `name` は木の順で先の「取り込みを開く」に当たり、`name_exact` は名前が
+    /// そっくり同じ「取り込み」だけに当たる (name と両方書けば AND)。合う要素が無ければ 15 で、message の条件に
+    /// `name_exact=` が出る (大文字小文字も区別する)
+    #[test]
+    fn wait_for_name_exact_picks_the_exact_element() {
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        let world = w.shared();
+        let name_of = |extra: &str| {
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&wait_json(extra, 0)),
+            );
+            let report = r.unwrap();
+            let el = report.waited[0].element.as_ref().unwrap();
+            (
+                el["name"].as_str().unwrap().to_string(),
+                el["center"].clone(),
+            )
+        };
+        assert_eq!(
+            name_of(r#","element":{"name":"取り込み","type":"button"}"#).0,
+            "取り込みを開く"
+        );
+        let (name, center) = name_of(r#","element":{"name_exact":"取り込み","type":"button"}"#);
+        assert_eq!(name, "取り込み");
+        assert_eq!(center, serde_json::json!({ "x": 230, "y": 70 }));
+        // name_exact だけでも、name と両方 (AND) でも同じ要素
+        assert_eq!(
+            name_of(r#","element":{"name_exact":"取り込み"}"#).0,
+            "取り込み"
+        );
+        assert_eq!(
+            name_of(r#","element":{"name":"取り","name_exact":"取り込み"}"#).0,
+            "取り込み"
+        );
+        // 合う要素が無い (名前の一部、name と食い違う組、種類違い) なら 15 で、条件の字に name_exact が出る
+        for extra in [
+            r#","element":{"name_exact":"取り込"}"#,
+            r#","element":{"name":"開く","name_exact":"取り込み"}"#,
+            r#","element":{"name_exact":"取り込み","type":"edit"}"#,
+        ] {
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&wait_json(extra, 0)),
+            );
+            let e = r.unwrap_err();
+            assert_eq!(wait_timeout(&e)["unmet"], "element", "{extra}");
+            assert!(e.message.contains("name_exact=\"取り込"), "{}", e.message);
+        }
+        // 大文字小文字を区別する
+        world.borrow_mut().elements = vec![(
+            0x20,
+            el("Save", "button", Some(Rect::new(110, 60, 40, 20)), None),
+        )];
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json(r#","element":{"name_exact":"save"}"#, 0)),
+        );
+        let e = r.unwrap_err();
+        assert!(e.message.contains("name_exact=\"save\""), "{}", e.message);
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json(r#","element":{"name_exact":"Save"}"#, 0)),
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// 文字列の条件と `name_exact` の組 (`for_text` の経路。D-195): 完全一致の要素の文字列だけを見る。部分一致の
+    /// `name` だと先の要素 (文字列「準備中」) を読むので「完了」は満たされないが、`name_exact` なら後の要素
+    /// (文字列「完了」) を読んで満たされる
+    #[test]
+    fn wait_for_text_condition_reads_only_name_exact_element() {
+        let mut w = wait_world();
+        w.elements = vec![
+            (
+                0x20,
+                el(
+                    "取り込みを開く",
+                    "edit",
+                    Some(Rect::new(110, 60, 80, 20)),
+                    Some("準備中"),
+                ),
+            ),
+            (
+                0x20,
+                el(
+                    "取り込み",
+                    "edit",
+                    Some(Rect::new(210, 60, 40, 20)),
+                    Some("完了"),
+                ),
+            ),
+        ];
+        let world = w.shared();
+        let run = |extra: &str| {
+            exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&wait_json(extra, 0)),
+            )
+            .0
+        };
+        let e = run(r#","element":{"name":"取り込み"},"text":"完了""#).unwrap_err();
+        assert_eq!(wait_timeout(&e)["unmet"], "text");
+        let report = run(r#","element":{"name_exact":"取り込み"},"text":"完了""#).unwrap();
+        let el = report.waited[0].element.as_ref().unwrap();
+        assert_eq!(el["name"], "取り込み");
+        // 完全一致の要素の文字列に無い字は、先の要素にあっても満たされない
+        let e = run(r#","element":{"name_exact":"取り込み"},"text":"準備中""#).unwrap_err();
+        assert_eq!(wait_timeout(&e)["unmet"], "text");
+        assert!(
+            e.message.contains("name_exact=\"取り込み\""),
+            "{}",
+            e.message
+        );
+    }
+
+    // --- wait_for の matches (満たした回に、条件に合う要素を数える。D-195) ---
+
+    /// 名前に「取り込み」を含むボタン n 個 (対象のメモ帳 0x20)
+    fn import_buttons_n(n: usize) -> Vec<(usize, UiElement)> {
+        (0..n)
+            .map(|k| {
+                (
+                    0x20,
+                    el(
+                        &format!("取り込み {k}"),
+                        "button",
+                        Some(Rect::new(110, 60, 40, 20)),
+                        None,
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// `wait_for` を 1 つ走らせ、結果の `waited[0]` の JSON と、要素の読みの回数を返す
+    fn wait_matches(w: World, extra: &str) -> (serde_json::Value, usize) {
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json(extra, 0)),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{extra}: {e}"));
+        let v = serde_json::to_value(&report).unwrap();
+        let calls = world.borrow().ui_element_calls;
+        (v["waited"][0].clone(), calls)
+    }
+
+    const IMPORT_BY_NAME: &str = r#","element":{"name":"取り込み","type":"button"}"#;
+
+    /// `matches_of` の表 (D-195): 判定の読みが飛ばした要素を持てば数を出さない (more の真偽によらず)。単独なら
+    /// 読み直さずに 1。複数なら数える読みの数で、読みが無い (打っていないか失敗)・空・飛ばした要素ありは出さず、
+    /// 上限で切れたら上限の値と打ち切りの印
+    #[test]
+    fn matches_of_table() {
+        let read = |n: usize, truncated: bool, skipped: usize| Elements {
+            elements: import_buttons_n(n).into_iter().map(|(_, e)| e).collect(),
+            truncated,
+            skipped,
+            ..Elements::default()
+        };
+        let three = read(3, false, 0);
+        assert_eq!(matches_of(1, false, None), (None, false));
+        assert_eq!(matches_of(1, true, Some(&three)), (None, false));
+        assert_eq!(matches_of(0, false, None), (Some(1), false));
+        // 単独なら、数える読みの結果を渡されても見ない
+        assert_eq!(matches_of(0, false, Some(&three)), (Some(1), false));
+        assert_eq!(matches_of(0, true, None), (None, false));
+        assert_eq!(matches_of(0, true, Some(&read(0, false, 0))), (None, false));
+        assert_eq!(matches_of(0, true, Some(&read(3, false, 1))), (None, false));
+        assert_eq!(
+            matches_of(0, true, Some(&read(WAIT_MATCHES_CAP, true, 1))),
+            (None, false)
+        );
+        assert_eq!(
+            matches_of(0, true, Some(&read(WAIT_MATCHES_CAP, true, 0))),
+            (Some(WAIT_MATCHES_CAP), true)
+        );
+        assert_eq!(matches_of(0, true, Some(&three)), (Some(3), false));
+        // 数える読みの時点で 1 つに減っていれば、その数
+        assert_eq!(
+            matches_of(0, true, Some(&read(1, false, 0))),
+            (Some(1), false)
+        );
+    }
+
+    /// 合う要素が単独なら `matches` は 1 で、数える読みを打たない (要素の読みは判定の 1 回だけ。D-195)
+    #[test]
+    fn wait_for_single_match_reports_one_without_second_read() {
+        let mut w = wait_world();
+        w.elements = vec![save_button()];
+        let (wi, calls) = wait_matches(w, r#","element":{"name":"保存","type":"button"}"#);
+        assert_eq!(wi["matches"], 1, "{wi}");
+        assert!(wi.get("matches_truncated").is_none(), "{wi}");
+        assert_eq!(calls, 1, "判定の読みだけ");
+        // 2 回目の判定で現れた単独の要素でも、読みは判定の 2 回だけ
+        let mut w = wait_world();
+        w.elements_after_reads = Some((1, vec![save_button()]));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json(
+                r#","element":{"name":"保存","type":"button"}"#,
+                1000,
+            )),
+        );
+        let report = r.unwrap();
+        assert_eq!(report.waited[0].matches, Some(1));
+        assert_eq!(report.waited[0].elapsed_ms, WAIT_FOR_POLL_MS);
+        assert_eq!(world.borrow().ui_element_calls, 2);
+    }
+
+    /// 名前が部分文字列の関係のボタン二つ: 部分一致の `name` は両方に合うので `matches` は 2 (element は先の要素)、
+    /// `name_exact` は片方だけなので 1 (D-195)。複数のときだけ数える読みが 1 回増える
+    #[test]
+    fn wait_for_reports_matches_when_several_elements_match() {
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        let (wi, calls) = wait_matches(w, IMPORT_BY_NAME);
+        assert_eq!(wi["element"]["name"], "取り込みを開く", "{wi}");
+        assert_eq!(wi["matches"], 2, "{wi}");
+        assert!(wi.get("matches_truncated").is_none(), "{wi}");
+        assert_eq!(wi["elapsed_ms"], 0, "{wi}");
+        assert_eq!(calls, 2, "判定の読みと数える読み");
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        let (wi, calls) =
+            wait_matches(w, r#","element":{"name_exact":"取り込み","type":"button"}"#);
+        assert_eq!(wi["element"]["name"], "取り込み", "{wi}");
+        assert_eq!(wi["matches"], 1, "{wi}");
+        assert_eq!(calls, 1, "単独なので数える読みを打たない");
+    }
+
+    /// 上限: 合う要素が `WAIT_MATCHES_CAP` を超えると `matches` は上限の値で `matches_truncated` が立つ。
+    /// ちょうど上限の数なら印は出ない (D-195)
+    #[test]
+    fn wait_for_matches_is_capped() {
+        let mut w = wait_world();
+        w.elements = import_buttons_n(WAIT_MATCHES_CAP + 1);
+        let (wi, calls) = wait_matches(w, IMPORT_BY_NAME);
+        assert_eq!(wi["matches"], WAIT_MATCHES_CAP, "{wi}");
+        assert_eq!(wi["matches_truncated"], true, "{wi}");
+        assert_eq!(calls, 2);
+        let mut w = wait_world();
+        w.elements = import_buttons_n(WAIT_MATCHES_CAP);
+        let (wi, _) = wait_matches(w, IMPORT_BY_NAME);
+        assert_eq!(wi["matches"], WAIT_MATCHES_CAP, "{wi}");
+        assert!(wi.get("matches_truncated").is_none(), "{wi}");
+    }
+
+    /// 数える読み (判定の読みの次。合う要素が複数の World) が失敗しても、その番に要素が消えていても、
+    /// wait_for は成功のままで `matches` のキーが出ない (窓の探し直しもしない。D-195)
+    #[test]
+    fn wait_for_matches_is_omitted_when_count_read_fails() {
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        w.ui_elements_fail_at = Some((1, BackendError::Os("読めない".into())));
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json(IMPORT_BY_NAME, 0)),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        let v = serde_json::to_value(&report).unwrap();
+        let wi = &v["waited"][0];
+        assert_eq!(wi["element"]["name"], "取り込みを開く", "{wi}");
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert!(wi.get("matches_truncated").is_none(), "{wi}");
+        let w = world.borrow();
+        assert_eq!(w.ui_element_calls, 2, "数える読みは 1 回だけ打った");
+        assert_eq!(w.find_window_calls, 1, "失敗しても窓を探し直さない");
+        drop(w);
+        // 数える読みの番に要素が消えた (空の読み)
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        w.elements_seq = vec![(1, Vec::new())];
+        let (wi, calls) = wait_matches(w, IMPORT_BY_NAME);
+        assert_eq!(wi["element"]["name"], "取り込みを開く", "{wi}");
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert_eq!(calls, 2);
+    }
+
+    /// trace つきの待ちでは、読みの番は 判定 → trace → 数える の順 (D-195): 3 番目の読みで要素が増えれば
+    /// `matches` だけが増えた数を言い、trace の件は前の読みの名前のまま。3 番目の読みが失敗しても trace は返り、
+    /// `matches` だけが省かれる
+    #[test]
+    fn wait_for_counts_matches_after_trace_read() {
+        const WITH_TRACE: &str =
+            r#","element":{"name":"取り込み","type":"button"},"trace":["取り込み"]"#;
+        let names = |wi: &serde_json::Value| -> Vec<String> {
+            wi["trace"][0]["names"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{wi}"))
+                .iter()
+                .map(|n| n.as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        w.elements_seq = vec![(2, import_buttons_n(3))];
+        let (wi, calls) = wait_matches(w, WITH_TRACE);
+        assert_eq!(wi["element"]["name"], "取り込みを開く", "{wi}");
+        assert_eq!(names(&wi), strs(&["取り込みを開く", "取り込み"]), "{wi}");
+        assert_eq!(wi["matches"], 3, "数える読みは trace の読みの後: {wi}");
+        assert_eq!(calls, 3, "判定、trace、数える読み");
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        w.ui_elements_fail_at = Some((2, BackendError::Os("読めない".into())));
+        let (wi, calls) = wait_matches(w, WITH_TRACE);
+        assert_eq!(names(&wi), strs(&["取り込みを開く", "取り込み"]), "{wi}");
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert_eq!(calls, 3);
+    }
+
+    /// 読めずに飛ばした要素 (`skipped`) があった回は数を言い切らない (D-195): (a) 判定の読みが立てたら、合う要素が
+    /// 複数でも数える読みを打たない (b) 数える読みが立てたら出さない
+    #[test]
+    fn wait_for_matches_is_omitted_when_elements_were_skipped() {
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        w.ui_elements_skipped_at = vec![(0, 1)];
+        let (wi, calls) = wait_matches(w, IMPORT_BY_NAME);
+        assert_eq!(wi["element"]["name"], "取り込みを開く", "{wi}");
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert_eq!(calls, 1, "数える読みを打たない");
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        w.ui_elements_skipped_at = vec![(1, 2)];
+        let (wi, calls) = wait_matches(w, IMPORT_BY_NAME);
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert!(wi.get("matches_truncated").is_none(), "{wi}");
+        assert_eq!(calls, 2);
+        // 単独の要素でも、判定の読みが飛ばした要素を持てば 1 と言い切らない
+        let mut w = wait_world();
+        w.elements = vec![save_button()];
+        w.ui_elements_skipped_at = vec![(0, 1)];
+        let (wi, calls) = wait_matches(w, r#","element":{"name":"保存"}"#);
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert_eq!(calls, 1);
+    }
+
+    /// ほかの条件では `matches` を出さず、数える読みも打たない (D-195): text の条件 (合う要素が複数でも)、absent、
+    /// 窓だけ、foreground、時間切れ (15)。要素の読みの回数は今までと同じ
+    #[test]
+    fn wait_for_matches_is_not_read_for_other_conditions() {
+        let two_edits = || {
+            vec![
+                (0x20, el("取り込みを開く", "edit", None, Some("完了"))),
+                (0x20, el("取り込み", "edit", None, Some("完了"))),
+            ]
+        };
+        // text の条件: 文字列を持つ最初の要素で打ち切る別の読み
+        let mut w = wait_world();
+        w.elements = two_edits();
+        let (wi, calls) = wait_matches(w, r#","element":{"name":"取り込み"},"text":"完了""#);
+        assert_eq!(wi["element"]["name"], "取り込みを開く", "{wi}");
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert_eq!(calls, 1);
+        // text だけ (element 無し)
+        let mut w = wait_world();
+        w.elements = two_edits();
+        let (wi, calls) = wait_matches(w, r#","text":"完了""#);
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert_eq!(calls, 1);
+        // absent: 合う要素が無くて満たされる
+        let (wi, calls) = wait_matches(
+            wait_world(),
+            r#","element":{"name":"取り込み"},"absent":true"#,
+        );
+        assert!(wi.get("element").is_none(), "{wi}");
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert_eq!(calls, 1);
+        // 窓だけ: 要素を読まない
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        let (wi, calls) = wait_matches(w, "");
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert_eq!(calls, 0);
+        // foreground: 要素を読まない
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        w.foreground = Some(notepad_front());
+        let (wi, calls) = wait_matches(w, r#","foreground":true"#);
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert_eq!(calls, 0);
+        // 時間切れ (15): 合う要素が複数のまま absent を待っても、読みは判定の回数だけ
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json(
+                r#","element":{"name":"取り込み"},"absent":true"#,
+                600,
+            )),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(wait_timeout(&e)["checks"], 4, "{e}");
+        assert_eq!(world.borrow().ui_element_calls, 4, "判定の 4 回だけ");
+        // 時間切れ (15): 合う要素が無い待ち
+        let world = wait_world().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json(IMPORT_BY_NAME, 600)),
+        );
+        assert_eq!(wait_timeout(&r.unwrap_err())["checks"], 4);
+        assert_eq!(world.borrow().ui_element_calls, 4);
+    }
+
     // --- wait_for の trace (D-169) ---
 
     /// trace の語に当たる要素 (対象のメモ帳 0x20 の list_item)
@@ -15926,6 +16467,7 @@ mod tests {
     fn wait_for_trace_run_entries_budget_wired_through_ctx() {
         let filter = ElementFilter {
             name: Some("完了".into()),
+            name_exact: None,
             control_type: None,
         };
         let names = strs(&["生成中"]);
