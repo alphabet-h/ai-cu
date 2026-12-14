@@ -264,6 +264,18 @@ pub const CLIP_ANCESTORS_MAX: usize = 64;
 /// clipped の印の意味と次の手 (欄の形に依らない句。呼び手が読む面に埋め込む。D-176)
 pub const CLIPPED_NOTE: &str = "clipped は要素の中心が祖先 (スクロールの器、窓) か画面の矩形の外で、見えていない見込み。押す前に scroll で送って引き直すか shot で確かめる";
 
+/// `wait_for` が満たした回に数える、条件に合う要素の上限 (D-195)。超えたら結果の `matches` はこの値で、
+/// `matches_truncated` が立つ
+pub const WAIT_MATCHES_CAP: usize = 10;
+
+/// `waited[].matches` の読み方の文 (D-195)。操作列の schema の備考と MCP の wait_for の説明に同じ文を出す。
+/// 上限の数は `WAIT_MATCHES_CAP` から作る
+pub fn wait_matches_note() -> String {
+    format!(
+        "要素の条件 (text 無し) が「ある」で満たされると waited[].matches に、条件に合う要素の数が出る ({WAIT_MATCHES_CAP} まで。超えたら matches_truncated。absent の待ちと、数が確かでない回は出ない)。複数なら element は最初の要素なので、name_exact・type で絞る"
+    )
+}
+
 /// `find` の結果が空のとき (focused の問い合わせを除く)、`note` の頭に置く文 (D-183)。
 /// 空を「要素が無い」と読み違えないための手がかり。CLI と MCP で同じ文なので、コマンドの書き方を含まない
 pub const FIND_EMPTY_NOTE: &str = "一致する要素が今の木に無かっただけで、無いとは限らない。起動・scroll・前面化の直後に空になり、待つか別の部分文字列や種類で引き直すと取れた事例がある (原因は未確認)。現れるのを待つなら wait_for (要素の name か type を条件に)、何があるかは tree で見る。名前 (name) は大文字小文字だけを無視した部分一致、name_exact は完全一致。";

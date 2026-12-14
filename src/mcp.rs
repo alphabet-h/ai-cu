@@ -873,7 +873,8 @@ pub fn tools() -> Vec<Value> {
             "wait_for",
             "条件がそろうまで待つ",
             &format!(
-                "対象のウィンドウ (process、title)、その要素 (element の name / name_exact / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。{CLIPPED_NOTE} (clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground)。trace で待つ間の名前の移り変わりを返す。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない"
+                "対象のウィンドウ (process、title)、その要素 (element の name / name_exact / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。{CLIPPED_NOTE} (clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。{}。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground)。trace で待つ間の名前の移り変わりを返す。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない",
+                crate::elements::wait_matches_note()
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_window_title(), "hwnd": schema_hwnd(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "trace": schema_wait_trace(), "timeout_ms": schema_wait_timeout() })), "required": ["process"] }),
             read_only(),
@@ -4790,6 +4791,29 @@ mod tests {
             &call(2, "tree", json!({ "window": "notepad.exe" })),
         ));
         assert!(v["note"].as_str().unwrap().contains(CLIPPED_NOTE), "{v}");
+    }
+
+    /// MCP の wait_for の道具の説明は、満たした回の合う要素の数 (`waited[].matches`) と上限 (定数から作った数)、
+    /// 打ち切りの印、複数のときの絞り方 (name_exact) を書き、2048 字に収まる (D-195)
+    #[test]
+    fn wait_for_description_explains_matches() {
+        let t = tools();
+        let d = t.iter().find(|t| t["name"] == "wait_for").unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for want in [
+            "waited[].matches".to_string(),
+            "matches_truncated".to_string(),
+            format!("{} まで", crate::elements::WAIT_MATCHES_CAP),
+            "name_exact・type で絞る".to_string(),
+            "最初の要素".to_string(),
+            "「ある」で満たされると".to_string(),
+            "数が確かでない回は出ない".to_string(),
+        ] {
+            assert!(d.contains(&want), "{want}: {d}");
+        }
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 
     /// `tree` は読み取りの道具 (D-084): tools/list で readOnlyHint、範囲は定数と同じ。
