@@ -14,8 +14,8 @@ use crate::elements::{
     CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, FIND_REREAD_PAUSE_MS,
     TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX, TREE_DEPTH_DEFAULT, TREE_DEPTH_MAX,
     TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX, TREE_MAX_NODES, TREE_NOTE, control_type_names,
-    element_json, find_note_head, first_text, parse_control_type, render_tree, should_reread,
-    textless_note, truncate_chars,
+    element_json, find_note_head, first_text, name_exact_is_empty, parse_control_type, render_tree,
+    should_reread, textless_note, truncate_chars,
 };
 use crate::error::{AppError, ErrorKind};
 use crate::estop::StopSource;
@@ -189,9 +189,12 @@ pub enum Command {
         /// 対象の hwnd (windows が返した数、1 以上)。process (と題名) にも合う窓だけに限る (D-180)
         #[arg(long, value_name = "N", value_parser = hwnd_parser())]
         window_hwnd: Option<u64>,
-        /// 要素の名前に含む文字列 (大文字小文字を無視)
+        /// 要素の名前に含む文字列 (部分一致、大文字小文字を無視。完全一致は --name-exact)
         #[arg(long, value_name = "TEXT")]
         name: Option<String>,
+        /// 要素の名前の完全一致 (大文字小文字を区別。find の結果の name をそのまま書く。切られた名前 (name_truncated) には使えない)。--name とは AND。空は使い方の誤り
+        #[arg(long, value_name = "TEXT")]
+        name_exact: Option<String>,
         /// 要素の種類 (button、edit、document、text、window、pane、list_item、menu_item、tab_item など)
         #[arg(long = "type", value_name = "TYPE", value_parser = parse_type_arg)]
         control_type: Option<String>,
@@ -256,9 +259,12 @@ pub enum Command {
         /// 対象の hwnd (windows が返した数、1 以上)。process (と題名) にも合う窓だけに限る (D-180)
         #[arg(long, value_name = "N", value_parser = hwnd_parser())]
         window_hwnd: Option<u64>,
-        /// 要素の名前に含む文字列 (大文字小文字を無視)
+        /// 要素の名前に含む文字列 (部分一致、大文字小文字を無視。完全一致は --name-exact)
         #[arg(long, value_name = "TEXT")]
         name: Option<String>,
+        /// 要素の名前の完全一致 (大文字小文字を区別。find の結果の name をそのまま書く。切られた名前 (name_truncated) には使えない)。--name とは AND。空は使い方の誤り
+        #[arg(long, value_name = "TEXT")]
+        name_exact: Option<String>,
         /// 要素の種類 (例 document、edit)
         #[arg(long = "type", value_name = "TYPE", value_parser = parse_type_arg)]
         control_type: Option<String>,
@@ -1372,6 +1378,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
             window_title,
             window_hwnd,
             name,
+            name_exact,
             control_type,
             automation_id,
             focused,
@@ -1385,7 +1392,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
             };
             let query = ElementQuery {
                 name,
-                name_exact: None,
+                name_exact,
                 control_type,
                 limit: limit as usize,
                 automation_id,
@@ -1417,6 +1424,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
             window_title,
             window_hwnd,
             name,
+            name_exact,
             control_type,
             max_chars,
         }) => with_policy(&paths, |policy| {
@@ -1426,7 +1434,15 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
                 title: window_title,
                 hwnd: window_hwnd,
             };
-            text_cmd(policy, &target, name, control_type, max_chars, ctx)
+            text_cmd(
+                policy,
+                &target,
+                name,
+                name_exact,
+                control_type,
+                max_chars,
+                ctx,
+            )
         }),
         // 一手ずつの操作 (D-052): 1 操作の操作列に組み立てて、run と同じ経路を通す
         Some(cmd) => with_policy(&paths, |policy| {
@@ -2097,6 +2113,10 @@ pub(crate) fn find_cmd(
             "automation_id は空にできない",
         ));
     }
+    // 空の name_exact も同じ所で断る (D-195)。判定は elements の 1 か所
+    if name_exact_is_empty(query.name_exact.as_deref()) {
+        return Err(AppError::new(ErrorKind::Usage, "name_exact は空にできない"));
+    }
     // 許可の判定は装置に触れる前に行う
     require_ui_permission(policy)?;
     let desktop = ctx.devices.desktop();
@@ -2121,7 +2141,7 @@ pub(crate) fn find_cmd(
     };
     let elements: Vec<Value> = found.elements.iter().map(element_json).collect();
     let note = format!(
-        "rect と center は物理ピクセル。center はそのまま click X Y に渡せる。type は find --help の一覧の名前。skipped は一覧の後に消えて読めなかった要素の数。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (--focused で 0 件でも成功)。password はパスワードの要素 (UIA の IsPassword)。toggle / selected / expanded はそのパターンを持つ要素だけに出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる)。{CLIPPED_NOTE} (clipped は真のときだけ出る)"
+        "rect と center は物理ピクセル。center はそのまま click X Y に渡せる。type は find --help の一覧の名前。skipped は一覧の後に消えて読めなかった要素の数。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (--focused で 0 件でも成功)。password はパスワードの要素 (UIA の IsPassword)。toggle / selected / expanded はそのパターンを持つ要素だけに出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)"
     );
     // 空の結果は「無い」と読み違えやすいので、頭に手がかりを置く (D-183)。読み直したならそのことも (D-185)。
     // focused の空は「フォーカスを持つ要素が無い」の正常な結果なので足さない (判定は find_note_head)
@@ -2175,10 +2195,15 @@ pub(crate) fn text_cmd(
     policy: &Policy,
     target: &WindowTarget,
     name: Option<String>,
+    name_exact: Option<String>,
     control_type: Option<String>,
     max_chars: Option<u64>,
     ctx: &mut Context,
 ) -> Result<Outcome, AppError> {
+    // 空の name_exact は使い方の誤り (D-195)。find と同じ判定で、許可の判定と装置より前
+    if name_exact_is_empty(name_exact.as_deref()) {
+        return Err(AppError::new(ErrorKind::Usage, "name_exact は空にできない"));
+    }
     // 範囲外の max_chars は使い方の誤り (D-102)。CLI と MCP はこの 1 か所を通る。許可の判定と装置より前
     let max_chars = max_chars.unwrap_or(TEXT_MAX_CHARS_DEFAULT as u64);
     if !(1..=TEXT_MAX_CHARS_MAX as u64).contains(&max_chars) {
@@ -2192,16 +2217,30 @@ pub(crate) fn text_cmd(
     require_ui_permission(policy)?;
     let desktop = ctx.devices.desktop();
     let w = resolve_ui_window(policy, desktop.as_ref(), target, &ctx.host_pids)?;
-    let query = ElementQuery::for_text(name.clone(), control_type.clone());
+    // for_text は引数を増やさず、完全一致は後から入れる (D-195)
+    let query = ElementQuery {
+        name_exact: name_exact.clone(),
+        ..ElementQuery::for_text(name.clone(), control_type.clone())
+    };
     let found = desktop
         .ui_elements(w.info.hwnd, &query)
         .map_err(backend_error)?;
     let Some((element, text)) = first_text(&found.elements) else {
-        let filter = match (&name, &control_type) {
-            (Some(n), Some(t)) => format!(" (name に {n:?} を含む、type={t})"),
-            (Some(n), None) => format!(" (name に {n:?} を含む)"),
-            (None, Some(t)) => format!(" (type={t})"),
-            (None, None) => String::new(),
+        // 条件の並びは name、name_exact、type の順。どれも無ければ括弧ごと出さない
+        let parts: Vec<String> = [
+            name.as_ref().map(|n| format!("name に {n:?} を含む")),
+            name_exact
+                .as_ref()
+                .map(|x| format!("name が {x:?} と完全一致")),
+            control_type.as_ref().map(|t| format!("type={t}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let filter = if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", parts.join("、"))
         };
         // 読まずに飛ばしたパスワードの要素があれば、その数を添える (D-090)
         let skipped = match found.password_skipped {
@@ -8100,6 +8139,211 @@ mod tests {
         assert_eq!(o.code(), Some(2), "{o:?}");
     }
 
+    /// 名前の完全一致 (D-195) の試験用の World: メモ帳の窓 0x20 に、名前が部分文字列の関係にある要素
+    /// 「取り込みを開く」(先) と「取り込み」(後) と、大文字小文字の確かめ用の "Save"。先の 2 つは別々の文字列を持つ
+    fn name_exact_world() -> World {
+        let mut w = World::new();
+        w.top = vec![top(0x20, "Notepad.exe", Rect::new(100, 50, 640, 480))];
+        let mut long = element("取り込みを開く", "edit", Some(Rect::new(110, 60, 80, 20)));
+        long.text = Some("先の文字列".into());
+        let mut short = element("取り込み", "edit", Some(Rect::new(200, 60, 80, 20)));
+        short.text = Some("後の文字列".into());
+        let save = element("Save", "button", Some(Rect::new(290, 60, 40, 20)));
+        w.elements = vec![(0x20, long), (0x20, short), (0x20, save)];
+        w
+    }
+
+    /// find の `--name-exact` (D-195): `--name` (部分一致) は名前が部分文字列の関係の要素を両方返し、
+    /// `--name-exact` は名前がそっくり同じ要素だけを返す。`--name` とは AND、大文字小文字違いは空の成功。
+    /// 空の name_exact は、許可の判定と装置より前に 2 (撮影の許可が無い設定でも 4 ではなく 2)
+    #[test]
+    fn find_cli_filters_by_name_exact() {
+        let dir = unique_temp_dir("cli-find-name-exact");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let world = name_exact_world().shared();
+        let mut devices = MockDevices(world.clone());
+        let mut find = |extra: &[&str]| {
+            let mut args = vec!["find", "--window", "notepad"];
+            args.extend_from_slice(extra);
+            match go(&args, &env, "", &mut devices, (false, false)) {
+                Outcome::Json { code: 0, value, .. } => value,
+                other => panic!("{extra:?}: {other:?}"),
+            }
+        };
+        let v = find(&["--name", "取り込み"]);
+        let els = v["elements"].as_array().unwrap();
+        assert_eq!(els.len(), 2, "部分一致は両方 ({v})");
+        assert_eq!(els[0]["name"], "取り込みを開く");
+        let v = find(&["--name-exact", "取り込み"]);
+        let els = v["elements"].as_array().unwrap();
+        assert_eq!(els.len(), 1, "完全一致は短い名前だけ ({v})");
+        assert_eq!(els[0]["name"], "取り込み");
+        assert_eq!(els[0]["center"], json!({ "x": 240, "y": 70 }));
+        // --name とは AND: 片方だけ満たす要素は当たらない
+        let v = find(&["--name", "開く", "--name-exact", "取り込み"]);
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["elements"], json!([]), "{v}");
+        let v = find(&["--name", "取り", "--name-exact", "取り込み"]);
+        assert_eq!(v["elements"].as_array().unwrap().len(), 1, "{v}");
+        // 大文字小文字を区別する (--name は無視する)
+        let v = find(&["--name-exact", "save"]);
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["elements"], json!([]), "{v}");
+        assert_eq!(
+            find(&["--name", "save"])["elements"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            find(&["--name-exact", "Save"])["elements"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // 空白だけの文字列は断らない (当たる要素が無いので空の成功)
+        let v = find(&["--name-exact", " "]);
+        assert_eq!(v["elements"], json!([]), "{v}");
+        // 空の name_exact は 2。装置に触れない
+        let fresh = name_exact_world().shared();
+        let o = go(
+            &["find", "--window", "notepad", "--name-exact", ""],
+            &env,
+            "",
+            &mut MockDevices(fresh.clone()),
+            (false, false),
+        );
+        match &o {
+            Outcome::Json { code: 2, value, .. } => {
+                let m = value["error"]["message"].as_str().unwrap();
+                assert!(m.contains("name_exact"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fresh.borrow().find_window_calls, 0);
+        assert_eq!(fresh.borrow().ui_element_calls, 0);
+        // 撮影の許可が無い設定でも、許可の判定より前に 2
+        let no_capture = floor_file(&dir, "[general]\ninput_enabled = true\n");
+        let env_c = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &no_capture)]);
+        let o = go(
+            &["find", "--window", "notepad", "--name-exact", ""],
+            &env_c,
+            "",
+            &mut NoDevices,
+            (false, false),
+        );
+        assert_eq!(o.code(), Some(2), "{o:?}");
+        // 対照: 空でない name_exact は、同じ設定で許可の判定まで進んで 4
+        let o = go(
+            &["find", "--window", "notepad", "--name-exact", "取り込み"],
+            &env_c,
+            "",
+            &mut NoDevices,
+            (false, false),
+        );
+        assert_eq!(o.code(), Some(4), "{o:?}");
+    }
+
+    /// text の `--name-exact` (D-195): `--name` (部分一致) は先に並ぶ長い名前の要素の文字列を返し、
+    /// `--name-exact` は名前がそっくり同じ要素の文字列を返す。当たらなければ 13 で、message の条件に完全一致が出る。
+    /// 空の name_exact は、許可の判定と装置より前に 2
+    #[test]
+    fn text_cli_reads_by_name_exact() {
+        let dir = unique_temp_dir("cli-text-name-exact");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let world = name_exact_world().shared();
+        let mut devices = MockDevices(world.clone());
+        let mut text = |extra: &[&str]| {
+            let mut args = vec!["text", "--window", "notepad"];
+            args.extend_from_slice(extra);
+            go(&args, &env, "", &mut devices, (false, false))
+        };
+        match text(&["--name", "取り込み"]) {
+            Outcome::Json { code: 0, value, .. } => {
+                assert_eq!(value["text"], "先の文字列", "{value}");
+                assert_eq!(value["element"]["name"], "取り込みを開く", "{value}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match text(&["--name-exact", "取り込み"]) {
+            Outcome::Json { code: 0, value, .. } => {
+                assert_eq!(value["text"], "後の文字列", "{value}");
+                assert_eq!(value["element"]["name"], "取り込み", "{value}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // 当たらない完全一致は 13。message に条件が出る (name と type を併記した形も)
+        match text(&["--name-exact", "取り込"]) {
+            Outcome::Json {
+                code: 13, value, ..
+            } => {
+                let m = value["error"]["message"].as_str().unwrap();
+                assert!(m.contains("(name が \"取り込\" と完全一致)"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match text(&["--name", "取り", "--name-exact", "取り込", "--type", "edit"]) {
+            Outcome::Json {
+                code: 13, value, ..
+            } => {
+                let m = value["error"]["message"].as_str().unwrap();
+                assert!(
+                    m.contains(
+                        "(name に \"取り\" を含む、name が \"取り込\" と完全一致、type=edit)"
+                    ),
+                    "{m}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // name_exact が無いときの文は今までどおり
+        match text(&["--name", "無い名前", "--type", "edit"]) {
+            Outcome::Json {
+                code: 13, value, ..
+            } => {
+                let m = value["error"]["message"].as_str().unwrap();
+                assert!(
+                    m.contains("(name に \"無い名前\" を含む、type=edit)"),
+                    "{m}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // 空の name_exact は 2。装置に触れない
+        let fresh = name_exact_world().shared();
+        let o = go(
+            &["text", "--window", "notepad", "--name-exact", ""],
+            &env,
+            "",
+            &mut MockDevices(fresh.clone()),
+            (false, false),
+        );
+        match &o {
+            Outcome::Json { code: 2, value, .. } => {
+                let m = value["error"]["message"].as_str().unwrap();
+                assert!(m.contains("name_exact"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fresh.borrow().find_window_calls, 0);
+        assert_eq!(fresh.borrow().ui_element_calls, 0);
+        // 撮影の許可が無い設定でも、許可の判定より前に 2
+        let no_capture = floor_file(&dir, "[general]\ninput_enabled = true\n");
+        let env_c = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &no_capture)]);
+        let o = go(
+            &["text", "--window", "notepad", "--name-exact", ""],
+            &env_c,
+            "",
+            &mut NoDevices,
+            (false, false),
+        );
+        assert_eq!(o.code(), Some(2), "{o:?}");
+    }
+
     /// find の要素の状態 (D-089): パターンを持つ要素だけに toggle / selected / expanded が出て、
     /// 持たない要素には 3 欄とも無い (focused は両方に出る)
     #[test]
@@ -8348,6 +8592,16 @@ mod tests {
         assert_eq!(els.len(), 1, "切った name で同じ要素が当たる: {v}");
         assert_eq!(els[0]["type"], "text");
         assert_eq!(els[0]["center"], json!({ "x": 310, "y": 70 }));
+        // 切った name は name_exact には当たらない (切る前の名前と比べる。D-195)。note がそれを言う
+        let note = v["note"].as_str().unwrap();
+        assert!(
+            note.contains("切った name は name_exact には当たらない"),
+            "{note}"
+        );
+        let v = find(&["find", "--window", "notepad", "--name-exact", &name]);
+        assert_eq!(v["elements"], json!([]), "{v}");
+        let v = find(&["find", "--window", "notepad", "--name-exact", &long]);
+        assert_eq!(v["elements"].as_array().unwrap().len(), 1, "{v}");
     }
 
     /// text の本文は既定で `TEXT_MAX_CHARS_DEFAULT` 字に切り、truncated と total_chars を出す。--max-chars で

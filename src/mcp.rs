@@ -563,6 +563,12 @@ fn schema_element_type() -> Value {
     json!({ "type": "string", "enum": control_type_names(), "description": "要素の種類 (例 button、edit、document、text、window、pane、list_item、menu_item、tab_item)" })
 }
 
+/// `find` と `text` の `name_exact` (D-195)。空を受けない旨 (minLength 1) を客に伝える。空の判定の本体は
+/// `find_cmd` / `text_cmd`
+fn schema_name_exact() -> Value {
+    json!({ "type": "string", "minLength": 1, "description": "要素の名前の完全一致 (大文字小文字を区別。name とは AND。切られた名前 (name_truncated) には使えない)" })
+}
+
 /// `wait_for` の要素の絞り込み (D-068)。name・name_exact・type のどれかが要る (D-195)
 fn schema_element_filter() -> Value {
     json!({
@@ -842,9 +848,9 @@ pub fn tools() -> Vec<Value> {
             "find",
             "要素を探す",
             &format!(
-                "対象のウィンドウの要素 (UI Automation) を名前 (部分一致)・種類・automation_id (完全一致)・フォーカスで探し、矩形と中心点 (center。そのまま click に渡せる) を返す。画像から座標を測る代わりに使う。絞らないと多いので name、type、automation_id のどれかで絞る (limit 既定 50、超えると truncated)。撮影の許可が要る。読むだけ。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (0 件でも成功)。要素には focused と password (パスワードの要素。UIA の IsPassword) と、持つものだけ toggle / selected / expanded が出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる)。{CLIPPED_NOTE} (clipped は真のときだけ出る)。親の矩形の外に描かれるが見えている要素 (引き出し、持ち主の窓の下に付け替えられたダイアログ) にも付きうる。矩形を出さない入れ物の下では付かない。offscreen はアプリが出す値"
+                "対象のウィンドウの要素 (UI Automation) を名前 (name は部分一致、name_exact は完全一致)・種類・automation_id (完全一致)・フォーカスで探し、矩形と中心点 (center。そのまま click に渡せる) を返す。画像から座標を測る代わりに使う。絞らないと多いので name、type、automation_id のどれかで絞る (limit 既定 50、超えると truncated)。撮影の許可が要る。読むだけ。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (0 件でも成功)。要素には focused と password (パスワードの要素。UIA の IsPassword) と、持つものだけ toggle / selected / expanded が出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)。親の矩形の外に描かれるが見えている要素 (引き出し、持ち主の窓の下に付け替えられたダイアログ) にも付きうる。矩形を出さない入れ物の下では付かない。offscreen はアプリが出す値"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "name": { "type": "string", "description": "要素の名前に含む文字列 (大文字小文字を無視)" }, "type": schema_element_type(), "automation_id": { "type": "string", "minLength": 1, "description": "要素の automation_id (完全一致。大文字小文字を区別)" }, "focused": { "type": "boolean", "description": "キーボードのフォーカスを持つ要素だけ (窓の中のフォーカス。前面でない窓でも当たり、複数ありうる。既定 false)" }, "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "返す要素の上限 (既定 50)" } }, "required": ["window"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "name": { "type": "string", "description": "要素の名前に含む文字列 (部分一致、大文字小文字を無視。完全一致は name_exact)" }, "name_exact": schema_name_exact(), "type": schema_element_type(), "automation_id": { "type": "string", "minLength": 1, "description": "要素の automation_id (完全一致。大文字小文字を区別)" }, "focused": { "type": "boolean", "description": "キーボードのフォーカスを持つ要素だけ (窓の中のフォーカス。前面でない窓でも当たり、複数ありうる。既定 false)" }, "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "返す要素の上限 (既定 50)" } }, "required": ["window"] }),
             read_only(),
         ),
         tool(
@@ -860,7 +866,7 @@ pub fn tools() -> Vec<Value> {
             "text",
             "文字列を読む",
             "対象のウィンドウの要素のうち、名前と種類に一致して最初に文字列 (文書の本文、入力欄の値) を持つものを読む。入力した内容の確認は撮るよりこれが確実。パスワードの要素 (UIA の IsPassword) は読まずに飛ばす。値を持たない要素は読まない (名前は find で読む)。無ければ element_not_found (find で名前と種類を確かめる)。撮影の許可が要る。読むだけ。本文は既定で切り、切ったら truncated が真で total_chars に元の字数が出る (max_chars で広げる)",
-            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "name": { "type": "string", "description": "要素の名前に含む文字列" }, "type": schema_element_type(), "max_chars": { "type": "integer", "minimum": 1, "maximum": TEXT_MAX_CHARS_MAX, "description": format!("本文の上限 (字。既定 {TEXT_MAX_CHARS_DEFAULT})。truncated が真なら上げて読み直す") } }, "required": ["window"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "name": { "type": "string", "description": "要素の名前に含む文字列 (部分一致、大文字小文字を無視。完全一致は name_exact)" }, "name_exact": schema_name_exact(), "type": schema_element_type(), "max_chars": { "type": "integer", "minimum": 1, "maximum": TEXT_MAX_CHARS_MAX, "description": format!("本文の上限 (字。既定 {TEXT_MAX_CHARS_DEFAULT})。truncated が真なら上げて読み直す") } }, "required": ["window"] }),
             read_only(),
         ),
         tool(
@@ -1277,6 +1283,8 @@ struct FindArgs {
     window_title: Option<String>,
     window_hwnd: Option<u64>,
     name: Option<String>,
+    /// 空の文字列の判定は `find_cmd` の 1 か所 (D-195)。ここでは見ない
+    name_exact: Option<String>,
     #[serde(rename = "type")]
     control_type: Option<String>,
     /// 空の文字列の判定は `find_cmd` の 1 か所 (D-089)。ここでは見ない
@@ -1319,6 +1327,8 @@ struct TextArgs {
     window_title: Option<String>,
     window_hwnd: Option<u64>,
     name: Option<String>,
+    /// 空の文字列の判定は `text_cmd` の 1 か所 (D-195)。ここでは見ない
+    name_exact: Option<String>,
     #[serde(rename = "type")]
     control_type: Option<String>,
     max_chars: Option<u64>,
@@ -2326,7 +2336,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 let target = required_window_target(a.window, a.window_title, a.window_hwnd)?;
                 let query = ElementQuery {
                     name: a.name,
-                    name_exact: None,
+                    name_exact: a.name_exact,
                     control_type: element_type(a.control_type)?,
                     limit: limit as usize,
                     automation_id: a.automation_id,
@@ -2363,7 +2373,15 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 let control_type = element_type(a.control_type)?;
                 with_policy(paths, |policy| {
                     require_dpi(&ctx.dpi)?;
-                    text_cmd(policy, &target, a.name, control_type, a.max_chars, ctx)
+                    text_cmd(
+                        policy,
+                        &target,
+                        a.name,
+                        a.name_exact,
+                        control_type,
+                        a.max_chars,
+                        ctx,
+                    )
                 })
             }
             // 読み取りの道具だが、待ちのループは実行器にあるので 1 操作の操作列として run と同じ経路を通す (D-068)
@@ -4461,6 +4479,139 @@ mod tests {
         assert_eq!(r["result"]["isError"], true, "{r}");
         assert_eq!(exit_code(&r), 2, "{r}");
         assert_eq!(world.borrow().ui_element_calls, calls, "装置に触れない");
+    }
+
+    /// 名前の完全一致 (D-195) の試験用の要素を、メモ帳の窓 0x20 に置く: 名前が部分文字列の関係にある
+    /// 「取り込みを開く」(先) と「取り込み」(後)。別々の文字列を持つ (CLI のテストの World と同じ形)
+    fn put_name_exact_elements(f: &Fixture) {
+        let mut w = f.world.borrow_mut();
+        let mut long = tree_el("取り込みを開く", "edit", Some(Rect::new(110, 60, 80, 20)));
+        long.text = Some("先の文字列".into());
+        let mut short = tree_el("取り込み", "edit", Some(Rect::new(200, 60, 80, 20)));
+        short.text = Some("後の文字列".into());
+        w.elements = vec![(0x20, long), (0x20, short)];
+    }
+
+    /// `find` の道具の name_exact (D-195): CLI と同じ要素を返し (`name` は両方、`name_exact` は名前がそっくり同じ
+    /// 要素だけ)、空の name_exact は `find_cmd` の判定で isError の 2 (装置に触れない)
+    #[test]
+    fn mcp_find_filters_by_name_exact() {
+        let dir = unique_temp_dir("mcp-find-name-exact");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = tree_fixture();
+        put_name_exact_elements(&f);
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        let mut find = |id: i64, extra: Value| {
+            let mut args = json!({ "window": "notepad.exe" });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            reply(&mut s, &call(id, "find", args))
+        };
+        let r = find(1, json!({ "name": "取り込み" }));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(text_json(&r)["elements"].as_array().unwrap().len(), 2);
+        let r = find(2, json!({ "name_exact": "取り込み" }));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["elements"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["elements"][0]["name"], "取り込み", "{v}");
+        assert!(
+            v["note"]
+                .as_str()
+                .unwrap()
+                .contains("切った name は name_exact には当たらない"),
+            "{v}"
+        );
+        // name とは AND
+        let r = find(3, json!({ "name": "開く", "name_exact": "取り込み" }));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(text_json(&r)["elements"], json!([]));
+        let calls = world.borrow().ui_element_calls;
+        let r = find(4, json!({ "name_exact": "" }));
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert_eq!(exit_code(&r), 2, "{r}");
+        assert!(r.to_string().contains("name_exact"), "{r}");
+        assert_eq!(world.borrow().ui_element_calls, calls, "装置に触れない");
+    }
+
+    /// `text` の道具の name_exact (D-195): `name` は先に並ぶ長い名前の要素の文字列、`name_exact` は名前が
+    /// そっくり同じ要素の文字列を返す。空の name_exact は `text_cmd` の判定で isError の 2 (装置に触れない)
+    #[test]
+    fn mcp_text_reads_by_name_exact() {
+        let dir = unique_temp_dir("mcp-text-name-exact");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = tree_fixture();
+        put_name_exact_elements(&f);
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        let r = reply(
+            &mut s,
+            &call(
+                1,
+                "text",
+                json!({ "window": "notepad.exe", "name": "取り込み" }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(text_json(&r)["text"], "先の文字列", "{r}");
+        let r = reply(
+            &mut s,
+            &call(
+                2,
+                "text",
+                json!({ "window": "notepad.exe", "name_exact": "取り込み" }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["text"], "後の文字列", "{v}");
+        assert_eq!(v["element"]["name"], "取り込み", "{v}");
+        let calls = world.borrow().ui_element_calls;
+        let r = reply(
+            &mut s,
+            &call(
+                3,
+                "text",
+                json!({ "window": "notepad.exe", "name_exact": "" }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert_eq!(exit_code(&r), 2, "{r}");
+        assert!(r.to_string().contains("name_exact"), "{r}");
+        assert_eq!(world.borrow().ui_element_calls, calls, "装置に触れない");
+    }
+
+    /// `find` と `text` の inputSchema の name_exact (D-195): 空を受けない旨 (minLength 1) を客に伝え、`name` の
+    /// 説明が完全一致の欄を指す。find の道具の説明は name_exact と、切った名前が当たらないことを言い、2048 字に収まる
+    #[test]
+    fn mcp_find_and_text_schema_has_name_exact() {
+        let t = tools();
+        for name in ["find", "text"] {
+            let tool = t.iter().find(|t| t["name"] == name).unwrap();
+            let props = &tool["inputSchema"]["properties"];
+            assert_eq!(props["name_exact"]["type"], "string", "{name}");
+            assert_eq!(props["name_exact"]["minLength"], 1, "{name}");
+            let d = props["name_exact"]["description"].as_str().unwrap();
+            for want in ["完全一致", "大文字小文字を区別", "name_truncated"] {
+                assert!(d.contains(want), "{name}: {want}: {d}");
+            }
+            let n = props["name"]["description"].as_str().unwrap();
+            assert!(n.contains("完全一致は name_exact"), "{name}: {n}");
+            assert_eq!(tool["inputSchema"]["required"], json!(["window"]));
+        }
+        let d = t.iter().find(|t| t["name"] == "find").unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for want in [
+            "name_exact は完全一致",
+            "切った name は name_exact には当たらない",
+        ] {
+            assert!(d.contains(want), "{want}: {d}");
+        }
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 
     /// `find` の inputSchema (D-089): automation_id は空を受けない旨 (minLength 1) を客に伝え、focused は boolean
