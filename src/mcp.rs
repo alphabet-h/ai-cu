@@ -2325,6 +2325,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                 let target = required_window_target(a.window, a.window_title, a.window_hwnd)?;
                 let query = ElementQuery {
                     name: a.name,
+                    name_exact: None,
                     control_type: element_type(a.control_type)?,
                     limit: limit as usize,
                     automation_id: a.automation_id,

@@ -1375,6 +1375,7 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
             };
             let query = ElementQuery {
                 name,
+                name_exact: None,
                 control_type,
                 limit: limit as usize,
                 automation_id,

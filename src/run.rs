@@ -4298,6 +4298,7 @@ impl Executor<'_> {
         } else if spec.element.is_some() {
             ElementQuery {
                 name,
+                name_exact: None,
                 control_type,
                 limit: 1,
                 automation_id: None,
@@ -4410,6 +4411,7 @@ impl Executor<'_> {
         };
         let query = ElementQuery {
             name: None,
+            name_exact: None,
             control_type: None,
             automation_id: None,
             focused: false,
