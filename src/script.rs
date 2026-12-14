@@ -298,12 +298,16 @@ fn default_change_threshold() -> f64 {
 }
 
 /// `wait_for` の要素の絞り込み (D-068)。`name` は部分一致 (大文字小文字を無視)、`type` は種類の名前
-/// (`elements::parse_control_type` で正規化)。どちらか一方は要る
+/// (`elements::parse_control_type` で正規化)、`name_exact` は名前の完全一致 (大文字小文字を区別。`name` とは AND。
+/// D-195)。name・name_exact・type のどれかは要る
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ElementFilter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// 名前の完全一致 (大文字小文字を区別。切る前の名前と比べる。D-195)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_exact: Option<String>,
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub control_type: Option<String>,
 }
@@ -900,8 +904,16 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                 return Some(m);
             }
             if let Some(f) = element {
-                if f.name.is_none() && f.control_type.is_none() {
-                    return Some("wait_for の element には name か type のどちらかが要る".into());
+                if f.name.is_none() && f.name_exact.is_none() && f.control_type.is_none() {
+                    return Some(
+                        "wait_for の element には name・name_exact・type のどれかが要る".into(),
+                    );
+                }
+                // 空の完全一致は名前の無い要素に広く当たるので断る。空白だけは通す (D-195)
+                if crate::elements::name_exact_is_empty(f.name_exact.as_deref()) {
+                    return Some(
+                        "wait_for の element.name_exact は省略するか、空でない文字列にする".into(),
+                    );
                 }
                 if let Some(t) = &f.control_type
                     && crate::elements::parse_control_type(t).is_none()
@@ -1933,6 +1945,7 @@ mod tests {
                 title: Some("メモ".into()),
                 element: Some(ElementFilter {
                     name: Some("保存".into()),
+                    name_exact: None,
                     control_type: Some("button".into()),
                 }),
                 text: Some("保存しました".into()),
@@ -1989,6 +2002,7 @@ mod tests {
         let filter = |name: Option<&str>, ty: Option<&str>| {
             Some(ElementFilter {
                 name: name.map(Into::into),
+                name_exact: None,
                 control_type: ty.map(Into::into),
             })
         };
@@ -2015,7 +2029,7 @@ mod tests {
                         *element = filter(None, None);
                     }
                 }),
-                "name か type のどちらか",
+                "name・name_exact・type のどれかが要る",
             ),
             (
                 with(&|a| {
@@ -2083,6 +2097,69 @@ mod tests {
                 matches!(Script::from_json(json), Err(ScriptError::Parse(_))),
                 "{json}"
             );
+        }
+    }
+
+    /// wait_for の element は name_exact だけでも通り、JSON の往復で保たれる。None のとき name_exact のキーは
+    /// 出ない (D-195)
+    #[test]
+    fn wait_for_element_accepts_name_exact_alone() {
+        let json = r#"{"version":1,"actions":[{"type":"wait_for","process":"a.exe","element":{"name_exact":"取り込み"}},{"type":"wait_for","process":"a.exe","element":{"name":"取り","name_exact":"取り込み","type":"button"}},{"type":"wait_for","process":"a.exe","element":{"name":"保存"}}]}"#;
+        let s = Script::from_json(json).unwrap();
+        for a in &s.actions {
+            assert!(shape_issue(a).is_none(), "{a:?}");
+        }
+        let Action::WaitFor { element, .. } = &s.actions[0] else {
+            panic!("{:?}", s.actions[0]);
+        };
+        assert_eq!(
+            element,
+            &Some(ElementFilter {
+                name: None,
+                name_exact: Some("取り込み".into()),
+                control_type: None,
+            })
+        );
+        let v = serde_json::to_value(&s.actions[0]).unwrap();
+        assert_eq!(v["element"], serde_json::json!({"name_exact":"取り込み"}));
+        let v = serde_json::to_value(&s.actions[1]).unwrap();
+        assert_eq!(
+            v["element"],
+            serde_json::json!({"name":"取り","name_exact":"取り込み","type":"button"})
+        );
+        // None は出力に出ない
+        let v = serde_json::to_value(&s.actions[2]).unwrap();
+        assert_eq!(v["element"], serde_json::json!({"name":"保存"}));
+        // 出力を読み直しても同じ値
+        let back = Script::from_json(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.actions, s.actions);
+    }
+
+    /// 空の name_exact は形の誤り。空白だけは通す (名前が空白だけの要素はありうる。D-195)。name を併記していても
+    /// 空は断る
+    #[test]
+    fn wait_for_element_rejects_empty_name_exact() {
+        let action = |element: &str| {
+            Script::from_json(&format!(
+                r#"{{"version":1,"actions":[{{"type":"wait_for","process":"a.exe","element":{element}}}]}}"#
+            ))
+            .unwrap()
+            .actions
+            .remove(0)
+        };
+        for element in [
+            r#"{"name_exact":""}"#,
+            r#"{"name":"保存","name_exact":""}"#,
+            r#"{"name_exact":"","type":"button"}"#,
+        ] {
+            let issue = shape_issue(&action(element)).unwrap_or_else(|| panic!("{element}"));
+            assert_eq!(
+                issue, "wait_for の element.name_exact は省略するか、空でない文字列にする",
+                "{element}"
+            );
+        }
+        for element in [r#"{"name_exact":" "}"#, r#"{"name_exact":"\n"}"#] {
+            assert!(shape_issue(&action(element)).is_none(), "{element}");
         }
     }
 

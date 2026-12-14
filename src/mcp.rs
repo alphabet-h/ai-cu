@@ -563,14 +563,15 @@ fn schema_element_type() -> Value {
     json!({ "type": "string", "enum": control_type_names(), "description": "要素の種類 (例 button、edit、document、text、window、pane、list_item、menu_item、tab_item)" })
 }
 
-/// `wait_for` の要素の絞り込み (D-068)。name か type のどちらかが要る
+/// `wait_for` の要素の絞り込み (D-068)。name・name_exact・type のどれかが要る (D-195)
 fn schema_element_filter() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "description": "要素の絞り込み (UI Automation)。name か type の少なくとも一方を書く",
+        "description": "要素の絞り込み (UI Automation)。name・name_exact・type の少なくとも 1 つを書く (両方書いた name と name_exact は AND)",
         "properties": {
-            "name": { "type": "string", "minLength": 1, "description": "要素の名前に含む文字列 (大文字小文字を無視)" },
+            "name": { "type": "string", "minLength": 1, "description": "要素の名前に含む文字列 (部分一致、大文字小文字を無視。完全一致は name_exact)" },
+            "name_exact": { "type": "string", "minLength": 1, "description": "要素の名前の完全一致 (大文字小文字を区別。find の結果の name をそのまま書く。切られた名前 (name_truncated) には使えない)" },
             "type": schema_element_type()
         }
     })
@@ -866,7 +867,7 @@ pub fn tools() -> Vec<Value> {
             "wait_for",
             "条件がそろうまで待つ",
             &format!(
-                "対象のウィンドウ (process、title)、その要素 (element の name / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。{CLIPPED_NOTE} (clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground)。trace で待つ間の名前の移り変わりを返す。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない"
+                "対象のウィンドウ (process、title)、その要素 (element の name / name_exact / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。{CLIPPED_NOTE} (clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground)。trace で待つ間の名前の移り変わりを返す。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_window_title(), "hwnd": schema_hwnd(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "trace": schema_wait_trace(), "timeout_ms": schema_wait_timeout() })), "required": ["process"] }),
             read_only(),
@@ -5148,6 +5149,145 @@ mod tests {
         let d = w["description"].as_str().unwrap();
         assert!(d.contains("CabinetWClass"), "{d}");
         assert!(d.contains("クラス"), "{d}");
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
+    }
+
+    /// 道具 wait_for の element.name_exact (D-195): `element` を serde で直接読む入口でも、名前が部分文字列の関係に
+    /// ある二つのボタンで、`name` は先の要素、`name_exact` は名前がそっくり同じ要素で満たされる。空の name_exact は
+    /// 形の誤り (3) で、message に name_exact を含む。何も送らない
+    #[test]
+    fn mcp_wait_for_name_exact_tool_picks_the_exact_element() {
+        let dir = unique_temp_dir("mcp-wait-for-name-exact");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        {
+            let mut w = f.world.borrow_mut();
+            let mut info = crate::testing::window("notepad.exe", "TargetClass");
+            info.hwnd = 0x20;
+            info.title = "a.txt".into();
+            w.top = vec![crate::device::TopWindow {
+                info,
+                rect: Some(crate::geometry::Rect::new(100, 100, 800, 600)),
+                minimized: false,
+            }];
+            let button = |name: &str, x: i32| {
+                (
+                    0x20,
+                    crate::elements::UiElement {
+                        name: name.into(),
+                        control_type: "button".into(),
+                        automation_id: String::new(),
+                        class: String::new(),
+                        rect: Some(crate::geometry::Rect::new(x, 60, 40, 20)),
+                        enabled: true,
+                        offscreen: false,
+                        clipped: false,
+                        focused: false,
+                        password: false,
+                        toggle: None,
+                        selected: None,
+                        expanded: None,
+                        text: None,
+                    },
+                )
+            };
+            w.elements = vec![button("取り込みを開く", 110), button("取り込み", 210)];
+        }
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        for (id, element, want) in [
+            (
+                1,
+                json!({ "name": "取り込み", "type": "button" }),
+                "取り込みを開く",
+            ),
+            (
+                2,
+                json!({ "name_exact": "取り込み", "type": "button" }),
+                "取り込み",
+            ),
+            (3, json!({ "name_exact": "取り込み" }), "取り込み"),
+        ] {
+            let r = reply(
+                &mut s,
+                &call(
+                    id,
+                    "wait_for",
+                    json!({ "process": "notepad.exe", "element": element, "timeout_ms": 0 }),
+                ),
+            );
+            assert_eq!(r["result"]["isError"], false, "{r}");
+            let v = text_json(&r);
+            assert_eq!(v["waited"][0]["element"]["name"], want, "{v}");
+        }
+        // 合う要素が無ければ 15 (大文字小文字も名前の一部も当たらない)
+        let r = reply(
+            &mut s,
+            &call(
+                4,
+                "wait_for",
+                json!({ "process": "notepad.exe", "element": { "name_exact": "取り込" }, "timeout_ms": 0 }),
+            ),
+        );
+        assert_eq!(exit_code(&r), 15, "{r}");
+        // 空は形の誤り (操作列と同じ文)
+        let r = reply(
+            &mut s,
+            &call(
+                5,
+                "wait_for",
+                json!({ "process": "notepad.exe", "element": { "name_exact": "" } }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert_eq!(exit_code(&r), 3, "{r}");
+        let v = text_json(&r);
+        assert!(
+            v["issues"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("name_exact"),
+            "{v}"
+        );
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// wait_for の element.name_exact (D-195) は、道具 wait_for の inputSchema と run の操作列の schema の両方にあり
+    /// (minLength 1)、欄の説明と道具の説明が name_exact を言う
+    #[test]
+    fn mcp_wait_for_name_exact_in_schemas() {
+        let f = schema_element_filter();
+        let d = f["description"].as_str().unwrap();
+        assert!(d.contains("name・name_exact・type"), "{d}");
+        let list = tools();
+        let tool = |name: &str| list.iter().find(|t| t["name"] == name).unwrap().clone();
+        let wf = tool("run")["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["properties"]["type"]["const"] == "wait_for")
+            .unwrap()
+            .clone();
+        for el in [
+            tool("wait_for")["inputSchema"]["properties"]["element"].clone(),
+            wf["properties"]["element"].clone(),
+        ] {
+            assert_eq!(el["additionalProperties"], false, "{el}");
+            let p = &el["properties"]["name_exact"];
+            assert_eq!(p["type"], "string", "{p}");
+            assert_eq!(p["minLength"], 1, "{p}");
+            let pd = p["description"].as_str().unwrap();
+            for want in ["完全一致", "大文字小文字を区別", "name_truncated"] {
+                assert!(pd.contains(want), "{want}: {pd}");
+            }
+            let n = el["properties"]["name"]["description"].as_str().unwrap();
+            assert!(n.contains("完全一致は name_exact"), "{n}");
+        }
+        let d = tool("wait_for")["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(d.contains("element の name / name_exact / type"), "{d}");
         assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 

@@ -1901,6 +1901,9 @@ impl WaitSpec<'_> {
             if let Some(n) = &f.name {
                 parts.push(format!("name={n:?}"));
             }
+            if let Some(x) = &f.name_exact {
+                parts.push(format!("name_exact={x:?}"));
+            }
             if let Some(t) = &f.control_type {
                 parts.push(format!("type={t:?}"));
             }
@@ -4283,22 +4286,27 @@ impl Executor<'_> {
                 textless: 0,
             });
         }
-        let (name, control_type) = match spec.element {
+        let (name, name_exact, control_type) = match spec.element {
             Some(f) => (
                 f.name.clone(),
+                f.name_exact.clone(),
                 f.control_type
                     .as_deref()
                     .and_then(parse_control_type)
                     .map(str::to_string),
             ),
-            None => (None, None),
+            None => (None, None, None),
         };
         let query = if spec.text.is_some() {
-            ElementQuery::for_text(name, control_type)
+            // 文字列の条件でも、名前の完全一致で絞った要素の文字列だけを見る (D-195)
+            ElementQuery {
+                name_exact,
+                ..ElementQuery::for_text(name, control_type)
+            }
         } else if spec.element.is_some() {
             ElementQuery {
                 name,
-                name_exact: None,
+                name_exact,
                 control_type,
                 limit: 1,
                 automation_id: None,
@@ -15505,6 +15513,153 @@ mod tests {
         assert_eq!(el["type"], "list_item");
     }
 
+    /// 名前が部分文字列の関係にある二つのボタン: 「取り込みを開く」(先) と「取り込み」(後)。対象のメモ帳 0x20
+    fn import_buttons() -> Vec<(usize, UiElement)> {
+        vec![
+            (
+                0x20,
+                el(
+                    "取り込みを開く",
+                    "button",
+                    Some(Rect::new(110, 60, 80, 20)),
+                    None,
+                ),
+            ),
+            (
+                0x20,
+                el("取り込み", "button", Some(Rect::new(210, 60, 40, 20)), None),
+            ),
+        ]
+    }
+
+    /// 名前の完全一致 (D-195): 部分一致の `name` は木の順で先の「取り込みを開く」に当たり、`name_exact` は名前が
+    /// そっくり同じ「取り込み」だけに当たる (name と両方書けば AND)。合う要素が無ければ 15 で、message の条件に
+    /// `name_exact=` が出る (大文字小文字も区別する)
+    #[test]
+    fn wait_for_name_exact_picks_the_exact_element() {
+        let mut w = wait_world();
+        w.elements = import_buttons();
+        let world = w.shared();
+        let name_of = |extra: &str| {
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&wait_json(extra, 0)),
+            );
+            let report = r.unwrap();
+            let el = report.waited[0].element.as_ref().unwrap();
+            (
+                el["name"].as_str().unwrap().to_string(),
+                el["center"].clone(),
+            )
+        };
+        assert_eq!(
+            name_of(r#","element":{"name":"取り込み","type":"button"}"#).0,
+            "取り込みを開く"
+        );
+        let (name, center) = name_of(r#","element":{"name_exact":"取り込み","type":"button"}"#);
+        assert_eq!(name, "取り込み");
+        assert_eq!(center, serde_json::json!({ "x": 230, "y": 70 }));
+        // name_exact だけでも、name と両方 (AND) でも同じ要素
+        assert_eq!(
+            name_of(r#","element":{"name_exact":"取り込み"}"#).0,
+            "取り込み"
+        );
+        assert_eq!(
+            name_of(r#","element":{"name":"取り","name_exact":"取り込み"}"#).0,
+            "取り込み"
+        );
+        // 合う要素が無い (名前の一部、name と食い違う組、種類違い) なら 15 で、条件の字に name_exact が出る
+        for extra in [
+            r#","element":{"name_exact":"取り込"}"#,
+            r#","element":{"name":"開く","name_exact":"取り込み"}"#,
+            r#","element":{"name_exact":"取り込み","type":"edit"}"#,
+        ] {
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&wait_json(extra, 0)),
+            );
+            let e = r.unwrap_err();
+            assert_eq!(wait_timeout(&e)["unmet"], "element", "{extra}");
+            assert!(e.message.contains("name_exact=\"取り込"), "{}", e.message);
+        }
+        // 大文字小文字を区別する
+        world.borrow_mut().elements = vec![(
+            0x20,
+            el("Save", "button", Some(Rect::new(110, 60, 40, 20)), None),
+        )];
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json(r#","element":{"name_exact":"save"}"#, 0)),
+        );
+        let e = r.unwrap_err();
+        assert!(e.message.contains("name_exact=\"save\""), "{}", e.message);
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&wait_json(r#","element":{"name_exact":"Save"}"#, 0)),
+        );
+        assert!(r.is_ok(), "{r:?}");
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// 文字列の条件と `name_exact` の組 (`for_text` の経路。D-195): 完全一致の要素の文字列だけを見る。部分一致の
+    /// `name` だと先の要素 (文字列「準備中」) を読むので「完了」は満たされないが、`name_exact` なら後の要素
+    /// (文字列「完了」) を読んで満たされる
+    #[test]
+    fn wait_for_text_condition_reads_only_name_exact_element() {
+        let mut w = wait_world();
+        w.elements = vec![
+            (
+                0x20,
+                el(
+                    "取り込みを開く",
+                    "edit",
+                    Some(Rect::new(110, 60, 80, 20)),
+                    Some("準備中"),
+                ),
+            ),
+            (
+                0x20,
+                el(
+                    "取り込み",
+                    "edit",
+                    Some(Rect::new(210, 60, 40, 20)),
+                    Some("完了"),
+                ),
+            ),
+        ];
+        let world = w.shared();
+        let run = |extra: &str| {
+            exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&wait_json(extra, 0)),
+            )
+            .0
+        };
+        let e = run(r#","element":{"name":"取り込み"},"text":"完了""#).unwrap_err();
+        assert_eq!(wait_timeout(&e)["unmet"], "text");
+        let report = run(r#","element":{"name_exact":"取り込み"},"text":"完了""#).unwrap();
+        let el = report.waited[0].element.as_ref().unwrap();
+        assert_eq!(el["name"], "取り込み");
+        // 完全一致の要素の文字列に無い字は、先の要素にあっても満たされない
+        let e = run(r#","element":{"name_exact":"取り込み"},"text":"準備中""#).unwrap_err();
+        assert_eq!(wait_timeout(&e)["unmet"], "text");
+        assert!(
+            e.message.contains("name_exact=\"取り込み\""),
+            "{}",
+            e.message
+        );
+    }
+
     // --- wait_for の trace (D-169) ---
 
     /// trace の語に当たる要素 (対象のメモ帳 0x20 の list_item)
@@ -15928,6 +16083,7 @@ mod tests {
     fn wait_for_trace_run_entries_budget_wired_through_ctx() {
         let filter = ElementFilter {
             name: Some("完了".into()),
+            name_exact: None,
             control_type: None,
         };
         let names = strs(&["生成中"]);
