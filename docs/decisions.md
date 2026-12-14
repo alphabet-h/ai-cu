@@ -3268,3 +3268,14 @@
 - やらないこと: 前方一致・正規表現・複数語の AND、text の条件のときの数、find の結果の数の欄、大文字小文字を無視した完全一致
 - 安全への影響: 読むだけの変更。許可の判定は今の読みと同じ口を通る。数える読みは、満たした判定で許可を通した同じ窓に、同じ問い合わせをもう一度掛けるだけで、新しい窓や要素の種類を読まない。パスワードの要素の文字列は読まない (文字列を読む問い合わせでない)
 - 状態: 採用 (D-068 の wait_for と D-089 の find の絞り込みに足す形。D-183 の空の note の末尾の文を変える)
+
+### D-196 最適化なしのビルドの exe は、主スレッドのスタックの予約を 4 MiB にする (clap の Command の組み立てが 1 MiB 近く使う)
+- 日付: 2026-12-15
+- 場面: find と text に `--name-exact` を足した (D-195) ところ、子プロセスのテスト (tests/cli_child.rs) のうち引数なしで起動する 3 つが、回によって `thread 'main' has overflowed its stack` (終了コード -1073741571、0xC00000FD) で落ちた。引数なしの起動は `real_main` → `dispatch` → `usage_text` → `Cli::command()` の深さで clap の Command を組む。clap の derive は全部のサブコマンドと引数を 1 つの関数で組むので、最適化なし (debug) だと、その 1 回が 960 KB では足りず 992 KB で足りる大きさのスタックを使っていた (この変更を入れた木での値)。Windows の exe の主スレッドの予約は既定で 1 MiB なので、引数を足すたびに余りが減り、ここで無くなった。release (最適化あり) は未確認 (この変更を入れた release は作っていない)
+- 選択肢: A 最適化なしのビルドのときだけ、build.rs から exe のリンカに `/STACK` を渡して予約を広げる / B 全部のプロファイルで広げる / C `real_main` を大きいスタックの別スレッドで走らせる / D サブコマンドの enum を分けて、1 つの関数が組む量を減らす
+- 判断: A (○)。build.rs が `OPT_LEVEL` が 0 で、`CARGO_CFG_TARGET_ENV` が msvc のときだけ `cargo::rustc-link-arg-bins=/STACK:4194304` を出す。release の exe は変えない
+- 根拠: 測った原因は最適化なしのコードのスタックの使い方。release で同じ経路がどれだけスタックを使うかは測っていない (`cargo test` が起動するのは debug の exe で、release の exe を引数なしで起動する検査は無い)。release の exe を引数なしで起動して、スタックあふれ (終了コード -1073741571) でないことを確かめたら、ここに via を足す。B は release の exe の既定の予約も変え、OS や COM が既定の大きさで作るスレッドの予約まで広がる (害は見込まないが、要らない変更を配る物に入れない)。C は入力の錠 (D-113) が「取ったスレッドで解く」ことに依っていて、主スレッドを移す影響を読み切れない。D は外に見える CLI の形か、大きな書き換えになる。4 MiB は今の使い方の約 4 倍で、テストの実行ファイルのスレッド (std が 2 MiB で作る) より広い。`rustc-link-arg-bins` は bin だけに効き、テストの実行ファイルには渡らない
+  (via: 作業領域の使い捨ての結合テストで、`std::thread::Builder::stack_size` を 2048 KB から 32 KB ずつ縮めながら `Cli::command()` と `render_usage()` を呼び、`cargo test --manifest-path <repo>/Cargo.toml --test <使い捨てのテスト> -- --nocapture` の出力が 992 KB まで ok、960 KB で `has overflowed its stack` だった。`Cli::try_parse_from(["ai-cu"])` も同じ境目。落ち方は `cargo test --manifest-path <repo>/Cargo.toml` を 2 回打って 2 回とも `tty_child_no_args_*` の 3 つのうち 2 つ、`--test cli_child` だけの 1 回で 1 つ。A を入れた後は、作業領域のスクリプトで PE ヘッダの SizeOfStackReserve を読み、target/debug の exe が 4194304、前に作った target/release の exe が 1048576)
+- 覆る条件: release でもスタックが足りない事例が出たとき (B に寄せる)。テストのスレッド (2 MiB) の中で Command を組むテストが落ち始めたとき (D を考え直す)。MSVC 以外の道具立てで debug を作る必要が出たとき
+- 安全への影響: 無い。debug の exe は実入力を送らない経路でしか使わない (D-051、D-055)。release の exe のヘッダは、build.rs の条件 (`OPT_LEVEL` が 0 のときだけ) から変わらない見込み (この変更を入れた release のヘッダは読んでいない)
+- 状態: 採用
