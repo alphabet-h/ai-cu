@@ -926,6 +926,284 @@ class TokenReadings(unittest.TestCase):
                 self.assertLess(time.time() - t0, 5.0)
 
 
+class FoldedSubstitutions(unittest.TestCase):
+    """閉じた置き換え ($( )、${ }、bash のバッククォートの対) を目印 1 字に畳んだ文字列と、置き換えの中身も読み、
+    どれかの読みで起動が見つかれば止める (D-198)。今の読みは残すので、直す前に止まる形は止まったまま。"""
+
+    D = "target/debug/ai-cu.exe"
+    R = "target/release/ai-cu.exe"
+    RUN = D + " run a.json"
+    P = 'X="$(pwd)/t" '  # 置き換えを値に持つ代入の前置
+    TOP = "$(git rev-parse --show-toplevel)"  # 中身に空白のある置き換え
+    OPT = {"AI_CU_MANUAL_CHECK": "1"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="guard-d198-")
+        cls.folder = cls.tmp.replace("\\", "/") + "/base/ai-cu"
+        os.makedirs(cls.folder)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def denied_prefix(self):
+        """置き換えを値に持つ代入や、置き換えを含む前置きの後ろの起動。"""
+        d, r, run, p = self.D, self.R, self.RUN, self.P
+        return [
+            ("Bash", 'AI_CU_CONFIG="$(pwd)/target/t.toml" ' + run),
+            ("Monitor", 'AI_CU_CONFIG="$(pwd)/target/t.toml" ' + run),
+            ("Bash", "AI_CU_CONFIG=$(pwd)/target/t.toml " + run),
+            ("Bash", "AI_CU_CONFIG=`pwd`/target/t.toml " + run),
+            ("Bash", "X=${HOME}/t.toml " + run),
+            ("Bash", 'X="$(dirname "$(pwd)")/t.toml" ' + run),
+            ("Bash", "X=$((1 + (2)))/t " + run),
+            ("Bash", p + "cargo run -- click 1 2"),
+            ("Bash", p + "python c.py " + d + " mcp"),
+            ("Bash", p + r + " run a.json"),
+            ("Bash", "${PRE} " + p + run),
+            ("Bash", '${A}${B} ' + p + run),
+            ("Bash", '"${A}" "${B}" run a.json'),
+            # 起動先が変数
+            ("Bash", p + '"${EXE}" run a.json'),
+            ("Bash", 'python "$(pwd)/c.py" "${EXE}" mcp'),
+            # launcher の引数
+            ("Bash", 'timeout "$(echo 5)" ' + run),
+            ("Bash", 'timeout "$(a)$(b)" ' + run),
+            ("Bash", "timeout ${T}s " + run),
+            ("PowerShell", 'timeout "${T}s" ' + run),
+            ("Bash", "timeout $(echo 5)s " + run),
+            ("Bash", "timeout ${T}s cargo run -- click 1 2"),
+            ("Bash", "env ${K}=b " + run),
+            ("Bash", 'env -C "$(pwd)/x" ' + run),
+            # 前の文の $'…' の中のエスケープした引用符で、対がずれない
+            ("Bash", "echo $'it\\'s'; " + p + run),
+            ("Bash", "X=\"$(echo $'a\\')')/t\" " + run),
+        ]
+
+    def denied_after_mark(self):
+        """置き換えを前置した起動の引数にも、D-194 の約束 (置き換えより前にサブコマンドと安全な印を書く) を当てる。"""
+        d, p = self.D, self.P
+        return [
+            ("Bash", p + d + " $(echo run) a.json"),
+            ("Bash", p + d + " --dry-run $(echo run) a.json"),
+            ("Bash", p + d + ' type "$(cat f)" --dry-run'),
+            ("Bash", p + d + " config $(echo set) a b"),
+            ("Bash", p + "cargo $(echo run) -- click 1 2"),
+            ("Bash", p + 'cargo run --bin "$(echo ai-cu)" -- click 1 2'),
+        ]
+
+    def denied_shell(self):
+        run = self.RUN
+        return [
+            ("Bash", 'bash -c "cd $(pwd) && ' + run + '"'),
+            ("PowerShell", 'bash -c "cd $(pwd) && ' + run + '"'),
+            ("PowerShell", 'powershell -Command "cd $(pwd); ' + run + '"'),
+            ("Bash", "bash -c '" + self.P + run + "'"),
+            ("Bash", "bash -c \"X='a b' " + self.D + ' run $(cat f)"'),
+            ("Bash", 'bash -c "timeout ${T}s ' + run + '"'),
+            ("Bash", 'bash -c "cd $(pwd) && \\"${EXE}\\" run a.json"'),
+            # エスケープした置き換えは内側のシェルが読む
+            ("Bash", 'bash -c "cd \\$(pwd) && ' + run + '"'),
+            ("Bash", 'bash -c "X=\\${HOME}/t ' + run + '"'),
+            ("PowerShell", 'powershell -Command "cd `$(pwd); ' + run + '"'),
+        ]
+
+    def denied_body(self):
+        """置き換えの中の起動。二重引用符の中の置き換えは && や ; で段が切れない。"""
+        run = self.RUN
+        return [
+            ("Bash", "out=$(" + self.P + run + ")"),
+            ("Bash", "out=$(X=${HOME}/t " + run + ")"),
+            ("Bash", "out=`X=${HOME}/t " + run + "`"),
+            ("Bash", 'out="$(cd x && ' + run + ')"'),
+            ("Bash", 'out="$(cd "$(pwd)" && ' + run + ')"'),
+            ("Bash", 'out=$(bash -c "cd $(pwd) && ' + run + '")'),
+            ("Bash", 'echo "${Y:-$(X=$(pwd)/t ' + run + ')}"'),
+            ("PowerShell", '$x = "$(cd (pwd); ' + run + ')"'),
+        ]
+
+    def guards(self):
+        """退行の番人 (直す前から止まる)。"""
+        return [
+            ("Bash", 'X="${HOME}/t.toml" ' + self.RUN),
+            ("Bash", 'X="${Y:-it\'s}/t" ' + self.RUN),
+            ("Bash", self.P + 'python x.py "$(pwd)/' + self.D + '" mcp'),
+        ]
+
+    def denied_stricter(self):
+        """厳しくなる側 (通っていた形が止まる)。回り道は D-198。"""
+        d, p, f = self.D, self.P, self.folder
+        return [
+            # サブコマンドか安全な印が置き換えより後ろにある、置き換えを前置した起動。前置が無いときと同じに止まる
+            ("Bash", p + d + ' --config "$(pwd)/t.toml" shot'),
+            ("Bash", p + d + ' run "$(pwd)/a.json" --dry-run'),
+            ("Bash", p + "cargo +$(cat f) test"),
+            ("Bash", p + 'cargo --version "$(echo)"'),
+            # 変数の後ろに実入力のサブコマンドと同じ字。$NAME の形は前から止まる
+            ("Bash", "${NPM} run build"),
+            ("Bash", "python build.py ${TARGET} run"),
+            ("Bash", 'python x.py "${N:-3}" run'),
+            ("Bash", 'python x.py "${1}" wait 5'),
+            # シェルの引数の変数と、置き換えだけの語の後ろの変数。"$NAME" なら、前者は前から止まり、後者は通る
+            ("Bash", 'bash "${SCRIPT}" run'),
+            ("PowerShell", 'powershell -File "${S}" run'),
+            ("Bash", '"${PY}" "${S}" run'),
+            ("Bash", '"$(which python)" "${S}" run'),
+            ("Bash", "timeout ${T} wait"),
+            # 置き換えの中、シェルの中身、launcher の後ろの、サブコマンドが置き換えより後ろの形
+            ("Bash", 'out="$(cd x && ' + d + ' --config "$(pwd)/t.toml" shot)"'),
+            ("Bash", 'bash -c "cd $(pwd) && cargo -C $(x) test"'),
+            ("Bash", "timeout ${T}s cargo +$(cat f) test"),
+            # python に渡す ai-cu という名前の語。置き換えが無いときと同じに止まる
+            ("Bash", 'python "$(pwd)/x.py" --project ai-cu add'),
+            ("Bash", 'bash -c "cd $(pwd) && python x.py ' + f + ' foo"'),
+            # 置き換えだけの語と、launcher の後ろの置き換えを含む語は読み飛ばす
+            ("Bash", '"$(which strings)" ' + d + " run"),
+            ("Bash", 'time "' + self.TOP + '/x.sh" ' + d + " run"),
+            # ai-cu という名前のフォルダを python に渡し、D-192 の緩めに当たらない形。置き換えが無いときと同じに止まる
+            ("Bash", 'python "$(pwd)/x.py" ' + f + " foo 2>&1 | tail -5"),
+            ("Bash", "echo a; python ${S}/x.py " + f + " foo"),
+            ("Bash", 'out="$(cd x && python x.py ' + f + ' foo)"'),
+            # 置き換えの外のヒアドキュメントの本文
+            ("Bash", "cat > f <<'EOF'\nX=${HOME}/t ai-cu run a.json\nEOF"),
+        ]
+
+    def denied_opt_in(self):
+        r, p = self.R, self.P
+        return [
+            ("Bash", p + r + " config set allow.keys x"),
+            ("Bash", 'bash -c "cd $(pwd) && ' + r + ' config set allow.keys x"'),
+            # 厳しくなる側: 区切りの無い置き換えを前置したパスは、release と読めない
+            ("Bash", "$(x)" + r + " run a.json"),
+            ("Bash", p + r + ' --config "$(pwd)/t.toml" run a.json'),
+        ]
+
+    def allowed(self):
+        d, p, f = self.D, self.P, self.folder
+        return [
+            ("Bash", p + d + " shot --out target/a.png"),
+            ("Bash", p + d + ' shot --out "$(pwd)/a.png"'),
+            ("Bash", p + d + " run --dry-run a.json"),
+            ("Bash", p + d + " --config ${CFG} shot"),
+            ("Bash", p + "cargo run -- validate a.json"),
+            ("Bash", p + "cargo run --bin xtask -- click"),
+            ("Bash", p + "cargo test $(echo x)"),
+            ("Bash", 'bash -c "cd $(pwd) && ' + d + ' windows"'),
+            ("Bash", 'out="$(cd "$(pwd)" && ' + d + ' windows)"'),
+            ("Bash", "timeout ${T}s " + d + " windows"),
+            ("Bash", "timeout ${T}s cargo test"),
+            ("Bash", '"' + self.TOP + '/x.sh" ' + d + " run"),  # launcher が無ければ、置き換えを含む語が頭
+            # ${NAME} は $NAME と同じに読み、引数の切れ目に数えない
+            ("Bash", d + ' --config "${CFG}" shot'),
+            ("PowerShell", d + ' --config "${CFG}" shot'),
+            ("Bash", d + ' --config "${CFG:-t.toml}" shot'),
+            ("Bash", d + ' --config="${CFG}" --dry-run run a.json'),
+            ("Bash", d + ' run "${F}" --dry-run'),
+            ("Bash", 'cargo -C "${DIR}" test'),
+            ("Bash", 'cargo "+${TC}" test'),
+            ("Bash", 'cargo --manifest-path "${R}/Cargo.toml" test'),
+            ("Bash", 'cargo run -p "${P}" -- serve --port 80'),
+            # ai-cu の字が起動でない
+            ("Bash", 'echo "$(date) ai-cu run finished at $(hostname)"'),
+            ("PowerShell", 'Write-Output "$(Get-Date) ai-cu run"'),
+            ("Bash", "x=$(basename " + d + " .exe)"),
+            ("Bash", 'git commit -m "$(cat f) ai-cu run a.json"'),
+            ("Bash", "echo 'X=$(pwd)/t ' " + self.RUN),
+            ("Bash", "$(which npm) run build"),
+            ("Bash", 'for f in $(ls)/x; do echo "ai-cu run ${f}"; done'),
+            # 置き換えの中のヒアドキュメントの文章は読まない。その中のバッククォートも
+            ("Bash", "git commit -m \"$(cat <<'EOF'\nai-cu run a.json\nEOF\n)\""),
+            ("Bash", "gh pr create --body \"$(cat <<'EOF'\n- `cd x && ai-cu run a.json` is denied\nEOF\n)\""),
+            # フォルダの緩め (D-165、D-192) は畳んだ読みにも当てる
+            ("Bash", "python x.py " + f + ' foo; echo "$(date)"'),
+            ("Bash", "python x.py " + f + ' foo && echo "${X}"'),
+            ("Bash", 'python "$(pwd)/x.py" ' + f + " foo"),
+            ("Bash", p + "python x.py " + f + " foo"),
+        ]
+
+    def allowed_opt_in(self):
+        r = self.R
+        return [
+            ("Bash", self.P + r + " run a.json"),
+            ("Bash", '"$(pwd)/' + r + '" run a.json'),
+            ("Bash", "${ROOT}/" + r + " run a.json"),
+            ("Bash", r + ' --config "${CFG}" run a.json'),
+            ("Bash", "python docs/manual-check/mcp_client.py " + r + ' --config "${CFG}" mcp -- x'),
+        ]
+
+    def check(self, cases, environ, denied):
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertEqual(g.violation(cmd, environ=environ, tool=tool), denied, cmd)
+                self.assertEqual(g.decide(event(cmd, tool=tool), environ=environ) is not None, denied)
+
+    def test_denied(self):
+        self.check(self.denied_prefix() + self.denied_after_mark(), {}, True)
+        self.check(self.denied_shell() + self.denied_body(), {}, True)
+        self.check(self.guards(), {}, True)
+
+    def test_denied_stricter(self):
+        self.check(self.denied_stricter(), {}, True)
+
+    def test_allowed(self):
+        self.check(self.allowed(), {}, False)
+
+    def test_opt_in(self):
+        self.check(self.denied_opt_in(), self.OPT, True)
+        self.check(self.allowed_opt_in(), self.OPT, False)
+        self.check(self.allowed_opt_in(), {}, True)
+
+    def test_every_known_head_is_kept(self):
+        # launcher の後ろの置き換えを含む語でも、段の頭なら中身を読む語は読み飛ばさない (_is_known_head)
+        for rest in (
+            "/" + self.D + '" run a.json',
+            '/cargo" run -- click 1 2',
+            "/bash\" -c '" + self.RUN + "'",
+            '/python" c.py ' + self.D + " mcp",
+        ):
+            self.check([("Bash", 'time "' + self.TOP + rest)], {}, True)
+
+    def test_fold(self):
+        s, v = g.FOLDED, g.FOLDED_VAR
+        for tool, text, want, bodies in [
+            ("Bash", "a $(b) c", "a " + s + " c", ["b"]),
+            ("Bash", 'X="$(a "$(b c)")/t" d', 'X="' + s + '/t" d', ["b c", 'a "' + s + '"']),
+            ("Bash", "`a b`/c", s + "/c", ["a b"]),
+            ("Bash", "$((1 + (2)))x", s + "x", ["(1 + (2))"]),
+            ("Bash", "${A} ${A:-x} ${A:-$(b)}", v + " " + v + " " + s, ["b"]),
+            ("Bash", '"${A:-it\'s}" b', '"' + v + '" b', []),
+            ("Bash", "\"${A:-$'x}\" b", '"' + v + '" b', []),
+            ("Bash", "'$(a)' b", "'$(a)' b", []),
+            ("Bash", "\\$(a) b", "\\$(a) b", []),  # 引用符の外のエスケープは置き換えでない
+            ("Bash", '"\\$(a)" b', '"' + s + '" b', ["a"]),  # 二重引用符の中は内側のシェルが読む
+            ("Bash", "$(echo $'a\\')') b", s + " b", ["echo $'a\\')'"]),
+            ("Bash", "$(a b", "$(a b", []),  # 閉じないものは元の字のまま
+            ("Bash", "$(a ${b} c", "$(a " + v + " c", []),
+            ("Bash", "$(cat <<E\n`x`\nE\n) b", s + " b", []),
+            ("PowerShell", "a `\n b `$(c) $(d)", "a `\n b `$(c) " + s, ["d"]),
+        ]:
+            with self.subTest(tool=tool, text=text):
+                self.assertEqual(g._fold_substitutions(text, tool), (want, bodies))
+
+    def test_fold_is_total(self):
+        # 例外は hook が黙って通す側に倒れるので、深い入れ子でも例外を出さない。畳んだ文字列は元より長くならない
+        for text in ("$(" * 20000, "$(" * 20000 + ")" * 20000, "`" * 20001, "${" * 20000, '"$(' * 20000, "$(x)" * 20000):
+            for tool in ("Bash", "PowerShell", None):
+                with self.subTest(head=text[:8], tool=tool):
+                    folded, bodies = g._fold_substitutions(text, tool)
+                    self.assertLessEqual(len(folded), len(text))
+                    self.assertLessEqual(sum(map(len, bodies)), len(text))
+
+    def test_stays_fast(self):
+        import time
+        for prefix in ('X="$(a)/t" ' * 3000, '"${A}" ' * 8000):
+            with self.subTest(head=prefix[:12]):
+                t0 = time.time()
+                self.assertTrue(g.violation(prefix + self.RUN, environ={}, tool="Bash"))
+                self.assertLess(time.time() - t0, 5.0)
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""
