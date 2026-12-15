@@ -54,6 +54,8 @@ ai-cu の起動 (直接、cargo run、python の引数のパス) の段の直後
 シェルの中身は、最後の段に起動があって後ろが開きなら、サブコマンドが字面にあっても止める (D-194)。
 段を語に分ける読みは最大 3 つ (今までの shlex の読み、語の途中の引用符も範囲と読む読み、エスケープの字が次の 1 字を
 語に入れる読み) で、どれかで起動が見つかれば止める (`X="a b" ai-cu ...`、`--config a\\ shot click ...`。D-197)。
+閉じた置き換え ($( )、${ }、bash のバッククォートの対) は、目印 1 字に畳んだ文字列と、置き換えの中身も同じに読み、どれかで
+起動が見つかれば止める (`X="$(pwd)/t" ai-cu ...`、`bash -c "cd $(pwd) && ai-cu ..."`。D-198)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python だけ。D-192)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -132,7 +134,13 @@ CARGO_RUN_VALUE = {
 }
 
 ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-BARE_VAR = re.compile(r"^\$\{?[A-Za-z_][\w:]*\}?$")
+# 畳んだ置き換えの目印 (D-198)。どちらも 1 字なので、畳んだ文字列は元より必ず短い。パス・数・サブコマンド・引用符の
+# どれにも見えない私用領域の字 (見えない字なので番号で書く)。${ } (中に $( ) かバッククォートの無いもの) は $NAME と同じに
+# 読むので分ける: 起動先が変数の形 (BARE_VAR) の判定に掛け、引数の切れ目 (_before_mark) には数えない
+FOLDED = chr(0xE000)
+FOLDED_VAR = chr(0xE001)
+MARKS = FOLDED + FOLDED_VAR
+BARE_VAR = re.compile(r"^(?:\$\{?[A-Za-z_][\w:]*\}?|" + FOLDED_VAR + r")$")
 NUMBER = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 SLASH_OPT = re.compile(r"^/[A-Za-z]{1,3}$")
 BIN_NAME = re.compile(r"^ai[-_]cu(?:-[0-9a-f]{8,})?$")
@@ -155,7 +163,7 @@ CONT_RULES = {"Bash": (_BASH_CONT,), "Monitor": (_BASH_CONT,), "PowerShell": (_P
 LAUNCH_EXTS = (".exe", ".com", ".bat", ".cmd", ".ps1")
 FD_DUP = re.compile(r"[0-9]?>&[0-9]")  # 2>&1 などの記述子の写し (段の繋ぎではない)
 REDIRECT_TARGET = re.compile(r">>?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
-ESCAPES = "\\`"  # bash の \ と PowerShell のバッククォート。引用符の走査で道具を問わず見る (D-193)。語の走査でも見る (D-197)
+ESCAPES = "\\`"  # bash の \ と PowerShell のバッククォート。引用符の走査で道具を問わず見る (D-193)。語の走査でも見る (D-197)。置き換えの走査だけは道具ごとの 1 字を見る (D-198)
 UNICODE_QUOTES = "‘’‚‛“”„"  # PowerShell は引用符として読む (D-193)
 # 引数を外から足しうる区切り (D-194): 置き換え (バッククォート、$( ))、PowerShell のかっこの式とスクリプトブロック、
 # bash の波かっこの展開と ${VAR}。走査はバッククォートの開きと閉じを分けない
@@ -222,7 +230,7 @@ def _naive_split(command):
 
 def _quote_states(command, strict=True, escape=False):
     """各位置の字を読む前の引用符の状態 (None・'・") の並び。段を分ける引用符の走査はここ 1 か所
-    (D-193。語を分ける走査は _tokens。D-197)。
+    (D-193。語を分ける走査は _tokens (D-197)、置き換えの入れ子の走査は _fold_substitutions (D-198))。
     開閉を字面から決められない形は None: 閉じていない引用符、エスケープした引用符 (引用符の外の \\" \\' `" `'、
     二重引用符の中の \\" `")、引用符の外の $' (bash の ANSI-C の引用。中の \\' がエスケープになる)。
     エスケープの字は道具を問わず \\ とバッククォートの両方を見る (決められない側に倒れるだけ)。
@@ -398,6 +406,23 @@ def _payload_word(tok, mode):
     return ESC_ANY.sub(r"\1", _unquote(tok))
 
 
+def _has_mark(tok):
+    """畳んだ置き換えの目印 (どちらか) を含む語か (D-198)。"""
+    return any(m in tok for m in MARKS)
+
+
+def _before_mark(args):
+    """最初の FOLDED を含む語より前の引数 (無ければ全部。D-198)。"""
+    return args[:next((i for i, a in enumerate(args) if FOLDED in a), len(args))]
+
+
+def _is_known_head(tok):
+    """段の頭なら中身を読む語 (ai-cu、cargo、シェル、包み、スクリプトの実行器) か (D-198)。
+    _segment_invocations の分岐の写し。頭の種類を足すときは両方を直し、テスト test_every_known_head_is_kept にも形を足す。"""
+    name = _basename(tok)
+    return bool(BIN_NAME.match(name)) or name == "cargo" or name in SHELLS or name in TEXT_WRAPPERS or name in SCRIPT_RUNNERS
+
+
 def _skip_prefix(toks):
     """環境変数の代入、launcher、`$x =` を読み飛ばして、実際にコマンドが始まる語の位置を返す。"""
     i, launched = 0, False
@@ -409,6 +434,10 @@ def _skip_prefix(toks):
             i += 1
         elif BARE_VAR.match(t) and nxt in ("=", "+="):  # PowerShell の代入: $r = ai-cu ...
             i += 2
+        elif t and not t.strip(MARKS):  # 置き換えだけの語は空にも包みにもなりうる (D-198)
+            i += 1
+        elif launched and _has_mark(t) and not _is_known_head(t):  # timeout ${T}s、env -C "$(pwd)/x" (D-198)
+            i += 1
         elif low in LAUNCHERS:
             launched = True
             i += 1
@@ -493,7 +522,7 @@ def _settled(segment):
     """後ろが開き (OPENERS) の段の「確かな部分」(D-194)。引用符の字があれば、最初の引用符の字を含む語の頭から後ろを
     捨てる (引用した値の中の字や、開きが引用符の中にある語は、空白で区切られた語として読めない)。無ければ、空白で
     終わっていないとき最後の語を捨てる (開きに繋がった断片)。引用符の開閉は数えない
-    (段の走査は _quote_states、語の走査は _tokens だけ。D-193、D-197)。"""
+    (段の走査は _quote_states、語の走査は _tokens、置き換えの走査は _fold_substitutions だけ。D-193、D-197、D-198)。"""
     cut = min((i for i, c in enumerate(segment) if _is_quote_char(c)), default=None)
     if cut is None:
         if not segment or segment[-1].isspace():
@@ -590,6 +619,11 @@ def _cargo_sub_index(rest):
     return i
 
 
+def _lacks_cargo_sub(rest):
+    """cargo の後ろの語の並びに、サブコマンドが字面で無いか。"""
+    return _cargo_sub_index(rest) >= len(rest)
+
+
 def _cargo_sub_missing(settled, mode=None):
     """頭が cargo の段の確かな部分に、cargo のサブコマンドが字面で無いか (D-194。後ろが開きなら、置き換えが run になりうる)。
     確かな部分の頭が cargo でなくなっている (前の代入の引用符で捨てられた) ときも真 (起動が見つからないのと同じ向き)。"""
@@ -597,7 +631,7 @@ def _cargo_sub_missing(settled, mode=None):
     i = _skip_prefix(toks)
     if i >= len(toks) or _basename(toks[i]) != "cargo":
         return True
-    return _cargo_sub_index(toks[i + 1:]) >= len(toks) - i - 1
+    return _lacks_cargo_sub(toks[i + 1:])
 
 
 def _launch_before_close(seg, idx, depth, tool, mode=None):
@@ -655,7 +689,7 @@ def _cargo_run_args(rest, relax=False, tool=None):
             # 後ろの `--manifest-path` や `--bin` を cargo のものと読まない (D-165)
             pos.extend(_unquote(x) for x in opts[j:])
             break
-    if target and not _names_ai_cu(target):
+    if target and not _names_ai_cu(target) and FOLDED not in target:
         return None  # 別のパッケージや bin (xtask、フィクスチャなど)。ai-cu-cli のような名前は ai-cu 扱いのまま
     if not target and relax and manifest:
         local = _absolute_local(manifest, tool)  # 絶対の確かめは manifest の判定の外で先に行う
@@ -691,11 +725,84 @@ def _join_continuations(command, tool):
     return [text, command] if unsure and text != command else [text]
 
 
+def _fold_substitutions(text, tool):
+    """閉じた置き換え ($( )、${ }、bash のバッククォートの対) を目印 1 字に畳んだ文字列と、$( ) とバッククォートの
+    中身 (内側は畳んである。<< のあるものは除く) の並びを返す (D-198)。置き換えの入れ子を読む走査はここ 1 か所。
+    閉じない置き換えは元の字のまま残す。再帰しない (深い入れ子の例外は hook が黙って通す側に倒れる)。"""
+    escape = "`" if tool == "PowerShell" else "\\"
+    out, bodies, stack, i = [], [], [], 0
+    close, q, nest = None, None, 0  # 今の枠の閉じの字、引用符の状態 ("$'" は bash の ANSI-C の引用)、丸かっこの深さ
+    while i < len(text):
+        c, two = text[i], text[i:i + 2]
+        step, opened = 1, None
+        if q != "'" and c == escape:
+            step = 2
+            if q == '"' and text[i + 1:i + 3] in ("$(", "${"):  # 内側のシェルが読む置き換え (bash -c "cd \$(pwd)")
+                opened, step = (")" if text[i + 2] == "(" else "}"), 3
+        elif close == "`" and c == "`":
+            opened = False
+        elif q in ("'", "$'"):
+            if c == "'":
+                q = None
+        elif two in ("$(", "${"):
+            opened, step = (")" if two == "$(" else "}"), 2
+        elif c == "`" and escape != "`":
+            opened = "`"
+        elif close == "`":
+            pass
+        elif q == '"':
+            if c == '"':
+                q = None
+        elif two == "$'" and escape != "`" and not (close == "}" and stack[-1][1] == '"'):
+            q, step = two, 2
+        elif c == '"' or (c == "'" and not (close == "}" and stack[-1][1] == '"')):
+            q = c
+        elif c == close and nest == 0:
+            opened = False
+        elif close == ")" and c in "()":
+            nest += 1 if c == "(" else -1
+        if opened:
+            stack.append((close, q, nest, len(out), len(bodies)))
+            close, q, nest = opened, None, 0
+        out.append(text[i:i + step])
+        if opened is False:
+            kind = close
+            close, q, nest, start, inner = stack.pop()
+            body = "".join(out[start + 1:-1])
+            if "<<" in body:  # ヒアドキュメントの本文の行と、その中のバッククォートは文章かもしれない
+                del bodies[inner:]
+            elif kind != "}":
+                bodies.append(body)
+            out[start:] = [FOLDED_VAR if kind == "}" and FOLDED not in body else FOLDED]
+        i += step
+    return "".join(out), bodies
+
+
+def _folded_invocations(text, depth, tool, open_tail):
+    """置き換えを畳んだ文字列と、置き換えの中身の ai-cu 起動 (D-198)。畳むものが無ければ空。
+    起動の引数に FOLDED があれば、それより前の引数だけの起動も足し、サブコマンドが決まっていなければ wrapped を足す (D-194 と同じ約束)。"""
+    folded, bodies = _fold_substitutions(text, tool)
+    if folded == text:
+        return []
+    found = []
+    # open_tail は止まる側の保険として渡す (渡さないと判定が変わる形は見つかっていない)
+    reads = [(folded, open_tail)] + [(b, False) for b in dict.fromkeys(bodies)]
+    for part, tail in reads:
+        for mode in _token_readings(part):
+            for kind, args in _invocations_in(part, depth, tool, tail, mode):
+                found.append((kind, args))
+                sure = _before_mark(args)
+                if len(sure) < len(args):
+                    found.append(("wrapped", []) if _sub_undecided(sure) else (kind, sure))
+    return found
+
+
 def invocations(command, depth=0, tool=None, open_tail=False):
     """command 中の ai-cu 起動を (kind, args) で列挙する。kind: 'direct' | 'release' | 'wrapped'。
     'release' は検証済みの release ビルドのパスからの起動 (D-051)。tool は Bash / PowerShell などの道具の名前
     (シェルの中は、そのシェルの道具で読み直す。D-193)。open_tail は、シェルの中身の最後の段の後ろが開きだった印 (D-194)。
-    行の継続の読みごとに、語の読み (_token_readings) ごとに読み、見つかった起動をすべて足す (D-197)。"""
+    行の継続の読みごとに、語の読み (_token_readings) ごとに読み、見つかった起動をすべて足す (D-197)。
+    置き換えを畳んだ読み (_folded_invocations) も足す (D-198)。"""
     if depth == 0:
         _MEMO.clear()
     key = (command, depth, tool, open_tail)
@@ -704,6 +811,7 @@ def invocations(command, depth=0, tool=None, open_tail=False):
         for text in _join_continuations(command or "", tool):
             for mode in _token_readings(text):
                 found.extend(_invocations_in(text, depth, tool, open_tail, mode))
+            found.extend(_folded_invocations(text, depth, tool, open_tail))
         _MEMO[key] = found
     return list(_MEMO[key])
 
@@ -712,7 +820,7 @@ def _invocations_in(command, depth, tool, open_tail=False, mode=None):
     """行の継続を消した後の 1 つの文字列の ai-cu 起動を列挙する (invocations の本体)。
     起動の段の直後が開き (OPENERS) なら、段の確かな部分 (_settled) を緩めなしで読み直し、起動が無いかサブコマンドが
     決まっていなければ wrapped を足す。読み直した起動も足す (安全な印は確かな部分にあるものだけを数える)。
-    開きの判定はここ 1 か所 (D-194)。mode は語の読み (_tokens)。読み直しと cargo の判定も同じ読みで語を分ける (D-197)。"""
+    開きの判定はここ 1 か所 (D-194。畳んだ置き換えの後ろの引数は _folded_invocations が見る。D-198)。mode は語の読み (_tokens)。読み直しと cargo の判定も同じ読みで語を分ける (D-197)。"""
     found = []
     if depth == 0 and DYNAMIC_CALL.search(command):
         found.append(("wrapped", []))
@@ -762,6 +870,10 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
     found = []
     toks = _tokens(seg, mode)
     i = _skip_prefix(toks)
+    # 読み飛ばした "${EXE}" が起動先かもしれない。後ろに字面の語が続くのは最後のものだけ (D-198)
+    var = next((j for j in reversed(range(i)) if _unquote(toks[j]) == FOLDED_VAR), None)
+    if var is not None and split_subcommand([_unquote(a) for a in toks[var + 1:]])[0] in ACTIONS:
+        found.append(("wrapped", []))
     if i >= len(toks):
         return found, None
     head_raw = _unquote(toks[i])
@@ -775,6 +887,9 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
             found.append(("wrapped", []))
     elif head == "cargo":
         args = _cargo_run_args(rest, relax, tool)
+        sure = _before_mark(rest)
+        if len(sure) < len(rest) and _lacks_cargo_sub(sure):  # 置き換えが run になりうる (D-198)
+            found.append(("wrapped", []))
         if args is not None:
             found.append(("direct", args))
     elif head in SHELLS and depth < 3:
