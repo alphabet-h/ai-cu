@@ -707,6 +707,225 @@ class Substitutions(unittest.TestCase):
                 self.assertFalse(g.violation(cmd, environ=self.OPT, tool=tool), cmd)
 
 
+class TokenReadings(unittest.TestCase):
+    """段を語に分ける読みを足す (D-197): 今の読み (shlex) に、語の途中の引用符も範囲の始まりと読む「引用の読み」を足し、
+    エスケープの字が次の 1 字を語に入れる「エスケープの読み」を足し、どれかの読みで起動が見つかれば止める。
+    今の読みは残すので、直す前に止まる形は止まったまま。"""
+
+    D = "target/debug/ai-cu.exe"
+    R = "target/release/ai-cu.exe"
+    OPT = {"AI_CU_MANUAL_CHECK": "1"}
+
+    def denied_quote(self):
+        d = self.D
+        return [
+            # 値に空白のある引用した代入で、頭の語がずれる
+            ("Bash", 'RUSTFLAGS="-D warnings" ' + d + " run a.json"),
+            ("Monitor", 'RUSTFLAGS="-D warnings" ' + d + " run a.json"),
+            ("Bash", 'X="a b" cargo run -- click 1 2'),
+            ("Bash", "X='a b' " + d + " run a.json"),
+            ("Bash", 'A="1 2" B="3 4" ' + d + " click 1 2"),
+            ("Bash", 'echo "it works" && RUSTFLAGS="-D warnings" cargo run -- type hi'),
+            ("Bash", "bash -c 'X=\"a b\" " + d + " run a.json'"),
+            # 引用した値の中の語が、サブコマンドや安全な印に見える
+            ("Bash", d + ' --config="a shot" click 1 2'),
+            ("Bash", d + ' type x="a --dry-run"'),
+            # エスケープした引用符の入れ子のシェル (残った \\" の後ろの basename が ai-cu と読める)
+            ("Bash", 'bash -c "bash -c \\"' + d + ' run a.json\\""'),
+            ("Bash", 'bash -c "bash -c \\"bash -c \\\\\\"' + d + ' run a.json\\\\\\"\\""'),
+            ("Bash", 'bash -c "X=\\"a b\\" ' + d + ' run a.json"'),
+            # 番人 (直す前から止まる)
+            ("Bash", 'X="1" ' + d + " run a.json"),
+            # 2 段目が二重引用符の中から始まり、引用符の対が逆になる。引用の読みだけにすると通る (今の読みを残す理由)
+            ("Bash", '"$(pwd)/' + d + '" --config "$(pwd)/target/t.toml" click 100 100'),
+        ]
+
+    def denied_quote_stricter(self):
+        d = self.D
+        return [
+            # 最後の語にエスケープの字が残り (windows\、--dry-run\)、未知の語として実入力と読む。中身を単引用符で囲めば通る
+            ("Bash", 'bash -c "bash -c \\"' + d + ' windows\\""'),
+            ("Bash", 'bash -c "bash -c \\"' + d + ' config show\\""'),
+            ("Bash", 'bash -c "bash -c \\"' + d + ' run a.json --dry-run\\""'),
+            # 代入の後ろの cargo と ai-cu が頭と読めるようになり、後ろの置き換えが D-194 の判定に掛かる。export を先の文に分ければ通る
+            ("Bash", 'RUSTFLAGS="-D warnings" cargo test --jobs $(nproc)'),
+            ("Bash", 'RUSTFLAGS="-D warnings" cargo test > "$(pwd)/target/t.log" 2>&1'),
+            ("Bash", 'AI_CU_CONFIG="target/my cfg.toml" ' + d + " shot --out $(pwd)/a.png"),
+        ]
+
+    def denied_quote_opt_in(self):
+        r = self.R
+        return [
+            ("Bash", 'X="a b" ' + r + " config set allow.keys x"),
+            # 厳しくなる側: エスケープの残った頭 \\"target/release/ai-cu.exe を、release でない直接の起動と読む
+            ("Bash", 'bash -c "bash -c \\"' + r + ' run a.json\\""'),
+            ("Bash", 'AI_CU_CONFIG="target/my cfg.toml" ' + r + " run $(pwd)/a.json"),
+        ]
+
+    def allowed_quote(self):
+        d = self.D
+        return [
+            ("Bash", 'export RUSTFLAGS="-D warnings"; cargo test --jobs $(nproc)'),
+            ("Bash", "bash -c 'bash -c \"" + d + " run a.json --dry-run\"'"),
+            ("Bash", 'RUSTFLAGS="-D warnings" cargo test'),
+            ("Bash", 'RUSTFLAGS="-D warnings" cargo build --release'),
+            ("Bash", 'RUSTFLAGS="-D warnings" ' + d + " shot --out target/a.png"),
+            ("Bash", 'AI_CU_CONFIG="target/my cfg.toml" ' + d + " windows"),
+            ("Bash", 'git -C D:/x commit -m "a b"'),
+            ("Bash", "echo \"a b\" 'c d'"),
+            ("Bash", "bash -c 'bash -c \"" + d + " windows\"'"),
+            ("Bash", 'bash -c "bash -c \\"' + d + ' shot --out a.png\\""'),
+        ]
+
+    def allowed_quote_opt_in(self):
+        r = self.R
+        return [
+            ("Bash", 'X="a b" ' + r + " run a.json"),
+            ("Bash", "bash -c 'bash -c \"" + r + " run a.json\"'"),
+        ]
+
+    def denied_esc(self):
+        d = self.D
+        return [
+            # エスケープした引用符の入れ子のシェル: 中身のエスケープを 1 段はがさないと、頭の語が読めない
+            ("Bash", 'bash -c "bash -c \\"X=1 ' + d + ' run a.json\\""'),
+            ("Bash", 'bash -c "bash -c \\"timeout 5 ' + d + ' run a.json\\""'),
+            ("Bash", 'bash -c "bash -c \\"cargo run -- click 1 2\\""'),
+            # エスケープした空白で繋いだ語
+            ("Bash", d + " --config a\\ shot click 1 2"),
+            ("Bash", "X=a\\ b " + d + " run a.json"),
+            ("Bash", "bash -c " + d + "\\ run\\ a.json"),
+            ("Bash", "cargo run -- --config a\\ shot click 1 2"),
+            # 二重引用符の値の中のエスケープした引用符
+            ("Bash", d + ' --config "a\\" shot" click 1 2'),
+            # 確かな部分の読み直しと cargo の判定も、同じ読みで語を分ける
+            ("Bash", d + " --config a\\ shot $(echo click) 1 2"),
+            ("Bash", "cargo --config a\\ test $(echo run) -- click 1 2"),
+            # 番人 (直す前から止まる)
+            ("Bash", 'sh -c "' + d + ' type \\"hi there\\""'),
+            ("PowerShell", 'powershell -Command "bash -c `"' + d + ' run a.json`""'),
+            ("PowerShell", d + " --config a` shot click 1 2"),
+        ]
+
+    def denied_esc_stricter(self):
+        d = self.D
+        return [
+            # 最後の語にエスケープの字が残る読みで、未知の語として実入力と読む。中身を単引用符で囲めば通る
+            ("Bash", 'bash -c "bash -c \\"cargo run -- windows\\""'),
+            # bash では頭に空白のある別の名前。普通には書かない
+            ("Bash", "\\ " + d + " run a.json"),
+            # \ は PowerShell のエスケープではないが、道具を問わず読むので印が前の語に入る。印を前に書けば通る
+            ("PowerShell", d + " run a.json --out D:\\x\\ --dry-run"),
+            # 同じく、--example とサブコマンドが前の語に入る。値の末尾の \ を外せば通る
+            ("PowerShell", "cargo run --target-dir D:\\t\\ --example fixture_window"),
+            ("PowerShell", d + " --config D:\\cfg\\ find notepad"),
+        ]
+
+    def denied_esc_opt_in(self):
+        r = self.R
+        return [
+            ("Bash", r + " --config a\\ show config set allow.keys x"),
+            # 厳しくなる側: 今の読みが組んだ中身 X=\ a b\ target/release/… の b\ target/release/… を 1 語の頭と読む
+            ("Bash", 'bash -c "X=\\"a b\\" ' + r + ' run a.json"'),
+        ]
+
+    def allowed_esc(self):
+        d = self.D
+        return [
+            ("Bash", 'bash -c "echo \\"hi there\\""'),
+            ("Bash", 'git -C D:/x commit -m "a b" && echo done\\ now'),
+            ("PowerShell", "ls D:\\x\\ ; echo ok"),
+            ("Bash", d + " shot --out a\\ b.png"),
+            ("Bash", 'bash -c "' + d + ' shot --out \\"target/a b.png\\""'),
+            ("PowerShell", d + " shot --out D:\\x\\ y.png"),
+            ("PowerShell", d + " run a.json --dry-run --out D:\\x\\"),
+            ("PowerShell", "cargo run --target-dir D:\\t --example fixture_window"),
+            ("PowerShell", d + " --config D:\\cfg find notepad"),
+        ]
+
+    def check(self, cases, environ, denied):
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertEqual(g.violation(cmd, environ=environ, tool=tool), denied, cmd)
+                self.assertEqual(g.decide(event(cmd, tool=tool), environ=environ) is not None, denied)
+
+    def test_denied_quote(self):
+        self.check(self.denied_quote() + self.denied_quote_stricter(), {}, True)
+        self.check(self.denied_quote_opt_in(), self.OPT, True)
+
+    def test_allowed_quote(self):
+        self.check(self.allowed_quote(), {}, False)
+        self.check(self.allowed_quote_opt_in(), self.OPT, False)
+
+    def test_tokens_quote(self):
+        for seg, want in [
+            ('X="a b" c', ['X="a b"', "c"]),
+            ('a "" b', ["a", '""', "b"]),
+            ('"a b"c d', ['"a b"c', "d"]),
+            ('a "b c" x="d e', ["a", '"b c"', 'x="d', "e"]),  # 閉じていない: 前の語は保ち、後ろは空白で分ける
+        ]:
+            with self.subTest(seg=seg):
+                self.assertEqual(g._tokens(seg, "quote"), want)
+        self.assertEqual(g._tokens('X="a b" c'), ['X="a', 'b"', "c"])  # 今の読みは変えない
+
+    def test_denied_esc(self):
+        self.check(self.denied_esc() + self.denied_esc_stricter(), {}, True)
+        self.check(self.denied_esc_opt_in(), self.OPT, True)
+
+    def test_allowed_esc(self):
+        self.check(self.allowed_esc(), {}, False)
+
+    def test_tokens_esc(self):
+        for seg, want in [
+            ("a\\ b c", ["a\\ b", "c"]),
+            ('"a \\" b" c', ['"a \\" b"', "c"]),
+            ("'a\\' b", ["'a\\'", "b"]),  # 単引用符の中のエスケープの字は普通の字
+            ("a\\", ["a\\"]),
+        ]:
+            with self.subTest(seg=seg):
+                self.assertEqual(g._tokens(seg, "esc"), want)
+
+    def test_payload_word(self):
+        for tok, mode, want in [
+            ('"bash -c \\"x y\\""', "esc", 'bash -c "x y"'),
+            ("a\\ b", "esc", "a b"),
+            ("'a\\ b'", "esc", "a\\ b"),
+            ('"a"', None, "a"),
+            ('"a\\"b"', "quote", 'a\\"b'),
+        ]:
+            with self.subTest(tok=tok, mode=mode):
+                self.assertEqual(g._payload_word(tok, mode), want)
+
+    def slow_cases(self):
+        fill = "x " * 700
+        return [
+            self.D + " shot " + 'x="a b" ' * 5000,
+            self.D + " shot " + 'a\\ b "c\\"d" ' * 3000,
+            'bash -c "bash -c \\"bash -c \\\\\\"echo ' + fill + '\\\\\\"\\""',
+        ]
+
+    def test_same_text_is_read_once(self):
+        # 読みはシェルの入れ子ごとに掛かる。1 回の判定の間は結果を覚える (_MEMO) ので、同じ中身を 2 度読まない
+        calls = []
+        real = g._invocations_in
+
+        def spy(*args):
+            calls.append(args)
+            return real(*args)
+        with mock.patch.object(g, "_invocations_in", spy):
+            g.violation(self.slow_cases()[-1], environ={}, tool="Bash")
+        self.assertGreater(len({args[1] for args in calls}), 2)  # 3 段目まで読んでいる
+        self.assertEqual(len(calls), len(set(calls)))
+
+    def test_token_readings_stay_fast(self):
+        import time
+        for cmd in self.slow_cases():
+            with self.subTest(head=cmd[:40]):
+                t0 = time.time()
+                g.violation(cmd, environ={}, tool="Bash")
+                self.assertLess(time.time() - t0, 5.0)
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""
