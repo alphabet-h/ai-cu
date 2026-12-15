@@ -741,8 +741,17 @@ class TokenReadings(unittest.TestCase):
         ]
 
     def denied_quote_stricter(self):
-        """厳しくなる側: 最後の語にエスケープの字が残り (windows\\)、未知の語として実入力と読む。中身を単引用符で囲めば通る。"""
-        return [("Bash", 'bash -c "bash -c \\"' + self.D + ' windows\\""')]
+        d = self.D
+        return [
+            # 最後の語にエスケープの字が残り (windows\、--dry-run\)、未知の語として実入力と読む。中身を単引用符で囲めば通る
+            ("Bash", 'bash -c "bash -c \\"' + d + ' windows\\""'),
+            ("Bash", 'bash -c "bash -c \\"' + d + ' config show\\""'),
+            ("Bash", 'bash -c "bash -c \\"' + d + ' run a.json --dry-run\\""'),
+            # 代入の後ろの cargo と ai-cu が頭と読めるようになり、後ろの置き換えが D-194 の判定に掛かる。export を先の文に分ければ通る
+            ("Bash", 'RUSTFLAGS="-D warnings" cargo test --jobs $(nproc)'),
+            ("Bash", 'RUSTFLAGS="-D warnings" cargo test > "$(pwd)/target/t.log" 2>&1'),
+            ("Bash", 'AI_CU_CONFIG="target/my cfg.toml" ' + d + " shot --out $(pwd)/a.png"),
+        ]
 
     def denied_quote_opt_in(self):
         r = self.R
@@ -750,11 +759,14 @@ class TokenReadings(unittest.TestCase):
             ("Bash", 'X="a b" ' + r + " config set allow.keys x"),
             # 厳しくなる側: エスケープの残った頭 \\"target/release/ai-cu.exe を、release でない直接の起動と読む
             ("Bash", 'bash -c "bash -c \\"' + r + ' run a.json\\""'),
+            ("Bash", 'AI_CU_CONFIG="target/my cfg.toml" ' + r + " run $(pwd)/a.json"),
         ]
 
     def allowed_quote(self):
         d = self.D
         return [
+            ("Bash", 'export RUSTFLAGS="-D warnings"; cargo test --jobs $(nproc)'),
+            ("Bash", "bash -c 'bash -c \"" + d + " run a.json --dry-run\"'"),
             ("Bash", 'RUSTFLAGS="-D warnings" cargo test'),
             ("Bash", 'RUSTFLAGS="-D warnings" cargo build --release'),
             ("Bash", 'RUSTFLAGS="-D warnings" ' + d + " shot --out target/a.png"),
@@ -804,6 +816,9 @@ class TokenReadings(unittest.TestCase):
             ("Bash", "\\ " + d + " run a.json"),
             # \ は PowerShell のエスケープではないが、道具を問わず読むので印が前の語に入る。印を前に書けば通る
             ("PowerShell", d + " run a.json --out D:\\x\\ --dry-run"),
+            # 同じく、--example とサブコマンドが前の語に入る。値の末尾の \ を外せば通る
+            ("PowerShell", "cargo run --target-dir D:\\t\\ --example fixture_window"),
+            ("PowerShell", d + " --config D:\\cfg\\ find notepad"),
         ]
 
     def denied_esc_opt_in(self):
@@ -824,6 +839,8 @@ class TokenReadings(unittest.TestCase):
             ("Bash", 'bash -c "' + d + ' shot --out \\"target/a b.png\\""'),
             ("PowerShell", d + " shot --out D:\\x\\ y.png"),
             ("PowerShell", d + " run a.json --dry-run --out D:\\x\\"),
+            ("PowerShell", "cargo run --target-dir D:\\t --example fixture_window"),
+            ("PowerShell", d + " --config D:\\cfg find notepad"),
         ]
 
     def check(self, cases, environ, denied):
@@ -887,8 +904,20 @@ class TokenReadings(unittest.TestCase):
             'bash -c "bash -c \\"bash -c \\\\\\"echo ' + fill + '\\\\\\"\\""',
         ]
 
+    def test_same_text_is_read_once(self):
+        # 読みはシェルの入れ子ごとに掛かる。1 回の判定の間は結果を覚える (_MEMO) ので、同じ中身を 2 度読まない
+        calls = []
+        real = g._invocations_in
+
+        def spy(*args):
+            calls.append(args)
+            return real(*args)
+        with mock.patch.object(g, "_invocations_in", spy):
+            g.violation(self.slow_cases()[-1], environ={}, tool="Bash")
+        self.assertGreater(len({args[1] for args in calls}), 2)  # 3 段目まで読んでいる
+        self.assertEqual(len(calls), len(set(calls)))
+
     def test_token_readings_stay_fast(self):
-        # 読みはシェルの入れ子ごとに掛かる。1 回の判定の間は結果を覚える (_MEMO) ので、掛け算にならないこと
         import time
         for cmd in self.slow_cases():
             with self.subTest(head=cmd[:40]):
