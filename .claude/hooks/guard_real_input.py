@@ -160,9 +160,14 @@ UNICODE_QUOTES = "‘’‚‛“”„"  # PowerShell は引用符として読�
 OPENERS = ("`", "$(", "(", "{")
 NAIVE_SEP = re.compile(r"([;&|\n(){}`]|\$\()")
 DRIVE_ABS = re.compile(r"^[A-Za-z]:[\\/]")
+BLANKS = " \t\r\n"  # 語の切れ目 (shlex と同じ集合。D-197)
 GIT_BASH_DRIVE = re.compile(r"^/([A-Za-z])(?=/|$)")
 
 TOOLS = ("Bash", "PowerShell", "Monitor")
+
+# 1 回の判定の間だけ覚える invocations の結果。語の読みがシェルの入れ子の深さごとに掛かるのを防ぐ (D-197)。
+# 判定をまたいで覚えないのは、フォルダと manifest の判定がファイルシステムを読むため
+_MEMO = {}
 
 REASON = (
     "ai-cu real-input subcommand is denied here (it moves the real mouse/keyboard). "
@@ -208,7 +213,8 @@ def _naive_split(command):
 
 
 def _quote_states(command, strict=True, escape=False):
-    """各位置の字を読む前の引用符の状態 (None・'・") の並び。引用符の走査はここ 1 か所 (D-193)。
+    """各位置の字を読む前の引用符の状態 (None・'・") の並び。段を分ける引用符の走査はここ 1 か所
+    (D-193。語を分ける走査は _tokens。D-197)。
     開閉を字面から決められない形は None: 閉じていない引用符、エスケープした引用符 (引用符の外の \\" \\' `" `'、
     二重引用符の中の \\" `")、引用符の外の $' (bash の ANSI-C の引用。中の \\' がエスケープになる)。
     エスケープの字は道具を問わず \\ とバッククォートの両方を見る (決められない側に倒れるだけ)。
@@ -320,11 +326,46 @@ def _prepare(command):
     return _strip_fd_dup(command)
 
 
-def _tokens(segment):
-    try:
-        return shlex.split(segment, posix=False)
-    except ValueError:
-        return segment.split()
+def _tokens(segment, mode=None):
+    """段を語に分ける。語を分ける引用符の走査はここ 1 か所 (D-197)。引用符の字は語に残す。mode は読み方 (_token_readings):
+    None は今までの読み (shlex)。語の頭の引用符だけを範囲の始まりと読むので、`X="a b"` を 2 語に割る。
+    "quote" は語のどこにある引用符も範囲の始まりと読み、閉じの後ろも空白までは同じ語にする (bash と PowerShell の語)。
+    引用符が閉じていなければ、その引用符を含む語より前は保ち、そこから後ろは空白で分ける。
+    Unicode の引用符は見ない: それを含む文字列は段の走査が決められない側に倒し、全部の分け方で読む (D-193)。"""
+    if mode is None:
+        try:
+            return shlex.split(segment, posix=False)
+        except ValueError:
+            return segment.split()
+    toks, start, q, qstart = [], None, None, None
+    for i, c in enumerate(segment):
+        if q is not None:
+            if c == q:
+                q = None
+        elif c in BLANKS:
+            if start is not None:
+                toks.append(segment[start:i])
+                start = None
+        else:
+            if start is None:
+                start = i
+            if c in "'\"":
+                q, qstart = c, start
+    if q is not None:
+        return toks + segment[qstart:].split()
+    if start is not None:
+        toks.append(segment[start:])
+    return toks
+
+
+def _token_readings(text):
+    """text の段を語に分ける読み (_tokens の mode) の並び。どれかの読みで起動が見つかれば止める (D-197)。
+    今までの読みは必ず入れる: 段が引用符の中から始まると (`"$(pwd)/…/ai-cu.exe" --config "$(pwd)/t.toml" click 1 2`)、
+    引用の読みは引用符の対が逆になって起動を見失う。"""
+    modes = [None]
+    if "'" in text or '"' in text:
+        modes.append("quote")
+    return modes
 
 
 def _skip_prefix(toks):
@@ -414,14 +455,15 @@ def _sub_undecided(args):
 
 
 def _is_quote_char(c):
-    """引用符の字か (ASCII と Unicode。字の集合はここ 1 か所。D-193、D-194)。"""
+    """引用符の字か (ASCII と Unicode。字の集合はここ 1 か所。D-193、D-194)。語の走査 (_tokens) は ASCII の引用符だけを見る (D-197)。"""
     return c in "'\"" or c in UNICODE_QUOTES
 
 
 def _settled(segment):
     """後ろが開き (OPENERS) の段の「確かな部分」(D-194)。引用符の字があれば、最初の引用符の字を含む語の頭から後ろを
     捨てる (引用した値の中の字や、開きが引用符の中にある語は、空白で区切られた語として読めない)。無ければ、空白で
-    終わっていないとき最後の語を捨てる (開きに繋がった断片)。引用符の開閉は数えない (走査は _quote_states だけ。D-193)。"""
+    終わっていないとき最後の語を捨てる (開きに繋がった断片)。引用符の開閉は数えない
+    (段の走査は _quote_states、語の走査は _tokens だけ。D-193、D-197)。"""
     cut = min((i for i, c in enumerate(segment) if _is_quote_char(c)), default=None)
     if cut is None:
         if not segment or segment[-1].isspace():
@@ -518,20 +560,20 @@ def _cargo_sub_index(rest):
     return i
 
 
-def _cargo_sub_missing(settled):
+def _cargo_sub_missing(settled, mode=None):
     """頭が cargo の段の確かな部分に、cargo のサブコマンドが字面で無いか (D-194。後ろが開きなら、置き換えが run になりうる)。
     確かな部分の頭が cargo でなくなっている (前の代入の引用符で捨てられた) ときも真 (起動が見つからないのと同じ向き)。"""
-    toks = _tokens(settled)
+    toks = _tokens(settled, mode)
     i = _skip_prefix(toks)
     if i >= len(toks) or _basename(toks[i]) != "cargo":
         return True
     return _cargo_sub_index(toks[i + 1:]) >= len(toks) - i - 1
 
 
-def _launch_before_close(seg, idx, depth, tool):
+def _launch_before_close(seg, idx, depth, tool, mode=None):
     """$( の後ろの段の起動が、最初の ) より前の部分だけで同じ数・同じ種類に読めるか (D-194)。"""
     def kinds(text):
-        return [kind for kind, _ in _segment_invocations(text, idx, False, False, depth, tool, False)[0]]
+        return [kind for kind, _ in _segment_invocations(text, idx, False, False, depth, tool, False, mode)[0]]
     return kinds(seg.split(")", 1)[0]) == kinds(seg)
 
 
@@ -622,18 +664,25 @@ def _join_continuations(command, tool):
 def invocations(command, depth=0, tool=None, open_tail=False):
     """command 中の ai-cu 起動を (kind, args) で列挙する。kind: 'direct' | 'release' | 'wrapped'。
     'release' は検証済みの release ビルドのパスからの起動 (D-051)。tool は Bash / PowerShell などの道具の名前
-    (シェルの中は、そのシェルの道具で読み直す。D-193)。open_tail は、シェルの中身の最後の段の後ろが開きだった印 (D-194)。"""
-    found = []
-    for text in _join_continuations(command or "", tool):
-        found.extend(_invocations_in(text, depth, tool, open_tail))
-    return found
+    (シェルの中は、そのシェルの道具で読み直す。D-193)。open_tail は、シェルの中身の最後の段の後ろが開きだった印 (D-194)。
+    行の継続の読みごとに、語の読み (_token_readings) ごとに読み、見つかった起動をすべて足す (D-197)。"""
+    if depth == 0:
+        _MEMO.clear()
+    key = (command, depth, tool, open_tail)
+    if key not in _MEMO:
+        found = []
+        for text in _join_continuations(command or "", tool):
+            for mode in _token_readings(text):
+                found.extend(_invocations_in(text, depth, tool, open_tail, mode))
+        _MEMO[key] = found
+    return list(_MEMO[key])
 
 
-def _invocations_in(command, depth, tool, open_tail=False):
+def _invocations_in(command, depth, tool, open_tail=False, mode=None):
     """行の継続を消した後の 1 つの文字列の ai-cu 起動を列挙する (invocations の本体)。
     起動の段の直後が開き (OPENERS) なら、段の確かな部分 (_settled) を緩めなしで読み直し、起動が無いかサブコマンドが
     決まっていなければ wrapped を足す。読み直した起動も足す (安全な印は確かな部分にあるものだけを数える)。
-    開きの判定はここ 1 か所 (D-194)。"""
+    開きの判定はここ 1 か所 (D-194)。mode は語の読み (_tokens)。読み直しと cargo の判定も同じ読みで語を分ける (D-197)。"""
     found = []
     if depth == 0 and DYNAMIC_CALL.search(command):
         found.append(("wrapped", []))
@@ -649,10 +698,10 @@ def _invocations_in(command, depth, tool, open_tail=False):
             # 全体を読む (切ると引用した値の中の ) で引数が切れる)。) より前に引用符の字があれば、その ) は値の中の
             # 字かもしれないので、開きに数えたままにする。起動の語が ) より後ろにある段 ("$(pwd)/target/debug/ai-cu.exe")
             # は、置き換えの中の起動ではないので、これも開きのまま
-            opens = sep in OPENERS and not (prev == "$(" and _closes_plainly(seg) and _launch_before_close(seg, idx, depth, tool))
+            opens = sep in OPENERS and not (prev == "$(" and _closes_plainly(seg) and _launch_before_close(seg, idx, depth, tool, mode))
             tail = sep is None and open_tail  # シェルの中身の最後の段
             prev = sep
-            inv, head = _segment_invocations(seg, idx, relax, relax_first, depth, tool, opens or tail)
+            inv, head = _segment_invocations(seg, idx, relax, relax_first, depth, tool, opens or tail, mode)
             found.extend(inv)
             if head in SHELLS or not (opens or tail):
                 continue  # シェルの段は、再帰した先が中身の最後の段を見る
@@ -660,27 +709,28 @@ def _invocations_in(command, depth, tool, open_tail=False):
             if tail:
                 # 中身は引用符を剥いで組み直してあり、語が開きに繋がっていたかも引用符の中だったかも分からない。
                 # 起動があれば、サブコマンドが字面にあっても止める
-                if live or (head == "cargo" and _cargo_sub_missing(seg)):
+                if live or (head == "cargo" and _cargo_sub_missing(seg, mode)):
                     found.append(("wrapped", []))
                 continue
             settled = _settled(seg)
             if live:
-                reread = [pair for pair in _segment_invocations(settled, idx, False, False, depth, tool, False)[0] if pair[0] != "wrapped"]
+                again, _ = _segment_invocations(settled, idx, False, False, depth, tool, False, mode)
+                reread = [pair for pair in again if pair[0] != "wrapped"]
                 if not reread or any(_sub_undecided(args) for _, args in reread):
                     found.append(("wrapped", []))
                 # 開いた引用符の後ろは空白で割れた語になり、値の中の -h や --dry-run が安全な印に見える
                 # (type "df -h $(pwd)")。確かな部分だけの起動も足して、そちらでも安全かを判定させる
                 found.extend(reread)
-            if head == "cargo" and _cargo_sub_missing(settled):
+            if head == "cargo" and _cargo_sub_missing(settled, mode):
                 found.append(("wrapped", []))
     return found
 
 
-def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail):
+def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, mode=None):
     """1 つの段の ai-cu 起動の並びと、段の頭の語 (basename。無ければ None) を返す。段の読みはここ 1 か所 (D-194)。
-    idx は段の番号 (先頭の段の緩めの判定。D-192)。open_tail は、頭がシェルのとき再帰に渡す印。"""
+    idx は段の番号 (先頭の段の緩めの判定。D-192)。open_tail は、頭がシェルのとき再帰に渡す印。mode は語の読み (_tokens)。"""
     found = []
-    toks = _tokens(seg)
+    toks = _tokens(seg, mode)
     i = _skip_prefix(toks)
     if i >= len(toks):
         return found, None
