@@ -428,7 +428,7 @@ const MCP_CAPTURE_OCCLUDED_HINT: &str = "何も撮っていない。対象のウ
 const MCP_CAPTURE_SENSITIVE_HINT: &str = "何も撮っていない。撮る矩形に、設定で拒否されたウィンドウ (error.detail の window。見えている部分は visible) が見えている。region (と全画面) なら、そのウィンドウにかからないよう region を狭めるか、window で対象のウィンドウだけを撮る。window で撮っていて対象の手前に重なっているなら、先に focus の道具で対象を前面にしてから撮る (focus は 1 回だけ。focus_failed なら繰り返さない)。中身を読むだけなら find と text の道具で足りる。そのウィンドウを閉じる・動かすのは人間に頼む。設定を緩めるよう頼まない";
 const MCP_HOST_UNKNOWN_HINT: &str = "何も送っていない。ai-cu を起動した側のプロセスを特定できないので、実入力をすべて止めている。focus や再試行では変わらない。読むだけの道具 (windows、shot、pixel、find、tree、text、status) は使える。人間に ai-cu の起動のしかたを確かめてもらう";
 const MCP_FOCUS_NOT_FOUND_HINT: &str = "何も送っていない。その実行ファイル名 (と題名) の見えているウィンドウが無い。windows の道具で名前と題名を確かめる。起動した直後なら数秒待って windows を見直す";
-const MCP_FOCUS_REFUSED_HINT: &str = "何も送っていない。前面 (キーの届く窓) が別のアプリ (前面のプロセスは message と error.detail にある) なので、Windows が前面の切り替えを断った (人が使っている、または前面のまま置かれている。対象の窓が一番手前に見えていても前面とは限らない)。focus を繰り返さず、人間に対象の窓を 1 回クリックしてもらい、wait_for の道具に foreground: true を付けて、対象が前面になるのを待ってから続ける (時間切れなら同じ条件で待ち直してよい)。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
+const MCP_FOCUS_REFUSED_HINT: &str = "何も送っていない。前面 (キーの届く窓) が別のアプリ (前面のプロセスは message と error.detail にある) なので、Windows が前面の切り替えを断った (人が使っている、または前面のまま置かれている。対象の窓が一番手前に見えていても前面とは限らない)。focus を繰り返さず、人間に対象の窓を 1 回クリックしてもらい、wait_for の道具に foreground: true を付けて、対象が前面になるのを待ってから続ける (時間切れなら同じ条件で待ち直してよい)。人が端末に戻るだけでもよければ、or_host: true も付ける (waited[].front が host なら、数秒空けて focus を 1 回だけやり直す)。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
 /// 前面が端末のアプリ (ホストでない) で断られた (MCP。D-159)。判定はプロセス名だけなので、
 /// 起こし直しの手を先に置き、従来の人に 1 回クリックしてもらう手と D-156 の句を残す
 const MCP_FOCUS_REFUSED_CONSOLE_HINT: &str = "何も送っていない。前面 (キーの届く窓) は端末のアプリ (前面のプロセスは message と error.detail にある) で、ai-cu を起動した側としては見つかっていない (人が使っている、または前面のまま置かれている。対象の窓が一番手前に見えていても前面とは限らない)。対象がコンソールのアプリなら、Windows の既定のターミナルが対象自身のコンソールの窓を開き、それが前面を取ったことがある。対象を起動し直せるなら、新しいコンソールを作らせずに起動する (PowerShell なら Start-Process -NoNewWindow)。そうでなければ focus を繰り返さず、人間に対象の窓を 1 回クリックしてもらい、wait_for の道具に foreground: true を付けて、対象が前面になるのを待ってから続ける (時間切れなら同じ条件で待ち直してよい)。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
@@ -1077,6 +1077,35 @@ mod tests {
             );
             let c = hint(h, Surface::Cli);
             assert!(!c.contains("wait_for"), "{h:?}: {c}");
+        }
+    }
+
+    /// 前面が別のアプリで断られた MCP の文 (`MCP_FOCUS_REFUSED_HINT`) だけが、人が端末に戻るのを待つ
+    /// `or_host: true` を勧める。端末が前面で断られた文 (勧めるとすぐ満たされて同じ断りを繰り返す)、
+    /// コンソールのアプリ・理由が分からない MCP の文と、CLI の文は含まない (D-199)
+    #[test]
+    fn mcp_focus_refused_hint_alone_mentions_or_host() {
+        let m = hint(Hint::FocusRefused, Surface::Mcp);
+        assert_eq!(m, MCP_FOCUS_REFUSED_HINT);
+        for s in [
+            "or_host: true",
+            "waited[].front",
+            "host",
+            "数秒空けて focus",
+        ] {
+            assert!(m.contains(s), "{s}: {m}");
+        }
+        for h in [
+            Hint::FocusHostFront,
+            Hint::FocusRefusedConsole,
+            Hint::FocusRefusedUnknown,
+        ] {
+            let m = hint(h, Surface::Mcp);
+            assert!(!m.contains("or_host"), "{h:?}: {m}");
+        }
+        for h in Hint::ALL {
+            let c = hint(h, Surface::Cli);
+            assert!(!c.contains("or_host"), "{h:?}: {c}");
         }
     }
 

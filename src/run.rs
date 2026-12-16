@@ -258,6 +258,28 @@ pub struct WaitInfo {
     /// 合う要素が `WAIT_MATCHES_CAP` を超えた (`matches` は上限の値。D-195)。真のときだけ出す
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub matches_truncated: bool,
+    /// `or_host` の前面の待ちが満たされたときの、前面になった側 (D-199)。`or_host` の無い待ちと画面の待ちでは省く
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub front: Option<WaitFront>,
+}
+
+/// `wait_for` の `or_host` で満たした側 (D-199)。対象の窓 (所有のダイアログを含む) か、ai-cu を起動した側の窓か
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitFront {
+    Target,
+    Host,
+}
+
+/// `or_host` の待ちが起動した側の前面で満たされたときの `waited[].note` (D-199)。`ok: true` を「対象が前面になった」と
+/// 読み違えないように、対象は前面でないことと次の手 (focus は人の操作の直後を断る) を書く
+pub(crate) const HOST_FRONT_NOTE: &str = "前面は ai-cu を起動した側の端末で、対象の窓は前面でない。対象を前面にするには focus を使う (人の操作の直後は user_active で断られるので、数秒空ける)";
+
+/// 前面の窓 `fg` が ai-cu を起動した側 (`host_pids`。D-055) の窓か。pid が 0 (前面が読めない、システムの窓) は数えない。
+/// wait_for の `or_host` の判定 (D-199)、focus の補助の起動と断りの分類、restore の前面の条件と `foreground_is_host`、
+/// MCP の `status` の `is_host` (前面と履歴) が共有する
+pub(crate) fn front_is_host(fg: &WindowInfo, host_pids: &[u32]) -> bool {
+    fg.pid != 0 && host_pids.contains(&fg.pid)
 }
 
 /// `waited[].matches` と `matches_truncated` を決める (D-195)。`judge_skipped` と `more` は判定の読み (`limit: 1`) の
@@ -1940,6 +1962,8 @@ struct WaitSpec<'a> {
     absent: bool,
     /// 対象の窓が前面になるまで (absent なら前面でなくなるまで) 待つ。待つ間は人のマウスで止めない (D-167)
     foreground: bool,
+    /// `foreground` に重ねて、ai-cu を起動した側の窓が前面でも満たす (D-199)
+    or_host: bool,
     /// 待つ間、名前がどれかを含む要素の名前の移り変わりを記録する (D-169)
     trace: Option<&'a [String]>,
     timeout_ms: u64,
@@ -1971,6 +1995,9 @@ impl WaitSpec<'_> {
         }
         if self.foreground {
             s.push_str(", foreground=true");
+        }
+        if self.or_host {
+            s.push_str(", or_host=true");
         }
         if let Some(t) = self.trace {
             s.push_str(&format!(", trace={t:?}"));
@@ -2041,6 +2068,9 @@ struct WaitObservation {
     more: bool,
     /// 要素だけの条件の判定の読みの `skipped` の写し (読めずに飛ばした要素の数。D-195)。ほかの条件では 0
     skipped: usize,
+    /// 前面の段で満たした側 (対象なら Target、`or_host` で起動した側なら Host。D-199)。前面の段でない回と、
+    /// 満たされなかった回は None
+    front: Option<WaitFront>,
 }
 
 impl Executor<'_> {
@@ -2680,6 +2710,7 @@ impl Executor<'_> {
                         text,
                         absent,
                         foreground,
+                        or_host,
                         trace,
                         timeout_ms,
                     } => {
@@ -2691,6 +2722,7 @@ impl Executor<'_> {
                             text: text.as_deref(),
                             absent: *absent,
                             foreground: *foreground,
+                            or_host: *or_host,
                             trace: trace.as_deref(),
                             timeout_ms: *timeout_ms,
                         };
@@ -3315,7 +3347,7 @@ impl Executor<'_> {
         let mut helper: Option<HelperOutcome> = None;
         if ctx.surface == Surface::Mcp
             && !accepted
-            && fg.as_ref().is_some_and(|f| ctx.host_pids.contains(&f.pid))
+            && fg.as_ref().is_some_and(|f| front_is_host(f, ctx.host_pids))
         {
             self.check_stop(state, ctx)?;
             let outcome = self
@@ -3343,7 +3375,7 @@ impl Executor<'_> {
             .as_ref()
             .map(|f| f.process.clone())
             .filter(|p| !p.is_empty());
-        let is_host = fg.as_ref().is_some_and(|f| ctx.host_pids.contains(&f.pid));
+        let is_host = fg.as_ref().is_some_and(|f| front_is_host(f, ctx.host_pids));
         let mut detail = helper_detail(helper.as_ref());
         detail["set_foreground"] = serde_json::json!(set_foreground);
         detail["foreground_process"] = serde_json::json!(fg_process);
@@ -4072,9 +4104,9 @@ impl Executor<'_> {
         let fg = self.desktop.foreground_window().map_err(backend_error)?;
         let front_ok = fg
             .as_ref()
-            .is_some_and(|f| f.pid != 0 && (host_pids.contains(&f.pid) || f.pid == w.info.pid));
+            .is_some_and(|f| front_is_host(f, host_pids) || (f.pid != 0 && f.pid == w.info.pid));
         if !front_ok {
-            let is_host = fg.as_ref().is_some_and(|f| host_pids.contains(&f.pid));
+            let is_host = fg.as_ref().is_some_and(|f| front_is_host(f, host_pids));
             let now = fg
                 .as_ref()
                 .map(|f| f.process.clone())
@@ -4247,13 +4279,20 @@ impl Executor<'_> {
                         None
                     },
                     // 「最初から無い」は待つ意味が無かったか、条件がアプリに見えていない合図 (D-070)。
-                    // timeout_ms 0 は「1 回だけ確かめる」と明示した使い方なので付けない
-                    note: (spec.absent && checks == 1 && spec.timeout_ms > 0)
-                        .then(|| absent_note(obs.unmet, obs.textless)),
+                    // timeout_ms 0 は「1 回だけ確かめる」と明示した使い方なので付けない。
+                    // or_host が起動した側の前面で満たされたら、対象は前面でないことと次の手 (D-199。absent とは組めない)
+                    note: if obs.front == Some(WaitFront::Host) {
+                        Some(HOST_FRONT_NOTE)
+                    } else {
+                        (spec.absent && checks == 1 && spec.timeout_ms > 0)
+                            .then(|| absent_note(obs.unmet, obs.textless))
+                    },
                     trace,
                     trace_dropped,
                     matches,
                     matches_truncated,
+                    // 満たした側は or_host を付けた待ちだけに出す (付けない呼び出しの出力を変えない。D-199)
+                    front: if spec.or_host { obs.front } else { None },
                 });
                 return Ok(());
             }
@@ -4263,6 +4302,9 @@ impl Executor<'_> {
                     // 窓はあって前面の段で満たされなかった (D-167)
                     if spec.absent {
                         "対象の窓がまだ前面".to_string()
+                    } else if spec.or_host {
+                        // 端末が前面でも起動した側に数えられないことがある (D-056) ので、「端末も」とは言い切らない (D-199)
+                        "対象の窓も、ai-cu を起動した側と分かっている窓も前面でない".to_string()
                     } else {
                         "対象の窓が前面でない".to_string()
                     }
@@ -4282,6 +4324,14 @@ impl Executor<'_> {
                 // 窓の段で満たされなかったときだけ、名指しの範囲を足す (15 の hint は画面の待ちと共有なので変えない。D-139)
                 if obs.unmet == "window" {
                     message.push_str(&format!("。{NAMED_WINDOW_SCOPE_NOTE}"));
+                }
+                // or_host の前面の段で切れたら、端末が満たさなかったわけを足す (D-199)
+                if obs.unmet == "foreground" && spec.or_host {
+                    message.push_str(if ctx.host_pids.is_empty() {
+                        "。ai-cu を起動した側を特定できないので、端末が前面でも満たされない"
+                    } else {
+                        "。端末が前面なのに満たされないなら、その端末は起動した側に数えられていないので、or_host では待てない"
+                    });
                 }
                 // 一致した要素が値を持たないだけなら、その数と名前の変化の待ち方を足す (unmet は text。D-154)
                 if obs.textless > 0 {
@@ -4345,6 +4395,7 @@ impl Executor<'_> {
             textless: 0,
             more: false,
             skipped: 0,
+            front: None,
         };
         let Some(w) = self.find_wait_window(spec, ctx)? else {
             return Ok(no_window());
@@ -4353,19 +4404,30 @@ impl Executor<'_> {
         // 前面の段 (D-167)。要素は読まない。所有のダイアログが前面でも前面と数える (ダイアログ自身の許可は掛けず、
         // 結果に出すのは対象の窓だけ)
         if spec.foreground {
-            let present = self
+            // 対象を先に見る。対象でなく or_host なら、起動した側の窓が前面かを見る (D-199)。
+            // 対象の窓が無い・最小化の回は上で「無い」に落ちるので、端末が前面でも満たさない
+            let front = self
                 .desktop
                 .foreground_window()
                 .map_err(backend_error)?
-                .is_some_and(|fg| self.front_is(&fg, &w.info));
+                .and_then(|fg| {
+                    if self.front_is(&fg, &w.info) {
+                        Some(WaitFront::Target)
+                    } else if spec.or_host && front_is_host(&fg, ctx.host_pids) {
+                        Some(WaitFront::Host)
+                    } else {
+                        None
+                    }
+                });
             return Ok(WaitObservation {
-                present,
+                present: front.is_some(),
                 unmet: "foreground",
                 window: Some(w),
                 element: None,
                 textless: 0,
                 more: false,
                 skipped: 0,
+                front,
             });
         }
         // 要素だけの条件か (満たした回に合う要素を数えるか) は `element_query` の Some / None で決める (D-195)
@@ -4399,6 +4461,7 @@ impl Executor<'_> {
                 textless: 0,
                 more: false,
                 skipped: 0,
+                front: None,
             });
         };
         // 読む直前に閉じられた (absent でダイアログが消えるのを待つときの競合) なら、その回は「無い」
@@ -4431,6 +4494,7 @@ impl Executor<'_> {
             textless,
             more: counts && found.truncated,
             skipped: if counts { found.skipped } else { 0 },
+            front: None,
         })
     }
 
@@ -4854,6 +4918,7 @@ impl Executor<'_> {
                 trace_dropped: None,
                 matches: None,
                 matches_truncated: false,
+                front: None,
             });
             return Ok(());
         }
@@ -16479,6 +16544,7 @@ mod tests {
             text: None,
             absent: false,
             foreground: false,
+            or_host: false,
             trace: Some(&names),
             timeout_ms: 5000,
         };
@@ -17514,6 +17580,234 @@ mod tests {
         let e = r.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
         assert!(e.message.contains("最大実行時間"), "{}", e.message);
+    }
+
+    // --- 起動した側の端末が前面でも満たす wait_for の or_host (D-199) ---
+
+    fn or_host_wait(timeout_ms: u64) -> String {
+        wait_json(r#","foreground":true,"or_host":true"#, timeout_ms)
+    }
+
+    /// 前面が起動した側の窓なら最初の判定で満たされる。front は host、note は次の手、窓は対象。
+    /// 端末の題名もプロセス名も出さず、何も送らず、前面も変えない
+    #[test]
+    fn wait_for_or_host_met_by_host_front() {
+        let world = wait_world().shared();
+        let report = exec_on(
+            &world,
+            &mut StopSet::new(),
+            &script(&or_host_wait(1000)),
+            &[TERMINAL_PID],
+            Surface::Cli,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let wi = &report.waited[0];
+        assert_eq!(wi.checks, 1);
+        assert_eq!(wi.front, Some(WaitFront::Host));
+        assert_eq!(wi.note, Some(HOST_FRONT_NOTE));
+        assert_eq!(wi.window.as_ref().map(|w| w.hwnd), Some(0x20));
+        let v = serde_json::to_value(&report).unwrap();
+        assert_eq!(v["waited"][0]["front"], "host", "{v}");
+        let text = v.to_string();
+        assert!(!text.contains("Zed.exe"), "{text}");
+        assert!(!text.contains(&terminal().title), "{text}");
+        let w = world.borrow();
+        assert!(w.sent.is_empty());
+        assert!(w.focus_calls.is_empty(), "前面は変えない");
+        assert_eq!(w.ui_element_calls, 0, "要素は読まない");
+    }
+
+    /// 前面が対象なら front は target で、note のキーは無い (起動した側が分かっていても対象を先に見る)
+    #[test]
+    fn wait_for_or_host_met_by_target_front() {
+        let mut w = wait_world();
+        w.foreground = Some(notepad_front());
+        let world = w.shared();
+        let report = exec_on(
+            &world,
+            &mut StopSet::new(),
+            &script(&or_host_wait(1000)),
+            &[TERMINAL_PID],
+            Surface::Cli,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.waited[0].front, Some(WaitFront::Target));
+        let v = serde_json::to_value(&report).unwrap();
+        assert_eq!(v["waited"][0]["front"], "target", "{v}");
+        assert!(v["waited"][0].get("note").is_none(), "{v}");
+    }
+
+    /// or_host の無い前面の待ちは今どおり: 前面が起動した側でも 15。対象が前面で満たしても front のキーを出さない
+    #[test]
+    fn wait_for_foreground_without_or_host_ignores_host_front() {
+        let world = wait_world().shared();
+        let e = exec_on(
+            &world,
+            &mut StopSet::new(),
+            &script(&fg_wait(0)),
+            &[TERMINAL_PID],
+            Surface::Cli,
+        )
+        .unwrap_err();
+        assert_eq!(wait_timeout(&e)["unmet"], "foreground");
+        assert!(e.message.contains("対象の窓が前面でない"), "{}", e.message);
+        assert!(!e.message.contains("or_host"), "{}", e.message);
+        let mut w = wait_world();
+        w.foreground = Some(notepad_front());
+        let world = w.shared();
+        let report = exec_on(
+            &world,
+            &mut StopSet::new(),
+            &script(&fg_wait(0)),
+            &[TERMINAL_PID],
+            Surface::Cli,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.waited[0].front, None);
+        let v = serde_json::to_value(&report).unwrap();
+        assert!(v["waited"][0].get("front").is_none(), "{v}");
+    }
+
+    /// 前面が無関係なアプリから 2 回目の判定で起動した側に移る: checks 2、elapsed_ms は 1 回分の間隔
+    #[test]
+    fn wait_for_or_host_polls_until_host_returns() {
+        let mut w = wait_world();
+        w.foreground = Some(chrome());
+        w.foreground_after_reads = Some((1, Some(terminal())));
+        let world = w.shared();
+        let report = exec_on(
+            &world,
+            &mut StopSet::new(),
+            &script(&or_host_wait(5000)),
+            &[TERMINAL_PID],
+            Surface::Cli,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let wi = &report.waited[0];
+        assert_eq!((wi.checks, wi.elapsed_ms), (2, 250));
+        assert_eq!(wi.front, Some(WaitFront::Host));
+    }
+
+    /// 無関係なアプリ、前面なし、pid 0 の前面 (host_pids に 0 があっても) では満たさない。15 で unmet は
+    /// foreground、message は or_host の文と端末が数えられていない場合の 1 文、hint は前面の待ちの文
+    #[test]
+    fn wait_for_or_host_not_met_by_other_app_or_pid_zero() {
+        let mut pid0 = terminal();
+        pid0.pid = 0;
+        let cases: [(&str, Option<WindowInfo>, Vec<u32>); 3] = [
+            ("別のアプリ", Some(chrome()), vec![TERMINAL_PID]),
+            ("前面なし", None, vec![TERMINAL_PID]),
+            ("pid 0", Some(pid0), vec![0]),
+        ];
+        for (label, fg, hosts) in cases {
+            let mut w = wait_world();
+            w.foreground = fg;
+            let world = w.shared();
+            let e = exec_on(
+                &world,
+                &mut StopSet::new(),
+                &script(&or_host_wait(0)),
+                &hosts,
+                Surface::Cli,
+            )
+            .unwrap_err();
+            let d = wait_timeout(&e).clone();
+            assert_eq!(d["unmet"], "foreground", "{label}: {d}");
+            for want in [
+                "起動した側と分かっている窓も前面でない",
+                "起動した側に数えられていない",
+                "or_host=true",
+            ] {
+                assert!(e.message.contains(want), "{label}: {}", e.message);
+            }
+            assert_eq!(
+                e.hint.as_deref(),
+                Some(crate::hint::hint(Hint::ForegroundWait, Surface::Cli)),
+                "{label}"
+            );
+        }
+    }
+
+    /// 対象の窓が無い・最小化なら、起動した側が前面でも満たさず今どおり unmet は window
+    #[test]
+    fn wait_for_or_host_missing_window_is_unmet_window() {
+        let mut gone = World::new();
+        gone.foreground = Some(terminal());
+        let mut minimized = wait_world();
+        minimized.top[0].minimized = true;
+        for (label, w) in [("無い", gone), ("最小化", minimized)] {
+            let world = w.shared();
+            let e = exec_on(
+                &world,
+                &mut StopSet::new(),
+                &script(&or_host_wait(0)),
+                &[TERMINAL_PID],
+                Surface::Cli,
+            )
+            .unwrap_err();
+            assert_eq!(wait_timeout(&e)["unmet"], "window", "{label}");
+            assert_eq!(e.hint, None, "{label}");
+        }
+    }
+
+    /// 起動した側を特定できない (host_pids が空) なら断らずに待ち、15 の message に特定できないことを書く
+    #[test]
+    fn wait_for_or_host_says_when_host_is_unknown() {
+        let world = wait_world().shared();
+        let e = exec_on(
+            &world,
+            &mut StopSet::new(),
+            &script(&or_host_wait(0)),
+            &[],
+            Surface::Cli,
+        )
+        .unwrap_err();
+        assert_eq!(wait_timeout(&e)["unmet"], "foreground");
+        assert!(e.message.contains("特定できない"), "{}", e.message);
+        assert!(!e.message.contains("数えられていない"), "{}", e.message);
+    }
+
+    /// 起動した側の前面で満たした後に入力が続いても、前面のガードが今どおり 7 で断り、何も送らない
+    #[test]
+    fn wait_for_or_host_then_input_is_refused_on_host() {
+        let world = wait_world().shared();
+        let s = script(&format!(
+            r#"{},{{"type":"key","keys":"ctrl+s"}}"#,
+            or_host_wait(1000)
+        ));
+        let e = exec_on(
+            &world,
+            &mut StopSet::new(),
+            &s,
+            &[TERMINAL_PID],
+            Surface::Cli,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.kind.exit_code(), 7);
+        assert_eq!(e.action_index, Some(1), "{e}");
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// 待つ間に人がカーソルを動かしても 6 にならず、起動した側に戻った回で満たす (D-167 と同じ待ちの輪)
+    #[test]
+    fn wait_for_or_host_is_not_stopped_by_user_mouse() {
+        let mut w = wait_world();
+        w.foreground = Some(chrome());
+        w.cursor_moves_after_reads = vec![(2, FAR)];
+        w.foreground_after_reads = Some((2, Some(terminal())));
+        let world = w.shared();
+        let report = exec_on(
+            &world,
+            &mut StopSet::new(),
+            &script(&or_host_wait(5000)),
+            &[TERMINAL_PID],
+            Surface::Cli,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.waited[0].checks, 3);
+        assert_eq!(report.waited[0].front, Some(WaitFront::Host));
+        assert_eq!(world.borrow().cursor_reads, 2, "待つ間はカーソルを読まない");
     }
 
     // --- 画面の待ち (wait_stable / wait_change。D-081) ---

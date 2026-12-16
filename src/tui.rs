@@ -2527,6 +2527,7 @@ pub fn action_summary(a: &Action) -> String {
             text,
             absent,
             foreground,
+            or_host,
             trace,
             ..
         } => {
@@ -2556,6 +2557,9 @@ pub fn action_summary(a: &Action) -> String {
             }
             if *foreground {
                 s.push_str(" foreground");
+            }
+            if *or_host {
+                s.push_str(" or_host");
             }
             if *absent {
                 s.push_str(" absent");
@@ -7315,6 +7319,7 @@ mod tests {
             text: None,
             absent: true,
             foreground: false,
+            or_host: false,
             trace: None,
             timeout_ms: 0,
         };
@@ -7371,6 +7376,15 @@ mod tests {
         assert_eq!(
             action_summary(&fg.actions[0]),
             "wait_for notepad.exe foreground absent"
+        );
+        // 起動した側の前面でも満たす待ち (D-199) は foreground の次に or_host
+        let oh = crate::script::Script::from_json(
+            r#"{"version":1,"actions":[{"type":"wait_for","process":"notepad.exe","foreground":true,"or_host":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            action_summary(&oh.actions[0]),
+            "wait_for notepad.exe foreground or_host"
         );
         // 名前の記録 (D-169) は末尾に語の個数だけ
         let tr = crate::script::Script::from_json(
