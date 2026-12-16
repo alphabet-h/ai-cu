@@ -468,6 +468,10 @@ pub enum Action {
         /// 待つ間は人のマウスで止めない (D-167)
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         foreground: bool,
+        /// `foreground: true` に重ねると、対象の窓か、ai-cu を起動した側 (端末) のどちらかが前面になれば満たす。
+        /// どちらだったかは結果の `waited[].front` (`target` / `host`)。`foreground` が要り、`absent` とは組めない (D-199)
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        or_host: bool,
         /// 待つ間、名前がどれかを含む (大文字小文字を無視) 要素の名前の移り変わりを時刻つきで記録する
         /// (1〜8 個、各 1〜100 文字)。省略すると記録しない (D-169)
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -884,6 +888,8 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             element,
             text,
             foreground,
+            or_host,
+            absent,
             trace,
             timeout_ms,
             ..
@@ -896,6 +902,13 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                     "wait_for の foreground は element / text と一緒に使えない (窓の前面だけを待つ)"
                         .into(),
                 );
+            }
+            // 起動した側の端末が前面でも満たす (D-199)。意味があるのは前面の待ちだけで、absent との組は読み違えやすい
+            if *or_host && !*foreground {
+                return Some("wait_for の or_host は foreground: true と一緒に使う".into());
+            }
+            if *or_host && *absent {
+                return Some("wait_for の or_host は absent と一緒に使えない".into());
             }
             if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
                 return Some("wait_for の title は省略するか、空でない文字列にする".into());
@@ -1932,6 +1945,7 @@ mod tests {
                 text: None,
                 absent: false,
                 foreground: false,
+                or_host: false,
                 trace: None,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
                 hwnd: None,
@@ -1951,6 +1965,7 @@ mod tests {
                 text: Some("保存しました".into()),
                 absent: true,
                 foreground: false,
+                or_host: false,
                 trace: None,
                 timeout_ms: 500,
                 hwnd: None,
@@ -1990,6 +2005,7 @@ mod tests {
             text: None,
             absent: false,
             foreground: false,
+            or_host: false,
             trace: None,
             timeout_ms: 100,
             hwnd: None,
@@ -2304,6 +2320,7 @@ mod tests {
                 text: None,
                 absent: false,
                 foreground: true,
+                or_host: false,
                 trace: None,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
                 hwnd: None,
@@ -2340,6 +2357,73 @@ mod tests {
         assert!(shape_issue(&parse(r#","absent":true"#)).is_none());
     }
 
+    /// wait_for の or_host (D-199): foreground と一緒に読め、false はシリアライズに出さない
+    #[test]
+    fn script_wait_for_or_host_parses_and_skips_false_in_output() {
+        let s = Script::from_json(
+            r#"{"version":1,"actions":[{"type":"wait_for","process":"notepad.exe","foreground":true,"or_host":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.actions[0],
+            Action::WaitFor {
+                process: "notepad.exe".into(),
+                title: None,
+                element: None,
+                text: None,
+                absent: false,
+                foreground: true,
+                or_host: true,
+                trace: None,
+                timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
+                hwnd: None,
+            }
+        );
+        assert!(shape_issue(&s.actions[0]).is_none());
+        let v = serde_json::to_value(&s.actions[0]).unwrap();
+        assert_eq!(v["or_host"], true);
+        let mut off = s.actions[0].clone();
+        if let Action::WaitFor { or_host, .. } = &mut off {
+            *or_host = false;
+        }
+        let v = serde_json::to_value(&off).unwrap();
+        assert!(v.get("or_host").is_none(), "{v}");
+        assert_eq!(v["foreground"], true, "{v}");
+    }
+
+    /// wait_for の or_host (D-199) は foreground: true が要り、absent とは組めない (文を照らす)
+    #[test]
+    fn script_wait_for_or_host_requires_foreground_and_rejects_absent() {
+        let parse = |fields: &str| {
+            Script::from_json(&format!(
+                r#"{{"version":1,"actions":[{{"type":"wait_for","process":"notepad.exe"{fields}}}]}}"#
+            ))
+            .unwrap()
+            .actions
+            .remove(0)
+        };
+        for fields in [
+            r#","or_host":true"#,
+            r#","foreground":false,"or_host":true"#,
+        ] {
+            assert_eq!(
+                shape_issue(&parse(fields)).as_deref(),
+                Some("wait_for の or_host は foreground: true と一緒に使う"),
+                "{fields}"
+            );
+        }
+        assert_eq!(
+            shape_issue(&parse(r#","foreground":true,"absent":true,"or_host":true"#)).as_deref(),
+            Some("wait_for の or_host は absent と一緒に使えない")
+        );
+        // foreground の無い absent との組は、foreground が要るほうの文で断る
+        assert_eq!(
+            shape_issue(&parse(r#","absent":true,"or_host":true"#)).as_deref(),
+            Some("wait_for の or_host は foreground: true と一緒に使う")
+        );
+        assert!(shape_issue(&parse(r#","foreground":true,"or_host":true"#)).is_none());
+    }
+
     /// wait_for の trace (D-169): 語の配列が順に読め、無ければシリアライズに trace が出ない
     #[test]
     fn script_wait_for_trace_parses_and_skips_none_in_output() {
@@ -2356,6 +2440,7 @@ mod tests {
                 text: None,
                 absent: false,
                 foreground: false,
+                or_host: false,
                 trace: Some(vec!["生成中".into(), "エンジン".into()]),
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
                 hwnd: None,
@@ -2383,6 +2468,7 @@ mod tests {
             text: None,
             absent: false,
             foreground,
+            or_host: false,
             trace: Some(trace),
             timeout_ms: 100,
             hwnd: None,

@@ -1034,6 +1034,7 @@ fn arb_action() -> BoxedStrategy<Action> {
             text: None,
             absent: false,
             foreground: false,
+            or_host: false,
             trace: None,
             timeout_ms,
             hwnd: None,

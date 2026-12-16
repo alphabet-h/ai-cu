@@ -44,7 +44,7 @@ use crate::jsonrpc::{
     UNSUPPORTED_PROTOCOL_VERSION, error_response, id_of, parse_line, parse_message, response,
 };
 use crate::policy::Policy;
-use crate::run::ImageWriter;
+use crate::run::{ImageWriter, front_is_host};
 use crate::runner::{DeviceFactory, InputSession, load_policy, require_dpi, sentinel_paths};
 use crate::script::{
     Action, ActionKind, Button, ClickModifier, DEFAULT_DRAG_MS, DEFAULT_DRAG_STEPS,
@@ -1556,7 +1556,8 @@ struct HistoryEntry {
 }
 
 /// 前面と履歴の窓の判定 (D-166): (allowed, is_host)。撮影か実入力のどちらかが有効 (`enabled`) で、
-/// 窓の許可を通り、起動した側でないときだけ allowed。`status` の前面と履歴の両方がここを通る
+/// 窓の許可を通り、起動した側でないときだけ allowed。`status` の前面と履歴の両方がここを通る。
+/// is_host は wait_for の `or_host` と focus と同じ判定 (`front_is_host`。D-199)
 fn window_flags(
     policy: &Policy,
     enabled: bool,
@@ -1564,7 +1565,7 @@ fn window_flags(
     host_pids: &[u32],
 ) -> (bool, bool) {
     let allowed = enabled && window_allowed(policy, info, host_pids);
-    let is_host = host_pids.contains(&info.pid);
+    let is_host = front_is_host(info, host_pids);
     (allowed, is_host)
 }
 
@@ -2396,6 +2397,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         text: a.text,
                         absent: a.absent,
                         foreground: a.foreground,
+                        or_host: false,
                         trace: a.trace,
                         timeout_ms: a.timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
                         hwnd: a.hwnd,
