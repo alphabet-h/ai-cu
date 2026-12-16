@@ -2479,6 +2479,28 @@ mod tests {
         assert!(!guide_summary().contains(&format!("--timeout-ms {n}")));
     }
 
+    /// 全文の wait_for の foreground の行は、起動した側の端末が前面でも満たす `or_host: true` と、
+    /// 満たした側の `waited[].front`、host なら数秒空けて focus をやり直すこと、裏で回す CLI の待ちに
+    /// `--or-host` も付けることを書く。focus の `refused_other_app` の次の手はこの行と MCP の hint に任せ、
+    /// 要点版 (上限のほぼ上限) には入れない (D-199)
+    #[test]
+    fn guide_full_says_how_to_wait_for_host_front() {
+        let line = GUIDE
+            .lines()
+            .find(|l| l.contains("`foreground: true`") && l.contains("前面になるまで待つ"))
+            .expect("wait_for の foreground の行がある");
+        for needle in [
+            "`or_host: true`",
+            "`--or-host` も付ける",
+            "`waited[].front`",
+            "数秒空けて focus",
+            "起動した側に数えられていない",
+        ] {
+            assert!(line.contains(needle), "{needle}: {line}");
+        }
+        assert!(!guide_summary().contains("or_host"));
+    }
+
     /// 全文の「一手ずつ操作する (押して、撮る)」の節は、操作で OS が開いた許可の外の窓を `windows` の
     /// `foreground` の `class` で確かめることを 1 行で言う。要点版には入れない (D-187)
     #[test]
@@ -2616,10 +2638,13 @@ mod tests {
         assert!(line.contains("`waited[].trace`"), "{line}");
         assert!(line.contains("完了の印"), "{line}");
         assert!(
-            GUIDE.contains("`foreground`、`trace`、`timeout_ms`"),
+            GUIDE.contains("`foreground`、`or_host`、`trace`、`timeout_ms`"),
             "{GUIDE}"
         );
-        assert!(GUIDE.contains("[--foreground] [--trace NAME]"), "{GUIDE}");
+        assert!(
+            GUIDE.contains("[--foreground] [--or-host] [--trace NAME]"),
+            "{GUIDE}"
+        );
         let s = guide_summary();
         assert!(!s.lines().any(|l| l == line), "要点版に入っている: {line}");
         assert!(!s.contains("error.detail.trace"), "{s}");
