@@ -70,6 +70,8 @@ release のパスと読まない (検証済みのパスと言えない)。包み
 <# … #>) があれば、コメントを読み飛ばす分け方も足して読み、
 エスケープした区切りの分け方と重ねた分け方も足す (`echo a # it's<改行>ai-cu run … # it's` のコメントの中の引用符で
 対がずれる形。行の継続の判定も同じコメントの判定を使う)。緩めは分け方ごとに、その分け方の段と繋ぎで決める (D-202)。
+PowerShell は単独の CR (CR LF の CR を除く) を改行と同じに読む (文の切れ目、行のコメントの終わり、バッククォートの後ろの
+継続) ので、単独の CR があれば、改行に替えた字も読み、どれかで起動が見つかれば止める。道具を問わない (D-203)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python だけ。D-192)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -189,6 +191,7 @@ OPENERS = ("`", "$(", "(", "{")
 SEP_CHARS = ";&|(){}`"  # 段の区切りの 1 字 (改行と $( を除く)。_scan・NAIVE_SEP・ESC_SEP はこれから組む (D-200)
 NAIVE_SEP = re.compile("([" + re.escape(SEP_CHARS) + r"\n]|\$\()")
 DRIVE_ABS = re.compile(r"^[A-Za-z]:[\\/]")
+LONE_CR = re.compile(r"\r(?!\n)")  # 単独の CR (CR LF の CR を除く)。PowerShell は改行と同じに読む (_cr_variants。D-203)
 BLANKS = " \t\r\n"  # 語の切れ目 (shlex と同じ集合。D-197)
 WORD_HEAD = BLANKS + ";&|()<>`"  # この字の直後の # は bash の語の頭 (コメントの読みの "word"。D-202)
 COMMENT_MODES = ("word", "any")  # コメントの読みの 2 つ (_comment_start。D-202)
@@ -472,7 +475,9 @@ def _strip_fd_dup(command):
 
 
 def _prepare(command):
-    """段の判定の前処理。PowerShell は単独の CR でも文を分ける (_scan は分けない) ので、CR があれば None。"""
+    """段の判定の前処理。PowerShell は単独の CR でも文を分ける (_scan は分けない) ので、CR があれば None。
+    CR LF の CR も含めて、CR があれば緩めない (LONE_CR より広い。CR LF の緩めは D-203 の範囲の外で、変えるなら別の判断)。
+    段の読みは、単独の CR を改行に替えた字も読む (_cr_variants。D-203)。"""
     if "\r" in command:
         return None
     return _strip_fd_dup(command)
@@ -866,6 +871,16 @@ def _cargo_run_args(rest, relax=False, tool=None):
     return prog if prog is not None else pos
 
 
+def _cr_variants(command):
+    """読む文字列の並び: 元の字と、単独の CR (CR LF の CR を除く) があれば、それを改行に替えた字 (D-203)。
+    PowerShell は単独の CR を改行と同じに読む (文の切れ目・行のコメントの終わり・バッククォートの後ろの行の継続)。
+    段の走査と行の継続とコメントの読みは改行だけを見るので、替えた字も読み、どれかで起動が見つかれば止める。
+    道具を問わず足す (bash は CR を語の字と読むので厳しくなるだけ。シェルの中の PowerShell も同じ再帰で読む)。
+    元の字の読みも残すので、バッククォート + 単独の CR の継続の後ろの安全な印 (`` … run a.json `<CR>--dry-run ``) では
+    今までどおり通らない (元の字の読みがバッククォートを開きと読んで止める。偽陽性)。"""
+    return [command, LONE_CR.sub("\n", command)] if LONE_CR.search(command) else [command]
+
+
 def _join_continuations(command, tool):
     """行の継続を道具の規則で消し、読む文字列のリストを返す (D-193)。引用符の開閉を決められれば、そのシェルが消す
     場所 (CONT_RULES の状態) でだけ消した 1 つ。決められなければ、全体で消したものと消さないものの 2 つ
@@ -968,13 +983,14 @@ def invocations(command, depth=0, tool=None, open_tail=False):
     'release' は検証済みの release ビルドのパスからの起動 (D-051)。tool は Bash / PowerShell などの道具の名前
     (シェルの中は、そのシェルの道具で読み直す。D-193)。open_tail は、シェルの中身の最後の段の後ろが開きだった印 (D-194)。
     行の継続の読みごとに、語の読み (_token_readings) ごとに読み、見つかった起動をすべて足す (D-197)。
-    置き換えを畳んだ読み (_folded_invocations) も足す (D-198)。"""
+    置き換えを畳んだ読み (_folded_invocations) も足す (D-198)。単独の CR を改行に替えた字も読む (_cr_variants。D-203)。"""
     if depth == 0:
         _MEMO.clear()
     key = (command, depth, tool, open_tail)
     if key not in _MEMO:
         found = []
-        for text in _join_continuations(command or "", tool):
+        texts = dict.fromkeys(t for v in _cr_variants(command or "") for t in _join_continuations(v, tool))
+        for text in texts:
             for mode in _token_readings(text):
                 found.extend(_invocations_in(text, depth, tool, open_tail, mode))
             found.extend(_folded_invocations(text, depth, tool, open_tail))
