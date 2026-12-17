@@ -1568,6 +1568,60 @@ class WordForms(unittest.TestCase):
                 self.assertLess(time.time() - t0, 5.0)
 
 
+class LoneCarriageReturn(unittest.TestCase):
+    """PowerShell は単独の CR (CR LF の CR を除く) を改行と同じに読む (文の切れ目、行のコメントの終わり、バッククォートの
+    後ろの継続)。単独の CR を改行に替えた字も読み、どれかで起動が見つかれば止める。道具を問わない (bash では CR は語の字
+    なので、Bash と Monitor の形は厳しくなる側の偽陽性)。CR LF の CR は替えない (D-203)。"""
+
+    D = "target/debug/ai-cu.exe run a.json"
+    R = "target/release/ai-cu.exe run a.json"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def test_denied(self):
+        cases = [
+            ("PowerShell", "echo a\r" + self.D),
+            ("PowerShell", "echo a # it's\r" + self.D + " # it's"),  # 行のコメントは CR で終わる
+            ("PowerShell", "echo a\r\r" + self.D),
+            ("PowerShell", "echo # it's\rX=a\\;b " + self.D),  # D-200 と D-202 との重なり
+            ("PowerShell", "echo a\r" + self.R),  # opt-in が無ければ release も止める
+            ("PowerShell", "echo a <# x\r" + self.D + " #>"),  # PowerShell はコメントと読む (偽陽性。LF の形と同じ)
+            ("Bash", "echo a\r" + self.D),  # bash は CR を語の字と読む (偽陽性)
+            ("Monitor", "echo a\r" + self.D),
+            (None, "echo a\r" + self.D),
+            ("Bash", 'powershell -Command "echo a\r' + self.D + '"'),  # シェルの中の PowerShell
+            # bash はコメントの中の CR を語の字と読み、--dry-run までコメントに入る。止めるのは元の字の読みだけ (元の字も読む)
+            ("Bash", self.D + ' #"\r" --dry-run'),
+            ("Monitor", self.D + " #'\r' --dry-run"),
+        ]
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertTrue(g.violation(cmd, environ={}, tool=tool), cmd)
+        cmd = "echo a\r" + self.D
+        self.assertIsNotNone(g.decide(event(cmd, tool="PowerShell"), environ={}))
+
+    def test_allowed(self):
+        cases = [
+            "echo 'a\r" + self.D + "'",  # 引用符の中の CR は文を分けない
+            "echo a <# " + self.D + "\r #>",  # 複数行のコメントの中
+            "echo a\rtarget/debug/ai-cu.exe shot --out x.png",
+            "echo a\r" + self.D + " --dry-run",
+            self.D + " `\r\n--dry-run",  # CR LF の継続 (CR LF の CR は替えない)
+            "echo a\r\necho b",
+        ]
+        for cmd in cases:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(g.violation(cmd, environ={}, tool="PowerShell"), cmd)
+
+    def test_opt_in(self):
+        cmd = "echo a\r" + self.R
+        self.assertFalse(g.violation(cmd, environ=self.OPTED, tool="PowerShell"), cmd)
+
+    def test_variants(self):
+        self.assertEqual(g._cr_variants("a\r\nb"), ["a\r\nb"])
+        self.assertEqual(g._cr_variants("a\rb\r\nc"), ["a\rb\r\nc", "a\nb\r\nc"])
+        self.assertEqual(g._cr_variants("ab"), ["ab"])
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""
