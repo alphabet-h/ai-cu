@@ -44,7 +44,8 @@ python の引数のうち、ai-cu という名前のフォルダ (リポジト�
 前の段があるコマンド、パイプや & の繋ぎ、相対のパス、シェルの中の段では今までどおり止める。D-165、D-192)。
 段は `2>&1` などの記述子の写しを取り除いてから分ける (D-192)。
 引用符の開閉を字面から決められない形 (閉じていない引用符、エスケープした引用符 \\" \\' `" `'、bash の $'…') は、
-推測せず引用符を無視して全部の区切りで分け、1 段と先頭の段の緩めは当てない (D-193)。PowerShell が引用符として読む
+推測せず引用符を無視して全部の区切りで分ける分け方と近似の走査で読み、その 2 つには 1 段と先頭の段の緩めを当てない
+(D-193。下のコメントの読みは、その読みの厳密な走査で決める。D-202)。PowerShell が引用符として読む
 Unicode の引用符 (‘ ’ “ ” など) も同じ。行の継続は道具ごとに読む: PowerShell はバッククォート + 改行 (引用符の外)、
 Bash と Monitor は \\ + 改行 (引用符の外と二重引用符の中)。どちらも直前のエスケープの字が奇数のときだけ。
 シェルの中 (bash -c、powershell -Command) は、そのシェルの規則で読み直す (D-193)。
@@ -64,7 +65,11 @@ release のパスと読まない (検証済みのパスと言えない)。包み
 起動が見つかれば止める (`X="$(pwd)/t" ai-cu ...`、`bash -c "cd $(pwd) && ai-cu ..."`。D-198)。
 エスケープした区切りの字 (\\; \\| `; など) があれば、そこで切らない分け方も足して読み、どれかで起動が見つかれば止める
 (`X=a\\;b ai-cu run ...`。足した分け方の 1 段と先頭の段の緩めは、その分け方の段と繋ぎで決め直す。引用符の開閉を
-決められない形では当てない。D-200)。
+決められない形では当てない (コメントを重ねた分け方は、コメントの読みの厳密な走査で決める。D-202)。D-200)。
+引用符の外のコメント (# から行末。bash の語の頭の # だけを読む分け方と、直前の字を問わない分け方の 2 つ。PowerShell の
+<# … #>) があれば、コメントを読み飛ばす分け方も足して読み、
+エスケープした区切りの分け方と重ねた分け方も足す (`echo a # it's<改行>ai-cu run … # it's` のコメントの中の引用符で
+対がずれる形。行の継続の判定も同じコメントの判定を使う)。緩めは分け方ごとに、その分け方の段と繋ぎで決める (D-202)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python だけ。D-192)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -185,6 +190,8 @@ SEP_CHARS = ";&|(){}`"  # 段の区切りの 1 字 (改行と $( を除く)。_s
 NAIVE_SEP = re.compile("([" + re.escape(SEP_CHARS) + r"\n]|\$\()")
 DRIVE_ABS = re.compile(r"^[A-Za-z]:[\\/]")
 BLANKS = " \t\r\n"  # 語の切れ目 (shlex と同じ集合。D-197)
+WORD_HEAD = BLANKS + ";&|()<>`"  # この字の直後の # は bash の語の頭 (コメントの読みの "word"。D-202)
+COMMENT_MODES = ("word", "any")  # コメントの読みの 2 つ (_comment_start。D-202)
 # エスケープの読み (D-197)。エスケープの字の集合は ESCAPES の 1 か所
 _ESC = "[" + re.escape(ESCAPES) + "]"
 ESC_BEFORE = re.compile(_ESC + r"[\s'\"]")  # エスケープで語の切れ目や引用符の読みが変わりうる
@@ -277,7 +284,19 @@ def _naive_split(command):
     return [(parts[i], parts[i + 1] if i + 1 < len(parts) else None) for i in range(0, len(parts), 2)]
 
 
-def _quote_states(command, strict=True, escape=False, ansi=False):
+def _comment_start(command, i, mode="any"):
+    """位置 i の字が、引用符の外ならコメントを始めるか: "block" (PowerShell の <# から #> まで。位置を問わない)、"line"
+    (# から行末まで)、None。mode が "word" なら # は bash の語の頭 (文字列の頭か、直前が WORD_HEAD) だけ、"any" なら
+    直前の字を問わない (PowerShell は式の中なら ] や変数名の直後の # もコメントにする)。2 つを別の読みにするのは、
+    "any" だけだと語の途中の # (a#b、URL) から行末を捨て、その後ろの起動を見失うため。どちらも読みを足す側の判定 (D-202)。"""
+    if command.startswith("<#", i):
+        return "block"
+    if command[i] != "#":
+        return None
+    return "line" if mode == "any" or i == 0 or command[i - 1] in WORD_HEAD else None
+
+
+def _quote_states(command, strict=True, escape=False, ansi=False, comments=False):
     """各位置の字を読む前の引用符の状態 (None・'・") の並び。段を分ける引用符の走査はここ 1 か所
     (D-193。語を分ける走査は _tokens (D-197)、置き換えの入れ子の走査は _fold_substitutions (D-198))。
     開閉を字面から決められない形は None: 閉じていない引用符、エスケープした引用符 (引用符の外の \\" \\' `" `'、
@@ -289,14 +308,29 @@ def _quote_states(command, strict=True, escape=False, ansi=False):
     引用符で D-192 までの読みが閉じないときのため。D-193)。エスケープした区切りで切らない段の走査 (_scan の keep_escaped。
     D-200) も、この escape の読みの状態を使う。
     ansi が真なら (strict は偽として) 引用符の外の $' を bash の ANSI-C の引用と読み、その中では \\ が次の 1 字を読み飛ばす
-    (`X=$'a\\';b' ai-cu run` の \\' で閉じない。D-201)。状態は普通の単引用符と同じ ' で返す。"""
-    if strict and not escape and not ansi and any(ch in UNICODE_QUOTES for ch in command):
+    (`X=$'a\\';b' ai-cu run` の \\' で閉じない。D-201)。状態は普通の単引用符と同じ ' で返す。
+    comments が "word" か "any" なら (COMMENT_MODES)、引用符の外のコメント (_comment_start のその mode) の字の状態を "#" で返し、その中の引用符・エスケープの字は
+    読まない (`echo a # it's<改行>ai-cu run … # it's` の ' を対にしない。D-202)。行のコメントの終わりの改行は None。
+    Unicode の引用符も、厳密な走査 (strict) のコメントの読みでは、コメントの中のものは見ず、コメントの外にあるときだけ None を返す。"""
+    if strict and not escape and not ansi and not comments and any(ch in UNICODE_QUOTES for ch in command):
         return None
     strict = strict and not escape and not ansi
-    states, q, n, skip, dollar = [], None, len(command), False, False
+    states, q, n, skip, dollar, rem, start = [], None, len(command), False, False, None, 0
     for i, c in enumerate(command):
         nxt = command[i + 1] if i + 1 < n else ""
+        if q == "#" and rem == "line" and c == "\n":  # 行のコメントは改行の前まで (D-202)
+            q = rem = None
+        if q is None and comments and not skip:
+            rem = _comment_start(command, i, comments)
+            if rem:
+                q, start = "#", i
         states.append(q)
+        if strict and comments and q != "#" and c in UNICODE_QUOTES:
+            return None  # コメントの読みでは、コメントの外の Unicode の引用符だけを決められない形と読む (D-202)
+        if q == "#":
+            if rem == "block" and c == ">" and i >= start + 3 and command[i - 1] == "#":  # <# の # は閉じに数えない
+                q = rem = None
+            continue
         if skip:
             skip = False
         elif escape and q != "'" and c in ESCAPES:
@@ -316,24 +350,27 @@ def _quote_states(command, strict=True, escape=False, ansi=False):
         elif c in "'\"":
             q = c
             dollar = ansi and c == "'" and i > 0 and command[i - 1] == "$"  # _tokens の mode ansi と同じ判定 (片方を変えたら両方。D-201)
-    return None if q is not None else states
+    return None if q not in (None, "#") else states  # 終わりまで続くコメントは閉じていると読む (D-202)
 
 
-def _scan(command, strict=True, escape=False, keep_escaped=False, ansi=False):
+def _scan(command, strict=True, escape=False, keep_escaped=False, ansi=False, comments=False):
     """引用符の外で ; & | 改行 ( ) { } ` $( を境に分け、(段, その後ろの区切り) の並びを返す (最後の段の区切りは None)。
     "..." の中では ` と $( だけで分ける。区切りは 1 文字か `$(`。引用符の開閉を決められなければ (_quote_states) None。
     keep_escaped が真なら (escape も真として) 単引用符の外のエスケープの字を次の 1 字と一緒に段に入れ、区切りと読まない
     (`X=a\\;b ai-cu run` を 1 段に読む。D-200)。escape だけが真の走査 (D-193 の近似) はエスケープした区切りで切ったまま。
-    ansi は引用符の状態を ANSI-C の引用の読みで取る (_quote_states。D-201)。"""
+    ansi は引用符の状態を ANSI-C の引用の読みで取る (_quote_states。D-201)。
+    comments が真なら、コメント (_quote_states の状態 "#") の字を空白に替えて段に入れる (区切りにも引用符にもしない。D-202)。"""
     escape = escape or keep_escaped
-    states = _quote_states(command, strict, escape, ansi)
+    states = _quote_states(command, strict, escape, ansi, comments)
     if states is None:
         return None
     segs, cur, i, n = [], [], 0, len(command)
     while i < n:
         c, q = command[i], states[i]
         nxt = command[i + 1] if i + 1 < n else ""
-        if keep_escaped and q != "'" and c in ESCAPES:  # _quote_states の escape の読み飛ばしと同じ位置 (片方を変えたら両方)
+        if q == "#":
+            cur.append(" ")
+        elif keep_escaped and q != "'" and c in ESCAPES:  # _quote_states の escape の読み飛ばしと同じ位置 (片方を変えたら両方。コメントの中は上の枝で読まない。D-202)
             cur.append(command[i:i + 2])
             i += 1  # 次の 1 字も読んだ (下の i += 1 と合わせて 2 字進む)
         elif q == "'" or (q is None and c in "'\""):
@@ -369,13 +406,23 @@ def segmentations(command):
     エスケープした区切りの字 (ESC_SEP) か、PowerShell のバッククォートのエスケープ (ESC_TICK。`` ai`-cu ``。D-201) があれば、
     どちらの場合も、エスケープした区切りで切らない走査 (keep_escaped) を
     足す (`X=a\\;b ai-cu run` の代入の後ろの起動。D-200)。今の分け方は残す (PowerShell の `cd D:\\x\\; …` の \\ は
-    エスケープではない)。並びは今の分け方が先で、足す読みは必ず最後 (_invocations_in は 2 つ目以降の緩めを、この読みとして
-    決め直す。読みを足すときは、そちらも直す)。"""
+    エスケープではない)。並びは今の分け方が先。緩めは並びの位置でなく、分け方ごとの _scan の引数から _relaxes が決める
+    (_readings。D-202)。
+    # があれば、引用符の外のコメントを読み飛ばす走査 (comments。bash の語の頭の # だけの "word" と、直前の字を問わない
+    "any" の 2 つ) も足す。エスケープした区切りの読みの引き金があれば、
+    それとコメントの読みを重ねた走査も足す (`echo # it's<改行>X=a\\;b ai-cu run`。D-202)。"""
+    return [segs for segs, _ in _readings(command)]
+
+
+def _readings(command):
+    """segmentations の本体。(分け方, 緩めを決める _scan の引数) の並び。引数が None の分け方 (素朴な分け方と近似の走査)
+    には 1 段と先頭の段の緩め (D-165、D-192) を当てない。dict の分け方には、その引数の厳密な走査 (keep_escaped を除いた
+    引数で読めること) と、その引数の段と繋ぎで決めて当てる (_relaxes。D-200、D-202)。"""
     scan = _scan(command)
     if scan is not None:
-        out = [scan]
+        out = [(scan, {})]
     else:
-        out = [_naive_split(command)]
+        out = [(_naive_split(command), None)]
         # 近似の走査は 2 つ: エスケープを普通の字と読むもの (D-192 までの読み) と、エスケープの字が次の 1 字を読み飛ばすもの
         # (奇数のエスケープした引用符 `It\'s` で前者が閉じないとき)。$' があれば、その中の \ を読み飛ばす ANSI-C の読みを
         # 足して 3 つ (D-201)。読めたものをすべて足す
@@ -384,12 +431,24 @@ def segmentations(command):
             approxes.append(_scan(command, ansi=True))
         for approx in approxes:
             if approx is not None:
-                out.append(approx)
-    if ESC_SEP.search(command) or ESC_TICK.search(command):
-        kept = _scan(command, keep_escaped=True)
-        if kept is not None:
-            out.append(kept)
+                out.append((approx, None))
+    kinds = [{"keep_escaped": True}] if ESC_SEP.search(command) or ESC_TICK.search(command) else []
+    if "#" in command:  # コメントを読み飛ばす読み (D-202)
+        kinds = kinds + [dict(k, comments=m) for m in COMMENT_MODES for k in [{}] + kinds]
+    for kw in kinds:
+        segs = _scan(command, **kw)
+        if segs is not None:
+            out.append((segs, kw))
     return out
+
+
+def _relaxes(command, kw):
+    """分け方の _scan の引数 kw (_readings) で、1 段の緩めと先頭の段の緩めを当てるか ((relax, relax_first)。depth 0 のとき)。
+    kw が None (素朴な分け方・近似の走査) か、keep_escaped を除いた引数の厳密な走査が読めなければ、どちらも当てない
+    (決められない形。D-193)。"""
+    if kw is None or _scan(_strip_fd_dup(command), comments=kw.get("comments", False)) is None:
+        return False, False
+    return _single_segment(command, **kw), _leading_segment_relaxable(command, **kw)
 
 
 def _connectors(scan):
@@ -811,7 +870,7 @@ def _join_continuations(command, tool):
     """行の継続を道具の規則で消し、読む文字列のリストを返す (D-193)。引用符の開閉を決められれば、そのシェルが消す
     場所 (CONT_RULES の状態) でだけ消した 1 つ。決められなければ、全体で消したものと消さないものの 2 つ
     (どちらで読んでも起動があれば止める。全体で消すだけだと単引用符の中の継続が、消さないだけだと継続そのものが見えない)。
-    決められても、引用符の外のコメント (語の頭の #) があるか、\\ + CR があれば、消したものと消さないものの 2 つ。
+    決められても、引用符の外のコメント (_comment_start。D-202) があるか、\\ + CR があれば、消したものと消さないものの 2 つ。
     コメントの中の \\ やバッククォートは継続にならず、bash の \\ + CR は CR のエスケープで改行は文の切れ目になる。"""
     rules = CONT_RULES.get(tool, (_BASH_CONT, _PWSH_CONT))
     states = _quote_states(command)
@@ -820,9 +879,7 @@ def _join_continuations(command, tool):
         for pat, repl, _ in rules:
             joined = pat.sub(lambda m, r=repl: m.group(1) + r, joined)
         return [joined] if joined == command else [joined, command]
-    unsure = "\\\r" in command or any(
-        c == "#" and states[i] is None and (i == 0 or command[i - 1].isspace()) for i, c in enumerate(command)
-    )
+    unsure = "\\\r" in command or any(states[i] is None and _comment_start(command, i) for i in range(len(command)))  # D-202
     text = command
     for pat, repl, where in rules:
         cur = _quote_states(text)
@@ -933,17 +990,11 @@ def _invocations_in(command, depth, tool, open_tail=False, mode=None):
     found = []
     if depth == 0 and DYNAMIC_CALL.search(command):
         found.append(("wrapped", []))
-    relax = depth == 0 and _single_segment(command)  # シェルの中の段では緩めない (D-165)
-    relax_first = depth == 0 and _leading_segment_relaxable(command)  # 先頭の段の python だけ (D-192)
     # 段は 2>&1 などを取り除いてから分ける。_leading_segment_relaxable と同じ分け方で、段の番号をそろえる (D-192)。
-    # 分け方が 2 つ以上のとき、決められない形 (D-193) なら緩めは当たらない。厳密に読めたうえで足したエスケープした区切りの
-    # 読み (D-200) は段の番号がそろわないので、緩め (D-165、D-192) をその読みの段と繋ぎで決め直す。厳密に読めたとき
-    # 2 つ目はその読みだけ (segmentations の並びの約束。読みを足すときはここも直す)
-    decided = _scan(_strip_fd_dup(command)) is not None
-    for n, segs in enumerate(segmentations(_strip_fd_dup(command))):
-        if n:
-            relax = depth == 0 and decided and _single_segment(command, keep_escaped=True)
-            relax_first = depth == 0 and decided and _leading_segment_relaxable(command, keep_escaped=True)
+    # 緩め (1 段の緩め (D-165) と先頭の段の python の緩め (D-192)) は、分け方ごとに、その分け方の段と繋ぎで決める (_relaxes)。
+    # 決められない形 (D-193) の分け方には当てない。シェルの中の段では緩めない (D-165。D-200、D-202)
+    for segs, kw in _readings(_strip_fd_dup(command)):
+        relax, relax_first = _relaxes(command, kw) if depth == 0 else (False, False)
         prev = None
         for idx, (seg, sep) in enumerate(segs):
             # 二重引用符の中の置き換えは ) で段が切れない。$( の後ろの段に ) があれば、置き換えは段の中で閉じていて、
@@ -1039,18 +1090,19 @@ def _redirects_to_ai_cu(text):
     )  # 語の形のどれか (D-201)
 
 
-def _single_segment(command, keep_escaped=False):
+def _single_segment(command, keep_escaped=False, comments=False):
     """繋ぎ (; && || | 改行 $( など) の無い 1 段のコマンドか (D-165)。`2>&1` のような記述子の写しは数えない。
     1 段でも、リダイレクトの先が ai-cu の名前 (拡張子を除く) なら偽。引用符の開閉を決められなければ偽 (閉じていない (D-192)、エスケープした引用符や $' (D-193))。
-    keep_escaped が真なら、エスケープした区切りで切らない分け方 (D-200) の段で数える。"""
+    keep_escaped が真なら、エスケープした区切りで切らない分け方 (D-200) の段で、comments が真なら、コメントを読み飛ばす
+    分け方 (D-202) の段で数える。"""
     text = _prepare(command)
-    scan = None if text is None else _scan(text, keep_escaped=keep_escaped)
+    scan = None if text is None else _scan(text, keep_escaped=keep_escaped, comments=comments)
     if scan is None or len([s for s, _ in scan if s.strip()]) != 1:
         return False
     return not _redirects_to_ai_cu(text)
 
 
-def _leading_segment_relaxable(command, keep_escaped=False):
+def _leading_segment_relaxable(command, keep_escaped=False, comments=False):
     """先頭の段 (文字列の頭から最初の繋ぎまで) が空でなく、その後ろの繋ぎが ; 改行 && || のどれかか、繋ぎが無いか (D-192)。
     順に実行する繋ぎなら、python が走る前に後ろの段は何もしない。パイプ・& は後ろの段と同時に、置き換え・かっこは
     先に走りうるので偽。&& と || は & より強く結び付く (a && b & c は python ごと裏で走る) ので、どこかに単独の &
@@ -1058,9 +1110,10 @@ def _leading_segment_relaxable(command, keep_escaped=False):
     先頭の段のヒアドキュメント (<<、<<<) は本文の置き換えが python より先に走り、改行が繋ぎに見えるので偽。
     バッククォートの区切りがどこかにあれば偽 (bash の置き換えは python より先に走る。D-193 で bash のバッククォート +
     改行を継続として消さなくなったので、理由はこちらだけになった)。
-    keep_escaped が真なら、エスケープした区切りで切らない分け方 (D-200) の段と繋ぎで決める。"""
+    keep_escaped が真なら、エスケープした区切りで切らない分け方 (D-200) の段と繋ぎで、comments が真なら、コメントを
+    読み飛ばす分け方 (D-202) の段と繋ぎで決める。"""
     text = _prepare(command)
-    scan = None if text is None else _scan(text, keep_escaped=keep_escaped)
+    scan = None if text is None else _scan(text, keep_escaped=keep_escaped, comments=comments)
     if scan is None or not scan[0][0].strip() or "<<" in scan[0][0] or _redirects_to_ai_cu(text):
         return False
     conns = _connectors(scan)

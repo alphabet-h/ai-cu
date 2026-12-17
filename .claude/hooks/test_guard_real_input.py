@@ -1318,6 +1318,134 @@ class EscapedSeparators(unittest.TestCase):
         self.assertLess(time.time() - t0, 5.0)
 
 
+class CommentQuotes(unittest.TestCase):
+    """引用符の外のコメント (# から行末。bash の語の頭の # だけの読みと、直前の字を問わない読み。PowerShell の <# … #>) を
+    読み飛ばす分け方も足して読み、どれかの分け方で起動が見つかれば止める (D-202)。コメントの中の引用符 (it's) が対になって、
+    間の改行と起動を隠す形を塞ぐ。今の分け方は残すので、直す前に止まる形は止まったまま。緩め (D-165、D-192) は分け方ごとに、
+    その分け方の段と繋ぎで決める。"""
+
+    D = "target/debug/ai-cu.exe"
+    R = "target/release/ai-cu.exe"
+    OPT = {"AI_CU_MANUAL_CHECK": "1"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="guard-d202-")
+        cls.base = cls.tmp.replace("\\", "/") + "/base"
+        os.makedirs(cls.base + "/ai-cu")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def denied(self):
+        """新しく止まる形 (直す前は通っていた)。"""
+        d = self.D
+        return [
+            ("Bash", "echo a # it's\n" + d + " run a.json # it's"),
+            ("Monitor", "echo a # it's\n" + d + " run a.json # it's"),
+            ("PowerShell", "echo a # it's\n" + d + " run a.json # it's"),
+            ("Bash", "echo a #it's\n" + d + " click 1 2 #it's"),
+            ("Bash", "( # it's\n" + d + " run a.json # it's\n)"),
+            ("Bash", 'bash -c "echo a # it\'s\n' + d + ' run a.json # it\'s"'),
+            # PowerShell の複数行のコメント
+            ("PowerShell", "<# it's #> " + d + " run a.json <# it's #>"),
+            ("PowerShell", "echo a <# it's\n#> ; " + d + " run a.json # it's"),
+            # <#> は閉じない (<# の # は閉じに数えない)
+            ("PowerShell", "echo a <#> it's #> ; " + d + " run a.json <# it's #>"),
+            ("PowerShell", "echo a <#> it's #>\n" + d + " run a.json # it's"),
+            # エスケープした区切りの読み (D-200) と重ねた分け方が要る形
+            ("Bash", "echo # it's\nX=a\\;b " + d + " run a.json"),
+            ("Bash", "echo # it's\nX=a\\;b " + d + " run a.json # it's"),
+            # PowerShell の語の頭 ({ と = の直後) の #
+            ("PowerShell", "& {# it's\n" + d + " run a.json # it's\n}"),
+            ("PowerShell", "$a=#it's\n" + d + " run a.json #it's"),
+            ("PowerShell", "echo a,#it's\n" + d + " run a.json #it's"),  # , と閉じた引用符の直後
+            ("PowerShell", "echo 'a'#it's\n" + d + " run a.json #it's"),
+            # PowerShell の式の中では ] や変数名、演算子の直後の # もコメント
+            ("PowerShell", "[int]#it's\n" + d + " run a.json #it's"),
+            ("PowerShell", "$a=1+#it's\n" + d + " run a.json #it's"),
+            ("PowerShell", "$a#it's\n" + d + " run a.json #it's"),
+            # コメントの中の \ とバッククォートは行の継続にならない (; の直後の #)
+            ("Bash", "echo a;# x \\\n" + d + " run a.json"),
+            ("PowerShell", "echo a;# x `\n" + d + " run a.json"),
+            # 前の行のコメントの引用符で隠れ、同じ行の語の途中の # (コメントでない) の後ろにある起動
+            ("Bash", "echo # it's\necho a#b; " + d + " run a.json # it's"),
+            ("Bash", "echo # it's\necho http://x/y#z && " + d + " run a.json # it's"),
+            # コメントの中の安全な印は引数ではない
+            ("Bash", d + " run a.json # --dry-run"),
+            ("PowerShell", d + " click 1 2 <# --help #>"),
+            # コメントの中だけの Unicode の引用符は、コメントの読みを決められない形にしない
+            ("Bash", d + " run a.json # don\u2019t --dry-run"),
+        ]
+
+    def still_denied(self):
+        """直す前から止まる形の回帰の固定。"""
+        d, b = self.D, self.base
+        return [
+            # \ + 空白で # が語の途中になり、; の後ろが走る (今の分け方が止める。分け方を替えずに足す理由)
+            ("Bash", "echo a\\ #; " + d + " run a.json"),
+            ("Bash", f"python c.py {b}/ai-cu run # it's\n{d} run a.json # it's"),
+            ("Bash", "echo a # it's\n" + d + " run a.json"),
+        ]
+
+    def allowed(self):
+        d, b = self.D, self.base
+        return [
+            ("Bash", d + " windows # it's fine"),
+            ("Bash", "echo ${#x} 'a' # it's"),
+            ("Bash", "echo 'a#b' # " + d + " run"),
+            ("Bash", "git log --oneline # see " + d + " run later"),
+            ("Bash", d + " --help # it's"),
+            ("Bash", "echo $# it's'"),
+            ("PowerShell", d + " shot <# it's #>"),
+            ("PowerShell", "echo a <##> it's\n" + d + " run a.json # it's"),  # <##> で閉じ、後ろは単引用符の中
+            ("Bash", "echo a\\ #'; " + d + " run a.json '"),  # \ + 空白で # が語の途中。; から後ろは引用符の中
+            # コメントの読みにも 1 段と先頭の段の緩めが当たる (D-165、D-192)
+            ("Bash", f"python c.py {b}/ai-cu run # note"),
+            ("Bash", f"python c.py {b}/ai-cu run # note\necho ok # it is"),
+        ]
+
+    def check(self, cases, environ, denied):
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertEqual(g.violation(cmd, environ=environ, tool=tool), denied, cmd)
+                self.assertEqual(g.decide(event(cmd, tool=tool), environ=environ) is not None, denied)
+
+    def test_denied(self):
+        self.check(self.denied(), {}, True)
+
+    def test_still_denied(self):
+        self.check(self.still_denied(), {}, True)
+
+    def test_allowed(self):
+        self.check(self.allowed(), {}, False)
+
+    def test_opt_in(self):
+        self.check([("Bash", self.R + " click 1 2 # it's"), ("PowerShell", self.R + " shot <# it's #>")], self.OPT, False)
+
+    def test_segmentations(self):
+        segs = g.segmentations("echo a # it's\nx # it's")
+        self.assertEqual(segs[0], [("echo a # it's\nx # it's", None)])  # 今の分け方は残る
+        self.assertEqual(segs[-1], [("echo a       ", "\n"), ("x       ", None)])
+        self.assertEqual(len(g.segmentations("echo a")), 1)
+        # 重ねた読み (keep_escaped と comments) でも、コメントの末尾の \ は改行を読み込まない
+        self.assertEqual(g._scan("echo # a\\\nb", keep_escaped=True, comments="word"), [("echo     ", "\n"), ("b", None)])
+        # "word" は語の途中の # を読まず、"any" は読む
+        self.assertEqual(g._scan("a#b;c", comments="word"), [("a#b", ";"), ("c", None)])
+        self.assertEqual(g._scan("a#b;c", comments="any"), [("a    ", None)])
+        # コメントの外の Unicode の引用符は、コメントの読みでも決められない形
+        self.assertIsNone(g._scan("echo \u2019a # b", comments="word"))
+
+    def test_stays_fast(self):
+        import time
+        for part in ("echo a # it's\n", "X=a\\;b #'\n", "<# it's #> "):
+            with self.subTest(part=part):
+                t0 = time.time()
+                self.assertTrue(g.violation(part * 3000 + self.D + " run a.json", environ={}, tool="Bash"))
+                self.assertLess(time.time() - t0, 5.0)
+
+
 class WordForms(unittest.TestCase):
     """語の途中の引用符・エスケープの字 (`target/debug/"ai-cu.exe"`、`ai\\-cu`、PowerShell の `` ai`-cu ``) を外した語の読みと、
     bash の ANSI-C の引用 ($'…' の中の \\') の読みを足して読み、どれかの読みで起動が見つかれば止める (D-201)。
