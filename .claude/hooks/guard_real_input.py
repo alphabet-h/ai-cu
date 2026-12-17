@@ -1295,20 +1295,23 @@ def _script_runner_invocations(rest, relax=False, tool=None):
     パスが変数 (`$cu mcp`) で、その後ろが実入力のサブコマンドなら、起動先が分からないので止める。
     relax (1 段のコマンドか、先頭の段の python。_runner_relax) のときは、ai-cu という名前のフォルダの絶対パスを
     起動と見ずに次の語へ進む (D-165、D-192)。中身が ai-cu を名指す置き換えだけの語 (FOLDED_AI) は ai-cu のパスと同じに
-    読む (`python c.py "$(which ai-cu)" click 1 2`。D-204)。"""
+    読む (`python c.py "$(which ai-cu)" click 1 2`。D-204)。その語で走査を終えず、後ろの語も読む (FOLDED として読み飛ばして
+    いた直す前と同じく、後ろの ai-cu のパスや変数も見る)。"""
+    found = []
     for idx, tok in enumerate(rest):
         raw = _unquote(tok)
         if FOLDED_AI in raw and not raw.strip(MARKS):
-            return [("direct", rest[idx + 1:])]
+            found.append(("direct", rest[idx + 1:]))
+            continue
         if BIN_NAME.match(_basename(tok)):
             if relax and _is_directory_not_binary(tok, tool):
                 continue
             kind = "release" if _is_release_path(tok) else "direct"
-            return [(kind, rest[idx + 1:])]
+            return found + [(kind, rest[idx + 1:])]
         if BARE_VAR.match(raw):
             if _subcommand_at(rest, idx + 1)[0] in ACTIONS:  # 後ろを写さない (二乗にしない。D-204)
-                return [("wrapped", [])]
-    return []
+                return found + [("wrapped", [])]
+    return found
 
 
 def violation(command, environ=None, tool=None):

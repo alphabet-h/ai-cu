@@ -1696,6 +1696,14 @@ class SubstitutionFamily(unittest.TestCase):
             ("Bash", 'python c.py "$(which ai-cu)" click 1 2'),
             ("Bash", "python c.py `which ai-cu` click 1 2"),
             ("Bash", '$PY c.py "$(which ai-cu)" click 1 2'),
+            # python の引数の "$(which ai-cu)" の後ろが読み取りでも、さらに後ろの ai-cu の起動を見る (直す前と同じ)
+            ("Bash", 'python c.py "$(which ai-cu)" version D:/x/target/debug/ai-cu.exe click 1 2'),
+            ("Bash", 'python c.py "$(which ai-cu)" --help target/debug/ai-cu.exe click 1 2'),
+            ("Bash", 'python c.py "$(which ai-cu)" schema ai-cu click 1 2'),
+            ("Bash", 'python c.py "$(echo ai-cu)" version $AI click 1 2'),
+            ("Bash", 'python c.py "$(which ai-cu)" version "${AI}" click 1 2'),
+            ("Bash", '"$(which python)" c.py "$(which ai-cu)" version target/debug/ai-cu.exe click 1 2'),
+            ("Bash", '$PY c.py "$(which ai-cu)" schema ai-cu click 1 2'),
         ]
         for tool, cmd in cases:
             with self.subTest(tool=tool, cmd=cmd):
