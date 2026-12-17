@@ -1103,7 +1103,7 @@ class FoldedSubstitutions(unittest.TestCase):
             ("Bash", 'cargo -C "${DIR}" test'),
             ("Bash", 'cargo "+${TC}" test'),
             ("Bash", 'cargo --manifest-path "${R}/Cargo.toml" test'),
-            ("Bash", 'cargo run -p "${P}" -- serve --port 80'),
+            # cargo run -p "${P}" -- serve --port 80 は D-204 で止まる側へ移した (SubstitutionFamily.test_denied)
             # ai-cu の字が起動でない
             ("Bash", 'echo "$(date) ai-cu run finished at $(hostname)"'),
             ("PowerShell", 'Write-Output "$(Get-Date) ai-cu run"'),
@@ -1620,6 +1620,192 @@ class LoneCarriageReturn(unittest.TestCase):
         self.assertEqual(g._cr_variants("a\r\nb"), ["a\r\nb"])
         self.assertEqual(g._cr_variants("a\rb\r\nc"), ["a\rb\r\nc", "a\nb\r\nc"])
         self.assertEqual(g._cr_variants("ab"), ["ab"])
+
+
+class SubstitutionFamily(unittest.TestCase):
+    """D-198 の範囲の外に残した置き換えの族を塞ぐ (D-204)。起動先が置き換えか変数の頭は、中身が ai-cu を名指す置き換え
+    (FOLDED_AI) なら ai-cu の起動と読み、ほかは後ろを python の引数と同じに読む。cargo のサブコマンドの位置の変数は
+    サブコマンドが決まっていないと読み、`--bin` / `-p` の値の変数は ai-cu かもしれないと読む。ヒアドキュメントの本文と
+    終わりの行を空にした字も読む (道具を問わない)。"""
+
+    D = "target/debug/ai-cu.exe run a.json"
+    P = 'X="$(pwd)/t" '
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def test_denied(self):
+        P, D = self.P, self.D
+        cases = [
+            # cargo のサブコマンドの位置の変数 (前置の有無で判定をそろえる)
+            ("Bash", P + "cargo ${FLAGS} run -- click 1 2"),
+            ("Bash", P + 'cargo "${FLAGS}" run -- click 1 2'),
+            ("Bash", P + "cargo ${FLAGS} click 1 2"),
+            ("Bash", "cargo $FLAGS run -- click 1 2"),
+            ("Bash", "cargo $FLAGS build"),  # cargo ${FLAGS} build と同じ扱い (厳しくなる側)
+            # --bin / -p の値の変数は ai-cu かもしれない
+            ("Bash", "cargo run --bin ${BIN} -- click 1 2"),
+            ("Bash", "cargo run --bin=${BIN} -- click 1 2"),
+            ("Bash", "cargo run -p ${PKG} -- click 1 2"),
+            ("Bash", "cargo run --bin $BIN -- click 1 2"),
+            ("Bash", 'cargo run -p "${P}" -- serve --port 80'),  # D-198 では通していた
+            # ヒアドキュメントの本文の対にならない引用符
+            ("Bash", "git commit -m \"$(cat <<'EOF'\nit's\nEOF\n)\" && " + P + D),
+            ("Bash", "cat <<'EOF'\nit's\nEOF\n" + P + D),
+            ("Bash", "x=$(cat <<'EOF'\nit's\nEOF\n); " + P + D),
+            ("Bash", "cat <<-EOF\n\tit's\n\tEOF\n" + P + D),
+            ("Bash", "x=$(cat <<'EOF'\nit's\nEOF); " + P + D),  # 終わりの語に ) が続く行
+            ("Monitor", "cat <<'EOF'\nit's\nEOF\n" + P + D),
+            ("Bash", "cat <<'EOF'\r\nit's\r\nEOF\r\n" + P + D),  # Git Bash は CR LF の終わりの行も終わりと読む
+            ("Bash", "git commit -m \"$(cat <<'EOF'\r\nit's\r\nEOF\r\n)\" && " + P + D),
+            # 起動先が置き換えか変数で、後ろに ai-cu のパス (頭は python かもしれない)
+            ("Bash", '"$(which python)" c.py target/debug/ai-cu.exe mcp'),
+            ("Bash", "$(which python) c.py target/debug/ai-cu.exe mcp"),
+            ("Bash", "`which python` c.py target/debug/ai-cu.exe mcp"),
+            ("Bash", "$PY c.py target/debug/ai-cu.exe mcp"),
+            ("Bash", "${PY} c.py target/debug/ai-cu.exe mcp"),
+            ("PowerShell", "& $py c.py target/debug/ai-cu.exe mcp"),
+            ("PowerShell", '& "$(which python)" c.py target/debug/ai-cu.exe mcp'),
+            ("Bash", 'time "$(which python)" c.py target/debug/ai-cu.exe mcp'),  # 値を取らない launcher の後ろも頭
+            ("Bash", "$CP target/debug/ai-cu.exe dist/x"),  # python でない頭も同じに読む (偽陽性)
+            ("Bash", '"$(which cp)" c.py target/debug/ai-cu.exe x'),
+            ("Bash", '"$PY" "$S" run'),  # python の引数の位置の変数に実入力のサブコマンド (D-198 では通した)
+            ("Bash", "$PY $S run"),
+            # 頭が波かっこ無しの変数なら、launcher の値の位置でも頭と読む (塞ぐ形と、その偽陽性)
+            ("Bash", "timeout $T target/debug/ai-cu.exe run a.json"),
+            ("Bash", "timeout $T cp target/debug/ai-cu.exe dist/"),
+            ("Bash", "env -C $DIR cp target/debug/ai-cu.exe dist/"),
+            # 終わりの語を引用しないヒアドキュメントの本文の置き換えは走る (本文の対にならない引用符の後ろでも)
+            ("Bash", "cat <<EOF\nit's\n$(" + P + D + ")\nEOF\n"),
+            ("Bash", "cat <<EOF\nit's\n`" + P + D + "`\nEOF\n"),
+            ("Bash", "git commit -F - <<EOF\nit's\n$(" + P + D + ")\nEOF\n"),
+            # 後ろに閉じない開き (引用符の中や算術の << も) があっても、手前のヒアドキュメントの読みは残す
+            ("Bash", "cat <<'A'\nit's\nA\n" + P + D + "\necho 'a << b'"),
+            ("Bash", "cat <<'A'\nit's\nA\n" + P + D + "\necho $((1<<x))"),
+            ("Bash", "cat <<'A'\nit's\nA\n" + P + D + "\ncat <<'B'\nno end"),
+            # 終わりの行の ) の後ろの開き
+            ("Bash", "x=$(cat <<'A'\nhi\nA) ; cat <<'B'\nit's\nB\n" + P + D),
+            ("Bash", "x=$(cat <<'A'\nhi\nA) && git commit -F - <<'B'\nit's\nB\n" + P + D),
+            # --bin の値の語の一部の変数
+            ("Bash", "cargo run --bin ai-$X -- click 1 2"),
+            ("Bash", "cargo run --bin $B-cu -- click 1 2"),
+            # 中身が ai-cu を名指す置き換えが頭か、python の引数
+            ("Bash", "$(which ai-cu) run a.json"),
+            ("Bash", '"$(which ai-cu)" run a.json'),
+            ("Bash", "$(dirname $(which ai-cu)) run a.json"),
+            ("Bash", "$(which ai-cu) echo a"),  # 未知のサブコマンド (厳しくなる側)
+            ("Bash", 'time "$(which ai-cu)" run a.json'),
+            ("Bash", 'python c.py "$(which ai-cu)" click 1 2'),
+            ("Bash", "python c.py `which ai-cu` click 1 2"),
+            ("Bash", '$PY c.py "$(which ai-cu)" click 1 2'),
+            # python の引数の "$(which ai-cu)" の後ろが読み取りでも、さらに後ろの ai-cu の起動を見る (直す前と同じ)
+            ("Bash", 'python c.py "$(which ai-cu)" version D:/x/target/debug/ai-cu.exe click 1 2'),
+            ("Bash", 'python c.py "$(which ai-cu)" --help target/debug/ai-cu.exe click 1 2'),
+            ("Bash", 'python c.py "$(which ai-cu)" schema ai-cu click 1 2'),
+            ("Bash", 'python c.py "$(echo ai-cu)" version $AI click 1 2'),
+            ("Bash", 'python c.py "$(which ai-cu)" version "${AI}" click 1 2'),
+            ("Bash", '"$(which python)" c.py "$(which ai-cu)" version target/debug/ai-cu.exe click 1 2'),
+            ("Bash", '$PY c.py "$(which ai-cu)" schema ai-cu click 1 2'),
+        ]
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertTrue(g.violation(cmd, environ={}, tool=tool), cmd)
+        self.assertIsNotNone(g.decide(event("$(which ai-cu) run a.json"), environ={}))
+
+    def test_still_denied(self):
+        # D-198 の範囲の外 (b) で通ると書いた case の形と、置き換えの閉じの形。直す前から止まる (固定するだけ)
+        P, D = self.P, self.D
+        for cmd in [
+            "case x in a) " + P + D + ";; esac",
+            "case $(pwd) in a) " + P + D + ";; esac",
+            'echo "$(cat <<EOF\nhi\nEOF\n)" ; ' + D,
+            'echo "\\`" ; ' + P + D,
+        ]:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(g.violation(cmd, environ={}, tool="Bash"), cmd)
+
+    def test_allowed(self):
+        cases = [
+            "$(which npm) run build",  # 中身が ai-cu を名指さない置き換え (D-198 のまま)
+            '"$(which ai-cu)" shot --out x.png',
+            "${AI_CU_EXE} shot",
+            '"$(which python)" c.py',
+            "$PY scripts/verify.py --ignored",
+            'X="$(pwd)/t" cargo build',
+            "cargo run --bin ${BIN} -- --dry-run click 1 2",
+            "cargo run --bin fixture -- click 1 2",
+            "git commit -m \"$(cat <<'EOF'\nit's ai-cu\nEOF\n)\"",
+            "cat <<'EOF'\nit's\nEOF\necho ok",
+            "cat <<EOF\nit's ai-cu run\nEOF\necho ok",  # 引用しない本文も、置き換えでない字は文章
+            "git commit -F - <<EOF\nit's \"done\" with ai-cu run\nEOF\n",
+            "cat <<'EOF'\nit's\n$(" + self.P + self.D + ")\nEOF\n",  # 引用した終わりの語なら本文は走らない
+            'echo "$(ls target/debug/ai-cu.exe)" run',
+            'python c.py "$(which ai-cu)" shot',
+            # 頭でない置き換えと変数 (launcher の値、代入の左辺) の後ろは python の引数と読まない
+            "timeout ${T} cp target/debug/ai-cu.exe dist/",
+            'env -C "$(pwd)" cp target/debug/ai-cu.exe dist/',
+            'env -C "$(cygpath -u C:/src/ai-cu)" git status',
+            # 中身の語の basename が ai-cu でなければ、ai-cu を名指すと読まない
+            '"$(cygpath C:/src/ai-cu/scripts/x.sh)" a',
+        ]
+        for cmd in cases:
+            with self.subTest(cmd=cmd):
+                self.assertFalse(g.violation(cmd, environ={}, tool="Bash"), cmd)
+        cmd = "$r = Copy-Item target/debug/ai-cu.exe dist"
+        self.assertFalse(g.violation(cmd, environ={}, tool="PowerShell"), cmd)
+
+    def test_opt_in(self):
+        cmd = "$PY docs/manual-check/mcp_client.py target/release/ai-cu.exe mcp"
+        self.assertFalse(g.violation(cmd, environ=self.OPTED, tool="Bash"), cmd)
+        self.assertTrue(g.violation(cmd, environ={}, tool="Bash"), cmd)
+        cmd = "$PY docs/manual-check/mcp_client.py target/debug/ai-cu.exe mcp"
+        self.assertTrue(g.violation(cmd, environ=self.OPTED, tool="Bash"), cmd)
+
+    def test_marks(self):
+        # 中身が ai-cu を名指す $( ) とバッククォートだけが FOLDED_AI。${ } は名前によらず FOLDED_VAR (引数を切らない)
+        self.assertEqual(g._fold_substitutions("$(which ai-cu) x", "Bash")[0], g.FOLDED_AI + " x")
+        self.assertEqual(g._fold_substitutions("`which ai-cu` x", "Bash")[0], g.FOLDED_AI + " x")
+        self.assertEqual(g._fold_substitutions("$(dirname $(which ai-cu))", "Bash")[0], g.FOLDED_AI)
+        self.assertEqual(g._fold_substitutions("$(which npm) x", "Bash")[0], g.FOLDED + " x")
+        self.assertEqual(g._fold_substitutions("$(cygpath C:/src/ai-cu/x.sh) x", "Bash")[0], g.FOLDED + " x")
+        self.assertEqual(g._fold_substitutions("${AI_CU_CONFIG} x", "Bash")[0], g.FOLDED_VAR + " x")
+        self.assertEqual(g._before_mark(["--config", g.FOLDED_VAR, "shot"]), ["--config", g.FOLDED_VAR, "shot"])
+        self.assertEqual(g._before_mark(["--config", g.FOLDED_AI, "shot"]), ["--config"])
+
+    def test_heredoc_variants(self):
+        self.assertEqual(g._heredoc_variants("echo a"), ["echo a"])
+        text = "cat <<'EOF'\nit's\nEOF\necho b"
+        self.assertEqual(g._heredoc_variants(text), [text, "cat <<'EOF'\n\n\necho b"])
+        # 終わりの語を引用しないものは、本文の行から引用符を除いた字も足す (3 つ目)
+        text = "x=$(cat <<EOF\nit's\nEOF)"
+        self.assertEqual(g._heredoc_variants(text), [text, "x=$(cat <<EOF\n\n)", "x=$(cat <<EOF\nits\n)"])
+        text = "cat <<-EOF\n\tit's\n\tEOF\necho b"
+        self.assertEqual(g._heredoc_variants(text), [text, "cat <<-EOF\n\n\necho b", "cat <<-EOF\n\tits\n\necho b"])
+        text = "cat <<A <<'B'\na\"\nA\nb'\nB\necho c"
+        self.assertEqual(g._heredoc_variants(text), [text, "cat <<A <<'B'\n\n\n\n\necho c", "cat <<A <<'B'\na\n\n\n\necho c"])
+        text = "cat <<EOF\r\nit's\r\nEOF\r\necho b"
+        self.assertEqual(g._heredoc_variants(text), [text, "cat <<EOF\r\n\n\r\necho b", "cat <<EOF\r\nits\r\n\r\necho b"])  # CR LF
+        # 終わりの行が無い開きは文字列の終わりまでを本文と読む。手前で閉じたものの読みは残す
+        self.assertEqual(g._heredoc_variants("cat <<EOF\nit's"), ["cat <<EOF\nit's", "cat <<EOF\n", "cat <<EOF\nits"])
+        text = "cat <<'A'\nit's\nA\necho 'a << b'\nc"
+        # 引用符の中の << b も引用しない開きと読み、後ろの行を本文とした 2 つの読みを足す (元の字も読む)
+        self.assertEqual(
+            g._heredoc_variants(text), [text, "cat <<'A'\n\n\necho 'a << b'\n", "cat <<'A'\n\n\necho 'a << b'\nc"]
+        )
+        # 終わりの行の ) の後ろの開きも読む
+        text = "x=$(cat <<'A'\nhi\nA) ; cat <<'B'\nit's\nB\nc"
+        self.assertEqual(g._heredoc_variants(text), [text, "x=$(cat <<'A'\n\n) ; cat <<'B'\n\n\nc"])
+        self.assertEqual(g._heredoc_variants("cat <<<x\nb"), ["cat <<<x\nb"])  # ヒアストリング
+
+    def test_stays_fast(self):
+        import time
+        for cmd in (
+            "$PY c.py " + "$A " * 8000 + self.D,
+            "cat <<'EOF'\n" + "it's\n" * 3000 + "EOF\n" + self.P + self.D,
+            "cat <<EOF\n" + "it's $(x)\n" * 3000 + "EOF\n" + self.P + self.D,
+        ):
+            with self.subTest(head=cmd[:12]):
+                t0 = time.time()
+                self.assertTrue(g.violation(cmd, environ={}, tool="Bash"))
+                self.assertLess(time.time() - t0, 5.0)
 
 
 class ManifestPath(unittest.TestCase):
