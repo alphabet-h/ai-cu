@@ -72,7 +72,13 @@ release のパスと読まない (検証済みのパスと言えない)。包み
 対がずれる形。行の継続の判定も同じコメントの判定を使う)。緩めは分け方ごとに、その分け方の段と繋ぎで決める (D-202)。
 PowerShell は単独の CR (CR LF の CR を除く) を改行と同じに読む (文の切れ目、行のコメントの終わり、バッククォートの後ろの
 継続) ので、単独の CR があれば、改行に替えた字も読み、どれかで起動が見つかれば止める。道具を問わない (D-203)。
-1 段のコマンドで絶対のパスのとき (先頭の段への広げは python だけ。D-192)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
+起動先が字面で分からない段の頭 (変数 `$PY`・`${PY}`、置き換えだけの語 `"$(which python)"`) は python でありうるので、後ろの語を
+python の引数と同じに読む (フォルダの緩めも python と同じ)。中身が ai-cu を名指す置き換え (`"$(which ai-cu)"`) が頭なら
+ai-cu の起動と読む。cargo のサブコマンドの位置の変数はサブコマンドが決まっていないと読み、`--bin` / `-p` の値の変数は
+ai-cu かもしれないと読む。bash のヒアドキュメントがあれば、本文と終わりの行を空の行にした字も読む (本文の対にならない
+引用符で走査が閉じを見失わないように。道具を問わない)。終わりの語を引用しないものは、本文の行から引用符を除いた字も
+読む (本文の置き換えは走る) (D-204)。
+1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
 (Claude Code の設定) からの起動も見えない (debug ビルドの `ai-cu mcp` は実入力の道具をバイナリ側で断る。D-055)。偶発の誤爆を止めるためのシートベルトであって、意図的な回避を止める
@@ -155,12 +161,17 @@ ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 # 読むので分ける: 起動先が変数の形 (BARE_VAR) の判定に掛け、引数の切れ目 (_before_mark) には数えない
 FOLDED = chr(0xE000)
 FOLDED_VAR = chr(0xE001)
-MARKS = FOLDED + FOLDED_VAR
+# 中身が ai-cu を名指す $( ) とバッククォート ("$(which ai-cu)")。FOLDED と同じく引数の切れ目で、頭の語なら ai-cu の起動と読む (D-204)
+FOLDED_AI = chr(0xE003)
+MARKS = FOLDED + FOLDED_VAR + FOLDED_AI
+CUTS = FOLDED + FOLDED_AI  # 引数の切れ目と読む目印 (_before_mark。${ } の FOLDED_VAR は ただの字)
 # 外した語の読み (D-201) で、引用符かエスケープの字を外して字が変わった語 (外す前は release のパスでなかったもの) の
 # 末尾に付ける印。_unquote が消すので他の判定には見えず、_is_release_path だけが見る (外して初めて release のパスに
 # なる語は、検証済みのパスと言えない)
 BARE = chr(0xE002)
 BARE_VAR = re.compile(r"^(?:\$\{?[A-Za-z_][\w:]*\}?|" + FOLDED_VAR + r")$")
+# 語の中の変数 (`ai-$X`、`$B-cu`)。cargo の --bin / -p の値で、別のパッケージと読まない印 (D-204)
+VAR_IN_WORD = re.compile(r"\$\{?[A-Za-z_]")
 NUMBER = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 SLASH_OPT = re.compile(r"^/[A-Za-z]{1,3}$")
 BIN_NAME = re.compile(r"^ai[-_]cu(?:-[0-9a-f]{8,})?$")
@@ -192,6 +203,8 @@ SEP_CHARS = ";&|(){}`"  # 段の区切りの 1 字 (改行と $( を除く)。_s
 NAIVE_SEP = re.compile("([" + re.escape(SEP_CHARS) + r"\n]|\$\()")
 DRIVE_ABS = re.compile(r"^[A-Za-z]:[\\/]")
 LONE_CR = re.compile(r"\r(?!\n)")  # 単独の CR (CR LF の CR を除く)。PowerShell は改行と同じに読む (_cr_variants。D-203)
+# bash のヒアドキュメントの開き (<<<  のヒアストリングを除く)。group 1 は <<- の -、group 4 は終わりの語 (_heredoc_variants。D-204)
+HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(\\?)(['\"]?)([A-Za-z_][\w.-]*)\3")
 BLANKS = " \t\r\n"  # 語の切れ目 (shlex と同じ集合。D-197)
 WORD_HEAD = BLANKS + ";&|()<>`"  # この字の直後の # は bash の語の頭 (コメントの読みの "word"。D-202)
 COMMENT_MODES = ("word", "any")  # コメントの読みの 2 つ (_comment_start。D-202)
@@ -584,9 +597,15 @@ def _has_mark(tok):
     return any(m in tok for m in MARKS)
 
 
+def _var_word(tok):
+    """字面で中身が決まらない語か: 変数 ($X、${X}、PowerShell の $x) か、畳んだ置き換えの目印だけの語 (D-204)。"""
+    t = _unquote(tok)
+    return bool(t) and (bool(BARE_VAR.match(t)) or not t.strip(MARKS))
+
+
 def _before_mark(args):
-    """最初の FOLDED を含む語より前の引数 (無ければ全部。D-198)。"""
-    return args[:next((i for i, a in enumerate(args) if FOLDED in a), len(args))]
+    """最初の FOLDED か FOLDED_AI (CUTS) を含む語より前の引数 (無ければ全部。D-198、D-204)。"""
+    return args[:next((i for i, a in enumerate(args) if any(m in a for m in CUTS)), len(args))]
 
 
 def _is_known_head(tok):
@@ -625,10 +644,17 @@ def _skip_prefix(toks):
 
 def split_subcommand(args):
     """最初のサブコマンドとその後ろの引数を返す。オプションの値 (--config t.toml) をサブコマンドと取り違えない。"""
+    sub, idx = _subcommand_at(args)
+    return (sub, args[idx + 1:]) if sub is not None else (None, [])
+
+
+def _subcommand_at(args, start=0):
+    """args[start:] の最初のサブコマンド (小文字) とその位置。無ければ (None, None)。args を写さない
+    (語ごとに後ろを読む呼び出しが二乗にならないように。D-204)。読みは split_subcommand の本体。"""
     after_opt = False
     value_next = False
-    for idx, a in enumerate(args):
-        a = _unquote(a)
+    for idx in range(start, len(args)):
+        a = _unquote(args[idx])
         if value_next:  # `--config <値>` の値。空の語もここで 1 語として消費する (D-164)
             value_next = False
             continue
@@ -643,12 +669,12 @@ def split_subcommand(args):
             continue
         low = a.lower()
         if low in READ_ONLY or low in ACTIONS or low == "config":
-            return low, args[idx + 1:]
+            return low, idx
         if after_opt and PATHLIKE.search(a):  # パスか数値に見える: 直前のオプションの値
             after_opt = False
             continue
-        return low, args[idx + 1:]  # 未知の素の語はサブコマンドとみなす (fail-safe)
-    return None, []
+        return low, idx  # 未知の素の語はサブコマンドとみなす (fail-safe)
+    return None, None
 
 
 def _config_sub(rest):
@@ -862,8 +888,10 @@ def _cargo_run_args(rest, relax=False, tool=None):
             # 後ろの `--manifest-path` や `--bin` を cargo のものと読まない (D-165)
             pos.extend(_unquote(x) for x in opts[j:])
             break
-    if target and not _names_ai_cu(target) and FOLDED not in target:
-        return None  # 別のパッケージや bin (xtask、フィクスチャなど)。ai-cu-cli のような名前は ai-cu 扱いのまま
+    if target and not _names_ai_cu(target) and not _has_mark(target) and not VAR_IN_WORD.search(target):
+        # 別のパッケージや bin (xtask、フィクスチャなど)。ai-cu-cli のような名前は ai-cu 扱いのまま。
+        # 名前に置き換えか変数がある (--bin ${BIN}、--bin $BIN、--bin ai-$X) なら ai-cu かもしれないので、別のものと読まない (D-204)
+        return None
     if not target and relax and manifest:
         local = _absolute_local(manifest, tool)  # 絶対の確かめは manifest の判定の外で先に行う
         if local is not None and _manifest_is_other_crate(local):
@@ -879,6 +907,40 @@ def _cr_variants(command):
     元の字の読みも残すので、バッククォート + 単独の CR の継続の後ろの安全な印 (`` … run a.json `<CR>--dry-run ``) では
     今までどおり通らない (元の字の読みがバッククォートを開きと読んで止める。偽陽性)。"""
     return [command, LONE_CR.sub("\n", command)] if LONE_CR.search(command) else [command]
+
+
+def _heredoc_variants(command):
+    """読む文字列の並び: 元の字と、bash のヒアドキュメント (HEREDOC) があれば、その本文の行と終わりの行を空の行にした字 (D-204)。
+    本文は文章で、対にならない引用符 (`it's`) があると、段の走査と置き換えを畳む走査が引用符の閉じを見失い、
+    後ろの段の起動を読めない (`git commit -m "$(cat <<'EOF'<改行>it's<改行>EOF<改行>)" && X="$(pwd)/t" ai-cu run …`)。
+    終わりの行は、終わりの語だけの行 (<<- なら頭のタブを除く。行末の CR は見ない: Git Bash は CR LF の終わりの行も終わりと
+    読む) か、終わりの語に ) が続く行 (置き換えの中。) から後ろは残し、そこにある次の開きも読む)。
+    終わりの行が無い開きは、bash と同じく文字列の終わりまでを本文と読む (手前で閉じたものの読みは捨てない)。
+    引用符の中や算術の << も開きと読む (元の字も読むので、取り違えは厳しくなる側にだけ働く)。道具を問わず足す。
+    終わりの語を引用しないヒアドキュメント (<<EOF) の本文では、bash は $( ) とバッククォートを走らせ、引用符はただの字に
+    なる。だから、その本文の行から ' と " を除いた字も足して読む (`cat <<EOF<改行>it's<改行>$(P ai-cu run …)<改行>EOF`)。"""
+    if "<<" not in command:
+        return [command]
+    out, live, pending = [], [], []
+    for line in command.split("\n"):
+        if pending:
+            dash, word, quoted = pending[0]
+            body = line.lstrip("\t") if dash else line
+            if body.rstrip("\r") == word or body.startswith(word + ")"):  # Git Bash は CR LF の終わりの行も終わりと読む
+                pending.pop(0)
+                rest = body[len(word):]
+                out.append(rest)
+                live.append(rest)
+                pending.extend((m.group(1), m.group(4), bool(m.group(2) or m.group(3))) for m in HEREDOC.finditer(rest))
+            else:
+                out.append("")
+                live.append("" if quoted else line.replace("'", "").replace('"', ""))
+            continue
+        out.append(line)
+        live.append(line)
+        pending = [(m.group(1), m.group(4), bool(m.group(2) or m.group(3))) for m in HEREDOC.finditer(line)]
+    texts = dict.fromkeys([command, "\n".join(out), "\n".join(live)])
+    return list(texts)
 
 
 def _join_continuations(command, tool):
@@ -954,9 +1016,24 @@ def _fold_substitutions(text, tool):
                 del bodies[inner:]
             elif kind != "}":
                 bodies.append(body)
-            out[start:] = [FOLDED_VAR if kind == "}" and FOLDED not in body else FOLDED]
+            if kind == "}" and not any(m in body for m in CUTS):
+                mark = FOLDED_VAR
+            elif _body_names_ai_cu(body):  # 中身が ai-cu を名指す (D-204)
+                mark = FOLDED_AI
+            else:
+                mark = FOLDED
+            out[start:] = [mark]
         i += step
     return "".join(out), bodies
+
+
+def _body_names_ai_cu(body):
+    """置き換えの中身 (内側は畳んである) が ai-cu を名指すか: 内側に FOLDED_AI があるか、語のどれかの basename (拡張子の
+    .exe を除く。語の形ごと) が ai-cu の名前 (BIN_NAME) か (D-204)。`which ai-cu`、`…/target/release/ai-cu.exe` は真、
+    リポジトリの中のパス (`…/ai-cu/scripts/x.sh`) は偽。"""
+    if FOLDED_AI in body:
+        return True
+    return any(BIN_NAME.match(n) for w in re.split(r"[\s;&|()<>]+", body) if w for n in _basenames(w))
 
 
 def _folded_invocations(text, depth, tool, open_tail):
@@ -983,13 +1060,16 @@ def invocations(command, depth=0, tool=None, open_tail=False):
     'release' は検証済みの release ビルドのパスからの起動 (D-051)。tool は Bash / PowerShell などの道具の名前
     (シェルの中は、そのシェルの道具で読み直す。D-193)。open_tail は、シェルの中身の最後の段の後ろが開きだった印 (D-194)。
     行の継続の読みごとに、語の読み (_token_readings) ごとに読み、見つかった起動をすべて足す (D-197)。
-    置き換えを畳んだ読み (_folded_invocations) も足す (D-198)。単独の CR を改行に替えた字も読む (_cr_variants。D-203)。"""
+    置き換えを畳んだ読み (_folded_invocations) も足す (D-198)。単独の CR を改行に替えた字も読む (_cr_variants。D-203)。
+    ヒアドキュメントの本文と終わりの行を空にした字と、引用しない本文から引用符を除いた字も読む (_heredoc_variants。D-204)。"""
     if depth == 0:
         _MEMO.clear()
     key = (command, depth, tool, open_tail)
     if key not in _MEMO:
         found = []
-        texts = dict.fromkeys(t for v in _cr_variants(command or "") for t in _join_continuations(v, tool))
+        texts = dict.fromkeys(
+            t for v in _cr_variants(command or "") for h in _heredoc_variants(v) for t in _join_continuations(h, tool)
+        )
         for text in texts:
             for mode in _token_readings(text):
                 found.extend(_invocations_in(text, depth, tool, open_tail, mode))
@@ -1052,10 +1132,11 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
     found = []
     toks = _tokens(seg, mode)
     i = _skip_prefix(toks)
-    # 読み飛ばした "${EXE}" が起動先かもしれない。後ろに字面の語が続くのは最後のものだけ (D-198)
-    var = next((j for j in reversed(range(i)) if _unquote(toks[j]) == FOLDED_VAR), None)
-    if var is not None and split_subcommand([_unquote(a) for a in toks[var + 1:]])[0] in ACTIONS:
-        found.append(("wrapped", []))
+    # 読み飛ばした "${EXE}" や "$(which ai-cu)" (置き換えの目印だけの語) が起動先かもしれない。後ろに字面の語が続くのは
+    # 最後のものだけ (D-198。$( ) とバッククォートも D-204)
+    var = next((j for j in reversed(range(i)) if _var_word(toks[j])), None)
+    if var is not None:
+        found.extend(_unknown_head_invocations(toks, var, idx, relax, relax_first, tool, _head_position(toks, var)))
     if i >= len(toks):
         return found, None
     head_raw = _unquote(toks[i])
@@ -1063,14 +1144,15 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
     rest = toks[i + 1:]
     if BIN_NAME.match(head):
         found.append(("release" if _is_release_path(toks[i]) else "direct", rest))
-    elif BARE_VAR.match(head_raw):  # `& $exe run ...` / `$AI run ...`: 起動先が分からない
-        sub, _ = split_subcommand([_unquote(a) for a in rest])
-        if sub in ACTIONS:  # `$a -join ','` などは通す
-            found.append(("wrapped", []))
+    elif BARE_VAR.match(head_raw):  # `& $exe run ...` / `$AI run ...` / `$PY c.py <ai-cu のパス> ...`: 起動先が分からない
+        found.extend(_unknown_head_invocations(toks, i, idx, relax, relax_first, tool, True))
     elif head == "cargo":
         args = _cargo_run_args(rest, relax, tool)
         sure = _before_mark(rest)
         if len(sure) < len(rest) and _lacks_cargo_sub(sure):  # 置き換えが run になりうる (D-198)
+            found.append(("wrapped", []))
+        k = _cargo_sub_index(rest)
+        if k < len(rest) and _var_word(rest[k]):  # サブコマンドの位置の変数 (cargo $FLAGS run、cargo ${FLAGS} run。D-204)
             found.append(("wrapped", []))
         if args is not None:
             found.append(("direct", args))
@@ -1086,6 +1168,39 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
         first = relax_first and _plain_prefix(toks, i)
         found.extend(_script_runner_invocations(rest, _runner_relax(idx, relax, first), tool))
     return found, head
+
+
+def _head_position(toks, j):
+    """読み飛ばした語 toks[j] が段の頭 (コマンドの起動先) の位置か (D-204)。前の語がどれも環境変数の代入か、値を取らない
+    launcher (timeout を除く) で、`$x =` の左辺でないとき真。launcher の値 (`env -C "$(…)"`、`timeout ${T}`) は偽。"""
+    nxt = _unquote(toks[j + 1]) if j + 1 < len(toks) else ""
+    if nxt in ("=", "+="):
+        return False
+    for t in toks[:j]:
+        u = _unquote(t)
+        if not (ENV_ASSIGN.match(u) or (u.lower() in LAUNCHERS and u.lower() != "timeout")):
+            return False
+    return True
+
+
+def _unknown_head_invocations(toks, j, idx, relax, relax_first, tool, at_head):
+    """起動先が字面で分からない語 toks[j] (変数か、置き換えの目印だけの語。_var_word) の後ろの読み (D-204)。
+    変数 ($AI、${EXE}) と、頭の位置にない中身が ai-cu を名指す置き換えは、後ろが実入力のサブコマンドなら wrapped
+    (D-198 までの読み。位置を問わない)。中身が ai-cu を名指さない置き換え (`$(which npm) run build`) には当てない。
+    at_head (_head_position) のときだけ、中身が ai-cu を名指す置き換え (FOLDED_AI。`"$(which ai-cu)" run`) は
+    ai-cu の起動 (direct) と読み、どれも頭は python かもしれないので、後ろの語をスクリプトの実行器の引数と同じに読む
+    (`"$(which python)" c.py <ai-cu のパス> mcp`、`$PY c.py …`)。フォルダの緩めも python と同じ (_runner_relax)。"""
+    word = _unquote(toks[j])
+    after = toks[j + 1:]
+    found = []
+    if at_head and FOLDED_AI in word:
+        found.append(("direct", after))
+    elif FOLDED not in word and _subcommand_at(toks, j + 1)[0] in ACTIONS:  # `$a -join ','` などは通す
+        found.append(("wrapped", []))
+    if at_head:
+        first = relax_first and _plain_prefix(toks, j)
+        found.extend(_script_runner_invocations(after, _runner_relax(idx, relax, first), tool))
+    return found
 
 
 def _runner_relax(idx, relax, relax_first):
@@ -1179,17 +1294,19 @@ def _script_runner_invocations(rest, relax=False, tool=None):
     """`python client.py <ai-cu のパス> <引数...>` の形: 引数の中の ai-cu のパスを起動として見る。
     パスが変数 (`$cu mcp`) で、その後ろが実入力のサブコマンドなら、起動先が分からないので止める。
     relax (1 段のコマンドか、先頭の段の python。_runner_relax) のときは、ai-cu という名前のフォルダの絶対パスを
-    起動と見ずに次の語へ進む (D-165、D-192)。"""
+    起動と見ずに次の語へ進む (D-165、D-192)。中身が ai-cu を名指す置き換えだけの語 (FOLDED_AI) は ai-cu のパスと同じに
+    読む (`python c.py "$(which ai-cu)" click 1 2`。D-204)。"""
     for idx, tok in enumerate(rest):
         raw = _unquote(tok)
+        if FOLDED_AI in raw and not raw.strip(MARKS):
+            return [("direct", rest[idx + 1:])]
         if BIN_NAME.match(_basename(tok)):
             if relax and _is_directory_not_binary(tok, tool):
                 continue
             kind = "release" if _is_release_path(tok) else "direct"
             return [(kind, rest[idx + 1:])]
         if BARE_VAR.match(raw):
-            sub, _ = split_subcommand([_unquote(a) for a in rest[idx + 1:]])
-            if sub in ACTIONS:
+            if _subcommand_at(rest, idx + 1)[0] in ACTIONS:  # 後ろを写さない (二乗にしない。D-204)
                 return [("wrapped", [])]
     return []
 
