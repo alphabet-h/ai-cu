@@ -1351,6 +1351,9 @@ class CommentQuotes(unittest.TestCase):
             # PowerShell の複数行のコメント
             ("PowerShell", "<# it's #> " + d + " run a.json <# it's #>"),
             ("PowerShell", "echo a <# it's\n#> ; " + d + " run a.json # it's"),
+            # <#> は閉じない (<# の # は閉じに数えない)
+            ("PowerShell", "echo a <#> it's #> ; " + d + " run a.json <# it's #>"),
+            ("PowerShell", "echo a <#> it's #>\n" + d + " run a.json # it's"),
             # エスケープした区切りの読み (D-200) と重ねた分け方が要る形
             ("Bash", "echo # it's\nX=a\\;b " + d + " run a.json"),
             ("Bash", "echo # it's\nX=a\\;b " + d + " run a.json # it's"),
@@ -1396,6 +1399,7 @@ class CommentQuotes(unittest.TestCase):
             ("Bash", d + " --help # it's"),
             ("Bash", "echo $# it's'"),
             ("PowerShell", d + " shot <# it's #>"),
+            ("PowerShell", "echo a <##> it's\n" + d + " run a.json # it's"),  # <##> で閉じ、後ろは単引用符の中
             ("Bash", "echo a\\ #'; " + d + " run a.json '"),  # \ + 空白で # が語の途中。; から後ろは引用符の中
             # コメントの読みにも 1 段と先頭の段の緩めが当たる (D-165、D-192)
             ("Bash", f"python c.py {b}/ai-cu run # note"),

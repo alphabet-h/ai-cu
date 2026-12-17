@@ -311,7 +311,7 @@ def _quote_states(command, strict=True, escape=False, ansi=False, comments=False
     (`X=$'a\\';b' ai-cu run` の \\' で閉じない。D-201)。状態は普通の単引用符と同じ ' で返す。
     comments が "word" か "any" なら (COMMENT_MODES)、引用符の外のコメント (_comment_start のその mode) の字の状態を "#" で返し、その中の引用符・エスケープの字は
     読まない (`echo a # it's<改行>ai-cu run … # it's` の ' を対にしない。D-202)。行のコメントの終わりの改行は None。
-    Unicode の引用符も、コメントの中のものは見ず、コメントの外にあるときだけ None を返す。"""
+    Unicode の引用符も、厳密な走査 (strict) のコメントの読みでは、コメントの中のものは見ず、コメントの外にあるときだけ None を返す。"""
     if strict and not escape and not ansi and not comments and any(ch in UNICODE_QUOTES for ch in command):
         return None
     strict = strict and not escape and not ansi
