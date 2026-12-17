@@ -52,8 +52,14 @@ ai-cu の起動 (直接、cargo run、python の引数のパス) の段の直後
 段の確かな部分 (最初の引用符の字より前。引用符が無ければ、開きに繋がった最後の語より前) を読み直し、サブコマンド
 (config なら下位コマンドも) が決まっていなければ止める。cargo のサブコマンドが字面に無いときも同じ。二重引用符の
 シェルの中身は、最後の段に起動があって後ろが開きなら、サブコマンドが字面にあっても止める (D-194)。
-段を語に分ける読みは最大 3 つ (今までの shlex の読み、語の途中の引用符も範囲と読む読み、エスケープの字が次の 1 字を
-語に入れる読み) で、どれかで起動が見つかれば止める (`X="a b" ai-cu ...`、`--config a\\ shot click ...`。D-197)。
+段を語に分ける読みは最大 7 つ (今までの shlex の読み、語の途中の引用符も範囲と読む読み、エスケープの字が次の 1 字を
+語に入れる読み (D-197)、bash の $'…' の中の \\ も読み飛ばす読み、語の途中の引用符を外した語の読み、エスケープの字も
+外した語の読み、バッククォートだけを外した語の読み (PowerShell の `target\\debug\\ai`-cu.exe`。D-201)) で、どれかで
+起動が見つかれば止める (`X="a b" ai-cu ...`、`--config a\\ shot click ...`、`X=$'a\\' b' ai-cu ...`、
+`target/debug/"ai-cu.exe" run ...`、`ai\\-cu run ...`)。外して初めて release のパスになる語 (`target/release/"ai-cu.exe"`) は、
+release のパスと読まない (検証済みのパスと言えない)。包みの本文とリダイレクトの先も、引用符とエスケープを外した字でも見る。
+引用符の開閉を決められない形では $'…' の中の \\ を読み飛ばす段の走査も足し、PowerShell のバッククォートの
+エスケープ (ai`-cu) があれば、下の D-200 の分け方も足す (D-201)。
 閉じた置き換え ($( )、${ }、bash のバッククォートの対) は、目印 1 字に畳んだ文字列と、置き換えの中身も同じに読み、どれかで
 起動が見つかれば止める (`X="$(pwd)/t" ai-cu ...`、`bash -c "cd $(pwd) && ai-cu ..."`。D-198)。
 エスケープした区切りの字 (\\; \\| `; など) があれば、そこで切らない分け方も足して読み、どれかで起動が見つかれば止める
@@ -143,6 +149,10 @@ ENV_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 FOLDED = chr(0xE000)
 FOLDED_VAR = chr(0xE001)
 MARKS = FOLDED + FOLDED_VAR
+# 外した語の読み (D-201) で、引用符かエスケープの字を外して字が変わった語 (外す前は release のパスでなかったもの) の
+# 末尾に付ける印。_unquote が消すので他の判定には見えず、_is_release_path だけが見る (外して初めて release のパスに
+# なる語は、検証済みのパスと言えない)
+BARE = chr(0xE002)
 BARE_VAR = re.compile(r"^(?:\$\{?[A-Za-z_][\w:]*\}?|" + FOLDED_VAR + r")$")
 NUMBER = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 SLASH_OPT = re.compile(r"^/[A-Za-z]{1,3}$")
@@ -181,7 +191,12 @@ ESC_BEFORE = re.compile(_ESC + r"[\s'\"]")  # エスケープで語の切れ目�
 ESC_IN_DQ = re.compile(_ESC + "([" + re.escape(ESCAPES) + "'\"])")  # 二重引用符の中で、エスケープが外れる字
 ESC_ANY = re.compile(_ESC + "(.)", re.S)  # 引用符の外は、どの字でも外れる
 ESC_SEP = re.compile(_ESC + "(?:[" + re.escape(SEP_CHARS) + r"]|\$\()")  # エスケープした区切りの字と $( (D-200)
+# PowerShell のバッククォートのエスケープ (`` ai`-cu ``)。バッククォートは区切りの字でもあるので、語が段の走査で切れる。
+# 後ろに空白以外の字が続けば、エスケープした区切りで切らない分け方 (D-200) も足す (D-201)
+ESC_TICK = re.compile(r"`[^\s]")
+TICK_ANY = re.compile(r"`(.)", re.S)  # バッククォートのエスケープだけを外す (外した語の読みの bare_tick。D-201)
 GIT_BASH_DRIVE = re.compile(r"^/([A-Za-z])(?=/|$)")
+DOLLAR_QUOTE = re.compile(r"\$(?=['\"])")  # bash の $'…' と $"…" の $ (語の形を外すときに消す。D-201)
 
 TOOLS = ("Bash", "PowerShell", "Monitor")
 
@@ -207,7 +222,10 @@ REASON = (
 
 
 def _is_release_path(tok):
-    """`target/release/ai-cu(.exe)` へのパス (相対でも絶対でも) か。"""
+    """`target/release/ai-cu(.exe)` へのパス (相対でも絶対でも) か。外した語の読みで外して初めて release の
+    パスになった語 (印 BARE) は偽 (D-201)。"""
+    if BARE in tok:
+        return False
     p = _unquote(tok).replace("\\", "/").lower()
     return RELEASE_PATH.search(p) is not None
 
@@ -219,12 +237,38 @@ def manual_check_enabled(environ=None):
 
 
 def _unquote(tok):
-    return tok.strip().strip("\"')")
+    return tok.strip().strip("\"')").replace(BARE, "")
 
 
 def _basename(tok):
     t = _unquote(tok).replace("\\", "/").rsplit("/", 1)[-1].lower()
     return t[:-4] if t.endswith(".exe") else t
+
+
+def _dequote(text, esc=None):
+    """語の途中の引用符と $'・$" の $ を外した字。esc が "all" なら続けてエスケープの字 (\\ とバッククォート) も、"tick" なら
+    バッククォートだけを外す (PowerShell の `target\\debug\\ai`-cu.exe` の \\ はパスの区切り)。外した語の読み (D-201) の 1 か所。"""
+    t = "".join(c for c in DOLLAR_QUOTE.sub("", text) if c not in "'\"")
+    if esc == "all":
+        return ESC_ANY.sub(r"\1", t)
+    return TICK_ANY.sub(r"\1", t) if esc == "tick" else t
+
+
+def _word_forms(text):
+    """文字列の形の並び: 今の字、引用符を外した字、エスケープの字も外した字、バッククォートだけを外した字 (重複を除く。
+    今の字が先。D-201)。包みの本文とリダイレクトの先の判定 (どれかの形で当たれば当たり) に使う。"""
+    return list(dict.fromkeys([text, _dequote(text), _dequote(text, "all"), _dequote(text, "tick")]))
+
+
+def _has_ansi_c(text):
+    """bash の ANSI-C の引用 ($'…') の読みを足す引き金 (D-201)。段の走査・語の読みの並び・bare_esc と bare_tick の分け方は
+    ここを見る。"""
+    return "$'" in text
+
+
+def _basenames(tok):
+    """語の形 (_word_forms) ごとの basename (D-201)。"""
+    return list(dict.fromkeys(_basename(f) for f in _word_forms(_unquote(tok))))
 
 
 def _naive_split(command):
@@ -233,7 +277,7 @@ def _naive_split(command):
     return [(parts[i], parts[i + 1] if i + 1 < len(parts) else None) for i in range(0, len(parts), 2)]
 
 
-def _quote_states(command, strict=True, escape=False):
+def _quote_states(command, strict=True, escape=False, ansi=False):
     """各位置の字を読む前の引用符の状態 (None・'・") の並び。段を分ける引用符の走査はここ 1 か所
     (D-193。語を分ける走査は _tokens (D-197)、置き換えの入れ子の走査は _fold_substitutions (D-198))。
     開閉を字面から決められない形は None: 閉じていない引用符、エスケープした引用符 (引用符の外の \\" \\' `" `'、
@@ -243,11 +287,13 @@ def _quote_states(command, strict=True, escape=False):
     strict が偽なら近似の走査 (D-192 までの読み): エスケープと Unicode の引用符を普通の字と読み、閉じていないときだけ None。
     escape が真なら (strict は偽として) 単引用符の外のエスケープの字が次の 1 字を読み飛ばす近似の走査 (奇数のエスケープした
     引用符で D-192 までの読みが閉じないときのため。D-193)。エスケープした区切りで切らない段の走査 (_scan の keep_escaped。
-    D-200) も、この escape の読みの状態を使う。"""
-    if strict and not escape and any(ch in UNICODE_QUOTES for ch in command):
+    D-200) も、この escape の読みの状態を使う。
+    ansi が真なら (strict は偽として) 引用符の外の $' を bash の ANSI-C の引用と読み、その中では \\ が次の 1 字を読み飛ばす
+    (`X=$'a\\';b' ai-cu run` の \\' で閉じない。D-201)。状態は普通の単引用符と同じ ' で返す。"""
+    if strict and not escape and not ansi and any(ch in UNICODE_QUOTES for ch in command):
         return None
-    strict = strict and not escape
-    states, q, n, skip = [], None, len(command), False
+    strict = strict and not escape and not ansi
+    states, q, n, skip, dollar = [], None, len(command), False, False
     for i, c in enumerate(command):
         nxt = command[i + 1] if i + 1 < n else ""
         states.append(q)
@@ -256,8 +302,10 @@ def _quote_states(command, strict=True, escape=False):
         elif escape and q != "'" and c in ESCAPES:
             skip = True
         elif q == "'":
-            if c == "'":
-                q = None
+            if dollar and c == "\\":
+                skip = True
+            elif c == "'":
+                q, dollar = None, False
         elif q == '"':
             if strict and c in ESCAPES and nxt == '"':
                 return None
@@ -267,16 +315,18 @@ def _quote_states(command, strict=True, escape=False):
             return None
         elif c in "'\"":
             q = c
+            dollar = ansi and c == "'" and i > 0 and command[i - 1] == "$"  # _tokens の mode ansi と同じ判定 (片方を変えたら両方。D-201)
     return None if q is not None else states
 
 
-def _scan(command, strict=True, escape=False, keep_escaped=False):
+def _scan(command, strict=True, escape=False, keep_escaped=False, ansi=False):
     """引用符の外で ; & | 改行 ( ) { } ` $( を境に分け、(段, その後ろの区切り) の並びを返す (最後の段の区切りは None)。
     "..." の中では ` と $( だけで分ける。区切りは 1 文字か `$(`。引用符の開閉を決められなければ (_quote_states) None。
     keep_escaped が真なら (escape も真として) 単引用符の外のエスケープの字を次の 1 字と一緒に段に入れ、区切りと読まない
-    (`X=a\\;b ai-cu run` を 1 段に読む。D-200)。escape だけが真の走査 (D-193 の近似) はエスケープした区切りで切ったまま。"""
+    (`X=a\\;b ai-cu run` を 1 段に読む。D-200)。escape だけが真の走査 (D-193 の近似) はエスケープした区切りで切ったまま。
+    ansi は引用符の状態を ANSI-C の引用の読みで取る (_quote_states。D-201)。"""
     escape = escape or keep_escaped
-    states = _quote_states(command, strict, escape)
+    states = _quote_states(command, strict, escape, ansi)
     if states is None:
         return None
     segs, cur, i, n = [], [], 0, len(command)
@@ -314,8 +364,10 @@ def segmentations(command):
     引用符の外で ; & | 改行 ( ) { } ` $( を境に分ける。"..." の中では ` と $( だけで分ける。
     引用符の開閉を決められない (閉じていない、エスケープした引用符、$'、Unicode の引用符) ときは推測せず、
     全部の区切りで分ける素朴な分け方と、近似の走査 (エスケープを普通の字と読む) の両方を返す。素朴な分け方だけだと、
-    引用した値 (--config "a;b.toml") の中の区切りで ai-cu の引数が切れて通る (D-193)。
-    エスケープした区切りの字 (ESC_SEP) があれば、どちらの場合も、エスケープした区切りで切らない走査 (keep_escaped) を
+    引用した値 (--config "a;b.toml") の中の区切りで ai-cu の引数が切れて通る (D-193)。決められない形で $' があれば、
+    その中の \\ を読み飛ばす ANSI-C の近似の走査も足す (`X=$'a\\';b' ai-cu run`。D-201)。
+    エスケープした区切りの字 (ESC_SEP) か、PowerShell のバッククォートのエスケープ (ESC_TICK。`` ai`-cu ``。D-201) があれば、
+    どちらの場合も、エスケープした区切りで切らない走査 (keep_escaped) を
     足す (`X=a\\;b ai-cu run` の代入の後ろの起動。D-200)。今の分け方は残す (PowerShell の `cd D:\\x\\; …` の \\ は
     エスケープではない)。並びは今の分け方が先で、足す読みは必ず最後 (_invocations_in は 2 つ目以降の緩めを、この読みとして
     決め直す。読みを足すときは、そちらも直す)。"""
@@ -325,11 +377,15 @@ def segmentations(command):
     else:
         out = [_naive_split(command)]
         # 近似の走査は 2 つ: エスケープを普通の字と読むもの (D-192 までの読み) と、エスケープの字が次の 1 字を読み飛ばすもの
-        # (奇数のエスケープした引用符 `It\'s` で前者が閉じないとき)。読めたものをすべて足す
-        for approx in (_scan(command, strict=False), _scan(command, escape=True)):
+        # (奇数のエスケープした引用符 `It\'s` で前者が閉じないとき)。$' があれば、その中の \ を読み飛ばす ANSI-C の読みを
+        # 足して 3 つ (D-201)。読めたものをすべて足す
+        approxes = [_scan(command, strict=False), _scan(command, escape=True)]
+        if _has_ansi_c(command):  # bash の ANSI-C の引用 (中の \\' で閉じない。D-201)
+            approxes.append(_scan(command, ansi=True))
+        for approx in approxes:
             if approx is not None:
                 out.append(approx)
-    if ESC_SEP.search(command):
+    if ESC_SEP.search(command) or ESC_TICK.search(command):
         kept = _scan(command, keep_escaped=True)
         if kept is not None:
             out.append(kept)
@@ -369,6 +425,10 @@ def _tokens(segment, mode=None):
     "quote" は語のどこにある引用符も範囲の始まりと読み、閉じの後ろも空白までは同じ語にする (bash と PowerShell の語)。
     "esc" は "quote" に加えて、単引用符の外のエスケープの字 (ESCAPES) が次の 1 字を語の一部として読み飛ばす
     (`a\\ b` は 1 語、`\\"` は引用符を閉じない)。
+    "ansi" は "esc" に加えて、$' で開いた単引用符の中の \\ が次の 1 字を読み飛ばす (bash の ANSI-C の引用。D-201)。
+    "bare"・"bare_esc"・"bare_tick" は外した語の読み (D-201): "quote" ("bare_esc" と "bare_tick" は "esc"、$' があれば "ansi")
+    で分けた語の、語の途中の引用符と $'・$" の $ ("bare_esc" はエスケープの字も、"bare_tick" はバッククォートだけも) を外した
+    語を返す。外す前は release のパスでなかったのに字が変わった語には印 BARE を付ける (_is_release_path が偽を返す)。
     引用符が閉じていなければ、その引用符を含む語より前は保ち、そこから後ろは空白で分ける。
     Unicode の引用符は見ない: それを含む文字列は段の走査が決められない側に倒し、全部の分け方で読む (D-193)。"""
     if mode is None:
@@ -376,16 +436,33 @@ def _tokens(segment, mode=None):
             return shlex.split(segment, posix=False)
         except ValueError:
             return segment.split()
-    esc = mode == "esc"
-    toks, start, q, qstart, skip = [], None, None, None, False
+    if mode in ("bare", "bare_esc", "bare_tick"):
+        # 外した語の読み (D-201): 引用の読み (bare) かエスケープの読み (bare_esc・bare_tick。$' があれば ANSI-C の読み) で
+        # 分けた語の、語の途中の引用符と $ (bare_esc はエスケープの字も、bare_tick はバッククォートだけも) を外す。外す前は
+        # release のパスでなかった語には印 BARE を付ける (外して初めて release のパスになる語を、検証済みのパスと読まない。
+        # "$(pwd)"/target/release/… は外す前から release)
+        esc = {"bare": None, "bare_esc": "all", "bare_tick": "tick"}[mode]
+        base = ("ansi" if _has_ansi_c(segment) else "esc") if esc else "quote"
+        out = []
+        for tok in _tokens(segment, base):
+            raw = _unquote(tok)
+            dq = _dequote(raw, esc)
+            if dq == raw:
+                out.append(tok)
+            else:
+                out.append(dq if _is_release_path(raw) else dq + BARE)
+        return out
+    esc = mode in ("esc", "ansi")
+    ansi = mode == "ansi"
+    toks, start, q, qstart, skip, dollar = [], None, None, None, False, False
     for i, c in enumerate(segment):
         if skip:
             skip = False
         elif q is not None:
-            if esc and q == '"' and c in ESCAPES:
+            if (esc and q == '"' and c in ESCAPES) or (dollar and c == "\\"):
                 skip = True
             elif c == q:
-                q = None
+                q, dollar = None, False
         elif c in BLANKS:
             if start is not None:
                 toks.append(segment[start:i])
@@ -397,6 +474,7 @@ def _tokens(segment, mode=None):
                 skip = True
             elif c in "'\"":
                 q, qstart = c, start
+                dollar = ansi and c == "'" and i > 0 and segment[i - 1] == "$"  # _quote_states の ansi と同じ判定 (片方を変えたら両方。D-201)
     if q is not None:
         return toks + segment[qstart:].split()
     if start is not None:
@@ -407,12 +485,22 @@ def _tokens(segment, mode=None):
 def _token_readings(text):
     """text の段を語に分ける読み (_tokens の mode) の並び。どれかの読みで起動が見つかれば止める (D-197)。
     今までの読みは必ず入れる: 段が引用符の中から始まると (`"$(pwd)/…/ai-cu.exe" --config "$(pwd)/t.toml" click 1 2`)、
-    引用の読みは引用符の対が逆になって起動を見失う。"""
+    引用の読みは引用符の対が逆になって起動を見失う。足す読みは、ASCII の引用符があれば "quote"、エスケープの字の後ろに
+    空白か引用符があれば "esc" (D-197)、$' があれば "ansi"、ASCII の引用符があれば "bare"、引用符かエスケープの字が
+    あれば "bare_esc"、バッククォートがあれば "bare_tick" (D-201) で、この順に並べる。"""
     modes = [None]
     if "'" in text or '"' in text:
         modes.append("quote")
     if ESC_BEFORE.search(text):
         modes.append("esc")
+    if _has_ansi_c(text):
+        modes.append("ansi")  # bash の ANSI-C の引用 (D-201)
+    if "'" in text or '"' in text:
+        modes.append("bare")  # 語の途中の引用符を外した語 (D-201)
+    if "'" in text or '"' in text or any(c in ESCAPES for c in text):
+        modes.append("bare_esc")  # エスケープの字も外した語 (D-201)
+    if "`" in text:
+        modes.append("bare_tick")  # バッククォートだけを外した語 (PowerShell の \ のパス。D-201)
     return modes
 
 
@@ -420,7 +508,7 @@ def _payload_word(tok, mode):
     """シェルの段の中身を組み直すときの 1 語 (D-197)。エスケープの読みでは、外のシェルと同じくエスケープを 1 段はがす
     (`"bash -c \\"x\\""` → `bash -c "x"`)。単引用符の語と、他の読みは両端の引用符を削るだけ。"""
     t = tok.strip()
-    if mode != "esc" or t[:1] == "'":
+    if mode not in ("esc", "ansi") or t[:1] == "'":  # 外した語の読み (bare・bare_esc・bare_tick) は語がもう外してある
         return _unquote(tok)
     if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
         return ESC_IN_DQ.sub(r"\1", t[1:-1])
@@ -925,7 +1013,7 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
             payload.pop(0)  # -lc、-Command、/c など
         inner = " ".join(_payload_word(t, mode) for t in payload)
         found.extend(invocations(inner, depth + 1, SHELLS[head], open_tail))
-    elif head in TEXT_WRAPPERS and AI_CU_IN_TEXT.search(seg):
+    elif head in TEXT_WRAPPERS and any(AI_CU_IN_TEXT.search(f) for f in _word_forms(seg)):  # 語の形 (D-201)
         found.append(("wrapped", []))
     elif head in SCRIPT_RUNNERS:
         first = relax_first and _plain_prefix(toks, i)
@@ -946,7 +1034,9 @@ def _plain_prefix(toks, i):
 
 def _redirects_to_ai_cu(text):
     """リダイレクトの先の basename (拡張子を除く) が ai-cu の名前か。起動の前に隣のファイルを作れる (D-165)。"""
-    return any(BIN_NAME.match(os.path.splitext(_basename(m.group(1)))[0]) for m in REDIRECT_TARGET.finditer(text))
+    return any(
+        BIN_NAME.match(os.path.splitext(n)[0]) for m in REDIRECT_TARGET.finditer(text) for n in _basenames(m.group(1))
+    )  # 語の形のどれか (D-201)
 
 
 def _single_segment(command, keep_escaped=False):
@@ -1036,7 +1126,11 @@ def _script_runner_invocations(rest, relax=False, tool=None):
 
 
 def violation(command, environ=None, tool=None):
-    """deny すべき起動があれば True。release ビルドの実入力は、opt-in したセッションでだけ通す。"""
+    """deny すべき起動があれば True。release ビルドの実入力は、opt-in したセッションでだけ通す。
+    読みが内部で使う印の字 (MARKS と BARE) をコマンドに直に含むなら止める: 読みが印を消したり、印を置き換えの跡と
+    読んだりして、字面の語が別の語に読める (D-201。差分のレビューで分かった)。"""
+    if any(ch in command for ch in MARKS + BARE):
+        return True
     opted_in = manual_check_enabled(environ)
     for kind, args in invocations(command, tool=tool):
         if kind == "wrapped":

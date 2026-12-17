@@ -1318,6 +1318,128 @@ class EscapedSeparators(unittest.TestCase):
         self.assertLess(time.time() - t0, 5.0)
 
 
+class WordForms(unittest.TestCase):
+    """語の途中の引用符・エスケープの字 (`target/debug/"ai-cu.exe"`、`ai\\-cu`、PowerShell の `` ai`-cu ``) を外した語の読みと、
+    bash の ANSI-C の引用 ($'…' の中の \\') の読みを足して読み、どれかの読みで起動が見つかれば止める (D-201)。
+    今の読みは残すので、直す前に止まる形は止まったまま。外して初めて release のパスになる語は release と読まない。"""
+
+    D = "target/debug/ai-cu.exe"
+    R = "target/release/ai-cu.exe"
+    OPT = {"AI_CU_MANUAL_CHECK": "1"}
+
+    def denied(self):
+        """新しく止まる形 (直す前は通っていた)。"""
+        d = self.D
+        return [
+            ("Bash", 'target/debug/"ai-cu.exe" run a.json'),
+            ("Bash", "target/debug/ai\\-cu.exe run a.json"),
+            ("Bash", '"target/debug/"ai-cu run a.json'),
+            ("PowerShell", "target/debug/ai`-cu.exe run a.json"),
+            ("PowerShell", 'target/debug/"ai-cu.exe" run a.json'),
+            ("Bash", "$'ai-cu' click 1 2"),
+            ("Bash", "bash -c $'ai-cu click 1 2'"),
+            ("Bash", 'ca"rgo" run -- click 1 2'),
+            ("Bash", 'cargo r"un" -- click 1 2'),
+            ("Bash", 'py"thon" c.py ' + d + " mcp"),
+            ("Bash", 'python c.py target/debug/"ai-cu.exe" mcp'),
+            ("Bash", 'ba"sh" -c "ai-cu click 1 2"'),
+            ("Bash", 'X=1 "ai"-cu click 1 2'),
+            ("Bash", 'timeout 5 "ai"-cu click 1 2'),
+            ("Bash", 'ti"meout" 5 ' + d + " click 1 2"),
+            ("Bash", 'en"v" X=1 ' + d + " click 1 2"),
+            ("Bash", "X=$'a\\' b' " + d + " run a.json"),
+            ("Bash", "X=$'a\\' b' ai-cu run a.json"),
+            ("Bash", "X=$'a\\';b' ai-cu run a.json"),
+            ("Bash", "X=$'a\\'|b' ai-cu run a.json"),
+            ("PowerShell", "Start-Process target/debug/ai`-cu.exe -ArgumentList 'run a.json'"),
+            # PowerShell の逆スラッシュのパスとバッククォートのエスケープが重なる形 (bare_tick)
+            ("PowerShell", "target\\debug\\ai`-cu.exe run a.json"),
+            ("PowerShell", "& .\\target\\debug\\ai`-cu.exe run a.json"),
+            ("PowerShell", "Start-Process target\\debug\\ai`-cu.exe -ArgumentList 'run a.json'"),
+        ]
+
+    def not_looser(self):
+        """緩まないことの固定 (opt-in なしで止まる)。頭の語を外した形に決め直す作りでは、外した形でだけ当たる語が
+        後ろの本物の起動を飲み込んで通った。"""
+        return [
+            ("Bash", 'python c.py target/debug/"ai-cu" --version ' + self.R + " click 1 2"),
+            ("Bash", 'timeout 5 "$(pwd)"/x/"ai-cu".exe --help ai-cu click 1 2'),
+        ]
+
+    def allowed(self):
+        return [
+            ("Bash", 'target/debug/"ai-cu.exe" shot'),
+            ("Bash", "echo $'it\\'s' && ai-cu shot"),
+            ("Bash", "printf $'a\\tb'"),
+            ("Bash", "echo $'a\\tb'; ls"),
+            ("PowerShell", "target\\release\\ai-cu.exe shot"),
+            ("PowerShell", "target\\debug\\ai`-cu.exe shot"),
+            ("Bash", 'echo "a"b c'),
+            ("Bash", "git -C D:/x log --format='%h %s'"),
+        ]
+
+    def opt_in(self):
+        """opt-in で通る形 (外す前から release のパスだった語には印を付けない)。"""
+        r = self.R
+        return [
+            ("Bash", "X=$'a\\' b' " + r + " run a.json"),
+            ("PowerShell", "target\\release\\ai-cu.exe run a.json"),
+            ("Bash", r + ' run "a b.json"'),
+            ("Bash", "'" + r + "' run a.json"),
+            ("Bash", '"$(pwd)"/' + r + " click 1 2"),
+            ("Bash", "'D:/my dir'/" + r + " click 1 2"),
+            ("Bash", 'python docs/manual-check/mcp_client.py "$(pwd)"/' + r + " mcp"),
+        ]
+
+    def check(self, cases, environ, denied):
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertEqual(g.violation(cmd, environ=environ, tool=tool), denied, cmd)
+                self.assertEqual(g.decide(event(cmd, tool=tool), environ=environ) is not None, denied)
+
+    def test_denied(self):
+        self.check(self.denied(), {}, True)
+
+    def test_not_looser(self):
+        self.check(self.not_looser(), {}, True)
+
+    def test_denied_stricter(self):
+        # 厳しくなる側: 外して初めて release のパスになる起動は、検証済みのパスと読まない。opt-in があっても止まる
+        self.check([("Bash", 'target/release/"ai-cu.exe" click 1 2')], self.OPT, True)
+
+    def test_allowed(self):
+        self.check(self.allowed(), {}, False)
+
+    def test_opt_in(self):
+        self.check(self.opt_in(), self.OPT, False)
+        self.check(self.opt_in()[:1], {}, True)
+
+    def test_readings(self):
+        self.assertIn("bare", g._token_readings('a"b"'))
+        self.assertIn("bare_esc", g._token_readings("a\\-b"))
+        self.assertIn("ansi", g._token_readings("X=$'a' b"))
+        self.assertIn("bare_tick", g._token_readings("a`-b"))
+        self.assertEqual(g._tokens('target/debug/"ai-cu.exe" run', "bare")[0], "target/debug/ai-cu.exe" + g.BARE)
+        self.assertEqual(g._tokens('"$(pwd)"/target/release/ai-cu.exe x', "bare")[0], "$(pwd)/target/release/ai-cu.exe")
+        self.assertFalse(g._is_release_path("target/release/ai-cu.exe" + g.BARE))
+        self.assertEqual(g._unquote("x" + g.BARE), "x")
+        self.assertTrue(g._redirects_to_ai_cu('python c.py x > D:/x/"ai-cu".exe'))
+
+    def test_marks_in_command(self):
+        # 読みが内部で使う印の字をコマンドに直に含むなら止める (印を消す読みで、字面の語が別の語に読めるため)
+        for mark in (g.BARE, g.FOLDED, g.FOLDED_VAR):
+            with self.subTest(mark=hex(ord(mark))):
+                self.check([("Bash", "ai-cu --dry-run" + mark + " click 1 2"), ("Bash", "echo a" + mark)], {}, True)
+
+    def test_stays_fast(self):
+        import time
+        for unit in ('X="a"b ', "X=$'a\\' b' ", "X=a`-b "):
+            with self.subTest(unit=unit):
+                t0 = time.time()
+                self.assertTrue(g.violation(unit * 8000 + self.D + " run a.json", environ={}, tool="Bash"))
+                self.assertLess(time.time() - t0, 5.0)
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""
