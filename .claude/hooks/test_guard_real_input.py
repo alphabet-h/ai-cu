@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -21,6 +22,30 @@ import guard_real_input as g  # noqa: E402
 
 def event(cmd, tool="Bash"):
     return {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {"command": cmd}}
+
+
+# 速さのテストの判定 (D-205)。壁時計の絶対の秒は、機械の負荷と読みの追加 (定数倍) で落ちるので使わない。
+# 同じ形を n 回と n/10 回で繰り返した入力の CPU 時間の比を見る (線形で約 10、二乗で約 100)。
+LINEAR_RATIO = 40.0  # 比の上限
+SMALL_FLOOR = 0.05  # 分母の下限 (秒)。Windows の process_time の刻みは約 15.6 ms。小さい方はこれを十分に超える n にする
+CPU_CEILING = 20.0  # 大きい方の CPU 時間の上限 (秒)。全体が一様に遅くなる退行を捕まえる
+
+
+def assert_scales_linearly(tc, run, n, clock=time.process_time):
+    """run(k) を k = n // 10 で 3 回 (最小を取る)、k = n で 1 回測り、上限と比を確かめる。大きい方の run の戻り値を返す。"""
+    small = []
+    for _ in range(3):
+        t0 = clock()
+        run(max(1, n // 10))
+        small.append(clock() - t0)
+    t0 = clock()
+    result = run(n)
+    big = clock() - t0
+    ratio = big / max(min(small), SMALL_FLOOR)
+    detail = "n=%d small=%s big=%.3f ratio=%.1f" % (n, ["%.3f" % s for s in small], big, ratio)
+    tc.assertLess(big, CPU_CEILING, "ceiling: " + detail)
+    tc.assertLess(ratio, LINEAR_RATIO, "ratio: " + detail)
+    return result
 
 
 class Denied(unittest.TestCase):
@@ -896,13 +921,16 @@ class TokenReadings(unittest.TestCase):
             with self.subTest(tok=tok, mode=mode):
                 self.assertEqual(g._payload_word(tok, mode), want)
 
-    def slow_cases(self):
-        fill = "x " * 700
+    def slow_case_makers(self):
+        # (長さ k の入力を作る関数, 判定のテストの n, 速さのテストの n)。速さの n は小さい方が下限を超える大きさ (D-205)
         return [
-            self.D + " shot " + 'x="a b" ' * 5000,
-            self.D + " shot " + 'a\\ b "c\\"d" ' * 3000,
-            'bash -c "bash -c \\"bash -c \\\\\\"echo ' + fill + '\\\\\\"\\""',
+            (lambda k: self.D + " shot " + 'x="a b" ' * k, 5000, 10000),
+            (lambda k: self.D + " shot " + 'a\\ b "c\\"d" ' * k, 3000, 10000),
+            (lambda k: 'bash -c "bash -c \\"bash -c \\\\\\"echo ' + "x " * k + '\\\\\\"\\""', 700, 2000),
         ]
+
+    def slow_cases(self):
+        return [make(n) for make, n, _ in self.slow_case_makers()]
 
     def test_same_text_is_read_once(self):
         # 読みはシェルの入れ子ごとに掛かる。1 回の判定の間は結果を覚える (_MEMO) ので、同じ中身を 2 度読まない
@@ -918,12 +946,9 @@ class TokenReadings(unittest.TestCase):
         self.assertEqual(len(calls), len(set(calls)))
 
     def test_token_readings_stay_fast(self):
-        import time
-        for cmd in self.slow_cases():
-            with self.subTest(head=cmd[:40]):
-                t0 = time.time()
-                g.violation(cmd, environ={}, tool="Bash")
-                self.assertLess(time.time() - t0, 5.0)
+        for make, _, n in self.slow_case_makers():
+            with self.subTest(head=make(1)[:40]):
+                assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n)
 
 
 class FoldedSubstitutions(unittest.TestCase):
@@ -1196,12 +1221,10 @@ class FoldedSubstitutions(unittest.TestCase):
                     self.assertLessEqual(sum(map(len, bodies)), len(text))
 
     def test_stays_fast(self):
-        import time
-        for prefix in ('X="$(a)/t" ' * 3000, '"${A}" ' * 8000):
-            with self.subTest(head=prefix[:12]):
-                t0 = time.time()
-                self.assertTrue(g.violation(prefix + self.RUN, environ={}, tool="Bash"))
-                self.assertLess(time.time() - t0, 5.0)
+        for unit, n in (('X="$(a)/t" ', 3000), ('"${A}" ', 8000)):
+            with self.subTest(head=unit):
+                self.assertTrue(assert_scales_linearly(
+                    self, lambda k: g.violation(unit * k + self.RUN, environ={}, tool="Bash"), n))
 
 
 class EscapedSeparators(unittest.TestCase):
@@ -1312,10 +1335,8 @@ class EscapedSeparators(unittest.TestCase):
         self.assertEqual(g._scan("a\\;b", escape=True), [("a\\", ";"), ("b", None)])  # D-193 の近似は変えない
 
     def test_stays_fast(self):
-        import time
-        t0 = time.time()
-        self.assertTrue(g.violation("X=a\\;b " * 8000 + self.D + " run a.json", environ={}, tool="Bash"))
-        self.assertLess(time.time() - t0, 5.0)
+        self.assertTrue(assert_scales_linearly(
+            self, lambda k: g.violation("X=a\\;b " * k + self.D + " run a.json", environ={}, tool="Bash"), 8000))
 
 
 class CommentQuotes(unittest.TestCase):
@@ -1438,12 +1459,10 @@ class CommentQuotes(unittest.TestCase):
         self.assertIsNone(g._scan("echo \u2019a # b", comments="word"))
 
     def test_stays_fast(self):
-        import time
         for part in ("echo a # it's\n", "X=a\\;b #'\n", "<# it's #> "):
             with self.subTest(part=part):
-                t0 = time.time()
-                self.assertTrue(g.violation(part * 3000 + self.D + " run a.json", environ={}, tool="Bash"))
-                self.assertLess(time.time() - t0, 5.0)
+                self.assertTrue(assert_scales_linearly(
+                    self, lambda k: g.violation(part * k + self.D + " run a.json", environ={}, tool="Bash"), 3000))
 
 
 class WordForms(unittest.TestCase):
@@ -1560,12 +1579,10 @@ class WordForms(unittest.TestCase):
                 self.check([("Bash", "ai-cu --dry-run" + mark + " click 1 2"), ("Bash", "echo a" + mark)], {}, True)
 
     def test_stays_fast(self):
-        import time
         for unit in ('X="a"b ', "X=$'a\\' b' ", "X=a`-b "):
             with self.subTest(unit=unit):
-                t0 = time.time()
-                self.assertTrue(g.violation(unit * 8000 + self.D + " run a.json", environ={}, tool="Bash"))
-                self.assertLess(time.time() - t0, 5.0)
+                self.assertTrue(assert_scales_linearly(
+                    self, lambda k: g.violation(unit * k + self.D + " run a.json", environ={}, tool="Bash"), 8000))
 
 
 class LoneCarriageReturn(unittest.TestCase):
@@ -1796,16 +1813,14 @@ class SubstitutionFamily(unittest.TestCase):
         self.assertEqual(g._heredoc_variants("cat <<<x\nb"), ["cat <<<x\nb"])  # ヒアストリング
 
     def test_stays_fast(self):
-        import time
-        for cmd in (
-            "$PY c.py " + "$A " * 8000 + self.D,
-            "cat <<'EOF'\n" + "it's\n" * 3000 + "EOF\n" + self.P + self.D,
-            "cat <<EOF\n" + "it's $(x)\n" * 3000 + "EOF\n" + self.P + self.D,
+        # 1・2 つ目の n は、小さい方が下限 (SMALL_FLOOR) を十分に超える大きさ (D-205)
+        for make, n in (
+            (lambda k: "$PY c.py " + "$A " * k + self.D, 80000),
+            (lambda k: "cat <<'EOF'\n" + "it's\n" * k + "EOF\n" + self.P + self.D, 6000),
+            (lambda k: "cat <<EOF\n" + "it's $(x)\n" * k + "EOF\n" + self.P + self.D, 3000),
         ):
-            with self.subTest(head=cmd[:12]):
-                t0 = time.time()
-                self.assertTrue(g.violation(cmd, environ={}, tool="Bash"))
-                self.assertLess(time.time() - t0, 5.0)
+            with self.subTest(head=make(1)[:12]):
+                self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
 
 
 class ManifestPath(unittest.TestCase):
@@ -1974,6 +1989,54 @@ class ReleaseOptIn(unittest.TestCase):
                 self.assertTrue(g.violation(cmd, environ=self.OPTED), cmd)
 
 
+class ScalingCheck(unittest.TestCase):
+    """速さの判定 (assert_scales_linearly) そのものを、偽の時計で確かめる (D-205)。"""
+
+    def by_size(self, cost):
+        # run(k) が時計を cost(k) だけ進める
+        now = [0.0]
+
+        def run(k):
+            now[0] += cost(k)
+            return k
+
+        return run, lambda: now[0]
+
+    def by_call(self, costs):
+        # run を呼んだ回数ごとに、決めた量だけ時計を進める (小さい方 3 回、大きい方 1 回の順)
+        now, calls = [0.0], iter(costs)
+
+        def run(k):
+            now[0] += next(calls)
+
+        return run, lambda: now[0]
+
+    def check(self, run, clock, n):
+        return assert_scales_linearly(self, run, n, clock=clock)
+
+    def test_linear_passes(self):
+        self.check(*self.by_size(lambda k: k * 1e-4), 10000)  # 0.1 と 1.0、比 10
+
+    def test_quadratic_fails_on_ratio(self):
+        with self.assertRaisesRegex(AssertionError, "ratio: "):
+            self.check(*self.by_size(lambda k: k * k * 1e-7), 10000)  # 0.1 と 10、比 100
+
+    def test_slow_linear_fails_on_ceiling(self):
+        with self.assertRaisesRegex(AssertionError, "ceiling: "):
+            self.check(*self.by_size(lambda k: k * 1e-2), 3000)  # 3 と 30、比 10
+
+    def test_returns_result_of_large_run(self):
+        self.assertEqual(self.check(*self.by_size(lambda k: k * 1e-4), 10000), 10000)
+
+    def test_small_side_has_a_floor(self):
+        self.check(*self.by_call([0.01, 0.01, 0.01, 1.0]), 1000)  # 1.0 / 0.05 = 20 (下限が無ければ 100)
+
+    def test_small_side_takes_minimum_of_three(self):
+        # 外れ値を中の回に置く: 最小 (0.02 → 下限 0.05) なら比 60。最大・1 回目・最後・1 回だけの測りなら比 30 で通ってしまう
+        with self.assertRaisesRegex(AssertionError, "ratio: "):
+            self.check(*self.by_call([0.1, 0.02, 0.1, 3.0]), 1000)
+
+
 class Events(unittest.TestCase):
     def test_other_tools_and_events_are_ignored(self):
         self.assertIsNone(g.decide({"hook_event_name": "PreToolUse", "tool_name": "Edit", "tool_input": {}}))
@@ -1992,11 +2055,7 @@ class Events(unittest.TestCase):
 
     def test_no_pathological_slowdown(self):
         # DYNAMIC_CALL の正規表現が、長い入力で二乗時間にならないこと
-        import time
-        cmd = "& (" + "x" * 200000
-        t0 = time.time()
-        g.violation(cmd)
-        self.assertLess(time.time() - t0, 5.0)
+        assert_scales_linearly(self, lambda k: g.violation("& (" + "x" * k), 200000)
 
 
 class Process(unittest.TestCase):
