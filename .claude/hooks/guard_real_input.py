@@ -180,7 +180,7 @@ _ESC = "[" + re.escape(ESCAPES) + "]"
 ESC_BEFORE = re.compile(_ESC + r"[\s'\"]")  # エスケープで語の切れ目や引用符の読みが変わりうる
 ESC_IN_DQ = re.compile(_ESC + "([" + re.escape(ESCAPES) + "'\"])")  # 二重引用符の中で、エスケープが外れる字
 ESC_ANY = re.compile(_ESC + "(.)", re.S)  # 引用符の外は、どの字でも外れる
-ESC_SEP = re.compile(_ESC + "[" + re.escape(SEP_CHARS) + "]")  # エスケープした区切りの字 (D-200)
+ESC_SEP = re.compile(_ESC + "(?:[" + re.escape(SEP_CHARS) + r"]|\$\()")  # エスケープした区切りの字と $( (D-200)
 GIT_BASH_DRIVE = re.compile(r"^/([A-Za-z])(?=/|$)")
 
 TOOLS = ("Bash", "PowerShell", "Monitor")

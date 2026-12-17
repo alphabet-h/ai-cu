@@ -1242,6 +1242,9 @@ class EscapedSeparators(unittest.TestCase):
             ("Bash", 'bash -c "X=a\\`b ' + d + ' run a.json"'),
             # 足した分け方では先頭の段の後ろがパイプなので、フォルダの緩めを当てない
             ("Bash", f"X=a\\;b python c.py {b}/ai-cu run | cp x {b}/ai-cu.exe"),
+            # 二重引用符の中のエスケープした $( (bash では字の $( 。二重引用符の中の ( は区切りでない)
+            ("Bash", 'X="a\\$(b" ' + d + " run a.json"),
+            ("Bash", 'X="\\$(" ' + d + " run a.json"),
         ]
 
     def still_denied_approx(self):
@@ -1255,7 +1258,13 @@ class EscapedSeparators(unittest.TestCase):
 
     def still_denied(self):
         """直す前から止まる形の回帰の固定。"""
-        return [("PowerShell", self.D + " --config a`;shot click 1 2")]
+        b = self.base
+        return [
+            ("PowerShell", self.D + " --config a`;shot click 1 2"),
+            # 引用符の開閉を決められない形では、足した分け方にも近似の走査にも緩めを当てない (D-193 のまま。decided)
+            ("Bash", f'python c.py "a;b" {b}/ai-cu run It\\\'s'),
+            ("Bash", f'python c.py "a;b" {b}/ai-cu run It\\\'s \\;'),
+        ]
 
     def allowed(self):
         d, b = self.D, self.base
@@ -1264,6 +1273,7 @@ class EscapedSeparators(unittest.TestCase):
             ("Bash", d + " windows \\; echo click"),
             ("Bash", "echo a\\;b"),
             ("Bash", "printf '%s\\n' a\\|b"),
+            ("Bash", 'echo "\\$(date)"; ' + d + " windows"),
             # 足した分け方でも、先頭の段の後ろが ; ならフォルダの緩めが当たる (D-192)
             ("Bash", f"python c.py {b}/ai-cu foo; echo a\\;b"),
         ]
