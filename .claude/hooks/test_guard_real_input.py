@@ -1204,6 +1204,110 @@ class FoldedSubstitutions(unittest.TestCase):
                 self.assertLess(time.time() - t0, 5.0)
 
 
+class EscapedSeparators(unittest.TestCase):
+    """エスケープした区切りの字 (\\; \\| `; など) があれば、そこで切らない分け方も足して読み、どれかの分け方で起動が見つかれば
+    止める (D-200)。今の分け方は残すので、直す前に止まる形は止まったまま。足した分け方の 1 段と先頭の段の緩め
+    (D-165、D-192) は、その分け方の段と繋ぎで決め直す。"""
+
+    D = "target/debug/ai-cu.exe"
+    R = "target/release/ai-cu.exe"
+    OPT = {"AI_CU_MANUAL_CHECK": "1"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="guard-d200-")
+        cls.base = cls.tmp.replace("\\", "/") + "/base"
+        os.makedirs(cls.base + "/ai-cu")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def denied(self):
+        """新しく止まる形 (直す前は通っていた)。"""
+        d, b = self.D, self.base
+        return [
+            ("Bash", "X=a\\;b " + d + " run a.json"),
+            ("Bash", d + " --config a\\|shot click 1 2"),
+            ("Bash", "X=a\\&b " + d + " run a.json"),
+            ("Bash", "X=a\\(b " + d + " run a.json"),
+            ("Bash", "X=a\\{b " + d + " run a.json"),
+            ("Bash", "X=a\\`b " + d + " run a.json"),
+            ("Bash", 'bash -c "X=a\\;b ' + d + ' run a.json"'),
+            ("Bash", "bash -c 'X=a\\;b " + d + " run a.json'"),
+            ("Bash", "X=a\\;b cargo run -- click 1 2"),
+            ("Bash", "echo It\\'s; X=a\\;b " + d + " run a.json"),  # 引用符の開閉を決められない形と重なる
+            # 二重引用符の中のエスケープしたバッククォート (D-198 の範囲の外の (d) のうち、段の走査で切れていた形)
+            ("Bash", 'X="a\\`b" ' + d + " run a.json"),
+            ("Bash", 'bash -c "X=a\\`b ' + d + ' run a.json"'),
+            # 足した分け方では先頭の段の後ろがパイプなので、フォルダの緩めを当てない
+            ("Bash", f"X=a\\;b python c.py {b}/ai-cu run | cp x {b}/ai-cu.exe"),
+        ]
+
+    def still_denied_approx(self):
+        """直す前から止まる形のうち、決められない形の近似の走査 (escape だけ。D-193) が止めている形。
+        その走査までエスケープした区切りで切らなくすると通る (PowerShell の \\ はエスケープでなく ; は本物の区切り)。"""
+        d = self.D
+        return [
+            ("PowerShell", "echo It`'s; cd D:\\x\\; " + d + ' --config "a;b" click 1 2'),
+            ("PowerShell", "echo It`'s; cd D:\\x\\; " + d + " --config 'a;b' click 1 2"),
+        ]
+
+    def still_denied(self):
+        """直す前から止まる形の回帰の固定。"""
+        return [("PowerShell", self.D + " --config a`;shot click 1 2")]
+
+    def allowed(self):
+        d, b = self.D, self.base
+        return [
+            ("Bash", "find . -name x -exec ls {} \\;"),
+            ("Bash", d + " windows \\; echo click"),
+            ("Bash", "echo a\\;b"),
+            ("Bash", "printf '%s\\n' a\\|b"),
+            # 足した分け方でも、先頭の段の後ろが ; ならフォルダの緩めが当たる (D-192)
+            ("Bash", f"python c.py {b}/ai-cu foo; echo a\\;b"),
+        ]
+
+    def check(self, cases, environ, denied):
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertEqual(g.violation(cmd, environ=environ, tool=tool), denied, cmd)
+                self.assertEqual(g.decide(event(cmd, tool=tool), environ=environ) is not None, denied)
+
+    def test_denied(self):
+        self.check(self.denied(), {}, True)
+
+    def test_still_denied_approx(self):
+        self.check(self.still_denied_approx(), {}, True)
+
+    def test_still_denied(self):
+        self.check(self.still_denied(), {}, True)
+
+    def test_denied_stricter(self):
+        # 厳しくなる側: エスケープした区切りの字が release のパスに空白なしで付くと、語が release のパスに当たらない
+        # (bash では `;target/release/…` という別の名前)。opt-in があっても止まる
+        self.check([("Bash", "\\;" + self.R + " run a.json"), ("Bash", "\\`" + self.R + " run a.json")], self.OPT, True)
+
+    def test_allowed(self):
+        self.check(self.allowed(), {}, False)
+
+    def test_opt_in(self):
+        ps = [("PowerShell", "cd D:\\x\\; " + self.R + " run a.json")]
+        self.check(ps + [("Bash", "X=a\\;b " + self.R + " run a.json")], self.OPT, False)
+        self.check(ps, {}, True)
+
+    def test_segmentations(self):
+        self.assertEqual(g.segmentations("X=a\\;b c"), [[("X=a\\", ";"), ("b c", None)], [("X=a\\;b c", None)]])
+        self.assertEqual(len(g.segmentations("X=a;b c")), 1)
+        self.assertEqual(g._scan("a\\;b", escape=True), [("a\\", ";"), ("b", None)])  # D-193 の近似は変えない
+
+    def test_stays_fast(self):
+        import time
+        t0 = time.time()
+        self.assertTrue(g.violation("X=a\\;b " * 8000 + self.D + " run a.json", environ={}, tool="Bash"))
+        self.assertLess(time.time() - t0, 5.0)
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""
