@@ -78,6 +78,12 @@ ai-cu の起動と読む。cargo のサブコマンドの位置の変数はサ�
 ai-cu かもしれないと読む。bash のヒアドキュメントがあれば、本文と終わりの行を空の行にした字も読む (本文の対にならない
 引用符で走査が閉じを見失わないように。道具を問わない)。終わりの語を引用しないものは、本文の行から引用符を除いた字も
 読む (本文の置き換えは走る) (D-204)。
+出力が字面で決まらない置き換え (`$(cat exe.txt)`、`$(which $X)`) は、起動先の位置で変数と同じに読む。名前を引くだけの
+置き換え (`$(which cargo)`、`$(command -v bash)`) は、引いた名前に畳んだ字も読む。timeout の時間と launcher の値
+(env -u、sudo -u など) の後ろの語も起動先の位置と読む (env -i などの値を取らないオプションは値と読まない)。
+ヒアドキュメントの終わりの語は bash と同じく引用符とエスケープを外して読み (`<<'E O'`、`<<E"OF"`)、本文の行を空にして
+終わりの行を残した字も読む。置き換えの中のヒアドキュメントは本文の行を空にした中身を読む。PowerShell のヒアストリング
+(@' … '@、@" … "@) があれば、本文の行を空にした字も読む。道具を問わない (D-206)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -138,6 +144,14 @@ LAUNCHERS = {
 }
 # launcher の値付きオプション (timeout -s KILL 5 ai-cu ...、xargs -a FILE ai-cu ... など)
 LAUNCHER_VALUE_OPTS = {"-s", "-k", "-a", "-i", "-I", "-n", "-P", "-d", "-t", "--signal", "--kill-after"}
+# 値を取る launcher のオプションのうち、値が引用しない変数なら値と読まないもの (env -u NAME、env -C DIR。sudo の -u USER と
+# -C NUM も値を取る)。引用しない変数は空にも複数の語にもなり、後ろの語が値になりうる (env -C $DIR cp <exe> は DIR が空なら
+# <exe> を起動する) ので、その変数を起動先と読む今までの読みを残す (_launcher_step。D-206)
+LAUNCHER_NAME_OPTS = {"-u", "-C", "--unset", "--chdir"}
+# LAUNCHER_VALUE_OPTS のうち、その launcher では値を取らないもの (env -i、xargs -i と -t、sudo -s -k -i -n -P)。値と読むと
+# 後ろの起動先を読み飛ばす (_launcher_step。D-206)。逆に値を取るものをここに入れると、値を起動先と読み、その後ろの本当の
+# 起動先を読まなくなる (緩む) ので、値を取らないと確かなものだけを入れる
+LAUNCHER_FLAG_OPTS = {"env": {"-i"}, "xargs": {"-i", "-t"}, "sudo": {"-s", "-k", "-i", "-n", "-P"}}
 # 引数がコマンドラインそのものになるシェル: 中身を再帰して見る。値は中身を読む道具 (行の継続の読み。D-193)
 SHELLS = {
     "cmd": None, "powershell": "PowerShell", "pwsh": "PowerShell", "invoke-expression": "PowerShell", "iex": "PowerShell",
@@ -163,8 +177,15 @@ FOLDED = chr(0xE000)
 FOLDED_VAR = chr(0xE001)
 # 中身が ai-cu を名指す $( ) とバッククォート ("$(which ai-cu)")。FOLDED と同じく引数の切れ目で、頭の語なら ai-cu の起動と読む (D-204)
 FOLDED_AI = chr(0xE003)
-MARKS = FOLDED + FOLDED_VAR + FOLDED_AI
-CUTS = FOLDED + FOLDED_AI  # 引数の切れ目と読む目印 (_before_mark。${ } の FOLDED_VAR は ただの字)
+# 中身の出力が字面で決まらない $( ) とバッククォート (`$(cat exe.txt)`、`$(which $X)`)。FOLDED と同じく引数の切れ目で、
+# 起動先の位置では変数と同じに読む (後ろが実入力のサブコマンドなら止める)。FOLDED は字面の名前を引くだけの置き換え
+# (`$(which npm)`。_lookup_name) に残す (D-206)
+FOLDED_UNK = chr(0xE004)
+MARKS = FOLDED + FOLDED_VAR + FOLDED_AI + FOLDED_UNK
+CUTS = FOLDED + FOLDED_AI + FOLDED_UNK  # 引数の切れ目と読む目印 (_before_mark。${ } の FOLDED_VAR は ただの字)
+# 字面の名前を引くだけの置き換えの頭 (_lookup_name。D-206)。basename (小文字、.exe を除く) で比べる。値は許す前置きの語
+LOOKUPS = {"which": (), "where": (), "get-command": (), "gcm": (), "command": ("-v",), "type": ("-p", "-P")}
+LOOKUP_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 # 外した語の読み (D-201) で、引用符かエスケープの字を外して字が変わった語 (外す前は release のパスでなかったもの) の
 # 末尾に付ける印。_unquote が消すので他の判定には見えず、_is_release_path だけが見る (外して初めて release のパスに
 # なる語は、検証済みのパスと言えない)
@@ -194,7 +215,8 @@ CONT_RULES = {"Bash": (_BASH_CONT,), "Monitor": (_BASH_CONT,), "PowerShell": (_P
 LAUNCH_EXTS = (".exe", ".com", ".bat", ".cmd", ".ps1")
 FD_DUP = re.compile(r"[0-9]?>&[0-9]")  # 2>&1 などの記述子の写し (段の繋ぎではない)
 REDIRECT_TARGET = re.compile(r">>?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
-ESCAPES = "\\`"  # bash の \ と PowerShell のバッククォート。引用符の走査で道具を問わず見る (D-193)。語の走査でも見る (D-197)。置き換えの走査だけは道具ごとの 1 字を見る (D-198)
+ESCAPES = "\\`"  # bash の \ と PowerShell のバッククォート。引用符の走査で道具を問わず見る (D-193)。語の走査でも見る (D-197)。置き換えの走査だけは道具ごとの 1 字を見る (D-198)。
+# ヒアドキュメントの終わりの語 (_shell_word) も別で、bash の \ だけを見る (D-206)
 UNICODE_QUOTES = "‘’‚‛“”„"  # PowerShell は引用符として読む (D-193)
 # 引数を外から足しうる区切り (D-194): 置き換え (バッククォート、$( ))、PowerShell のかっこの式とスクリプトブロック、
 # bash の波かっこの展開と ${VAR}。走査はバッククォートの開きと閉じを分けない
@@ -203,12 +225,18 @@ SEP_CHARS = ";&|(){}`"  # 段の区切りの 1 字 (改行と $( を除く)。_s
 NAIVE_SEP = re.compile("([" + re.escape(SEP_CHARS) + r"\n]|\$\()")
 DRIVE_ABS = re.compile(r"^[A-Za-z]:[\\/]")
 LONE_CR = re.compile(r"\r(?!\n)")  # 単独の CR (CR LF の CR を除く)。PowerShell は改行と同じに読む (_cr_variants。D-203)
-# bash のヒアドキュメントの開き (<<<  のヒアストリングを除く)。group 1 は <<- の -、group 4 は終わりの語 (_heredoc_variants。D-204)
-HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(\\?)(['\"]?)([A-Za-z_][\w.-]*)\3")
+# bash のヒアドキュメントの開き (<<<  のヒアストリングを除く)。group 1 は <<- の -。終わりの語は _shell_word で読む
+# (語の途中の引用 <<E"OF"、空白を含む引用 <<'E O' も。_heredoc_openers。D-204、D-206)
+HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*")
+# D-204 の開きの読み (語は英数字だけ。引用符の中や閉じない引用の語も開きと読む)。D-206 の読みに足して残す (_heredoc_texts)
+HEREDOC_D204 = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(\\?)(['\"]?)([A-Za-z_][\w.-]*)\3")
+# PowerShell のヒアストリングの開き (行の最後の @' か @")。終わりは行の頭の '@ か "@ (_herestring_variants。D-206)
+HERESTRING = re.compile(r"@(['\"])[ \t]*$")
 BLANKS = " \t\r\n"  # 語の切れ目 (shlex と同じ集合。D-197)
 WORD_HEAD = BLANKS + ";&|()<>`"  # この字の直後の # は bash の語の頭 (コメントの読みの "word"。D-202)
+WORD_END = BLANKS + ";&|()<>"  # 引用符の外でシェルの語を終える字 (_shell_word。WORD_HEAD と違い ` で終えない: 終わりの語の ` はただの字)
 COMMENT_MODES = ("word", "any")  # コメントの読みの 2 つ (_comment_start。D-202)
-# エスケープの読み (D-197)。エスケープの字の集合は ESCAPES の 1 か所
+# エスケープの読み (D-197)。エスケープの字の集合は ESCAPES の 1 か所 (ヒアドキュメントの終わりの語の _shell_word を除く。D-206)
 _ESC = "[" + re.escape(ESCAPES) + "]"
 ESC_BEFORE = re.compile(_ESC + r"[\s'\"]")  # エスケープで語の切れ目や引用符の読みが変わりうる
 ESC_IN_DQ = re.compile(_ESC + "([" + re.escape(ESCAPES) + "'\"])")  # 二重引用符の中で、エスケープが外れる字
@@ -270,7 +298,8 @@ def _basename(tok):
 
 def _dequote(text, esc=None):
     """語の途中の引用符と $'・$" の $ を外した字。esc が "all" なら続けてエスケープの字 (\\ とバッククォート) も、"tick" なら
-    バッククォートだけを外す (PowerShell の `target\\debug\\ai`-cu.exe` の \\ はパスの区切り)。外した語の読み (D-201) の 1 か所。"""
+    バッククォートだけを外す (PowerShell の `target\\debug\\ai`-cu.exe` の \\ はパスの区切り)。外した語の読み (D-201) の 1 か所
+    (ヒアドキュメントの終わりの語は bash の規則で _shell_word が別に読む。D-206)。"""
     t = "".join(c for c in DOLLAR_QUOTE.sub("", text) if c not in "'\"")
     if esc == "all":
         return ESC_ANY.sub(r"\1", t)
@@ -497,7 +526,8 @@ def _prepare(command):
 
 
 def _tokens(segment, mode=None):
-    """段を語に分ける。語を分ける引用符の走査はここ 1 か所 (D-197)。引用符の字は語に残す。mode は読み方 (_token_readings):
+    """段を語に分ける。語を分ける引用符の走査はここ 1 か所 (D-197。ヒアドキュメントの終わりの語は、行の途中から
+    1 語だけを bash の規則で読む _shell_word が別に持つ。D-206)。引用符の字は語に残す。mode は読み方 (_token_readings):
     None は今までの読み (shlex)。語の頭の引用符だけを範囲の始まりと読むので、`X="a b"` を 2 語に割る。
     "quote" は語のどこにある引用符も範囲の始まりと読み、閉じの後ろも空白までは同じ語にする (bash と PowerShell の語)。
     "esc" は "quote" に加えて、単引用符の外のエスケープの字 (ESCAPES) が次の 1 字を語の一部として読み飛ばす
@@ -604,7 +634,7 @@ def _var_word(tok):
 
 
 def _before_mark(args):
-    """最初の FOLDED か FOLDED_AI (CUTS) を含む語より前の引数 (無ければ全部。D-198、D-204)。"""
+    """最初の FOLDED か FOLDED_AI か FOLDED_UNK (CUTS) を含む語より前の引数 (無ければ全部。D-198、D-204、D-206)。"""
     return args[:next((i for i, a in enumerate(args) if any(m in a for m in CUTS)), len(args))]
 
 
@@ -617,7 +647,7 @@ def _is_known_head(tok):
 
 def _skip_prefix(toks):
     """環境変数の代入、launcher、`$x =` を読み飛ばして、実際にコマンドが始まる語の位置を返す。"""
-    i, launched = 0, False
+    i, launched, launcher = 0, False, None
     while i < len(toks):
         t = _unquote(toks[i])
         low = t.lower()
@@ -631,15 +661,30 @@ def _skip_prefix(toks):
         elif launched and _has_mark(t) and not _is_known_head(t):  # timeout ${T}s、env -C "$(pwd)/x" (D-198)
             i += 1
         elif low in LAUNCHERS:
-            launched = True
+            launched, launcher = True, low
             i += 1
-        elif launched and t in LAUNCHER_VALUE_OPTS:
-            i += 2
+        elif launched and (t in LAUNCHER_VALUE_OPTS or t in LAUNCHER_NAME_OPTS):
+            i += _launcher_step(toks, i, launcher)
         elif launched and (t == "" or t.startswith("-") or NUMBER.match(t) or SLASH_OPT.match(t)):
             i += 1
         else:
             break
-    return i
+    return min(i, len(toks))  # 値の無い末尾のオプション (`timeout -s`) で語の数を越えない (越えると例外で hook が黙って通す。D-206)
+
+
+def _launcher_step(toks, i, launcher):
+    """launcher (直前の LAUNCHERS の語) の値を取るオプション toks[i] (LAUNCHER_VALUE_OPTS か LAUNCHER_NAME_OPTS) が
+    読む語の数: 値ごと 2。その launcher で値を取らないもの (LAUNCHER_FLAG_OPTS) は 1。LAUNCHER_NAME_OPTS で値が
+    引用符の無い、変数か置き換えを含む語 (`$DIR`、`${DIR}`、`$(cat d)`、`$D/x`。空にも複数の語にもなる) なら 1
+    (オプションだけ。D-206)。"""
+    opt = _unquote(toks[i])
+    if opt in LAUNCHER_FLAG_OPTS.get(launcher, ()):
+        return 1
+    if opt in LAUNCHER_NAME_OPTS and i + 1 < len(toks):
+        raw = toks[i + 1]
+        if not any(q in raw for q in "'\"") and ("$" in raw or any(m in raw for m in MARKS)):
+            return 1
+    return 2
 
 
 def split_subcommand(args):
@@ -910,17 +955,29 @@ def _cr_variants(command):
 
 
 def _heredoc_variants(command):
-    """読む文字列の並び: 元の字と、bash のヒアドキュメント (HEREDOC) があれば、その本文の行と終わりの行を空の行にした字 (D-204)。
+    """読む文字列の並び: 元の字と、bash のヒアドキュメントがあれば、その本文の行を空の行にした字 (D-204、D-206)。
     本文は文章で、対にならない引用符 (`it's`) があると、段の走査と置き換えを畳む走査が引用符の閉じを見失い、
     後ろの段の起動を読めない (`git commit -m "$(cat <<'EOF'<改行>it's<改行>EOF<改行>)" && X="$(pwd)/t" ai-cu run …`)。
     終わりの行は、終わりの語だけの行 (<<- なら頭のタブを除く。行末の CR は見ない: Git Bash は CR LF の終わりの行も終わりと
     読む) か、終わりの語に ) が続く行 (置き換えの中。) から後ろは残し、そこにある次の開きも読む)。
-    終わりの行が無い開きは、bash と同じく文字列の終わりまでを本文と読む (手前で閉じたものの読みは捨てない)。
-    引用符の中や算術の << も開きと読む (元の字も読むので、取り違えは厳しくなる側にだけ働く)。道具を問わず足す。
+    終わりの行が無い開きは、bash と同じく文字列の終わりまでを本文と読む (手前で閉じたものの読みは捨てない)。道具を問わず足す。
     終わりの語を引用しないヒアドキュメント (<<EOF) の本文では、bash は $( ) とバッククォートを走らせ、引用符はただの字に
-    なる。だから、その本文の行から ' と " を除いた字も足して読む (`cat <<EOF<改行>it's<改行>$(P ai-cu run …)<改行>EOF`)。"""
+    なる。だから、その本文の行から ' と " を除いた字も足して読む (`cat <<EOF<改行>it's<改行>$(P ai-cu run …)<改行>EOF`)。
+    読みは 2 つを足す: D-206 の読み (終わりの語を bash と同じく引用符とエスケープを外して読み、終わりの行を残す) と、
+    D-204 の読み (英数字の語だけを読み、引用符の中や算術の << も開きと読み、終わりの語を空にする。_heredoc_texts の legacy)。
+    どちらで読んでも起動があれば止めるので、取り違えは厳しくなる側にだけ働く。"""
     if "<<" not in command:
         return [command]
+    return list(dict.fromkeys([command, *_heredoc_texts(command), *_heredoc_texts(command, legacy=True)]))
+
+
+def _heredoc_texts(command, legacy=False):
+    """_heredoc_variants の本体: (本文の行を空にした字, 引用しない本文から引用符を除いた字)。終わりの行は残す (D-206)。
+    ただし終わりの語に引用符かエスケープの字 (<<"E'" の E') があれば、その字で段の走査が閉じを見失うので、開きと終わりの
+    行の語をその字を除いた語 (_heredoc_safe_word) に書き換える。どちらの字も、もう一度読んでも同じ字になる (置き換えの
+    中身のヒアドキュメント (_fold_substitutions) を、元の字からも空にした字からも同じに読むため)。
+    legacy なら D-204 の読み (開きは HEREDOC_D204、終わりの語は空にする)。
+    トップの読み (_heredoc_variants) は両方を足す: 読みは足すだけにして、D-204 で止まった形を止めたままにする。"""
     out, live, pending = [], [], []
     for line in command.split("\n"):
         if pending:
@@ -928,19 +985,112 @@ def _heredoc_variants(command):
             body = line.lstrip("\t") if dash else line
             if body.rstrip("\r") == word or body.startswith(word + ")"):  # Git Bash は CR LF の終わりの行も終わりと読む
                 pending.pop(0)
-                rest = body[len(word):]
-                out.append(rest)
-                live.append(rest)
-                pending.extend((m.group(1), m.group(4), bool(m.group(2) or m.group(3))) for m in HEREDOC.finditer(rest))
+                rest, opened = _heredoc_open(body[len(word):], legacy)
+                end = rest if legacy else line[:len(line) - len(body)] + _heredoc_safe_word(word) + rest
+                out.append(end)
+                live.append(end)
+                pending.extend(opened)
             else:
                 out.append("")
                 live.append("" if quoted else line.replace("'", "").replace('"', ""))
             continue
+        line, pending = _heredoc_open(line, legacy)
         out.append(line)
         live.append(line)
-        pending = [(m.group(1), m.group(4), bool(m.group(2) or m.group(3))) for m in HEREDOC.finditer(line)]
-    texts = dict.fromkeys([command, "\n".join(out), "\n".join(live)])
-    return list(texts)
+    return "\n".join(out), "\n".join(live)
+
+
+def _heredoc_open(text, legacy):
+    """text の中のヒアドキュメントの開きを読み、(書き換えた字, 開きの並び (<<- の -、終わりの語、引用されているか)) を返す。
+    D-206 の読みでは、引用符かエスケープの字を含む終わりの語の開きを、その字を除いた語の開きに書き換える (_heredoc_texts)。"""
+    if legacy:
+        return text, _heredoc_openers_d204(text)
+    opened = _heredoc_openers(text)
+    for dash, word, _, start, stop in reversed(opened):
+        safe = _heredoc_safe_word(word)
+        if safe != word:
+            text = text[:start] + "<<" + dash + safe + text[stop:]
+    return text, [(dash, word, quoted) for dash, word, quoted, _, _ in opened]
+
+
+def _heredoc_safe_word(word):
+    """終わりの語に引用符かエスケープの字があれば、英数字と . - _ だけを残した語 (空なら E)。無ければそのまま (D-206)。"""
+    if not any(c in "'\"`\\" for c in word):
+        return word
+    return re.sub(r"[^\w.-]", "", word) or "E"
+
+
+def _heredoc_openers_d204(line):
+    """D-204 の開きの読み (HEREDOC_D204): (<<- の -、終わりの語、引用されているか)。"""
+    return [(m.group(1), m.group(4), bool(m.group(2) or m.group(3))) for m in HEREDOC_D204.finditer(line)]
+
+
+def _heredoc_openers(line):
+    """行の中のヒアドキュメントの開きの並び: (<<- の -、終わりの語、終わりの語が引用されているか、開きの始まりと終わりの位置)。
+    終わりの語は bash と同じく引用符とエスケープを外した字 (<<E"OF" は EOF、<<'E O' は E O)。語が読めない開き (<< の後ろが
+    空か、閉じない引用) は数えない (D-206)。"""
+    out = []
+    for m in HEREDOC.finditer(line):
+        word = _shell_word(line, m.end())
+        if word is not None and word[0]:
+            out.append((m.group(1), word[0], word[1], m.start(), word[2]))
+    return out
+
+
+def _shell_word(s, i):
+    """s[i:] の頭のシェルの語を、引用符とエスケープを外して読む: (字, 引用やエスケープがあったか, 語の後ろの位置)。引用符の外の WORD_END の
+    字で終わる。閉じない引用符があれば None (D-206)。二重引用符の中は \\ の後ろの 1 字を飛ばして閉じを探し、\\ の後ろの
+    \\ $ ` " だけを外す (bash と同じ。<<"E\\"F" の終わりの語は E"F)。"""
+    buf, quoted, n = [], False, len(s)
+    while i < n and s[i] not in WORD_END:
+        c = s[i]
+        if c == "\\":
+            buf.append(s[i + 1:i + 2])
+            quoted, i = True, i + 2
+        elif c in "'\"":
+            j = i + 1
+            while j < n and s[j] != c:
+                j += 2 if c == '"' and s[j] == "\\" else 1
+            if j >= n:
+                return None
+            inner = s[i + 1:j]
+            buf.append(re.sub(r"\\([\\$`\"])", r"\1", inner) if c == '"' else inner)
+            quoted, i = True, j + 1
+        else:
+            buf.append(c)
+            i += 1
+    return "".join(buf), quoted, min(i, n)
+
+
+def _herestring_variants(command):
+    """読む文字列の並び: 元の字と、PowerShell のヒアストリング (行の最後の @' か @"。HERESTRING) があれば、その本文の行を
+    空の行にした字と、@" の本文の行から引用符を除いた字 (@" の本文の $( ) は走る) (D-206)。本文の対にならない引用符で、
+    段の走査が閉じを見失わないように (ヒアドキュメントの _heredoc_variants と同じ考え)。終わりは行の頭の '@ か "@
+    (Windows PowerShell 5.1)。頭に空白のある終わりも終わりと読む字も足す (版で読みが違っても、どちらかの読みが合う)。
+    道具を問わず足す (読む文字列を足すだけなので、取り違えは厳しくなる側にだけ働く)。"""
+    if "@'" not in command and '@"' not in command:
+        return [command]
+    texts = [command]
+    lines = command.split("\n")
+    for indented in (False, True):
+        out, live, quote = [], [], None
+        for line in lines:
+            if quote is None:
+                out.append(line)
+                live.append(line)
+                m = HERESTRING.search(line.rstrip("\r"))
+                quote = m.group(1) if m else None
+                continue
+            head = line.lstrip(" \t") if indented else line
+            if head.startswith(quote + "@"):
+                out.append(line)
+                live.append(line)
+                quote = None
+            else:
+                out.append("")
+                live.append(line.replace("'", "").replace('"', "") if quote == '"' else "")
+        texts += ["\n".join(out), "\n".join(live)]
+    return list(dict.fromkeys(texts))
 
 
 def _join_continuations(command, tool):
@@ -968,9 +1118,11 @@ def _join_continuations(command, tool):
     return [text, command] if unsure and text != command else [text]
 
 
-def _fold_substitutions(text, tool):
+def _fold_substitutions(text, tool, names=False):
     """閉じた置き換え ($( )、${ }、bash のバッククォートの対) を目印 1 字に畳んだ文字列と、$( ) とバッククォートの
-    中身 (内側は畳んである。<< のあるものは除く) の並びを返す (D-198)。置き換えの入れ子を読む走査はここ 1 か所。
+    中身 (内側は畳んである。<< のあるものは、内側を読まず、本文の行を空にした字だけを読む。D-206) の並びを返す (D-198)。
+    目印は、中身が ai-cu を名指せば FOLDED_AI、字面の名前を引くだけなら FOLDED (names なら引いた名前の字)、ほかは
+    FOLDED_UNK。${ } は中に CUTS が無ければ FOLDED_VAR (D-204、D-206)。置き換えの入れ子を読む走査はここ 1 か所。
     閉じない置き換えは元の字のまま残す。再帰しない (深い入れ子の例外は hook が黙って通す側に倒れる)。"""
     escape = "`" if tool == "PowerShell" else "\\"
     out, bodies, stack, i = [], [], [], 0
@@ -1014,14 +1166,19 @@ def _fold_substitutions(text, tool):
             body = "".join(out[start + 1:-1])
             if "<<" in body:  # ヒアドキュメントの本文の行と、その中のバッククォートは文章かもしれない
                 del bodies[inner:]
+                if kind != "}":  # 本文の行を空にした字は読む (本文の後ろの起動。D-206)
+                    bodies.append(_heredoc_texts(body)[0])
             elif kind != "}":
                 bodies.append(body)
+            name = _lookup_name(body) if kind != "}" else None
             if kind == "}" and not any(m in body for m in CUTS):
                 mark = FOLDED_VAR
             elif _body_names_ai_cu(body):  # 中身が ai-cu を名指す (D-204)
                 mark = FOLDED_AI
+            elif name is not None:  # 字面の名前を引くだけ (`$(which npm)`)。names なら引いた名前に畳む (D-206)
+                mark = name if names else FOLDED
             else:
-                mark = FOLDED
+                mark = FOLDED_UNK  # 出力が字面で決まらない (D-206)
             out[start:] = [mark]
         i += step
     return "".join(out), bodies
@@ -1036,6 +1193,30 @@ def _body_names_ai_cu(body):
     return any(BIN_NAME.match(n) for w in re.split(r"[\s;&|()<>]+", body) if w for n in _basenames(w))
 
 
+def _lookup_name(body):
+    """置き換えの中身が、字面の名前を引くだけ (which・where・Get-Command・gcm、command -v、type -p / -P と、名前 1 つ) なら
+    その名前、そうでなければ None (D-206)。名前に変数・目印・引用の外の glob があれば None (出力が字面で決まらない)。
+    前置き (-v、-p、-P) は名前の前でだけ読む (bash の組み込みはオプションを最初の名前の前でだけ読む)。"""
+    words = body.split()
+    if not words:
+        return None
+    allowed = LOOKUPS.get(_basename(words[0]))
+    if allowed is None:
+        return None
+    names, flagged = [], False
+    for w in words[1:]:
+        u = _unquote(w)
+        if names:  # 名前の後ろの語 (`command cat -v` は cat を走らせる)
+            return None
+        if u in allowed:
+            flagged = True
+        elif u.startswith("-"):
+            return None
+        else:
+            names.append(u)
+    return names[0] if names and LOOKUP_NAME.match(names[0]) and (allowed == () or flagged) else None
+
+
 def _folded_invocations(text, depth, tool, open_tail):
     """置き換えを畳んだ文字列と、置き換えの中身の ai-cu 起動 (D-198)。畳むものが無ければ空。
     起動の引数に FOLDED があれば、それより前の引数だけの起動も足し、サブコマンドが決まっていなければ wrapped を足す (D-194 と同じ約束)。"""
@@ -1044,7 +1225,12 @@ def _folded_invocations(text, depth, tool, open_tail):
         return []
     found = []
     # open_tail は止まる側の保険として渡す (渡さないと判定が変わる形は見つかっていない)
-    reads = [(folded, open_tail)] + [(b, False) for b in dict.fromkeys(bodies)]
+    reads = [(folded, open_tail)]
+    if FOLDED in folded:  # 名前を引くだけの置き換えを、引いた名前に畳んだ字も読む (`$(which cargo) run`。D-206)
+        named = _fold_substitutions(text, tool, names=True)[0]
+        if named != folded:
+            reads.append((named, open_tail))
+    reads += [(b, False) for b in dict.fromkeys(bodies)]
     for part, tail in reads:
         for mode in _token_readings(part):
             for kind, args in _invocations_in(part, depth, tool, tail, mode):
@@ -1061,14 +1247,19 @@ def invocations(command, depth=0, tool=None, open_tail=False):
     (シェルの中は、そのシェルの道具で読み直す。D-193)。open_tail は、シェルの中身の最後の段の後ろが開きだった印 (D-194)。
     行の継続の読みごとに、語の読み (_token_readings) ごとに読み、見つかった起動をすべて足す (D-197)。
     置き換えを畳んだ読み (_folded_invocations) も足す (D-198)。単独の CR を改行に替えた字も読む (_cr_variants。D-203)。
-    ヒアドキュメントの本文と終わりの行を空にした字と、引用しない本文から引用符を除いた字も読む (_heredoc_variants。D-204)。"""
+    ヒアドキュメントの本文 (D-204 の読みでは終わりの語も) を空にした字と、引用しない本文から引用符を除いた字も読む
+    (_heredoc_variants。D-204、D-206)。PowerShell のヒアストリングの本文を空にした字も読む (_herestring_variants。D-206)。"""
     if depth == 0:
         _MEMO.clear()
     key = (command, depth, tool, open_tail)
     if key not in _MEMO:
         found = []
         texts = dict.fromkeys(
-            t for v in _cr_variants(command or "") for h in _heredoc_variants(v) for t in _join_continuations(h, tool)
+            t
+            for v in _cr_variants(command or "")
+            for h in _heredoc_variants(v)
+            for s in _herestring_variants(h)
+            for t in _join_continuations(s, tool)
         )
         for text in texts:
             for mode in _token_readings(text):
@@ -1137,6 +1328,10 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
     var = next((j for j in reversed(range(i)) if _var_word(toks[j])), None)
     if var is not None:
         found.extend(_unknown_head_invocations(toks, var, idx, relax, relax_first, tool, _head_position(toks, var)))
+    # 頭の位置の語が、最後でない読み飛ばした語のとき (`$(which cargo) env -u A time $(which ai-cu) …`) も頭として読む (D-206)
+    h = _head_index(toks, i)
+    if h is not None and h < i and h != var and _var_word(toks[h]) and _head_position(toks, h):
+        found.extend(_unknown_head_invocations(toks, h, idx, relax, relax_first, tool, True))
     if i >= len(toks):
         return found, None
     head_raw = _unquote(toks[i])
@@ -1171,22 +1366,43 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
 
 
 def _head_position(toks, j):
-    """読み飛ばした語 toks[j] が段の頭 (コマンドの起動先) の位置か (D-204)。前の語がどれも環境変数の代入か、値を取らない
-    launcher (timeout を除く) で、`$x =` の左辺でないとき真。launcher の値 (`env -C "$(…)"`、`timeout ${T}`) は偽。"""
+    """読み飛ばした語 toks[j] が段の頭 (コマンドの起動先) の位置か (D-204、D-206)。前の語が環境変数の代入、launcher、
+    launcher のオプション (値を取るものは値ごと)、timeout の時間だけで (_head_index)、`$x =` の左辺でないとき真。
+    launcher の値 (`env -C "$(…)"`、`nice -n ${N}`) と timeout の時間 (`timeout ${T}`) の位置は偽。"""
     nxt = _unquote(toks[j + 1]) if j + 1 < len(toks) else ""
-    if nxt in ("=", "+="):
-        return False
-    for t in toks[:j]:
-        u = _unquote(t)
-        if not (ENV_ASSIGN.match(u) or (u.lower() in LAUNCHERS and u.lower() != "timeout")):
-            return False
-    return True
+    return nxt not in ("=", "+=") and _head_index(toks, j) == j
+
+
+def _head_index(toks, limit):
+    """段の頭 (コマンドの起動先) の位置: 環境変数の代入、launcher、launcher のオプション (値を取るものは値ごと。
+    _launcher_step)、timeout の時間の語 1 つを、limit の手前まで読み飛ばした位置。limit で止まって時間を待っていれば None
+    (D-206)。_skip_prefix と違い、目印だけの語や数の語では止まる (その語が頭)。1 回の前からの走査なので、
+    _segment_invocations の呼び出しも二乗にならない。"""
+    k, launched, duration, launcher = 0, False, False, None  # duration: timeout の後ろで、時間の語を待っている (D-206)
+    while k < limit:
+        u = _unquote(toks[k])
+        if launched and (u in LAUNCHER_VALUE_OPTS or u in LAUNCHER_NAME_OPTS):  # timeout -s KILL、nice -n 5、env -u A
+            k += _launcher_step(toks, k, launcher)
+        elif launched and u.startswith("-"):
+            k += 1
+        elif duration:  # timeout の時間 (5、${T}、$(…)) は起動先ではない
+            duration = False
+            k += 1
+        elif ENV_ASSIGN.match(u) or u.lower() in LAUNCHERS:
+            if u.lower() in LAUNCHERS:
+                launched, launcher = True, u.lower()
+            duration = u.lower() == "timeout"
+            k += 1
+        else:
+            return k
+    return None if duration or k > limit else k
 
 
 def _unknown_head_invocations(toks, j, idx, relax, relax_first, tool, at_head):
     """起動先が字面で分からない語 toks[j] (変数か、置き換えの目印だけの語。_var_word) の後ろの読み (D-204)。
     変数 ($AI、${EXE}) と、頭の位置にない中身が ai-cu を名指す置き換えは、後ろが実入力のサブコマンドなら wrapped
-    (D-198 までの読み。位置を問わない)。中身が ai-cu を名指さない置き換え (`$(which npm) run build`) には当てない。
+    (D-198 までの読み。位置を問わない)。出力が字面で決まらない置き換え (FOLDED_UNK。`$(cat exe.txt) run`) にも当てる。
+    字面の名前を引くだけの置き換え (FOLDED) だけの語 (`$(which npm) run build`) には当てない (D-206)。
     at_head (_head_position) のときだけ、中身が ai-cu を名指す置き換え (FOLDED_AI。`"$(which ai-cu)" run`) は
     ai-cu の起動 (direct) と読み、どれも頭は python かもしれないので、後ろの語をスクリプトの実行器の引数と同じに読む
     (`"$(which python)" c.py <ai-cu のパス> mcp`、`$PY c.py …`)。フォルダの緩めも python と同じ (_runner_relax)。"""
@@ -1195,7 +1411,7 @@ def _unknown_head_invocations(toks, j, idx, relax, relax_first, tool, at_head):
     found = []
     if at_head and FOLDED_AI in word:
         found.append(("direct", after))
-    elif FOLDED not in word and _subcommand_at(toks, j + 1)[0] in ACTIONS:  # `$a -join ','` などは通す
+    elif word.replace(FOLDED, "") and _subcommand_at(toks, j + 1)[0] in ACTIONS:  # `$a -join ','` などは通す
         found.append(("wrapped", []))
     if at_head:
         first = relax_first and _plain_prefix(toks, j)

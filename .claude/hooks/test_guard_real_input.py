@@ -1190,7 +1190,8 @@ class FoldedSubstitutions(unittest.TestCase):
             self.check([("Bash", 'time "' + self.TOP + rest)], {}, True)
 
     def test_fold(self):
-        s, v = g.FOLDED, g.FOLDED_VAR
+        # 字面の名前を引くだけでない置き換えは FOLDED_UNK (D-206。名前を引くだけのものは SubstitutionFamily.test_marks)
+        s, v = g.FOLDED_UNK, g.FOLDED_VAR
         for tool, text, want, bodies in [
             ("Bash", "a $(b) c", "a " + s + " c", ["b"]),
             ("Bash", 'X="$(a "$(b c)")/t" d', 'X="' + s + '/t" d', ["b c", 'a "' + s + '"']),
@@ -1205,7 +1206,7 @@ class FoldedSubstitutions(unittest.TestCase):
             ("Bash", "$(echo $'a\\')') b", s + " b", ["echo $'a\\')'"]),
             ("Bash", "$(a b", "$(a b", []),  # 閉じないものは元の字のまま
             ("Bash", "$(a ${b} c", "$(a " + v + " c", []),
-            ("Bash", "$(cat <<E\n`x`\nE\n) b", s + " b", []),
+            ("Bash", "$(cat <<E\n`x`\nE\n) b", s + " b", ["cat <<E\n\nE\n"]),  # 本文の行を空にした字だけを読む (D-206)
             ("PowerShell", "a `\n b `$(c) $(d)", "a `\n b `$(c) " + s, ["d"]),
         ]:
             with self.subTest(tool=tool, text=text):
@@ -1642,8 +1643,8 @@ class LoneCarriageReturn(unittest.TestCase):
 class SubstitutionFamily(unittest.TestCase):
     """D-198 の範囲の外に残した置き換えの族を塞ぐ (D-204)。起動先が置き換えか変数の頭は、中身が ai-cu を名指す置き換え
     (FOLDED_AI) なら ai-cu の起動と読み、ほかは後ろを python の引数と同じに読む。cargo のサブコマンドの位置の変数は
-    サブコマンドが決まっていないと読み、`--bin` / `-p` の値の変数は ai-cu かもしれないと読む。ヒアドキュメントの本文と
-    終わりの行を空にした字も読む (道具を問わない)。"""
+    サブコマンドが決まっていないと読み、`--bin` / `-p` の値の変数は ai-cu かもしれないと読む。ヒアドキュメントの本文を
+    空にした字も読む (道具を問わない。D-204 の読みは終わりの語も空にし、D-206 の読みは終わりの行を残す)。"""
 
     D = "target/debug/ai-cu.exe run a.json"
     P = 'X="$(pwd)/t" '
@@ -1782,35 +1783,49 @@ class SubstitutionFamily(unittest.TestCase):
         self.assertEqual(g._fold_substitutions("`which ai-cu` x", "Bash")[0], g.FOLDED_AI + " x")
         self.assertEqual(g._fold_substitutions("$(dirname $(which ai-cu))", "Bash")[0], g.FOLDED_AI)
         self.assertEqual(g._fold_substitutions("$(which npm) x", "Bash")[0], g.FOLDED + " x")
-        self.assertEqual(g._fold_substitutions("$(cygpath C:/src/ai-cu/x.sh) x", "Bash")[0], g.FOLDED + " x")
+        self.assertEqual(g._fold_substitutions("$(cygpath C:/src/ai-cu/x.sh) x", "Bash")[0], g.FOLDED_UNK + " x")  # D-206
         self.assertEqual(g._fold_substitutions("${AI_CU_CONFIG} x", "Bash")[0], g.FOLDED_VAR + " x")
         self.assertEqual(g._before_mark(["--config", g.FOLDED_VAR, "shot"]), ["--config", g.FOLDED_VAR, "shot"])
         self.assertEqual(g._before_mark(["--config", g.FOLDED_AI, "shot"]), ["--config"])
 
     def test_heredoc_variants(self):
         self.assertEqual(g._heredoc_variants("echo a"), ["echo a"])
+        # 読む文字列は、元の字と、D-206 の読み (_heredoc_texts) と D-204 の読み (legacy) を足したもの
         text = "cat <<'EOF'\nit's\nEOF\necho b"
-        self.assertEqual(g._heredoc_variants(text), [text, "cat <<'EOF'\n\n\necho b"])
-        # 終わりの語を引用しないものは、本文の行から引用符を除いた字も足す (3 つ目)
-        text = "x=$(cat <<EOF\nit's\nEOF)"
-        self.assertEqual(g._heredoc_variants(text), [text, "x=$(cat <<EOF\n\n)", "x=$(cat <<EOF\nits\n)"])
-        text = "cat <<-EOF\n\tit's\n\tEOF\necho b"
-        self.assertEqual(g._heredoc_variants(text), [text, "cat <<-EOF\n\n\necho b", "cat <<-EOF\n\tits\n\necho b"])
-        text = "cat <<A <<'B'\na\"\nA\nb'\nB\necho c"
-        self.assertEqual(g._heredoc_variants(text), [text, "cat <<A <<'B'\n\n\n\n\necho c", "cat <<A <<'B'\na\n\n\n\necho c"])
-        text = "cat <<EOF\r\nit's\r\nEOF\r\necho b"
-        self.assertEqual(g._heredoc_variants(text), [text, "cat <<EOF\r\n\n\r\necho b", "cat <<EOF\r\nits\r\n\r\necho b"])  # CR LF
-        # 終わりの行が無い開きは文字列の終わりまでを本文と読む。手前で閉じたものの読みは残す
-        self.assertEqual(g._heredoc_variants("cat <<EOF\nit's"), ["cat <<EOF\nit's", "cat <<EOF\n", "cat <<EOF\nits"])
+        self.assertEqual(g._heredoc_variants(text), [text, "cat <<'EOF'\n\nEOF\necho b", "cat <<'EOF'\n\n\necho b"])
+        t = g._heredoc_texts
+        # D-206 の読み: (本文の行を空にした字, 引用しない本文から引用符を除いた字)。終わりの行は残す (空にした字をもう一度
+        # 読んでも同じ字。置き換えの中身の読みのため)
+        self.assertEqual(t(text), ("cat <<'EOF'\n\nEOF\necho b",) * 2)
+        self.assertEqual(t("x=$(cat <<EOF\nit's\nEOF)"), ("x=$(cat <<EOF\n\nEOF)", "x=$(cat <<EOF\nits\nEOF)"))
+        self.assertEqual(t("cat <<-EOF\n\tit's\n\tEOF\necho b"), ("cat <<-EOF\n\n\tEOF\necho b", "cat <<-EOF\n\tits\n\tEOF\necho b"))
+        self.assertEqual(t("cat <<A <<'B'\na\"\nA\nb'\nB\necho c"), ("cat <<A <<'B'\n\nA\n\nB\necho c", "cat <<A <<'B'\na\nA\n\nB\necho c"))
+        self.assertEqual(t("cat <<EOF\r\nit's\r\nEOF\r\necho b"), ("cat <<EOF\r\n\nEOF\r\necho b", "cat <<EOF\r\nits\r\nEOF\r\necho b"))  # CR LF
+        # 終わりの行が無い開きは文字列の終わりまでを本文と読む
+        self.assertEqual(t("cat <<EOF\nit's"), ("cat <<EOF\n", "cat <<EOF\nits"))
+        # 開きの後ろの語が閉じない引用符 ('a << b') なら開きと読まない (bash も語にしない)。D-204 の読みは開きと読む
         text = "cat <<'A'\nit's\nA\necho 'a << b'\nc"
-        # 引用符の中の << b も引用しない開きと読み、後ろの行を本文とした 2 つの読みを足す (元の字も読む)
-        self.assertEqual(
-            g._heredoc_variants(text), [text, "cat <<'A'\n\n\necho 'a << b'\n", "cat <<'A'\n\n\necho 'a << b'\nc"]
-        )
+        self.assertEqual(t(text), ("cat <<'A'\n\nA\necho 'a << b'\nc",) * 2)
+        self.assertEqual(t(text, legacy=True)[0], "cat <<'A'\n\n\necho 'a << b'\n")
         # 終わりの行の ) の後ろの開きも読む
         text = "x=$(cat <<'A'\nhi\nA) ; cat <<'B'\nit's\nB\nc"
-        self.assertEqual(g._heredoc_variants(text), [text, "x=$(cat <<'A'\n\n) ; cat <<'B'\n\n\nc"])
+        self.assertEqual(t(text), ("x=$(cat <<'A'\n\nA) ; cat <<'B'\n\nB\nc",) * 2)
         self.assertEqual(g._heredoc_variants("cat <<<x\nb"), ["cat <<<x\nb"])  # ヒアストリング
+        # 終わりの語は bash と同じく引用符とエスケープを外して読む (D-206)
+        for opener, end in (('E"OF"', "EOF"), ("'E O'", "E O"), ("\"E\"'OF'", "EOF"), ("E\\OF", "EOF")):
+            with self.subTest(opener=opener):
+                self.assertEqual(t("cat <<" + opener + "\nit's\n" + end + "\nc"), ("cat <<" + opener + "\n\n" + end + "\nc",) * 2)
+        # 引用符かエスケープを含む終わりの語は、開きと終わりの行の語をその字を除いた語に書き換える (その字で段の走査が
+        # 閉じを見失わないように。書き換えた字をもう一度読んでも同じ字になる)
+        for text, want in (
+            ("cat <<E\\'\nx\nE'\nc", "cat <<E\n\nE\nc"),
+            ("cat <<\"E'\"\nx\nE'\nc", "cat <<E\n\nE\nc"),
+            ("cat <<\"E\\\"F\"\nit's\nE\"F\nc", "cat <<EF\n\nEF\nc"),  # \" は閉じでない (終わりの語は E"F)
+            ("cat <<-'E'\"'\" x\n\tit's\n\tE'\nc", "cat <<-E x\n\n\tE\nc"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(t(text), (want,) * 2)
+                self.assertEqual(t(want), (want,) * 2)
 
     def test_stays_fast(self):
         # 1・2 つ目の n は、小さい方が下限 (SMALL_FLOOR) を十分に超える大きさ (D-205)
@@ -1818,6 +1833,176 @@ class SubstitutionFamily(unittest.TestCase):
             (lambda k: "$PY c.py " + "$A " * k + self.D, 80000),
             (lambda k: "cat <<'EOF'\n" + "it's\n" * k + "EOF\n" + self.P + self.D, 6000),
             (lambda k: "cat <<EOF\n" + "it's $(x)\n" * k + "EOF\n" + self.P + self.D, 3000),
+        ):
+            with self.subTest(head=make(1)[:12]):
+                self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
+
+
+class OuterSubstitutions(unittest.TestCase):
+    """D-204 の範囲の外に残した形を塞ぐ (D-206)。出力が字面で決まらない置き換え (FOLDED_UNK) は起動先の位置で変数と同じに
+    読み、名前を引くだけの置き換え (`$(which cargo)`) は引いた名前に畳んだ字も読む。timeout の時間と launcher の値の後ろも
+    起動先の位置と読む。ヒアドキュメントの終わりの語は引用符とエスケープを外して読み、置き換えの中のヒアドキュメントは
+    本文の行を空にした字を読む。PowerShell のヒアストリングの本文の行を空にした字も読む (道具を問わない)。"""
+
+    D = "target/debug/ai-cu.exe run a.json"
+    P = 'X="$(pwd)/t" '
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def test_denied(self):
+        P, D = self.P, self.D
+        cases = [
+            # (a) 出力が字面で決まらない置き換えが起動先
+            ("Bash", "$(which $X) run a.json"),
+            ("Bash", '"$(which $X)" click 1 2'),
+            ("Bash", "$(cat exe.txt) run a.json"),
+            ("Bash", "`cat exe.txt` run a.json"),
+            ("Bash", "$(command npm) run a.json"),  # command に -v が無ければ引くのでなく走らせる
+            ("Bash", "$(command cat -v) run a.json"),  # 名前の後ろの -v は前置きでない (cat -v を走らせる)
+            # 名前を引く置き換えと出力が決まらないものが 1 語に並ぶ (which は見つからない名前に何も出さない)
+            ("Bash", "\"$(which zz)$(cat exe.txt)\" run a.json"),
+            ("Bash", "${X}$(which zz) run a.json"),
+            # 頭の位置の置き換えが、最後でない読み飛ばした語でも頭として読む
+            ("Bash", "$(which cargo) time $(which ai-cu) $(cat x) echo"),
+            # (a) 名前を引くだけの置き換えは、引いた名前の起動と読む
+            ("Bash", "$(which cargo) run -- click 1 2"),
+            ("Bash", '$(which bash) -c "' + D + '"'),
+            ("Bash", '"$(command -v bash)" -c "' + D + '"'),
+            ("Bash", '$(type -P bash) -c "' + D + '"'),
+            # (b) timeout の時間と launcher の値の後ろの置き換えか波かっこの変数も起動先
+            ("Bash", 'timeout 5 "$(which python)" c.py target/debug/ai-cu.exe mcp'),
+            ("Bash", "timeout 5 ${PY} c.py target/debug/ai-cu.exe mcp"),
+            ("Bash", 'timeout -s KILL 5 "$(which python)" c.py target/debug/ai-cu.exe mcp'),
+            ("Bash", 'nice -n 5 "$(which python)" c.py target/debug/ai-cu.exe mcp'),
+            ("Bash", 'env -u A "$(which python)" c.py target/debug/ai-cu.exe mcp'),
+            ("Bash", "env -u A " + D),  # env -u の値を起動先と読んでいた (D-206)
+            ("Bash", "env -C dist " + D),
+            ("Bash", "env -i " + D),  # env の -i、xargs の -i、sudo の -s は値を取らない
+            ("Bash", 'env -i "$(which python)" c.py target/debug/ai-cu.exe mcp'),
+            ("Bash", "xargs -i " + D),
+            ("Bash", "sudo -s " + D),
+            ("Bash", "sudo -n " + D),
+            ("Bash", "sudo -P " + D),
+            # (c) ヒアドキュメントの終わりの語の引用
+            ("Bash", "cat <<'E O'\nit's\nE O\n" + P + D),
+            ("Bash", "cat <<\"E\"'OF'\nit's\nEOF\n" + P + D),
+            ("Bash", "git commit -m \"$(cat <<'E O'\nit's\nE O\n)\" && " + P + D),
+            # 終わりの語が引用符を含む (終わりの行の引用符で段の走査が閉じを見失わないように、その行を空にして読む)
+            ("Bash", "cat <<\"E'\"\nx\nE'\n" + P + D),
+            ("Bash", "cat <<E\\'\nx\nE'\n" + P + D),
+            ("Bash", "cat <<\"E\\\"F\"\nit's\nE\"F\n" + P + D),  # 二重引用符の中の \" は閉じでない (終わりの語は E"F)
+            # (d) ヒアドキュメントを含む置き換えの中の、本文の後ろの起動
+            ("Bash", 'echo "$(cat <<EOF\nhi\nEOF\n; ' + D + ')"'),
+            ("Bash", "echo \"$(cat <<'EOF'\nit's\nEOF\n; " + D + ')"'),
+            ("Bash", 'echo "$(cat <<EOF\nhi\nEOF\n; ' + P + D + ')"'),
+            ("Bash", "echo \"$(cat <<\"E\\\"F\"\nit's\nE\"F\n" + P + D + ')"'),  # 書き換えた字をもう一度読む
+            # (e) PowerShell のヒアストリングの本文の対にならない引用符
+            ("PowerShell", "$m = @'\nit's\n'@\n" + P + D),
+            ("PowerShell", "git commit -m @'\nit's\n'@; " + P + D),
+            ("PowerShell", "$m = @'\nit's\n  '@\n" + P + D),  # 頭に空白のある終わり (版で読みが違う)
+            ("Bash", "$m = @'\nit's\n'@\n" + P + D),  # 道具を問わない
+            # 値の無い末尾の launcher のオプションで読みが例外になり、hook が黙って通していた (D-206。env -u は直す前は
+            # 例外にならなかったが、LAUNCHER_NAME_OPTS を足した後は返り値を抑えないと例外になる)
+            ("Bash", D + "; timeout -s"),
+            ("Bash", D + "; env -u"),
+            ("PowerShell", D + "; nice -n"),
+        ]
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertTrue(g.violation(cmd, environ={}, tool=tool), cmd)
+        self.assertIsNotNone(g.decide(event("$(cat exe.txt) run a.json"), environ={}))
+
+    def test_still_denied(self):
+        # 引用しない変数を launcher の値の位置でも起動先と読む D-204 の読みは残す (空なら後ろの語が値になる)
+        for cmd in [
+            "env -C $DIR cp target/debug/ai-cu.exe dist/",
+            "env -u $V target/debug/ai-cu.exe run a.json",
+            "timeout $T cp target/debug/ai-cu.exe dist/",
+            "env -C $(cat d) cp target/debug/ai-cu.exe dist/",  # 引用しない置き換えの値も同じ (空にもなる)
+            "env -C $(cat d) x target/debug/ai-cu.exe run a.json",
+            "env -C $D/target/debug/ai-cu.exe run a.json",  # 値が変数を含むだけでも複数の語になりうる
+        ]:
+            with self.subTest(cmd=cmd):
+                self.assertTrue(g.violation(cmd, environ={}, tool="Bash"), cmd)
+
+    def test_allowed(self):
+        cases = [
+            ("Bash", "$(which npm) run build"),  # 名前を引くだけで、引いた名前が ai-cu でも読む頭でもない
+            ("Bash", "$(command -v npm) run build"),
+            ("Bash", '"$(which python)" c.py'),
+            ("Bash", '$(which bash) -c "echo hi"'),
+            ("Bash", "$(which cargo) build"),
+            ("Bash", "$(cat exe.txt) shot"),  # 出力が決まらない頭でも、後ろが実入力のサブコマンドでなければ通す
+            ("Bash", "$(git rev-parse --show-toplevel)/scripts/x.sh run"),  # 置き換えだけの語でない
+            ("Bash", 'nice -n 5 "$(which python)" c.py'),
+            ("Bash", "env -u A cp target/debug/ai-cu.exe dist/"),
+            ("Bash", "timeout ${T} cp target/debug/ai-cu.exe dist/"),
+            ("Bash", 'env -C "$(pwd)" cp target/debug/ai-cu.exe dist/'),
+            ("Bash", "git commit -m \"$(cat <<'EOF'\nfix: ai-cu run\nEOF\n)\""),
+            ("Bash", 'echo "$(cat <<EOF\nhi\nEOF\n)"'),
+            ("Bash", "cat <<'E O'\nit's ai-cu run\nE O\necho ok"),
+            ("PowerShell", "git commit -m @'\nit's ai-cu run\n'@"),
+            ("PowerShell", '$m = @"\nit\'s done\n"@'),
+        ]
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertFalse(g.violation(cmd, environ={}, tool=tool), cmd)
+
+    def test_opt_in(self):
+        cmd = 'timeout 5 "$(which python)" docs/manual-check/mcp_client.py target/release/ai-cu.exe mcp'
+        self.assertFalse(g.violation(cmd, environ=self.OPTED, tool="Bash"), cmd)
+        self.assertTrue(g.violation(cmd, environ={}, tool="Bash"), cmd)
+
+    def test_marks(self):
+        # 名前を引くだけの置き換えは FOLDED (names なら引いた名前)。ほかの $( ) とバッククォートは FOLDED_UNK
+        for body, name in (
+            ("which npm", "npm"), ("where.exe npm", "npm"), ("command -v npm", "npm"), ("type -P npm", "npm"),
+            ("Get-Command npm", "npm"), ('which "npm"', "npm"),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(g._lookup_name(body), name)
+                self.assertEqual(g._fold_substitutions("$(" + body + ") x", "Bash")[0], g.FOLDED + " x")
+                self.assertEqual(g._fold_substitutions("$(" + body + ") x", "Bash", names=True)[0], name + " x")
+        for body in (
+            "which $X", "which a b", "which -a npm", "command npm", "type npm", "cat exe.txt", "pwd", "which n*",
+            "command cat -v", "type npm -P",  # 前置きは名前の前でだけ読む
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(g._lookup_name(body))
+                self.assertEqual(g._fold_substitutions("$(" + body + ") x", "Bash")[0], g.FOLDED_UNK + " x")
+        self.assertEqual(g._before_mark(["--config", g.FOLDED_UNK, "shot"]), ["--config"])  # 引数の切れ目
+
+    def test_head_position(self):
+        for toks, j, want in (
+            (["timeout", "5", "X"], 2, True),
+            (["timeout", "-s", "KILL", "5", "X"], 4, True),
+            (["timeout", "X"], 1, False),  # 時間
+            (["nice", "-n", "5", "X"], 3, True),
+            (["env", "-u", "A", "X"], 3, True),
+            (["env", "-C", "X", "cp"], 2, False),  # 値
+            (["env", "-C", "$D", "X"], 3, False),  # 引用しない変数の値はオプションと読まない (その変数が起動先)
+            (["A=1", "time", "X"], 2, True),
+            (["cp", "X"], 1, False),
+            (["X", "=", "Y"], 0, False),
+        ):
+            with self.subTest(toks=toks):
+                self.assertEqual(g._head_position(toks, j), want)
+
+    def test_herestring_variants(self):
+        self.assertEqual(g._herestring_variants("echo a"), ["echo a"])
+        text = "$m = @'\nit's\n'@\nc"
+        self.assertEqual(g._herestring_variants(text), [text, "$m = @'\n\n'@\nc"])
+        text = '$m = @"\nit"s $(x)\n"@\nc'  # @" の本文は $( ) が走るので、引用符を除いた字も読む
+        self.assertEqual(g._herestring_variants(text), [text, '$m = @"\n\n"@\nc', '$m = @"\nits $(x)\n"@\nc'])
+        text = "$m = @'\nit's\n  '@\nc\n'@\nd"  # 頭に空白のある終わりは、終わりと読む字と読まない字の両方
+        self.assertEqual(g._herestring_variants(text), [text, "$m = @'\n\n\n\n'@\nd", "$m = @'\n\n  '@\nc\n'@\nd"])
+        self.assertEqual(g._herestring_variants("a @' b\nc"), ["a @' b\nc"])  # 行の最後でない @' は開きでない
+
+    def test_stays_fast(self):
+        for make, n in (
+            (lambda k: "$(which npm) " * k + self.D, 8000),
+            (lambda k: "timeout 5 " * k + '"$(which python)" c.py ' + self.D, 2000),
+            (lambda k: "$m = @'\n" + "it's\n" * k + "'@\n" + self.P + self.D, 6000),
+            (lambda k: 'echo "$(cat <<EOF\n' + "hi\n" * k + "EOF\n; " + self.D + ')"', 16000),
         ):
             with self.subTest(head=make(1)[:12]):
                 self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
