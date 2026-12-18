@@ -27,7 +27,7 @@ ai-cu は本物のマウスとキーボードを動かす。開発中に AI が�
 手動確認を行うため。`cargo run` とデバッグビルド (`target/debug/...`) は、検証前のコードを実機に
 向けうるので止めたまま。起動先が文字列から分からない形 (`& $exe run ...`、`Start-Process` と別名の start) も
 止めたまま。xargs の後ろでサブコマンドが字面に無い形と置き換えのオプション (-I) のある形、コードの文字列の実行器
-(node -e、python -c など) の段も、release で読み取りでも止めたまま (D-207)。実機に触れる一連の確認の前には、利用者の GO を 1 回もらう (CLAUDE.md)。
+(node -e、python -c など) の段も、release で読み取りでも止めたまま (D-207)。awk の system・getline・管の段も同じ (D-209)。実機に触れる一連の確認の前には、利用者の GO を 1 回もらう (CLAUDE.md)。
 利用者の実際の設定ファイルが床になり、AI 側から allow を広げる経路は無い (D-010、D-018)。
 
 通すのは、利用者が Claude Code を起動したシェルに環境変数 AI_CU_MANUAL_CHECK (値は空でなければ何でも)
@@ -95,6 +95,10 @@ PowerShell の -EncodedCommand を戻した字はコマンドとして読み直�
 launcher の名前のオプション (env -u、env -C、sudo -u など) の値が引用しない変数を含む語 (`env -u A$B <exe> …`) なら、値を
 起動先と読む読みに加えて、値ごと読み飛ばす読みも足す。段の頭・xargs の起動先・cargo のサブコマンドの位置・python の引数の
 語の basename の途中に変数がある語 (`A$B`、`x${Y}`、`cargo ru$N`) は、語の全体が変数の語と同じに読む (D-208)。
+コードの文字列の実行器は、表に無いオプションの直後の、スクリプトのパスに見えない語 1 つを値と読んで後ろの -e を読み続ける
+(`node --foo x -e …`)。python の名前の族 (python3.13、pythonw、pyw) は python・py と同じに読み、Rscript の -e と、awk の
+system・getline・管の段も本文の ai-cu の名前で止める。uvx・pipx run の後ろも読む。PowerShell の -Command は `--` と長いダッシュの綴り (`pwsh --command`、`pwsh –c`) の後ろも
+中身として読む。足した頭と綴りは今の読みの始まりを動かさない (D-209)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -198,25 +202,60 @@ FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 FIND_EXEC_WORD = re.compile(r"-(?:exec|ok)", re.I)
 LONE_BRACE = re.compile(r"(?<!\S)[{}](?!\S)")
 # 後ろのどこかの語からコマンドを走らせる道具と、その下位コマンド (None は下位コマンドなし)。オプションの値と起動先を
-# 字面で分けられないので、後ろの読む頭の語 (_reads_command) か変数の語から読み、ai-cu のパスはどこにあっても起動と読む (D-207)
+# 字面で分けられないので、後ろの読む頭の語 (_reads_command、_late_head) か変数の語から読み、ai-cu のパスはどこにあっても
+# 起動と読む (D-207、D-209)
 RUN_WRAPPERS = {
     "uv": ("run",), "poetry": ("run",), "pipenv": ("run",), "pdm": ("run",), "hatch": ("run",), "conda": ("run",),
     "pixi": ("run",), "npm": ("exec", "x"), "pnpm": ("exec", "dlx"), "yarn": ("exec", "dlx"),
-    "npx": None, "pnpx": None, "bunx": None, "wt": None,
+    "npx": None, "pnpx": None, "bunx": None, "wt": None, "uvx": None, "pipx": ("run",),
 }
 # 引数のコードの文字列を走らせる実行器と、そのオプション (長い形か下位コマンドの語, 短い形の字, 次の語を値に取る
 # オプション)。本文のどこかに ai-cu があれば止める (_code_option。D-207)。値の表は実行器ごと: 同じ字でも意味が違う
-# (ruby の -r は値を取り、php の -r はコード。perl・ruby の -W は値を取らない)。表に無い値つきのオプションは、値を
-# スクリプトのパスと読んで打ち切る (止めない側)
-_NODE_VALUES = {"-r", "--require", "--import", "--loader", "-C", "--conditions"}
+# (ruby の -r は値を取り、php の -r はコード。perl・ruby の -W は値を取らない)。表に無いオプションの直後の、スクリプトの
+# パスに見えない素の語 1 つは値と読んで読み続ける (_code_option。D-209)。表に足すオプションが実際には値を取らなくても
+# 緩まない (値の位置の `-` で始まる語は値と読まない)。python の名前の族は _runner_key で畳んで引く (表に版つきの名前を
+# 足さない。`python3` は _is_known_head の写しのために SCRIPT_RUNNERS にだけ残す)
+_NODE_VALUES = {
+    "-r", "--require", "--import", "--loader", "-C", "--conditions", "--title", "--input-type", "--env-file",
+    "--env-file-if-exists", "--experimental-loader", "--inspect-port", "--redirect-warnings", "--disable-warning",
+    "--watch-path",
+}
+_RUBY_VALUES = {"-I", "-r", "-C", "--encoding", "--external-encoding", "--internal-encoding", "--enable", "--disable"}
+_PYTHON_VALUES = {"-W", "-X", "--check-hash-based-pycs"}
 CODE_RUNNERS = {
     "node": ({"--eval", "--print"}, "ep", _NODE_VALUES), "bun": ({"--eval", "--print"}, "ep", _NODE_VALUES),
-    "deno": ({"eval"}, "", set()),
-    "perl": (set(), "eE", set()), "ruby": (set(), "e", {"-I", "-r", "-C"}), "php": (set(), "r", {"-d", "-c", "-z"}),
-    "python": (set(), "c", {"-W", "-X"}), "python3": (set(), "c", {"-W", "-X"}), "py": (set(), "c", {"-W", "-X"}),
+    "deno": ({"eval", "--eval"}, "", set()),
+    "perl": (set(), "eE", set()), "ruby": (set(), "e", _RUBY_VALUES),
+    "php": ({"--run", "--process-begin", "--process-code", "--process-end"}, "rBRE", {"-d", "-c", "-z"}),
+    "python": (set(), "c", _PYTHON_VALUES), "py": (set(), "c", _PYTHON_VALUES), "rscript": (set(), "e", set()),
 }
+# 実行器の下位コマンドで、後ろのオプションを読み続ける語 (`deno repl --eval "…"`。D-209)
+CODE_SUBCOMMANDS = {"deno": {"repl"}}
+# 次の語をモジュールとして取るオプションの字 (python の -m)。_code_stop と _code_option の塊の読みがここ 1 か所を引く (D-209)
+MODULE_OPT = {"python": "m", "py": "m"}
+# D-209 で足した短い形の値のオプションの字。値が次の語のとき (字が塊の最後のとき) だけ値つきと読む。塊の途中なら残りの字も
+# 読む (`perl -I/usr/share/perl5 x.pl …` の `e` を、D-209 の前と同じにコードの字と読んで止める)
+SPLIT_VALUES = {"perl": {"I", "M", "m"}, "ruby": {"E"}, "php": {"F"}}
+# 版つきなどの python の名前 (python3、python3.13、pythonw、python3.13t)。_runner_key が python に畳む (D-209)
+PYTHON_NAME = re.compile(r"^pythonw?(?:\d+(?:\.\d+)*)?t?w?$")
+# awk の族と、そのプログラムがコマンドを走らせる印 (system、getline、コマンドへの管)。プログラムは位置の引数で
+# オプションで見分けられないので、語ごとに印があるときだけ本文の ai-cu の名前で止める (_awk_runs。D-209)
+AWK_RUNNERS = frozenset({"awk", "gawk", "mawk", "nawk"})
+AWK_EXEC = re.compile(r"\bsystem\b|\bgetline\b")
+# 管を探す前に除く文字列と正規表現。正規表現の `/` は字の頭か演算子の後ろだけ (割り算の `/` は値の後ろに来る。
+# `x=4/2;print|c;y=1/2` の管を消さない)。先頭の `\\.` は、閉じない引用の後ろの `\"` ごとに末尾まで読み直さないため (二乗)
+AWK_STRING_OR_REGEX = re.compile(r'\\.|"(?:\\.|[^"\\])*"|(?:^|[({,;!~&|=])\s*/(?:\\.|[^/\\\n])*/', re.S)
+AWK_PIPE = re.compile(r'(?<!\|)\|&?\s*["\w(]')
+# D-209 で足した始まり (_late_head の語、PWSH_CMD_OPT の旗) を、前からと後ろからこの数ずつ読む (_end_starts)。1 つだけだと
+# 値の位置の語が後ろの本物を隠し、全部だと二乗になる
+LATE_STARTS = 2
+# D-209 で足した頭。_reads_command では偽にし (道具の後ろの読み直しの今の始まりが値の語に移ると
+# `uv run --with rscript cargo run …` が緩む)、_late_head の別の始まりから読む
+LATE_HEADS = frozenset({"rscript", "uvx", "pipx"}) | AWK_RUNNERS
 # PowerShell の -EncodedCommand (省略の -e・-ec・-enc なども)。値は UTF-16LE の base64 (D-207)
-ENCODED_OPT = re.compile(r"^(?:--?|/|[\u2013\u2014\u2015])(?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)$", re.I)
+# オプションの前置きは `-`・`--`・`/` と長いダッシュ (PWSH_DASH。PWSH_CMD_OPT と共通。D-209)
+PWSH_DASH = r"(?:--?|/|[\u2013\u2014\u2015])"
+ENCODED_OPT = re.compile(r"^" + PWSH_DASH + r"(?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)$", re.I)
 # env -S の値の中で語の区切りになるエスケープ (\_ は空白、\t \n \v \f \r も) と、後ろを捨てる \c (D-207)
 ENV_SPLIT_SEP = re.compile(r"\\[_tnvfr]")
 # env の、値の文字列を語に分けてコマンドの頭に置くオプション (env -S '<コマンド>'。D-207)。短い形は、値を取らない
@@ -227,13 +266,19 @@ ENV_SPLIT_SHORT = re.compile(r"^-[i0v]*S(.*)$", re.S)
 # (MSYS が /c に直して渡す) も。PowerShell の -Command の省略は PWSH_COMMAND から組む (片方だけ直して食い違わないように)
 PWSH_COMMAND = r"c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?|commandwithargs|cwa"
 SHELL_CMD_OPT = re.compile(r"^(?:-[A-Za-z]*c|/{1,2}[ck]|[-/](?:" + PWSH_COMMAND + r"))$", re.I)
+# PowerShell の -Command の `--` と長いダッシュの綴りも含む形 (`pwsh --command`、`pwsh –c`)。SHELL_CMD_OPT は広げず、別の
+# 始まりとして足す (広げると最初の旗が前の値の語に移って `pwsh -WorkingDirectory --command -Command '…'` が緩む)。
+# PWSH_TAIL_OPT も広げない (-EncodedCommand の探しが打ち切られて緩む)。SHELL_LEAD_OPT も広げない (bash の
+# `--rcfile f` の値を中身の頭と読み替える) (D-209)
+PWSH_CMD_OPT = re.compile(r"^" + PWSH_DASH + r"(?:" + PWSH_COMMAND + r")$", re.I)
 # PowerShell の後ろの語を -EncodedCommand として探すのを打ち切るオプション: -Command / -File / -CommandWithArgs
 # (とその省略)。この後ろの語はコマンドかスクリプトの引数 (`pwsh -File b.ps1 -e prod`。D-207)
 PWSH_TAIL_OPT = re.compile(r"^[-/](?:" + PWSH_COMMAND + r"|f(?:i(?:l(?:e)?)?)?)$", re.I)
 # シェルの中身の前で読み飛ばすオプション: -lc、-Command、/c、Git Bash の //c、オプションの終わりの -- と - (D-207)
 SHELL_LEAD_OPT = re.compile(r"^(?:-[A-Za-z]+|/{1,2}[A-Za-z]+|--?)$")
 # スクリプトの実行器。引数のどこかにある ai-cu のパス (手動確認の客 docs/manual-check/mcp_client.py が
-# release のパスを引数に取る形。D-055) を、その起動として見る。パスが変数なら起動先が分からないので止める
+# release のパスを引数に取る形。D-055) を、その起動として見る。パスが変数なら起動先が分からないので止める。
+# python の名前の族は _runner_key で畳んで引く (表に版つきの名前を足さない。`python3` は _is_known_head が引くので残す。D-209)
 SCRIPT_RUNNERS = {"python", "python3", "py"}
 
 CARGO_GLOBAL_VALUE = {"--color", "-C", "-Z", "--config"}
@@ -761,7 +806,10 @@ def _is_known_head(tok):
     RUN_WRAPPERS・CODE_RUNNERS (-exec・run・-e が無ければ後ろを読まない頭) はわざと入れない (入れると
     `timeout "$(pwd)/node" <exe> click 1 2` が通る。それらは _reads_command。D-207)。
     eval は入れない: 組み込みのコマンドで、パスや目印つきの語は eval にならない (入れると `timeout "$(pwd)/eval" 5 <exe> click 1 2` の時間の語を中身と読んで
-    通る。D-207)。頭の種類を足すときは両方を直し、テスト test_every_known_head_is_kept にも形を足す。"""
+    通る。D-207)。頭の種類を足すときは両方を直し、テスト test_every_known_head_is_kept にも形を足す。
+    例外: python の名前の族 (_runner_key で畳む python3.13 など) は入れない。当たる語を増やすと読みの始まりが移って、今止まる
+    形が緩みうる (launcher の後ろの `time "$(x)/python3.13" c.py <exe> mcp` は範囲の外)。LATE_HEADS の名前は _reads_command
+    でも偽 (D-209)。"""
     name = _basename(tok)
     return (
         bool(BIN_NAME.match(name))
@@ -776,9 +824,27 @@ def _reads_command(tok):
     """後ろの語をコマンドとして読む頭か: _is_known_head と、find・RUN_WRAPPERS・CODE_RUNNERS (D-207)。RUN_WRAPPERS の後ろの
     読み直しの始まりを決める。_is_known_head (_skip_prefix が launcher の後ろの目印つきの語を頭として止める判定) には
     入れない: その頭の分岐は、-exec・run・-e が無ければ後ろの ai-cu を読まないので、今止まる形
-    (`timeout "$(pwd)/node" <exe> click 1 2`) が通るようになる。"""
+    (`timeout "$(pwd)/node" <exe> click 1 2`) が通るようになる。D-209 で足した頭 (LATE_HEADS) は偽: 真にすると、最初の
+    読む頭の語が値の位置の語に移って `uv run --with rscript cargo run -- click 1 2` が緩む (_late_head の始まりから読む)。"""
     name = _basename(tok)
+    if name in LATE_HEADS:
+        return False
     return _is_known_head(tok) or name == "find" or name in RUN_WRAPPERS or name in CODE_RUNNERS
+
+
+def _runner_key(name):
+    """実行器の表 (CODE_RUNNERS、SCRIPT_RUNNERS、MODULE_OPT) を引く名前。python の名前の族 (PYTHON_NAME) は python に、
+    pyw は py に畳む。他はそのまま (D-209)。"""
+    if PYTHON_NAME.match(name):
+        return "python"
+    return "py" if name == "pyw" else name
+
+
+def _late_head(tok):
+    """道具の後ろの読み直しに足す始まりの語か: 畳むと変わる実行器の名前 (_runner_key。前からの python3 も真だが、足す読み
+    なので緩まない) か LATE_HEADS の名前 (D-209)。"""
+    name = _basename(tok)
+    return _runner_key(name) != name or name in LATE_HEADS
 
 
 def _launcher_name(tok):
@@ -1672,8 +1738,10 @@ def _stdin_target_undecided(toks, j):
 def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, depth, tool, open_tail, mode):
     """段の頭の語 toks[i] (basename は head) から読む起動の並び (_segment_reading の頭の分岐。D-207 で分けた)。
     頭の種類を足すときは、_is_known_head に入れるか (後ろの ai-cu を常に読む頭だけ) と _reads_command に入れるかを決める。
+    今の読みの始まりを動かしたくなければ LATE_HEADS に入れる (_reads_command は偽、_late_head の始まりになる。D-209)。
     起動先が字面で決まらない頭 (_undetermined_word。語の途中の変数も。D-208) は、ai-cu の名前の次、ほかの名前で決まる頭の分岐より前に見る。"""
     found = []
+    runner = _runner_key(head)  # python の名前の族を畳んだ名前 (D-209)
     if BIN_NAME.match(head):
         found.append(("release" if _is_release_path(toks[i]) else "direct", rest))
     elif _undetermined_word(toks[i], tool):  # `& $exe run ...` / `$AI run ...` / `A$B run ...`: 起動先が分からない (D-208)
@@ -1700,17 +1768,25 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
         # -Command '…'`) は、上の読み飛ばしが値の語で止まる。中身の旗の後ろからも読む (足す読み。D-207)
         k = None if head == "eval" else next((j for j, t in enumerate(rest) if SHELL_CMD_OPT.match(_unquote(t))), None)
         if k is not None and rest[k + 1:] != payload:
-            tail = list(rest[k + 1:])
-            while tail and _unquote(tail[0]) in ("--", "-"):
-                tail.pop(0)
-            found.extend(invocations(" ".join(_payload_word(t, mode) for t in tail), depth + 1, SHELLS[head], open_tail))
+            found.extend(_read_after_flag(rest, k, head, mode, depth, open_tail))
         if SHELLS[head] == "PowerShell":
+            # -Command の `--` と長いダッシュの綴り (PWSH_CMD_OPT) の後ろからも読む (足す読み。D-209)
+            # 普通の綴り (`-c`) は上の k だけが読む (中身の `git -C <フォルダ>` を旗と読まない)
+            flags, skipped = _end_starts(
+                rest, lambda t: PWSH_CMD_OPT.match(_unquote(t)) and not SHELL_CMD_OPT.match(_unquote(t)))
+            if skipped:
+                found.append(("wrapped", []))
+            for k2 in flags:
+                if k2 != k and rest[k2 + 1:] != payload:
+                    found.extend(_read_after_flag(rest, k2, head, mode, depth, open_tail))
             found.extend(_encoded_invocations(rest, depth, open_tail))
     elif head in TEXT_WRAPPERS and _text_mentions_ai_cu(seg):
         found.append(("wrapped", []))
-    elif head in CODE_RUNNERS and _code_option(head, rest) and _text_mentions_ai_cu(seg):
+    elif runner in CODE_RUNNERS and _code_option(runner, rest) and _text_mentions_ai_cu(seg):
         found.append(("wrapped", []))  # node -e "…ai-cu…" など、コードの文字列の中の起動 (D-207)
-    elif head in SCRIPT_RUNNERS:
+    elif head in AWK_RUNNERS and any(_awk_runs(t) for t in toks) and _text_mentions_ai_cu(seg):
+        found.append(("wrapped", []))  # awk 'BEGIN{system("…ai-cu…")}' (段全体の形に掛けると -F '|' を管と読む。D-209)
+    elif runner in SCRIPT_RUNNERS:
         first = relax_first and _plain_prefix(toks, i)
         found.extend(_script_runner_invocations(rest, _runner_relax(idx, relax, first), tool))
     elif head == "find" and depth < 3:
@@ -1720,36 +1796,105 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
     return found
 
 
+def _end_starts(words, match):
+    """match に当たる語の位置のうち、前から LATE_STARTS 個と後ろから LATE_STARTS 個 (重複なし、前から順) と、その間に読まない
+    位置が残り、しかも語に ai-cu の名前があるか (真なら呼び出し側で止める。D-209)。"""
+    hits = [j for j, t in enumerate(words) if match(t)]
+    skipped = len(hits) > 2 * LATE_STARTS and _text_mentions_ai_cu(" ".join(words))
+    return sorted(set(hits[:LATE_STARTS] + hits[-LATE_STARTS:])), skipped
+
+
+def _awk_runs(tok):
+    """awk の引数の 1 語に、コマンドを走らせる印があるか (D-209)。語の形のどれかに AWK_EXEC が当たるか、コマンドへの管
+    (`print | "cmd"`、`print|c`) がある。管は、区切りの字 (`FS="|"`) と正規表現の `|` (`/a|b/`) を除くため、文字列と
+    正規表現を空の文字列に替えた字で見る。管は動作の中にしか書けないので、`{` の無い語 (`-F'a|b'`) では見ない。"""
+    if any(AWK_EXEC.search(f) for f in _word_forms(tok)):
+        return True
+    if "{" not in tok:
+        return False
+    s = tok.strip()
+    if len(s) > 1 and s[0] == s[-1] and s[0] in "'\"":  # 外の引用符を外す (二重なら中の \" も戻す)
+        s = s[1:-1].replace('\\"', '"') if s[0] == '"' else s[1:-1]
+    return bool(AWK_PIPE.search(AWK_STRING_OR_REGEX.sub(lambda m: m[0] if m[0][0] == "\\" else '""', s)))
+
+
+def _read_after_flag(rest, k, head, mode, depth, open_tail):
+    """シェル head の引数 rest の、中身の旗 rest[k] の後ろ (続く `--` と `-` は飛ばす) を、そのシェルのコマンドとして読む
+    (D-207。D-209 で分けた)。"""
+    tail = list(rest[k + 1:])
+    while tail and _unquote(tail[0]) in ("--", "-"):
+        tail.pop(0)
+    return invocations(" ".join(_payload_word(t, mode) for t in tail), depth + 1, SHELLS[head], open_tail)
+
+
 def _text_mentions_ai_cu(seg):
     """段の本文の語の形 (D-201) のどれかに ai-cu の名前があるか。引数を解釈できない包み (TEXT_WRAPPERS、前置きの
-    TEXT_LAUNCHERS、コードの文字列の CODE_RUNNERS) の本文の判定はここ 1 か所 (D-207)。"""
+    TEXT_LAUNCHERS、コードの文字列の CODE_RUNNERS、awk の族 (AWK_RUNNERS。_awk_runs が真の語のある段。D-209)) の本文の判定は
+    ここ 1 か所 (D-207)。"""
     return any(AI_CU_IN_TEXT.search(f) for f in _word_forms(seg))
+
+
+def _code_stop(head, u):
+    """実行器のオプションの読みを打ち切る語か: `-` (標準入力のスクリプト)、`--`、python の `-m` (MODULE_OPT。D-209 で
+    python に限った。perl の `-m strict -e` は打ち切らない)。"""
+    module = MODULE_OPT.get(head)
+    return u in ("-", "--") or (module is not None and u == "-" + module)
+
+
+def _script_like(u):
+    """素の語がスクリプトのパスに見えるか: `/` か `\\` を含むか、2 字目以降に `.` を含む (`c.py`、`./x`、`a/b`、`x.env`)。
+    見えない語 (`x`、`lib`、`UTF-8`、`.env`) は、表に無いオプションの値と読む (D-209)。"""
+    return "/" in u or "\\" in u or "." in u[1:]
 
 
 def _code_option(head, rest):
     """引数に、コードの文字列を走らせるオプション (CODE_RUNNERS) があるか (D-207)。長い形は `--eval=…` も、短い形は
     繋いだ塊 (`-pe`、`-le`、`-Ic`) も読む。下位コマンドの形 (deno eval) は語の一致。実行器のオプションだけを見る:
-    最初の素の語 (スクリプトのパス)、`-` (標準入力のスクリプト)、`--`、`-m` で打ち切り、その実行器の値を取るオプション
+    最初の素の語 (スクリプトのパス) と打ち切りの語 (_code_stop) で打ち切り、その実行器の値を取るオプション
     (CODE_RUNNERS の 3 つ目) の値は読み飛ばす (`python c.py -c <ai-cu という名前のフォルダ>` のスクリプトの引数を読まない。
-    D-165・D-192 の緩めを残す)。"""
+    D-165・D-192 の緩めを残す)。
+    D-209: 表に無いオプション (値を取るか分からないもの) の直後の素の語は、スクリプトのパスに見えなければ (_script_like)
+    値と読んで読み続ける (`node --title x -e …`、`node --foo bar -e …`)。値と読むのは 1 語だけで、旗 pending は
+    オプションの語を読むたびに偽に戻す。表の値の位置の語が `-` で始まり 2 字以上で打ち切りの語でなければ、値と読まずに
+    その語を読む (`ruby -E -e …`、`python -X -c …`)。python の塊の `m` (`-Im`) は打ち切らないが、その塊では pending を
+    立てない (`python -Im mod -c <フォルダ>` を止めない)。SPLIT_VALUES の字は塊の最後のときだけ値つきと読む。下位コマンド
+    (CODE_SUBCOMMANDS) の語は読み飛ばす。"""
     longs, shorts, values = CODE_RUNNERS[head]
-    k = 0
+    subs, split, module = CODE_SUBCOMMANDS.get(head, ()), SPLIT_VALUES.get(head, ()), MODULE_OPT.get(head)
+    k, pending = 0, False
     while k < len(rest):
         u = _unquote(rest[k])
         if u in longs or (u.startswith("--") and u.split("=", 1)[0] in longs):
             return True
-        if u in ("-", "--", "-m") or not u.startswith("-"):
+        if _code_stop(head, u):
             return False
+        if not u.startswith("-"):
+            if u in subs or (pending and not _script_like(u)):  # 下位コマンドか、表に無いオプションの値 (1 語だけ)
+                pending = False
+                k += 1
+                continue
+            return False
+        pending, takes = False, False  # takes: 次の語が表の値
         if u[1:2] != "-":  # 短いオプションの塊を getopt の順に読む: 値を取る字の後ろの字はその値 (-Wignore::…、-rts-node)
+            # attached: 塊の途中の SPLIT_VALUES の字に値が繋がっている (-MCGI の I を次の語を取る字と読まない)
+            last, valued, moduled, attached = len(u) - 1, False, False, False
             for j, c in enumerate(u[1:], 1):
                 if c in shorts:
                     return True
-                if "-" + c in values:
-                    if j == len(u) - 1:  # 塊の最後なら値は次の語
-                        k += 1
+                moduled = moduled or c == module
+                if "-" + c in values or (c in split and j == last and not attached):
+                    valued, takes = True, j == last  # 塊の最後なら値は次の語
                     break
+                attached = attached or c in split
+            pending = not (valued or moduled or attached)
         elif u in values:
-            k += 1
+            takes = True
+        elif "=" not in u:
+            pending = True
+        if takes and k + 1 < len(rest):
+            v = _unquote(rest[k + 1])
+            if not (v.startswith("-") and len(v) >= 2 and not _code_stop(head, v)):
+                k += 1  # 値として読み飛ばす (`-` で始まる語は値と読まずにその語を読む)
         k += 1
     return False
 
@@ -1757,8 +1902,8 @@ def _code_option(head, rest):
 def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
     """`uv run <コマンド>`、`npx <コマンド>`、`wt <コマンド>` など (RUN_WRAPPERS) の後ろの起動 (D-207)。下位コマンドが要る道具は
     最初に下位コマンドと同じ字の語の後ろだけを読む (無ければ読まない)。オプションの値と起動先を字面で分けられないので、
-    後ろの (1) 最初の、読む頭の語 (_reads_command) か変数の語 (2) 最初の読む頭の語 (D-208) (3) 最初の launcher の
-    3 か所から後ろをコマンドとして読み、ai-cu のパスはどこにあっても起動と読む (スクリプトの実行器の引数と同じ。緩めは
+    後ろの (1) 最初の、読む頭の語 (_reads_command) か変数の語 (2) 最初の読む頭の語 (D-208) (3) 最初の launcher
+    (4) _late_head の語の前と後ろの数個 (_end_starts。D-209) から後ろをコマンドとして読み、ai-cu のパスはどこにあっても起動と読む (スクリプトの実行器の引数と同じ。緩めは
     当てない)。語の途中の変数 (_undetermined_word) は始まりにしない (始まりが値の語に移って `uv run --with a$B cargo …` が
     緩む。語の途中の変数は _script_runner_invocations の側で読む)。"""
     subs = RUN_WRAPPERS[head]
@@ -1774,11 +1919,17 @@ def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
     # 最初の読む頭の語か変数の語、最初の読む頭の語 (`uv run --with $X cargo run …` は前の始まりが値の $X になる。D-208)、
     # 最初の launcher (`uv run env -S '…'`、`uv run timeout 5 …`) から読み直す (launcher だけにすると、値の語を launcher と
     # 読んだとき (`--with sudo -u cargo run …`) 後ろの頭を読み落とす)。語の途中の変数 (_undetermined_word) は始まりにしない
-    # (`uv run --with a$B cargo …` の始まりが値に移って緩む。語の途中の変数は _script_runner_invocations の側で読む)
+    # (`uv run --with a$B cargo …` の始まりが値に移って緩む。語の途中の変数は _script_runner_invocations の側で読む)。
+    # _late_head の語 (`uv run python3.13 -c …`) は別の始まりとして足す (値の位置にあっても前の 3 つを動かさない。値の位置の
+    # 語の後ろの頭 (`--with awk python3.13 -c …`) も読むよう、前と後ろの数個。D-209)
+    late, skipped = _end_starts(args, _late_head)
+    if skipped:
+        found.append(("wrapped", []))
     starts = {
         next((j for j, t in enumerate(args) if _reads_command(t) or _var_word(t)), None),
         next((j for j, t in enumerate(args) if _reads_command(t)), None),
         next((j for j, t in enumerate(args) if _launcher_name(t)), None),
+        *late,
     }
     for k in sorted(s for s in starts if s is not None):
         found.extend(invocations(" ".join(args[k:]), depth + 1, tool, open_tail))
