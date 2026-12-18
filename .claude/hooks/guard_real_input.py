@@ -161,6 +161,15 @@ SHELLS = {
 }
 # 引数を解釈できない包み。本文のどこかに ai-cu があれば止める
 TEXT_WRAPPERS = {"start-process", "saps"}
+# 段の前置き (launcher) のうち、引数を解釈できない包みでもあるもの。PowerShell の start は Start-Process の別名で、
+# -ArgumentList の値が起動先の引数になる。前置きに読み飛ばした語にあれば、段の本文のどこかに ai-cu があれば止める (D-207)
+TEXT_LAUNCHERS = {"start"}
+# 引数を標準入力から足す launcher。起動のサブコマンドが字面で決まっていなければ止める (`echo click | xargs ai-cu`。D-207)
+STDIN_LAUNCHERS = {"xargs"}
+# 後ろに足された語を中身の位置引数 ($0 以降) にするシェル (bash -c '…' _)。xargs の判定では見ない: 中身が参照する "$@"
+# や $1 は字面で決まらないサブコマンドとして今の読みで止まる。cmd /c・pwsh -Command・wsl は足された語をコマンドラインに
+# 繋ぐので入れない (D-207)
+POSITIONAL_SHELLS = {"bash", "sh", "zsh"}
 # シェルの中身の旗: bash の -c (短いオプションの塊の最後の c も。-lc、-ec)、cmd の /c と /k、PowerShell の -Command と
 # -CommandWithArgs (と省略)。この後ろが中身 (値を取るオプションが前にあるときの読み。D-207)。Git Bash の `cmd //c`
 # (MSYS が /c に直して渡す) も。PowerShell の -Command の省略は PWSH_COMMAND から組む (片方だけ直して食い違わないように)
@@ -649,8 +658,8 @@ def _before_mark(args):
 
 def _is_known_head(tok):
     """段の頭なら中身を読む語 (ai-cu、cargo、シェル、包み、スクリプトの実行器) か (D-198)。_skip_prefix が launcher の後ろの
-    目印つきの語を頭として止める判定に使う。_segment_invocations の分岐の写し。eval は入れない: 組み込みのコマンドで、
-    パスや目印つきの語は eval にならない (入れると `timeout "$(pwd)/eval" 5 <exe> click 1 2` の時間の語を中身と読んで
+    目印つきの語を頭として止める判定に使う。_segment_head の分岐のうち、後ろの ai-cu を常に読む頭だけの写し。
+    eval は入れない: 組み込みのコマンドで、パスや目印つきの語は eval にならない (入れると `timeout "$(pwd)/eval" 5 <exe> click 1 2` の時間の語を中身と読んで
     通る。D-207)。頭の種類を足すときは両方を直し、テスト test_every_known_head_is_kept にも形を足す。"""
     name = _basename(tok)
     return (
@@ -669,8 +678,10 @@ def _launcher_name(tok):
     return name if name in LAUNCHERS else None
 
 
-def _skip_prefix(toks):
-    """環境変数の代入、launcher、`$x =` を読み飛ばして、実際にコマンドが始まる語の位置を返す。"""
+def _skip_prefix(toks, seen=None):
+    """環境変数の代入、launcher、`$x =` を読み飛ばして、実際にコマンドが始まる語の位置を返す。seen (並び) を渡すと、
+    launcher と読んだ語の (位置, 名前) を足す (前置きの読み: start・xargs は、launcher の値の語でなく launcher と読んだ語
+    だけを見る。`env -u start <exe> shot` の start は値。D-207)。"""
     i, launched, launcher = 0, False, None
     while i < len(toks):
         t = _unquote(toks[i])
@@ -685,6 +696,8 @@ def _skip_prefix(toks):
             i += 1
         elif _launcher_name(t):  # パスで書いた launcher (/usr/bin/env) も basename で見る (D-207)
             launched, launcher = True, _launcher_name(t)
+            if seen is not None:
+                seen.append((i, launcher))
             i += 1
         elif launched and (t in LAUNCHER_VALUE_OPTS or t in LAUNCHER_NAME_OPTS):
             i += _launcher_step(toks, i, launcher)
@@ -1349,10 +1362,13 @@ def _invocations_in(command, depth, tool, open_tail=False, mode=None):
 
 def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, mode=None):
     """1 つの段の ai-cu 起動の並びと、段の頭の語 (basename。無ければ None) を返す。段の読みはここ 1 か所 (D-194)。
-    idx は段の番号 (先頭の段の緩めの判定。D-192)。open_tail は、頭がシェルのとき再帰に渡す印。mode は語の読み (_tokens)。"""
+    idx は段の番号 (先頭の段の緩めの判定。D-192)。open_tail は、頭がシェルのとき再帰に渡す印。mode は語の読み (_tokens)。
+    前置きに launcher と読んだ語 (_skip_prefix の seen) に start があれば本文の ai-cu を、xargs があれば起動のサブコマンドが
+    字面で決まるかを見る (D-207)。"""
     found = []
     toks = _tokens(seg, mode)
-    i = _skip_prefix(toks)
+    seen = []  # 前置きの launcher の (位置, 名前) (D-207)
+    i = _skip_prefix(toks, seen)
     # 読み飛ばした "${EXE}" や "$(which ai-cu)" (置き換えの目印だけの語) が起動先かもしれない。後ろに字面の語が続くのは
     # 最後のものだけ (D-198。$( ) とバッククォートも D-204)
     var = next((j for j in reversed(range(i)) if _var_word(toks[j])), None)
@@ -1362,11 +1378,40 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
     h = _head_index(toks, i)
     if h is not None and h < i and h != var and _var_word(toks[h]) and _head_position(toks, h):
         found.extend(_unknown_head_invocations(toks, h, idx, relax, relax_first, tool, True))
-    if i >= len(toks):
-        return found, None
-    head_raw = _unquote(toks[i])
-    head = _basename(toks[i])
-    rest = toks[i + 1:]
+    prefix = [name for _, name in seen]  # 前置きの launcher の名前 (パスで書いた launcher も。値の語は入らない。D-207)
+    if TEXT_LAUNCHERS.intersection(prefix) and _text_mentions_ai_cu(seg):
+        found.append(("wrapped", []))  # PowerShell の start <exe> -ArgumentList '…' (D-207)
+    head = None
+    if i < len(toks):
+        head = _basename(toks[i])
+        found.extend(
+            _segment_head(seg, toks, i, head, _unquote(toks[i]), toks[i + 1:], idx, relax, relax_first, depth, tool, open_tail, mode)
+        )
+    if STDIN_LAUNCHERS.intersection(prefix) and head not in POSITIONAL_SHELLS and (
+        any(k != "wrapped" and _sub_undecided(a) and not _has_safe_flag([_unquote(x) for x in a]) for k, a in found)
+        or _stdin_var_target(toks, i, var)
+    ):
+        # 標準入力の語が引数の後ろに足される: この段の起動 (前置きの置き換えだけの語 `"$(which ai-cu)"` の起動も、cmd /c・
+        # pwsh -Command・wsl の中身の起動も、起動先が変数の起動も) のサブコマンドが字面で決まっていなければ止める (D-207)
+        found.append(("wrapped", []))
+    return found, head
+
+
+def _stdin_var_target(toks, i, var):
+    """xargs の後ろの起動先が変数か出力の決まらない置き換え (`xargs $X`、`xargs "${EXE}"`、`xargs $(cat exe.txt)`) で、
+    後ろの語でサブコマンドが字面で決まらず安全な印も無いか (D-207)。起動先は段の頭の語、無ければ前置きの最後の
+    置き換えだけの語 (var)。字面の名前を引くだけの置き換え (`$(which npm)`) は起動先が決まるので見ない (D-206)。"""
+    j = i if i < len(toks) and _var_word(toks[i]) else var
+    if j is None or not _unquote(toks[j]).replace(FOLDED, ""):
+        return False
+    after = [_unquote(t) for t in toks[j + 1:]]
+    return _sub_undecided(after) and not _has_safe_flag(after)
+
+
+def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, depth, tool, open_tail, mode):
+    """段の頭の語 toks[i] (basename は head) から読む起動の並び (_segment_invocations の頭の分岐。D-207 で分けた)。
+    頭の種類を足すときは、_is_known_head に入れるか (後ろの ai-cu を常に読む頭だけ) を決める。"""
+    found = []
     if BIN_NAME.match(head):
         found.append(("release" if _is_release_path(toks[i]) else "direct", rest))
     elif BARE_VAR.match(head_raw):  # `& $exe run ...` / `$AI run ...` / `$PY c.py <ai-cu のパス> ...`: 起動先が分からない
@@ -1397,12 +1442,18 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
             while tail and _unquote(tail[0]) in ("--", "-"):
                 tail.pop(0)
             found.extend(invocations(" ".join(_payload_word(t, mode) for t in tail), depth + 1, SHELLS[head], open_tail))
-    elif head in TEXT_WRAPPERS and any(AI_CU_IN_TEXT.search(f) for f in _word_forms(seg)):  # 語の形 (D-201)
+    elif head in TEXT_WRAPPERS and _text_mentions_ai_cu(seg):
         found.append(("wrapped", []))
     elif head in SCRIPT_RUNNERS:
         first = relax_first and _plain_prefix(toks, i)
         found.extend(_script_runner_invocations(rest, _runner_relax(idx, relax, first), tool))
-    return found, head
+    return found
+
+
+def _text_mentions_ai_cu(seg):
+    """段の本文の語の形 (D-201) のどれかに ai-cu の名前があるか。引数を解釈できない包み (TEXT_WRAPPERS と前置きの
+    TEXT_LAUNCHERS) の本文の判定はここ 1 か所 (D-207)。"""
+    return any(AI_CU_IN_TEXT.search(f) for f in _word_forms(seg))
 
 
 def _head_position(toks, j):

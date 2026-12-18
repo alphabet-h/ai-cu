@@ -2011,7 +2011,8 @@ class OuterSubstitutions(unittest.TestCase):
 class EvalLaunchers(unittest.TestCase):
     """引数をコマンドとして読み直す頭と前置きを読む (D-207)。eval はシェルと同じに中身を読み、`.`・`source` とパスで書いた
     launcher は launcher と読む。シェルの中身は値を取るオプションの後ろの中身の旗からも読む。安全な印は最初の `--`
-    より前だけ数える。"""
+    より前だけ数える。PowerShell の start (Start-Process の別名) は包み、xargs は標準入力が足す語でサブコマンドが
+    決まるかを見る。"""
 
     D = "target/debug/ai-cu.exe click 1 2"
     W = "target\\debug\\ai-cu.exe click 1 2"
@@ -2055,8 +2056,38 @@ class EvalLaunchers(unittest.TestCase):
             ("Bash", 'timeout "$(pwd)/eval" 5 ' + D),
             ("Bash", 'timeout "$(pwd)/eval" -k 5 ' + D),
             ("Bash", 'nice "$(pwd)/eval" 5 ' + D),
+            # PowerShell の start は Start-Process の別名 (本文に ai-cu があれば、読み取りでも止まる)
+            ("PowerShell", 'start target\\debug\\ai-cu.exe -ArgumentList "click 100 200"'),
+            ("PowerShell", "start target\\debug\\ai-cu.exe -Args 'click 1 2'"),
+            ("PowerShell", 'start "" ' + E.replace("/", "\\") + " shot"),
+            ("Bash", "scripts/start x ai-cu"),  # basename が start の道具も start と同じ
+            # xargs は標準入力の語を足す: 字面にサブコマンドが無ければ止める
+            ("Bash", "echo 'click 1 2' | xargs " + E),
+            ("Bash", "printf click | xargs -0 " + E),
+            ("Bash", "echo x | xargs cargo run --"),
+            ("Bash", "echo x | xargs python c.py " + E),
+            ("Bash", "echo x | xargs " + E + " config"),
+            ("Bash", 'echo click | xargs "$(which ai-cu)"'),  # 前置きの置き換えだけの語の起動も
+            ("Bash", "echo click | xargs `which ai-cu`"),
+            # xargs の後ろの cmd /c・pwsh -Command・wsl は足された語をコマンドラインに繋ぐ
+            ("Bash", "echo click | xargs cmd /c " + E.replace("/", "\\")),
+            ("Bash", "echo click | xargs pwsh -Command " + E),
+            ("Bash", "echo click | xargs wsl " + E),
+            # 起動先が変数か出力の決まらない置き換え
+            ("Bash", "echo click | xargs $X"),
+            ("Bash", 'echo click | xargs "${EXE}"'),
+            ("Bash", "echo click | xargs $(cat exe.txt)"),
+            ("Bash", "echo 1 2 | xargs $X click"),  # 字面の click は今までどおり止まる
         ], True)
         self.assertIsNotNone(g.decide(event("eval " + D), environ={}))
+
+    def test_still_denied_opted_in(self):
+        self.check([
+            # release のパスでも、標準入力でサブコマンドが決まる xargs は止める (config set になりうる)
+            ("Bash", "echo shot | xargs target/release/ai-cu.exe"),
+            # start の段は、release の読み取りでも止める (D-051 の止めたままの形)
+            ("PowerShell", 'start target\\release\\ai-cu.exe -ArgumentList "shot"'),
+        ], True, self.OPTED)
 
     def test_allowed(self):
         E = self.EXE
@@ -2069,11 +2100,24 @@ class EvalLaunchers(unittest.TestCase):
             ("Bash", E + " click --dry-run 1 2"),
             ("Bash", E + " --dry-run type -- x"),
             ("Bash", "/usr/bin/env python3 x.py"),
+            ("PowerShell", "start notepad"),
+            ("Bash", "echo x | xargs " + E + " shot"),
+            ("Bash", "git ls-files | xargs grep foo"),
+            ("Bash", "echo x | xargs " + E + " --dry-run"),
+            ("Bash", "xargs bash -c '" + E + " shot'"),  # 足した語はシェルの中身に入らない
+            ("Bash", "env -u start " + E + " shot"),  # launcher の値の語は前置きの launcher でない
+            ("Bash", "echo x | xargs $X shot"),
+            ("Bash", "echo x | xargs $X --dry-run"),
+            ("Bash", "git ls-files | xargs $(which wc)"),  # 字面の名前を引くだけの置き換え
         ], False)
 
     def test_stays_fast(self):
         D = self.D
-        for make, n in ((lambda k: "eval " * k + D, 40000),):
+        for make, n in (
+            (lambda k: "xargs " * k + D, 4000),
+            (lambda k: "start " * k + D, 4000),
+            (lambda k: "eval " * k + D, 40000),
+        ):
             with self.subTest(head=make(1)[:12]):
                 self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
 
