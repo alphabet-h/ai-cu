@@ -92,6 +92,8 @@ PowerShell の start は Start-Process と同じに本文の ai-cu を見る。x
 起動と、置き換えのオプションのある段の起動を止める。find の -exec の後ろ、env の -S の値、uv run・npx・wt などの後ろ、
 PowerShell の -EncodedCommand を戻した字はコマンドとして読み直し、コードの文字列の実行器 (node -e、python -c など) は
 本文の ai-cu の名前で止める。`{}` を中立の語に替えた字も足して読む。安全な印は最初の `--` より前だけ数える (D-207)。
+launcher の名前のオプション (env -u、env -C、sudo -u など) の値が引用しない変数を含む語 (`env -u A$B <exe> …`) なら、値を
+起動先と読む読みに加えて、値ごと読み飛ばす読みも足す (D-208)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -156,7 +158,8 @@ LAUNCHERS = {
 LAUNCHER_VALUE_OPTS = {"-s", "-k", "-a", "-i", "-I", "-n", "-P", "-d", "-t", "--signal", "--kill-after"}
 # 値を取る launcher のオプションのうち、値が引用しない変数なら値と読まないもの (env -u NAME、env -C DIR。sudo の -u USER と
 # -C NUM も値を取る)。引用しない変数は空にも複数の語にもなり、後ろの語が値になりうる (env -C $DIR cp <exe> は DIR が空なら
-# <exe> を起動する) ので、その変数を起動先と読む今までの読みを残す (_launcher_step。D-206)
+# <exe> を起動する) ので、その変数を起動先と読む今までの読みを残す (_launcher_step。D-206)。値が語の一部にだけ変数を含む
+# (`env -u A$B <exe>`) と値の語は頭の分岐に当たらないので、値ごと読み飛ばす読みも足す (_reading_heads。D-208)
 LAUNCHER_NAME_OPTS = {"-u", "-C", "--unset", "--chdir"}
 # LAUNCHER_VALUE_OPTS のうち、その launcher では値を取らないもの (env -i、xargs -i と -t、sudo -s -k -i -n -P)。値と読むと
 # 後ろの起動先を読み飛ばす (_launcher_step。D-206)。逆に値を取るものをここに入れると、値を起動先と読み、その後ろの本当の
@@ -744,10 +747,11 @@ def _launcher_name(tok):
     return name if name in LAUNCHERS else None
 
 
-def _skip_prefix(toks, seen=None):
+def _skip_prefix(toks, seen=None, values=False, hits=None):
     """環境変数の代入、launcher、`$x =` を読み飛ばして、実際にコマンドが始まる語の位置を返す。seen (並び) を渡すと、
     launcher と読んだ語の (位置, 名前) を足す (前置きの読み: start・xargs は、launcher の値の語でなく launcher と読んだ語
-    だけを見る。`env -u start <exe> shot` の start は値。D-207)。"""
+    だけを見る。`env -u start <exe> shot` の start は値。D-207)。values と hits は _launcher_step に渡す (values が真なら
+    LAUNCHER_NAME_OPTS の変数の値も値ごと読み飛ばし、偽なら値を起動先とも読んだオプションの位置を hits に足す。D-208)。"""
     i, launched, launcher = 0, False, None
     while i < len(toks):
         t = _unquote(toks[i])
@@ -766,7 +770,7 @@ def _skip_prefix(toks, seen=None):
                 seen.append((i, launcher))
             i += 1
         elif launched and _launcher_value_opt(t, launcher):
-            i += _launcher_step(toks, i, launcher)
+            i += _launcher_step(toks, i, launcher, values, hits)
         elif launched and (t == "" or t.startswith("-") or NUMBER.match(t) or SLASH_OPT.match(t)):
             i += 1
         else:
@@ -784,18 +788,25 @@ def _launcher_value_opt(opt, launcher):
     return opt.startswith("--") and len(opt) > 3 and any(o.startswith("--") and o.startswith(opt) for o in only)
 
 
-def _launcher_step(toks, i, launcher):
+def _name_var_value(raw):
+    """LAUNCHER_NAME_OPTS の値の語 raw (引用符を残した字) が、引用符の無い、変数か置き換えを含む語 (`$DIR`、`${DIR}`、
+    `$(cat d)`、`$D/x`、`A$B`。空にも複数の語にもなる) か。_launcher_step の名前のオプションの変数の判定はここ 1 か所
+    (D-206、D-208)。"""
+    return not any(q in raw for q in "'\"") and ("$" in raw or any(m in raw for m in MARKS))
+
+
+def _launcher_step(toks, i, launcher, values=False, hits=None):
     """launcher (直前の LAUNCHERS の語) の値を取るオプション toks[i] (LAUNCHER_VALUE_OPTS か LAUNCHER_NAME_OPTS) が
-    読む語の数: 値ごと 2。その launcher で値を取らないもの (LAUNCHER_FLAG_OPTS) は 1。LAUNCHER_NAME_OPTS で値が
-    引用符の無い、変数か置き換えを含む語 (`$DIR`、`${DIR}`、`$(cat d)`、`$D/x`。空にも複数の語にもなる) なら 1
-    (オプションだけ。D-206)。"""
+    読む語の数: 値ごと 2。その launcher で値を取らないもの (LAUNCHER_FLAG_OPTS) は values によらず 1。
+    LAUNCHER_NAME_OPTS で値が _name_var_value なら、values が偽のとき 1 (オプションだけ。値を起動先とも読む。D-206) で、
+    hits (並び) を渡せば i を足す。values が真なら 2 (値ごと読み飛ばす。D-208 の足す読み)。"""
     opt = _unquote(toks[i])
     if opt in LAUNCHER_FLAG_OPTS.get(launcher, ()):
         return 1
-    if opt in LAUNCHER_NAME_OPTS and i + 1 < len(toks):
-        raw = toks[i + 1]
-        if not any(q in raw for q in "'\"") and ("$" in raw or any(m in raw for m in MARKS)):
-            return 1
+    if not values and opt in LAUNCHER_NAME_OPTS and i + 1 < len(toks) and _name_var_value(toks[i + 1]):
+        if hits is not None:
+            hits.append(i)
+        return 1
     return 2
 
 
@@ -989,12 +1000,13 @@ def _lacks_cargo_sub(rest):
 
 def _cargo_sub_missing(settled, mode=None):
     """頭が cargo の段の確かな部分に、cargo のサブコマンドが字面で無いか (D-194。後ろが開きなら、置き換えが run になりうる)。
-    確かな部分の頭が cargo でなくなっている (前の代入の引用符で捨てられた) ときも真 (起動が見つからないのと同じ向き)。"""
+    頭は読みごと (_reading_heads。D-208) に見て、頭が cargo の読みのどれかでサブコマンドが字面に無ければ真。
+    確かな部分のどの読みの頭も cargo でない (前の代入の引用符で捨てられた) ときも真 (起動が見つからないのと同じ向き)。"""
     toks = _tokens(settled, mode)
-    i = _skip_prefix(toks)
-    if i >= len(toks) or _basename(toks[i]) != "cargo":
+    cargo = [i for _, i, _ in _reading_heads(toks) if i < len(toks) and _basename(toks[i]) == "cargo"]
+    if not cargo:
         return True
-    return _lacks_cargo_sub(toks[i + 1:])
+    return any(_lacks_cargo_sub(toks[i + 1:]) for i in cargo)
 
 
 def _launch_before_close(seg, idx, depth, tool, mode=None):
@@ -1451,23 +1463,48 @@ def _invocations_in(command, depth, tool, open_tail=False, mode=None):
     return found
 
 
+def _reading_heads(toks):
+    """段の語の読みごとの (values, 段の頭の位置, 前置きの launcher の (位置, 名前) の並び) (D-208)。今の読み (values が偽:
+    LAUNCHER_NAME_OPTS の変数の値を起動先とも読む) と、その読みで値を起動先と読んだオプションがあれば、値ごと読み
+    飛ばす読み (values が真) も。足す読みは 1 つだけ (曖昧な値は揃って読み飛ばす)。_segment_invocations と
+    _cargo_sub_missing の頭の位置はここで決める。"""
+    seen, hits = [], []
+    heads = [(False, _skip_prefix(toks, seen, False, hits), seen)]
+    if hits:
+        more = []
+        heads.append((True, _skip_prefix(toks, more, True), more))
+    return heads
+
+
 def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, mode=None):
-    """1 つの段の ai-cu 起動の並びと、段の頭の語 (basename。無ければ None) を返す。段の読みはここ 1 か所 (D-194)。
-    idx は段の番号 (先頭の段の緩めの判定。D-192)。open_tail は、頭がシェルのとき再帰に渡す印。mode は語の読み (_tokens)。
-    前置きに launcher と読んだ語 (_skip_prefix の seen) に start があれば本文の ai-cu を、xargs があれば起動のサブコマンドが
-    字面で決まるかを見る (D-207)。"""
-    found = []
+    """1 つの段の ai-cu 起動の並びと、段の頭の語 (basename。無ければ None) を返す。読みごとの頭 (_reading_heads) で
+    段を読み (_segment_reading)、起動の並びを繋ぐ所 (D-208)。返す頭は今の読みの頭で、足す読みの頭が cargo なら cargo
+    (呼び出し側の cargo の開きの検査 _cargo_sub_missing を走らせる)。idx は段の番号 (先頭の段の緩めの判定。D-192)。
+    open_tail は、頭がシェルのとき再帰に渡す印。mode は語の読み (_tokens)。"""
+    found, head = [], None
     toks = _tokens(seg, mode)
-    seen = []  # 前置きの launcher の (位置, 名前) (D-207)
-    i = _skip_prefix(toks, seen)
+    for values, i, seen in _reading_heads(toks):
+        inv, h = _segment_reading(seg, toks, i, seen, values, idx, relax, relax_first, depth, tool, open_tail, mode)
+        found.extend(inv)
+        if not values or h == "cargo":
+            head = h
+    return found, head
+
+
+def _segment_reading(seg, toks, i, seen, values, idx, relax, relax_first, depth, tool, open_tail, mode):
+    """段の語 toks の 1 つの読み (頭の位置 i、前置きの launcher の seen、values は _reading_heads) の ai-cu 起動の並びと、
+    頭の語 (basename。無ければ None)。段の読みはここ 1 か所 (D-194。D-208 で _segment_invocations から移した)。
+    前置きに launcher と読んだ語 (seen) に start があれば本文の ai-cu を、xargs があれば起動のサブコマンドが字面で決まるかを
+    見る (D-207)。頭の位置の判定 (_head_index、_head_position) には values を渡す (D-208)。"""
+    found = []
     # 読み飛ばした "${EXE}" や "$(which ai-cu)" (置き換えの目印だけの語) が起動先かもしれない。後ろに字面の語が続くのは
     # 最後のものだけ (D-198。$( ) とバッククォートも D-204)
     var = next((j for j in reversed(range(i)) if _var_word(toks[j])), None)
     if var is not None:
-        found.extend(_unknown_head_invocations(toks, var, idx, relax, relax_first, tool, _head_position(toks, var)))
+        found.extend(_unknown_head_invocations(toks, var, idx, relax, relax_first, tool, _head_position(toks, var, values)))
     # 頭の位置の語が、最後でない読み飛ばした語のとき (`$(which cargo) env -u A time $(which ai-cu) …`) も頭として読む (D-206)
-    h = _head_index(toks, i)
-    if h is not None and h < i and h != var and _var_word(toks[h]) and _head_position(toks, h):
+    h = _head_index(toks, i, values)
+    if h is not None and h < i and h != var and _var_word(toks[h]) and _head_position(toks, h, values):
         found.extend(_unknown_head_invocations(toks, h, idx, relax, relax_first, tool, True))
     prefix = [name for _, name in seen]  # 前置きの launcher の名前 (パスで書いた launcher も。値の語は入らない。D-207)
     if depth < 3:
@@ -1582,7 +1619,7 @@ def _stdin_var_target(toks, i, var):
 
 
 def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, depth, tool, open_tail, mode):
-    """段の頭の語 toks[i] (basename は head) から読む起動の並び (_segment_invocations の頭の分岐。D-207 で分けた)。
+    """段の頭の語 toks[i] (basename は head) から読む起動の並び (_segment_reading の頭の分岐。D-207 で分けた)。
     頭の種類を足すときは、_is_known_head に入れるか (後ろの ai-cu を常に読む頭だけ) と _reads_command に入れるかを決める。"""
     found = []
     if BIN_NAME.match(head):
@@ -1720,24 +1757,25 @@ def _encoded_invocations(rest, depth, open_tail):
     return found
 
 
-def _head_position(toks, j):
+def _head_position(toks, j, values=False):
     """読み飛ばした語 toks[j] が段の頭 (コマンドの起動先) の位置か (D-204、D-206)。前の語が環境変数の代入、launcher、
     launcher のオプション (値を取るものは値ごと)、timeout の時間だけで (_head_index)、`$x =` の左辺でないとき真。
-    launcher の値 (`env -C "$(…)"`、`nice -n ${N}`) と timeout の時間 (`timeout ${T}`) の位置は偽。"""
+    launcher の値 (`env -C "$(…)"`、`nice -n ${N}`) と timeout の時間 (`timeout ${T}`) の位置は偽。values は
+    _head_index に渡す (真なら LAUNCHER_NAME_OPTS の変数の値も値ごと読み飛ばした位置で見る。D-208)。"""
     nxt = _unquote(toks[j + 1]) if j + 1 < len(toks) else ""
-    return nxt not in ("=", "+=") and _head_index(toks, j) == j
+    return nxt not in ("=", "+=") and _head_index(toks, j, values) == j
 
 
-def _head_index(toks, limit):
+def _head_index(toks, limit, values=False):
     """段の頭 (コマンドの起動先) の位置: 環境変数の代入、launcher、launcher のオプション (値を取るものは値ごと。
     _launcher_step)、timeout の時間の語 1 つを、limit の手前まで読み飛ばした位置。limit で止まって時間を待っていれば None
     (D-206)。_skip_prefix と違い、目印だけの語や数の語では止まる (その語が頭)。1 回の前からの走査なので、
-    _segment_invocations の呼び出しも二乗にならない。"""
+    _segment_reading の呼び出しも二乗にならない。values は _launcher_step に渡す (D-208)。"""
     k, launched, duration, launcher = 0, False, False, None  # duration: timeout の後ろで、時間の語を待っている (D-206)
     while k < limit:
         u = _unquote(toks[k])
         if launched and _launcher_value_opt(u, launcher):  # timeout -s KILL、nice -n 5、env -u A、xargs -E x
-            k += _launcher_step(toks, k, launcher)
+            k += _launcher_step(toks, k, launcher, values)
         elif launched and u.startswith("-"):
             k += 1
         elif duration:  # timeout の時間 (5、${T}、$(…)) は起動先ではない

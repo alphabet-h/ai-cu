@@ -2288,6 +2288,84 @@ class EvalLaunchers(unittest.TestCase):
                 self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
 
 
+class LauncherNameVarValue(unittest.TestCase):
+    """launcher の名前のオプション (env -u・env -C・sudo -u など) の値が、引用しない変数を語の一部に含む形 (`env -u A$B
+    <exe> click`) を読む (D-208)。値を起動先とも読む今の読み (D-206) に加えて、値ごと読み飛ばす読みも足す。"""
+
+    D = "target/debug/ai-cu.exe click 1 2"
+    R = "target/debug/ai-cu.exe run a.json"
+    W = "target\\debug\\ai-cu.exe click 1 2"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def check(self, cases, denied, environ=None):
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertEqual(g.violation(cmd, environ=environ or {}, tool=tool), denied, cmd)
+
+    def both(self, cmds):
+        return [(tool, c) for c in cmds for tool in ("Bash", "PowerShell")]
+
+    def test_denied(self):
+        D, R, W = self.D, self.R, self.W
+        self.check(self.both([
+            "env -u A$B " + R,
+            "env -u A$B " + D,
+            "env --unset A$B " + D,
+            "env -C A$B " + D,
+            "sudo -u u$x " + D,
+            "sudo -C 3$x " + D,
+            "env -u A$B -- " + D,
+            'env -u A$B "$(which python)" c.py target/debug/ai-cu.exe mcp',
+            'env -u A$B "$(cat p)" c.py target/debug/ai-cu.exe mcp',  # 足す読みでも置き換えの語を頭の位置と読む
+            "env -u A$B cargo run -- click 1 2",
+            "env -u A$B xargs target/debug/ai-cu.exe",
+            "env -u A$B $X click 1 2",
+            # 値を取らないオプション (LAUNCHER_FLAG_OPTS) は足す読みでも値と読まない
+            "env -u A$B -i cargo run -- click 1 2",
+            "sudo -u u$x -n cargo run -- click 1 2",
+            "env -u A$B bash -c '" + D + "'",
+        ]) + [
+            ("PowerShell", "env -u A$B " + W),
+        ], True)
+
+    def test_cargo_open_denied(self):
+        # 開きの後ろの cargo: 足す読みの頭が cargo なら、開きの検査 (_cargo_sub_missing) を走らせる
+        self.check([
+            ("PowerShell", "env -u A$B cargo (echo run) -- click 1 2"),
+            ("PowerShell", "env -C $D/cargo cargo (echo run) -- click 1 2"),
+            ("PowerShell", "env -u A cargo (echo run) -- click 1 2"),  # 値が字面の形 (直す前から止まる)
+        ], True)
+
+    def test_allowed(self):
+        self.check(self.both([
+            "env -u A$B ls",
+            "env -u A$B echo hi",
+            'env -C "$D" x ' + self.D,  # D-206 の狙って緩めた形 (引用した値は値ごと読み飛ばす)
+        ]) + [
+            # 足す読みの頭の cargo がサブコマンドを字面で持つので止めない
+            ("PowerShell", "env -u A$B cargo build (echo x)"),
+        ], False)
+
+    def test_opt_in(self):
+        rel = "env -u A$B target/release/ai-cu.exe click 1 2"
+        self.check([("Bash", rel), ("PowerShell", rel)], False, self.OPTED)
+        self.check([("Bash", rel), ("PowerShell", rel)], True)
+
+    def test_head_position_values(self):
+        toks = ["env", "-u", "A$B", "X"]
+        self.assertTrue(g._head_position(toks, 3, values=True))
+        self.assertFalse(g._head_position(toks, 3, values=False))
+
+    def test_stays_fast(self):
+        D = self.D
+        for make, n in (
+            (lambda k: "env -u A$B " * k + D, 3000),
+            (lambda k: "env -C $D " * k + D, 3000),
+        ):
+            with self.subTest(head=make(1)[:12]):
+                self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""
