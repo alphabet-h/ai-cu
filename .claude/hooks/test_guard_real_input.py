@@ -2514,6 +2514,46 @@ class CodeRunnerOptions(unittest.TestCase):
             'deno repl --eval "' + js + '"',
         ]), True)
 
+    def test_runner_names_denied(self):
+        D = self.D
+        py = "import os; os.system('" + D + "')"
+        self.check(self.both([name + ' -c "' + py + '"' for name in (
+            "python3", "python3.13", "pythonw", "pyw", "python3.13t", "pythonw3.13t", "python3.13w")] + [
+            "python3.13 c.py target/debug/ai-cu.exe mcp",
+            "Rscript -e 'system(\"" + D + "\")'",
+            "awk 'BEGIN{system(\"" + D + "\")}'",
+            "gawk 'BEGIN{\"" + D + "\" | getline}'",
+            "mawk '{print | \"" + D + "\"}'",  # system も getline も無いコマンドへの管
+            "uvx " + D,
+            "pipx run " + D,
+            # 語に分かれないコードの文字列: 道具の後ろの「空白を含む語」の読み直しでは起動が見えない
+            "uv run python3.13 -c \"import subprocess;subprocess.run(['target/debug/ai-cu.exe','click','1','2'])\"",
+            "uv run --with x awk 'BEGIN{system(\"target/debug/ai-cu.exe\")}'",
+        ]) + [
+            ("Bash", "awk 'BEGIN{sys''tem(\"" + D + "\")}'"),  # 繋げる引用で割った形 (D-201)
+        ], True)
+
+    def test_runner_names_still_denied(self):
+        # 値の位置にある新しい名前で、今の読みの始まりが動かない
+        self.check(self.both([
+            "uv run " + opt + " cargo run -- click 1 2"
+            for opt in ("--python python3.13", "--with awk", "--with rscript", "--with uvx", "--with pipx")
+        ]), True)
+
+    def test_runner_names_allowed(self):
+        self.check(self.both([
+            'python3.13 -c "print(1)"',
+            "awk '$1==\"ai-cu\" {print}' x.log",
+            "awk -F'|' '$2==\"ai-cu\" {print}' x.log",
+            "awk -F\"|\" '$2==\"ai-cu\" {print}' x.log",
+            "awk 'BEGIN{FS=\"|\"} $2==\"ai-cu\" {print}' x.log",
+            "awk -F '|' 'NR>1 && $3==\"ai-cu\" {print $1}' x.log",
+            "awk -F, '{print}' x.csv",
+            "uvx ruff check",
+            "pipx run black .",
+            "Rscript -e 'print(1)'",
+        ]), False)
+
     def test_still_denied(self):
         D = self.D
         py = "import os; os.system('" + D + "')"
@@ -2549,13 +2589,17 @@ class CodeRunnerOptions(unittest.TestCase):
     def test_allowed_opted_in(self):
         self.check(self.both([
             "python -Wignore::ResourceWarning docs/manual-check/mcp_client.py target/release/ai-cu.exe mcp",
+            "python3.13 docs/manual-check/mcp_client.py target/release/ai-cu.exe mcp",
         ]), False, self.OPTED)
 
     def test_stays_fast(self):
         tail = '-e "require(\'child_process\').execSync(\'' + self.D + '\')"'
+        py = "-c \"import subprocess;subprocess.run(['target/debug/ai-cu.exe','click'])\""
         for make, n in (
             (lambda k: "node " + "--foo x " * k + tail, 3000),
             (lambda k: "node " + "--title x " * k + tail, 3000),
+            (lambda k: "awk " * k + "'BEGIN{system(\"" + self.D + "\")}'", 3000),
+            (lambda k: "uv run " + "--with x " * k + "python3.13 " + py, 3000),
         ):
             with self.subTest(head=make(1)[:14]):
                 self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
