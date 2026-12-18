@@ -2290,7 +2290,9 @@ class EvalLaunchers(unittest.TestCase):
 
 class LauncherNameVarValue(unittest.TestCase):
     """launcher の名前のオプション (env -u・env -C・sudo -u など) の値が、引用しない変数を語の一部に含む形 (`env -u A$B
-    <exe> click`) を読む (D-208)。値を起動先とも読む今の読み (D-206) に加えて、値ごと読み飛ばす読みも足す。"""
+    <exe> click`) を読む (D-208)。値を起動先とも読む今の読み (D-206) に加えて、値ごと読み飛ばす読みも足す。段の頭・xargs の
+    起動先・cargo のサブコマンドの位置・python の引数の語の basename の途中の変数 (`A$B`、`cargo ru$N`) は、語の全体が
+    変数の語と同じに読む。"""
 
     D = "target/debug/ai-cu.exe click 1 2"
     R = "target/debug/ai-cu.exe run a.json"
@@ -2364,6 +2366,112 @@ class LauncherNameVarValue(unittest.TestCase):
         ):
             with self.subTest(head=make(1)[:12]):
                 self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
+
+    # 頭の語の basename の途中の変数 (D-208 の (B))
+
+    def test_embedded_var_head_denied(self):
+        D = self.D
+        self.check(self.both([
+            "A$B " + D,
+            "x$Y " + D,
+            "$HOME/bin/to$X " + D,
+            "${X}y " + D,
+            '"A$B" ' + D,
+            "pytho$N c.py target/debug/ai-cu.exe mcp",
+            "python c.py A$B click 1 2",
+            "env x${Y} click 1 2",
+            "timeout 5 A${B} click 1 2",
+            "env x$Y click 1 2",
+            "echo x | xargs A$B",
+            "echo x | xargs A${B}",
+            "echo x | xargs x$(cat f)",
+            "uv run A$B click 1 2",
+            "cargo ru$N -- click 1 2",
+            "uv run --with $X cargo run -- click 1 2",
+            "env -u A$B -C $D/target/debug/ai-cu.exe run a.json",  # 今の読みの頭 A$B (混ぜた形)
+            "env -u A$B x$Y " + D,  # 足す読みの頭 x$Y
+            # 厳しくなる側 (偽陽性) を固定する
+            "./build-$T.sh run",
+            "ls | xargs ./proc-$E.sh",
+            '"$n.exe" ' + D,  # 二重引用符の中の展開はメンバーの参照でない
+        ]) + [
+            ("PowerShell", '& "$d\\$n.exe" click 1 2'),
+            ("Bash", "$X.exe " + D),  # PowerShell はメンバーの参照として外す
+            (None, "$X.exe " + D),
+        ], True)
+
+    def test_still_denied(self):
+        D = self.D
+        self.check(self.both([
+            'echo x | xargs ${B} "${E}"',
+            'echo x | xargs A${B} "${E}"',
+            '"$HOME\\bin\\tool" ' + D,
+            "uv run --with a$B cargo run -- click 1 2",
+            "cargo $N -- click 1 2",
+        ]), True)
+
+    def test_embedded_var_head_allowed(self):
+        D = self.D
+        self.check(self.both([
+            '& "$env:ProgramFiles\\Docker\\docker.exe" run hello-world',
+            "git ls-files | xargs wc",
+            "echo x | xargs -0",
+            '"${GOROOT}/bin/go" run .',
+            '"$(go env GOROOT)/bin/go" run .',
+            '"$GOROOT/bin/go" run .',
+            "$PWD/gradlew run",
+            "$HOME/bin/tool " + D,
+            "$HOME/bin/tool ls",
+            "'A$B' " + D,
+            "$X target/debug/ai-cu.exe shot",
+            "timeout ${T}s target/debug/ai-cu.exe shot",
+            'python c.py "$(which npm)" run build',
+        ]) + [
+            ("PowerShell", "Get-Item x | Where-Object { $_.Name -eq 'move' }"),
+            ("PowerShell", "$x.Run()"),
+        ], False)
+
+    def test_stays_fast_embedded(self):
+        D = self.D
+        for make, n in (
+            (lambda k: "uv run --with $X " * k + D, 3000),
+            (lambda k: "echo x | xargs ${B} " * k + D, 3000),
+        ):
+            with self.subTest(head=make(1)[:16]):
+                self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
+
+    def test_embedded_var(self):
+        FV, FU, BARE = g.FOLDED_VAR, g.FOLDED_UNK, g.BARE
+        for tool, word, want in (
+            ("Bash", "A$B", True),
+            ("Bash", '"A$B"', True),
+            ("Bash", "'A$B'", False),
+            ("Bash", "$HOME/x", False),
+            ("Bash", "$HOME/to$X", True),
+            ("PowerShell", "$_.Name", False),
+            ("PowerShell", "$x[0]", False),
+            ("PowerShell", FV + ".Name", False),
+            ("Bash", FV + ".Name", True),
+            ("PowerShell", FU + ".Name", False),
+            ("Bash", FU + ".Name", True),
+            ("Bash", "$X.exe", True),
+            ("PowerShell", '"$n.exe"', True),
+            ("PowerShell", '"$d\\$n.exe"', True),
+            ("PowerShell", "$env:X.Y", False),
+            ("Bash", "$env:ProgramFilesDockerdocker.exe" + BARE, False),
+            (None, "$env:ProgramFilesDockerdocker.exe" + BARE, False),
+            ("Bash", "x" + FV, True),
+            ("Bash", FV + "/bin/go", False),
+            ("Bash", FU + "/bin/go", False),
+            ("Bash", FV + "y", True),
+            ("Bash", "a" + FU + "b", True),
+            ("Bash", "$X", False),
+            ("Bash", FV, False),
+            ("Bash", "a-b", False),
+            ("Bash", "'A$B", True),
+        ):
+            with self.subTest(tool=tool, word=word):
+                self.assertEqual(g._embedded_var(word, tool), want)
 
 
 class ManifestPath(unittest.TestCase):

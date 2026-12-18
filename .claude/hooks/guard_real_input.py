@@ -93,7 +93,8 @@ PowerShell の start は Start-Process と同じに本文の ai-cu を見る。x
 PowerShell の -EncodedCommand を戻した字はコマンドとして読み直し、コードの文字列の実行器 (node -e、python -c など) は
 本文の ai-cu の名前で止める。`{}` を中立の語に替えた字も足して読む。安全な印は最初の `--` より前だけ数える (D-207)。
 launcher の名前のオプション (env -u、env -C、sudo -u など) の値が引用しない変数を含む語 (`env -u A$B <exe> …`) なら、値を
-起動先と読む読みに加えて、値ごと読み飛ばす読みも足す (D-208)。
+起動先と読む読みに加えて、値ごと読み飛ばす読みも足す。段の頭・xargs の起動先・cargo のサブコマンドの位置・python の引数の
+語の basename の途中に変数がある語 (`A$B`、`x${Y}`、`cargo ru$N`) は、語の全体が変数の語と同じに読む (D-208)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -259,11 +260,12 @@ CUTS = FOLDED + FOLDED_AI + FOLDED_UNK  # 引数の切れ目と読む目印 (_be
 LOOKUPS = {"which": (), "where": (), "get-command": (), "gcm": (), "command": ("-v",), "type": ("-p", "-P")}
 LOOKUP_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 # 外した語の読み (D-201) で、引用符かエスケープの字を外して字が変わった語 (外す前は release のパスでなかったもの) の
-# 末尾に付ける印。_unquote が消すので他の判定には見えず、_is_release_path だけが見る (外して初めて release のパスに
-# なる語は、検証済みのパスと言えない)
+# 末尾に付ける印。_unquote が消すので他の判定には見えず、_is_release_path と _embedded_var (外した語でディレクトリの区切りが
+# 消えた語を偽にする。D-208) が見る (外して初めて release のパスになる語は、検証済みのパスと言えない)
 BARE = chr(0xE002)
 BARE_VAR = re.compile(r"^(?:\$\{?[A-Za-z_][\w:]*\}?|" + FOLDED_VAR + r")$")
-# 語の中の変数 (`ai-$X`、`$B-cu`)。cargo の --bin / -p の値で、別のパッケージと読まない印 (D-204)
+# 語の中の変数 (`ai-$X`、`$B-cu`)。cargo の --bin / -p の値で、別のパッケージと読まない印 (D-204)。頭の語の basename の
+# 途中の変数 (_embedded_var。D-208)
 VAR_IN_WORD = re.compile(r"\$\{?[A-Za-z_]")
 NUMBER = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 SLASH_OPT = re.compile(r"^/[A-Za-z]{1,3}$")
@@ -367,8 +369,14 @@ def _unquote(tok):
     return tok.strip().strip("\"')").replace(BARE, "")
 
 
+def _basename_start(word):
+    """語の basename の始まりの位置 (最後の `/` か `\\` の後ろ。無ければ 0)。区切りの規則はここ 1 か所 (D-208)。"""
+    return max(word.rfind("/"), word.rfind("\\")) + 1
+
+
 def _basename(tok):
-    t = _unquote(tok).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    u = _unquote(tok)
+    t = u[_basename_start(u):].lower()
     return t[:-4] if t.endswith(".exe") else t
 
 
@@ -707,6 +715,39 @@ def _var_word(tok):
     """字面で中身が決まらない語か: 変数 ($X、${X}、PowerShell の $x) か、畳んだ置き換えの目印だけの語 (D-204)。"""
     t = _unquote(tok)
     return bool(t) and (bool(BARE_VAR.match(t)) or not t.strip(MARKS))
+
+
+def _embedded_var(tok, tool=None):
+    """語 tok (引用符を残した字) の basename の部分 (_basename_start の後ろ) の途中に、字面で決まらない部分があるか (D-208)。
+    一重引用符の外の変数 (VAR_IN_WORD。引用符の開閉が決められなければ当たりがあれば真) か、引用符を外した語の basename の
+    部分の目印 FOLDED_VAR・FOLDED_UNK (`A$B`、`x${Y}`、`$HOME/bin/to$X`、`a$(cat f)b`)。語の全体が変数か目印だけの語
+    (_var_word が読む) と、印 BARE を持つ語 (外した読みでディレクトリの区切りが消えた語) は偽。ディレクトリの部分だけの
+    変数 (`"$GOROOT/bin/go"`) は偽 (`run`・`move` などは他の道具のサブコマンドでもある)。道具が PowerShell のとき、
+    メンバーの参照 (最初の `.` か `[` の手前が引用符を含まず _var_word に当たる。`$_.Name`、`$x[0]`、`${x}.Name`) は偽
+    (二重引用符の中の `"$n.exe"` は参照でなく展開なので外さない)。"""
+    if BARE in tok:
+        return False
+    t = _unquote(tok)
+    if not t or _var_word(t):
+        return False
+    if tool == "PowerShell":
+        k = next((j for j, c in enumerate(tok) if c in ".["), None)
+        if k is not None and not any(q in tok[:k] for q in "'\"") and _var_word(tok[:k]):
+            return False
+    states = None
+    for m in VAR_IN_WORD.finditer(tok, _basename_start(tok)):
+        if states is None:
+            states = _quote_states(tok, strict=False) or [None] * len(tok)
+        if states[m.start()] != "'":
+            return True
+    base = t[_basename_start(t):]
+    return FOLDED_VAR in base or FOLDED_UNK in base
+
+
+def _undetermined_word(tok, tool=None):
+    """頭とサブコマンドの位置の語が字面で決まらないか: 語の全体が変数か目印だけ (_var_word) か、basename の途中に
+    変数か目印がある (_embedded_var) (D-208)。_is_known_head と _reads_command には入れない (どの頭かは字面で決まらない)。"""
+    return _var_word(tok) or _embedded_var(tok, tool)
 
 
 def _before_mark(args):
@@ -1503,8 +1544,11 @@ def _segment_reading(seg, toks, i, seen, values, idx, relax, relax_first, depth,
     if var is not None:
         found.extend(_unknown_head_invocations(toks, var, idx, relax, relax_first, tool, _head_position(toks, var, values)))
     # 頭の位置の語が、最後でない読み飛ばした語のとき (`$(which cargo) env -u A time $(which ai-cu) …`) も頭として読む (D-206)
+    # 語の途中の変数の語 (`env x${Y} click`。_skip_prefix が目印つきの語として読み飛ばす) も (D-208)
     h = _head_index(toks, i, values)
-    if h is not None and h < i and h != var and _var_word(toks[h]) and _head_position(toks, h, values):
+    if not (h is not None and h < i and h != var and _undetermined_word(toks[h], tool) and _head_position(toks, h, values)):
+        h = None
+    if h is not None:
         found.extend(_unknown_head_invocations(toks, h, idx, relax, relax_first, tool, True))
     prefix = [name for _, name in seen]  # 前置きの launcher の名前 (パスで書いた launcher も。値の語は入らない。D-207)
     if depth < 3:
@@ -1522,7 +1566,7 @@ def _segment_reading(seg, toks, i, seen, values, idx, relax, relax_first, depth,
     replaces = _xargs_replaces(toks, seen, i)
     if STDIN_LAUNCHERS.intersection(prefix) and head not in POSITIONAL_SHELLS and (
         any(k != "wrapped" and _sub_undecided(a) and not _has_safe_flag([_unquote(x) for x in a]) for k, a in found)
-        or _stdin_var_target(toks, i, var)
+        or _stdin_var_target(toks, i, var, h, tool)
         # 置き換えの字 (-I R) はサブコマンドにも安全な印にもなりうる (`xargs -I SHOT <exe> SHOT`、`-I --dry-run`) ので、
         # この段の起動はどれも止める。塊の最後の I (-0I R) の値は読み飛ばせず起動先を取り違えるので、本文の ai-cu でも止める
         or (replaces and (any(k != "wrapped" for k, _ in found) or _text_mentions_ai_cu(seg)))
@@ -1607,11 +1651,18 @@ def _xargs_replaces(toks, seen, i):
     return first is not None and any(XARGS_REPLACE.match(_unquote(t)) for t in toks[first + 1:i])
 
 
-def _stdin_var_target(toks, i, var):
-    """xargs の後ろの起動先が変数か出力の決まらない置き換え (`xargs $X`、`xargs "${EXE}"`、`xargs $(cat exe.txt)`) で、
-    後ろの語でサブコマンドが字面で決まらず安全な印も無いか (D-207)。起動先は段の頭の語、無ければ前置きの最後の
-    置き換えだけの語 (var)。字面の名前を引くだけの置き換え (`$(which npm)`) は起動先が決まるので見ない (D-206)。"""
-    j = i if i < len(toks) and _var_word(toks[i]) else var
+def _stdin_var_target(toks, i, var, h=None, tool=None):
+    """xargs の後ろの起動先が字面で決まらない語 (_undetermined_word。`xargs $X`、`xargs "${EXE}"`、`xargs $(cat exe.txt)`、
+    語の途中の変数の `xargs A$B`) で、後ろの語でサブコマンドが字面で決まらず安全な印も無いか (D-207、D-208)。起動先は
+    段の頭の語、無ければ前置きの最後の置き換えだけの語 (var)。それで決まらなければ頭の位置の読み飛ばした語 (h。
+    _segment_reading が決めた位置) でも見る (候補を 1 つに選ぶと `xargs ${B} "${E}"` が緩む)。字面の名前を引くだけの
+    置き換え (`$(which npm)`) は起動先が決まるので見ない (D-206)。"""
+    j = i if i < len(toks) and _undetermined_word(toks[i], tool) else var
+    return _stdin_target_undecided(toks, j) or _stdin_target_undecided(toks, h)
+
+
+def _stdin_target_undecided(toks, j):
+    """_stdin_var_target の 1 つの起動先の候補 toks[j] (None なら偽) の判定。"""
     if j is None or not _unquote(toks[j]).replace(FOLDED, ""):
         return False
     after = [_unquote(t) for t in toks[j + 1:]]
@@ -1620,11 +1671,12 @@ def _stdin_var_target(toks, i, var):
 
 def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, depth, tool, open_tail, mode):
     """段の頭の語 toks[i] (basename は head) から読む起動の並び (_segment_reading の頭の分岐。D-207 で分けた)。
-    頭の種類を足すときは、_is_known_head に入れるか (後ろの ai-cu を常に読む頭だけ) と _reads_command に入れるかを決める。"""
+    頭の種類を足すときは、_is_known_head に入れるか (後ろの ai-cu を常に読む頭だけ) と _reads_command に入れるかを決める。
+    起動先が字面で決まらない頭 (_undetermined_word。語の途中の変数も。D-208) は、ai-cu の名前の次、ほかの名前で決まる頭の分岐より前に見る。"""
     found = []
     if BIN_NAME.match(head):
         found.append(("release" if _is_release_path(toks[i]) else "direct", rest))
-    elif BARE_VAR.match(head_raw):  # `& $exe run ...` / `$AI run ...` / `$PY c.py <ai-cu のパス> ...`: 起動先が分からない
+    elif _undetermined_word(toks[i], tool):  # `& $exe run ...` / `$AI run ...` / `A$B run ...`: 起動先が分からない (D-208)
         found.extend(_unknown_head_invocations(toks, i, idx, relax, relax_first, tool, True))
     elif head == "cargo":
         args = _cargo_run_args(rest, relax, tool)
@@ -1632,7 +1684,7 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
         if len(sure) < len(rest) and _lacks_cargo_sub(sure):  # 置き換えが run になりうる (D-198)
             found.append(("wrapped", []))
         k = _cargo_sub_index(rest)
-        if k < len(rest) and _var_word(rest[k]):  # サブコマンドの位置の変数 (cargo $FLAGS run、cargo ${FLAGS} run。D-204)
+        if k < len(rest) and _undetermined_word(rest[k], tool):  # サブコマンドの位置の変数 (cargo $FLAGS run。D-204。cargo ru$N も D-208)
             found.append(("wrapped", []))
         if args is not None:
             found.append(("direct", args))
@@ -1705,8 +1757,10 @@ def _code_option(head, rest):
 def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
     """`uv run <コマンド>`、`npx <コマンド>`、`wt <コマンド>` など (RUN_WRAPPERS) の後ろの起動 (D-207)。下位コマンドが要る道具は
     最初に下位コマンドと同じ字の語の後ろだけを読む (無ければ読まない)。オプションの値と起動先を字面で分けられないので、
-    後ろの最初の読む頭の語 (_reads_command) か変数の語から後ろをコマンドとして読み、ai-cu のパスはどこにあっても起動と
-    読む (スクリプトの実行器の引数と同じ。緩めは当てない)。"""
+    後ろの (1) 最初の、読む頭の語 (_reads_command) か変数の語 (2) 最初の読む頭の語 (D-208) (3) 最初の launcher の
+    3 か所から後ろをコマンドとして読み、ai-cu のパスはどこにあっても起動と読む (スクリプトの実行器の引数と同じ。緩めは
+    当てない)。語の途中の変数 (_undetermined_word) は始まりにしない (始まりが値の語に移って `uv run --with a$B cargo …` が
+    緩む。語の途中の変数は _script_runner_invocations の側で読む)。"""
     subs = RUN_WRAPPERS[head]
     args = list(rest)
     if subs is not None:
@@ -1717,10 +1771,13 @@ def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
             return []
         args = args[k + 1:]
     found = []
-    # 最初の読む頭の語か変数の語と、最初の launcher (`uv run env -S '…'`、`uv run timeout 5 …`) の両方から読み直す
-    # (launcher だけにすると、値の語を launcher と読んだとき (`--with sudo -u cargo run …`) 後ろの頭を読み落とす)
+    # 最初の読む頭の語か変数の語、最初の読む頭の語 (`uv run --with $X cargo run …` は前の始まりが値の $X になる。D-208)、
+    # 最初の launcher (`uv run env -S '…'`、`uv run timeout 5 …`) から読み直す (launcher だけにすると、値の語を launcher と
+    # 読んだとき (`--with sudo -u cargo run …`) 後ろの頭を読み落とす)。語の途中の変数 (_undetermined_word) は始まりにしない
+    # (`uv run --with a$B cargo …` の始まりが値に移って緩む。語の途中の変数は _script_runner_invocations の側で読む)
     starts = {
         next((j for j, t in enumerate(args) if _reads_command(t) or _var_word(t)), None),
+        next((j for j, t in enumerate(args) if _reads_command(t)), None),
         next((j for j, t in enumerate(args) if _launcher_name(t)), None),
     }
     for k in sorted(s for s in starts if s is not None):
@@ -1793,7 +1850,7 @@ def _head_index(toks, limit, values=False):
 
 
 def _unknown_head_invocations(toks, j, idx, relax, relax_first, tool, at_head):
-    """起動先が字面で分からない語 toks[j] (変数か、置き換えの目印だけの語。_var_word) の後ろの読み (D-204)。
+    """起動先が字面で分からない語 toks[j] (変数か、置き換えの目印だけの語か、basename の途中に変数がある語。_undetermined_word) の後ろの読み (D-204、D-208)。
     変数 ($AI、${EXE}) と、頭の位置にない中身が ai-cu を名指す置き換えは、後ろが実入力のサブコマンドなら wrapped
     (D-198 までの読み。位置を問わない)。出力が字面で決まらない置き換え (FOLDED_UNK。`$(cat exe.txt) run`) にも当てる。
     字面の名前を引くだけの置き換え (FOLDED) だけの語 (`$(which npm) run build`) には当てない (D-206)。
@@ -1902,7 +1959,7 @@ def _is_directory_not_binary(tok, tool):
 
 def _script_runner_invocations(rest, relax=False, tool=None):
     """`python client.py <ai-cu のパス> <引数...>` の形: 引数の中の ai-cu のパスを起動として見る。
-    パスが変数 (`$cu mcp`) で、その後ろが実入力のサブコマンドなら、起動先が分からないので止める。
+    パスが変数 (`$cu mcp`) か basename の途中に変数がある語 (`A$B click`。D-208) で、その後ろが実入力のサブコマンドなら、起動先が分からないので止める。
     relax (1 段のコマンドか、先頭の段の python。_runner_relax) のときは、ai-cu という名前のフォルダの絶対パスを
     起動と見ずに次の語へ進む (D-165、D-192)。中身が ai-cu を名指す置き換えだけの語 (FOLDED_AI) は ai-cu のパスと同じに
     読む (`python c.py "$(which ai-cu)" click 1 2`。D-204)。その語で走査を終えず、後ろの語も読む (FOLDED として読み飛ばして
@@ -1918,7 +1975,7 @@ def _script_runner_invocations(rest, relax=False, tool=None):
                 continue
             kind = "release" if _is_release_path(tok) else "direct"
             return found + [(kind, rest[idx + 1:])]
-        if BARE_VAR.match(raw):
+        if BARE_VAR.match(raw) or _embedded_var(tok, tool):  # 語の途中の変数も (`python c.py A$B click`。D-208)
             if _subcommand_at(rest, idx + 1)[0] in ACTIONS:  # 後ろを写さない (二乗にしない。D-204)
                 return found + [("wrapped", [])]
     return found
