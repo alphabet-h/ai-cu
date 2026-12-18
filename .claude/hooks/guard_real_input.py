@@ -206,15 +206,30 @@ RUN_WRAPPERS = {
 }
 # 引数のコードの文字列を走らせる実行器と、そのオプション (長い形か下位コマンドの語, 短い形の字, 次の語を値に取る
 # オプション)。本文のどこかに ai-cu があれば止める (_code_option。D-207)。値の表は実行器ごと: 同じ字でも意味が違う
-# (ruby の -r は値を取り、php の -r はコード。perl・ruby の -W は値を取らない)。表に無い値つきのオプションは、値を
-# スクリプトのパスと読んで打ち切る (止めない側)
-_NODE_VALUES = {"-r", "--require", "--import", "--loader", "-C", "--conditions"}
+# (ruby の -r は値を取り、php の -r はコード。perl・ruby の -W は値を取らない)。表に無いオプションの直後の、スクリプトの
+# パスに見えない素の語 1 つは値と読んで読み続ける (_code_option。D-209)。表に足すオプションが実際には値を取らなくても
+# 緩まない (値の位置の `-` で始まる語は値と読まない)
+_NODE_VALUES = {
+    "-r", "--require", "--import", "--loader", "-C", "--conditions", "--title", "--input-type", "--env-file",
+    "--env-file-if-exists", "--experimental-loader", "--inspect-port", "--redirect-warnings", "--disable-warning",
+    "--watch-path",
+}
+_RUBY_VALUES = {"-I", "-r", "-C", "--encoding", "--external-encoding", "--internal-encoding", "--enable", "--disable"}
+_PYTHON_VALUES = {"-W", "-X", "--check-hash-based-pycs"}
 CODE_RUNNERS = {
     "node": ({"--eval", "--print"}, "ep", _NODE_VALUES), "bun": ({"--eval", "--print"}, "ep", _NODE_VALUES),
-    "deno": ({"eval"}, "", set()),
-    "perl": (set(), "eE", set()), "ruby": (set(), "e", {"-I", "-r", "-C"}), "php": (set(), "r", {"-d", "-c", "-z"}),
-    "python": (set(), "c", {"-W", "-X"}), "python3": (set(), "c", {"-W", "-X"}), "py": (set(), "c", {"-W", "-X"}),
+    "deno": ({"eval", "--eval"}, "", set()),
+    "perl": (set(), "eE", set()), "ruby": (set(), "e", _RUBY_VALUES),
+    "php": ({"--run", "--process-begin", "--process-code", "--process-end"}, "rBRE", {"-d", "-c", "-z"}),
+    "python": (set(), "c", _PYTHON_VALUES), "python3": (set(), "c", _PYTHON_VALUES), "py": (set(), "c", _PYTHON_VALUES),
 }
+# 実行器の下位コマンドで、後ろのオプションを読み続ける語 (`deno repl --eval "…"`。D-209)
+CODE_SUBCOMMANDS = {"deno": {"repl"}}
+# 次の語をモジュールとして取るオプションの字 (python の -m)。_code_stop と _code_option の塊の読みがここ 1 か所を引く (D-209)
+MODULE_OPT = {"python": "m", "python3": "m", "py": "m"}
+# D-209 で足した短い形の値のオプションの字。値が次の語のとき (字が塊の最後のとき) だけ値つきと読む。塊の途中なら残りの字も
+# 読む (`perl -I/usr/share/perl5 x.pl …` の `e` を、D-209 の前と同じにコードの字と読んで止める)
+SPLIT_VALUES = {"perl": {"I", "M", "m"}, "ruby": {"E"}, "php": {"F"}}
 # PowerShell の -EncodedCommand (省略の -e・-ec・-enc なども)。値は UTF-16LE の base64 (D-207)
 ENCODED_OPT = re.compile(r"^(?:--?|/|[\u2013\u2014\u2015])(?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)$", re.I)
 # env -S の値の中で語の区切りになるエスケープ (\_ は空白、\t \n \v \f \r も) と、後ろを捨てる \c (D-207)
@@ -1726,30 +1741,65 @@ def _text_mentions_ai_cu(seg):
     return any(AI_CU_IN_TEXT.search(f) for f in _word_forms(seg))
 
 
+def _code_stop(head, u):
+    """実行器のオプションの読みを打ち切る語か: `-` (標準入力のスクリプト)、`--`、python の `-m` (MODULE_OPT。D-209 で
+    python に限った。perl の `-m strict -e` は打ち切らない)。"""
+    module = MODULE_OPT.get(head)
+    return u in ("-", "--") or (module is not None and u == "-" + module)
+
+
+def _script_like(u):
+    """素の語がスクリプトのパスに見えるか: `/` か `\\` を含むか、2 字目以降に `.` を含む (`c.py`、`./x`、`a/b`、`x.env`)。
+    見えない語 (`x`、`lib`、`UTF-8`、`.env`) は、表に無いオプションの値と読む (D-209)。"""
+    return "/" in u or "\\" in u or "." in u[1:]
+
+
 def _code_option(head, rest):
     """引数に、コードの文字列を走らせるオプション (CODE_RUNNERS) があるか (D-207)。長い形は `--eval=…` も、短い形は
     繋いだ塊 (`-pe`、`-le`、`-Ic`) も読む。下位コマンドの形 (deno eval) は語の一致。実行器のオプションだけを見る:
-    最初の素の語 (スクリプトのパス)、`-` (標準入力のスクリプト)、`--`、`-m` で打ち切り、その実行器の値を取るオプション
+    最初の素の語 (スクリプトのパス) と打ち切りの語 (_code_stop) で打ち切り、その実行器の値を取るオプション
     (CODE_RUNNERS の 3 つ目) の値は読み飛ばす (`python c.py -c <ai-cu という名前のフォルダ>` のスクリプトの引数を読まない。
-    D-165・D-192 の緩めを残す)。"""
+    D-165・D-192 の緩めを残す)。
+    D-209: 表に無いオプション (値を取るか分からないもの) の直後の素の語は、スクリプトのパスに見えなければ (_script_like)
+    値と読んで読み続ける (`node --title x -e …`、`node --foo bar -e …`)。値と読むのは 1 語だけで、旗 pending は
+    オプションの語を読むたびに偽に戻す。表の値の位置の語が `-` で始まり 2 字以上で打ち切りの語でなければ、値と読まずに
+    その語を読む (`ruby -E -e …`、`python -X -c …`)。python の塊の `m` (`-Im`) は打ち切らないが、その塊では pending を
+    立てない (`python -Im mod -c <フォルダ>` を止めない)。SPLIT_VALUES の字は塊の最後のときだけ値つきと読む。下位コマンド
+    (CODE_SUBCOMMANDS) の語は読み飛ばす。"""
     longs, shorts, values = CODE_RUNNERS[head]
-    k = 0
+    subs, split, module = CODE_SUBCOMMANDS.get(head, ()), SPLIT_VALUES.get(head, ()), MODULE_OPT.get(head)
+    k, pending = 0, False
     while k < len(rest):
         u = _unquote(rest[k])
         if u in longs or (u.startswith("--") and u.split("=", 1)[0] in longs):
             return True
-        if u in ("-", "--", "-m") or not u.startswith("-"):
+        if _code_stop(head, u):
             return False
+        if not u.startswith("-"):
+            if u in subs or (pending and not _script_like(u)):  # 下位コマンドか、表に無いオプションの値 (1 語だけ)
+                pending = False
+                k += 1
+                continue
+            return False
+        pending, takes = False, False  # takes: 次の語が表の値
         if u[1:2] != "-":  # 短いオプションの塊を getopt の順に読む: 値を取る字の後ろの字はその値 (-Wignore::…、-rts-node)
+            last, valued, moduled = len(u) - 1, False, False
             for j, c in enumerate(u[1:], 1):
                 if c in shorts:
                     return True
-                if "-" + c in values:
-                    if j == len(u) - 1:  # 塊の最後なら値は次の語
-                        k += 1
+                moduled = moduled or c == module
+                if "-" + c in values or (c in split and j == last):
+                    valued, takes = True, j == last  # 塊の最後なら値は次の語
                     break
+            pending = not valued and not moduled
         elif u in values:
-            k += 1
+            takes = True
+        elif "=" not in u:
+            pending = True
+        if takes and k + 1 < len(rest):
+            v = _unquote(rest[k + 1])
+            if not (v.startswith("-") and len(v) >= 2 and not _code_stop(head, v)):
+                k += 1  # 値として読み飛ばす (`-` で始まる語は値と読まずにその語を読む)
         k += 1
     return False
 

@@ -2474,6 +2474,93 @@ class LauncherNameVarValue(unittest.TestCase):
                 self.assertEqual(g._embedded_var(word, tool), want)
 
 
+class CodeRunnerOptions(unittest.TestCase):
+    """コードの文字列の実行器の表に無いオプションの後ろ (`node --title x -e`、`perl -I lib -e`、`php --run`)、実行器の名前の族
+    (`python3.13`、Rscript、awk)、uvx・pipx の後ろ、PowerShell の -Command の `--` と長いダッシュの綴りを読む (D-209)。
+    今の読みの始まりは動かさない (読みを足すだけ)。"""
+
+    D = "target/debug/ai-cu.exe click 1 2"
+    W = "target\\debug\\ai-cu.exe click 1 2"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def check(self, cases, denied, environ=None):
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertEqual(g.violation(cmd, environ=environ or {}, tool=tool), denied, cmd)
+
+    def both(self, cmds):
+        return [(tool, c) for c in cmds for tool in ("Bash", "PowerShell")]
+
+    def test_denied(self):
+        D = self.D
+        js = "require('child_process').execSync('" + D + "')"
+        py = "import os; os.system('" + D + "')"
+        self.check(self.both([
+            'node --title x -e "' + js + '"',
+            'node --input-type module -e "' + js + '"',
+            'node --env-file x.env -e "' + js + '"',
+            'node --redirect-warnings out.txt -e "' + js + '"',
+            'node --foo bar -e "' + js + '"',
+            "perl -I lib -e 'system(\"" + D + "\")'",
+            "perl -I ./lib -e 'system(\"" + D + "\")'",
+            "perl -m strict -e 'system(\"" + D + "\")'",
+            "ruby -E UTF-8 -e 'system(\"" + D + "\")'",
+            "ruby --encoding UTF-8 -e 'system(\"" + D + "\")'",
+            "php --run 'system(\"" + D + "\");'",
+            "php -B 'system(\"" + D + "\");' -R 1",
+            "php -E 'system(\"" + D + "\");'",
+            'python --check-hash-based-pycs default -c "' + py + '"',
+            'python -X -c "' + py + '"',  # 表の値の -X が次の -c を値として飛ばしていた (厳しくなる側)
+            'deno repl --eval "' + js + '"',
+        ]), True)
+
+    def test_still_denied(self):
+        D = self.D
+        py = "import os; os.system('" + D + "')"
+        self.check(self.both([
+            'node -r -- -e "require(\'child_process\').execSync(\'' + D + '\')"',
+            'python -X -m -c "' + py + '"',
+            'python -Im -c "' + py + '"',
+            'python -mc "' + py + '"',
+            "ruby -E -e 'system(\"" + D + "\")'",
+            # D-209 で足した短い値の字は、値を繋いだ塊の残りの字も今どおり読む
+            "perl -I/usr/share/perl5 x.pl " + D,
+            "perl -mfeature x.pl " + D,
+            "ruby -Eeuc-jp x.rb " + D,
+            "php -F/x/r.php " + D,
+        ]), True)
+
+    def test_allowed(self):
+        self.check(self.both([
+            "python c.py -c C:/src/ai-cu",
+            "node s.js -e C:/src/ai-cu",
+            "python -m mod -c C:/src/ai-cu",
+            "python -Im mod -c C:/src/ai-cu",
+            "node --foo -C dev server -e C:/src/ai-cu",
+            "node --foo -rts-node server -e C:/src/ai-cu",
+            "perl -I lib x.pl",
+            "node -r ts-node/register s.ts -e C:/src/ai-cu",
+            "node --title x app.js -e C:/src/ai-cu",
+            "node --foo app.js -e C:/src/ai-cu",  # 表に無いオプションの後ろのスクリプトのパスで打ち切る
+            "node --foo a server -e C:/src/ai-cu",  # 値と読むのは 1 語だけ
+            'node -e "console.log(1)"',
+        ]), False)
+
+    def test_allowed_opted_in(self):
+        self.check(self.both([
+            "python -Wignore::ResourceWarning docs/manual-check/mcp_client.py target/release/ai-cu.exe mcp",
+        ]), False, self.OPTED)
+
+    def test_stays_fast(self):
+        tail = '-e "require(\'child_process\').execSync(\'' + self.D + '\')"'
+        for make, n in (
+            (lambda k: "node " + "--foo x " * k + tail, 3000),
+            (lambda k: "node " + "--title x " * k + tail, 3000),
+        ):
+            with self.subTest(head=make(1)[:14]):
+                self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""
