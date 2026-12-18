@@ -170,6 +170,11 @@ STDIN_LAUNCHERS = {"xargs"}
 # や $1 は字面で決まらないサブコマンドとして今の読みで止まる。cmd /c・pwsh -Command・wsl は足された語をコマンドラインに
 # 繋ぐので入れない (D-207)
 POSITIONAL_SHELLS = {"bash", "sh", "zsh"}
+# 後ろの語をコマンドとして走らせる find のオプション (; か {} + まで。D-207)
+FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
+# env の、値の文字列を語に分けてコマンドの頭に置くオプション (env -S '<コマンド>'。D-207)。短い形は、値を取らない
+# オプション (-i、-0、-v) を前に繋いだ塊 (-iS) も読む。group 1 は S に繋いだ値 (空なら次の語が値)
+ENV_SPLIT_SHORT = re.compile(r"^-[i0v]*S(.*)$", re.S)
 # シェルの中身の旗: bash の -c (短いオプションの塊の最後の c も。-lc、-ec)、cmd の /c と /k、PowerShell の -Command と
 # -CommandWithArgs (と省略)。この後ろが中身 (値を取るオプションが前にあるときの読み。D-207)。Git Bash の `cmd //c`
 # (MSYS が /c に直して渡す) も。PowerShell の -Command の省略は PWSH_COMMAND から組む (片方だけ直して食い違わないように)
@@ -1291,7 +1296,8 @@ def invocations(command, depth=0, tool=None, open_tail=False):
     行の継続の読みごとに、語の読み (_token_readings) ごとに読み、見つかった起動をすべて足す (D-197)。
     置き換えを畳んだ読み (_folded_invocations) も足す (D-198)。単独の CR を改行に替えた字も読む (_cr_variants。D-203)。
     ヒアドキュメントの本文 (D-204 の読みでは終わりの語も) を空にした字と、引用しない本文から引用符を除いた字も読む
-    (_heredoc_variants。D-204、D-206)。PowerShell のヒアストリングの本文を空にした字も読む (_herestring_variants。D-206)。"""
+    (_heredoc_variants。D-204、D-206)。PowerShell のヒアストリングの本文を空にした字も読む (_herestring_variants。D-206)。
+    `{}` を中立の語に替えた字も読む (_brace_variants。D-207)。"""
     if depth == 0:
         _MEMO.clear()
     key = (command, depth, tool, open_tail)
@@ -1302,7 +1308,8 @@ def invocations(command, depth=0, tool=None, open_tail=False):
             for v in _cr_variants(command or "")
             for h in _heredoc_variants(v)
             for s in _herestring_variants(h)
-            for t in _join_continuations(s, tool)
+            for b in _brace_variants(s)
+            for t in _join_continuations(b, tool)
         )
         for text in texts:
             for mode in _token_readings(text):
@@ -1310,6 +1317,16 @@ def invocations(command, depth=0, tool=None, open_tail=False):
             found.extend(_folded_invocations(text, depth, tool, open_tail))
         _MEMO[key] = found
     return list(_MEMO[key])
+
+
+def _brace_variants(command):
+    """`{}` があれば、それを中立の語 `_` に替えた字も足す (D-207)。bash では `{}` はただの語 (find の -exec の引数の置き場) だが、
+    段の走査は `{` を開きとして切るので、`find . -exec echo {} \\; -exec <exe> click 1 2 \\;` の 2 つ目の -exec が find の
+    段から外れる。元の字も読むので、足す読み (元の字の開きの読みで、`find . -exec <exe> shot {} \\;` は読み取りでも
+    止まるまま。替えた字だけを読むと、`xargs -I{}` の置き換えや opt-in の release の `{}` を読み落として緩む)。"""
+    if "{}" not in command:
+        return [command]
+    return [command, command.replace("{}", "_")]
 
 
 def _invocations_in(command, depth, tool, open_tail=False, mode=None):
@@ -1379,6 +1396,10 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
     if h is not None and h < i and h != var and _var_word(toks[h]) and _head_position(toks, h):
         found.extend(_unknown_head_invocations(toks, h, idx, relax, relax_first, tool, True))
     prefix = [name for _, name in seen]  # 前置きの launcher の名前 (パスで書いた launcher も。値の語は入らない。D-207)
+    if depth < 3:
+        env = next((k for k, name in seen if name == "env"), None)
+        if env is not None:
+            found.extend(_env_split_invocations(toks, env, i, depth, tool, open_tail))
     if TEXT_LAUNCHERS.intersection(prefix) and _text_mentions_ai_cu(seg):
         found.append(("wrapped", []))  # PowerShell の start <exe> -ArgumentList '…' (D-207)
     head = None
@@ -1395,6 +1416,46 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
         # pwsh -Command・wsl の中身の起動も、起動先が変数の起動も) のサブコマンドが字面で決まっていなければ止める (D-207)
         found.append(("wrapped", []))
     return found, head
+
+
+def _env_split_invocations(toks, env, i, depth, tool, open_tail):
+    """env の -S / --split-string の値 (語に分けてコマンドの頭に置く) を、後ろの語と繋いだコマンドとして読む (D-207)。
+    env は前置きで launcher と読んだ env の位置 (_skip_prefix の seen)。toks[env + 1:i + 1] の最初の 1 つだけを見る。"""
+    for k in range(env + 1, min(i + 1, len(toks))):
+        u = _unquote(toks[k])
+        value, after = None, k + 1
+        short = ENV_SPLIT_SHORT.match(u)
+        if u == "--split-string" and k + 1 < len(toks):
+            value, after = _unquote(toks[k + 1]), k + 2
+        elif u.startswith("--split-string="):
+            value = u[len("--split-string="):]
+        elif short and short.group(1):  # -S<値>、-iS<値>
+            value = short.group(1)
+        elif short and k + 1 < len(toks):  # -S <値>、-iS <値>
+            value, after = _unquote(toks[k + 1]), k + 2
+        if value is not None:  # 最初の 1 つだけ (値の中の -S は読み直しの中で読む。語ごとに後ろを読み直すと二乗になる)
+            return invocations(" ".join([value] + list(toks[after:])), depth + 1, tool, open_tail)
+    return []
+
+
+def _find_exec_invocations(rest, depth, tool, open_tail):
+    """find の -exec / -execdir / -ok / -okdir の後ろ (; か {} + まで。無ければ段の終わりまで) をコマンドとして読む (D-207)。
+    語は引用符を残したまま繋ぐ (find はシェルを通さずに起動するので、引数の区切りは今の語のまま)。"""
+    found, k = [], 0
+    while k < len(rest):
+        if _unquote(rest[k]).lower() not in FIND_EXEC:
+            k += 1
+            continue
+        end = k + 1
+        while end < len(rest):
+            u = _unquote(rest[end]).lstrip("\\`")
+            if u == ";" or (u == "+" and _unquote(rest[end - 1]) == "{}"):
+                break
+            end += 1
+        if end > k + 1:
+            found.extend(invocations(" ".join(rest[k + 1:end]), depth + 1, tool, open_tail and end == len(rest)))
+        k = end + 1
+    return found
 
 
 def _stdin_var_target(toks, i, var):
@@ -1447,6 +1508,8 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
     elif head in SCRIPT_RUNNERS:
         first = relax_first and _plain_prefix(toks, i)
         found.extend(_script_runner_invocations(rest, _runner_relax(idx, relax, first), tool))
+    elif head == "find" and depth < 3:
+        found.extend(_find_exec_invocations(rest, depth, tool, open_tail))
     return found
 
 

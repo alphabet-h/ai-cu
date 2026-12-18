@@ -2078,6 +2078,25 @@ class EvalLaunchers(unittest.TestCase):
             ("Bash", 'echo click | xargs "${EXE}"'),
             ("Bash", "echo click | xargs $(cat exe.txt)"),
             ("Bash", "echo 1 2 | xargs $X click"),  # 字面の click は今までどおり止まる
+            # find の -exec の後ろ
+            ("Bash", "find . -name a.json -exec " + E + " run {} \\;"),
+            ("Bash", "find . -name a.json -exec " + E + " run {} +"),
+            ("Bash", "find . -execdir " + D + " \\;"),
+            ("Bash", "find . -exec " + E + " {} \\;"),
+            ("Bash", "find . -ok " + E + " run {} \\;"),
+            ("Bash", "find . -exec echo {} \\; -exec " + D + " \\;"),  # {} の開きで段が切れても、後ろの -exec を読む
+            # find -exec の {} は元の字の開きの読み (D-194) で、読み取りでも止まる (厳しくなる側。{} を使わない形は通る)
+            ("Bash", "find . -name x -exec " + E + " shot {} \\;"),
+            ("Bash", "find . -name '*.json' -exec " + E + " validate {} +"),
+            # env の -S の値
+            ("Bash", "env -S '" + D + "'"),
+            ("Bash", "env --split-string='" + D + "'"),
+            ("Bash", "env '-S" + D + "'"),
+            ("Bash", "env -i -S '" + D + "'"),
+            ("Bash", "env -iS '" + D + "'"),  # 値を取らないオプションを繋いだ塊
+            ("Bash", "env -vS'" + D + "'"),
+            ("Bash", "/usr/bin/env -S '" + D + "'"),
+            ("Bash", "echo click | xargs env -S 'X=1 " + E + "'"),  # env -S の読み直しの起動も xargs の判定に入る
         ], True)
         self.assertIsNotNone(g.decide(event("eval " + D), environ={}))
 
@@ -2109,6 +2128,10 @@ class EvalLaunchers(unittest.TestCase):
             ("Bash", "echo x | xargs $X shot"),
             ("Bash", "echo x | xargs $X --dry-run"),
             ("Bash", "git ls-files | xargs $(which wc)"),  # 字面の名前を引くだけの置き換え
+            ("Bash", "find . -name '*.rs' -exec grep -l foo {} \\;"),
+            ("Bash", "find . -name x -exec " + E + " shot \\;"),
+            ("Bash", "find target -name ai-cu.exe -exec ls -l {} \\;"),
+            ("Bash", "env -S 'echo hi'"),
         ], False)
 
     def test_stays_fast(self):
@@ -2116,6 +2139,8 @@ class EvalLaunchers(unittest.TestCase):
         for make, n in (
             (lambda k: "xargs " * k + D, 4000),
             (lambda k: "start " * k + D, 4000),
+            (lambda k: "env -u A " * k + "-S '" + D + "'", 3000),
+            (lambda k: "find . -exec echo {} \\; " * k + "-exec " + D + " \\;", 1500),
             (lambda k: "eval " * k + D, 40000),
         ):
             with self.subTest(head=make(1)[:12]):
