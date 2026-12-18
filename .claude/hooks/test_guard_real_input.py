@@ -2097,8 +2097,48 @@ class EvalLaunchers(unittest.TestCase):
             ("Bash", "env -vS'" + D + "'"),
             ("Bash", "/usr/bin/env -S '" + D + "'"),
             ("Bash", "echo click | xargs env -S 'X=1 " + E + "'"),  # env -S の読み直しの起動も xargs の判定に入る
+            # xargs の置き換えの字はサブコマンドにも安全な印にもなりうる
+            ("Bash", "echo click | xargs -I SHOT " + E + " SHOT 1 2"),
+            ("Bash", "echo click | xargs -ISHOT " + E + " SHOT"),
+            ("Bash", "echo click | xargs -0I SHOT " + E + " SHOT"),
+            ("Bash", "echo click | xargs --replace=SHOT " + E + " SHOT"),
+            ("Bash", "echo click | xargs -J SHOT " + E + " SHOT"),
+            ("Bash", "echo 'click 1 2' | xargs -I --dry-run " + E + " --dry-run"),
+            # xargs だけで値を取るオプション (値を起動先と読まない)
+            ("Bash", "echo 1 | xargs -E x " + E + " click"),
+            ("Bash", "echo 1 | xargs -L 1 " + E + " click"),
+            ("Bash", "echo 1 | xargs --max-args 1 " + E + " click"),
+            ("Bash", "echo click | xargs -E x " + E),
+            # env -S の値の中の区切りのエスケープと ${ }
+            ("Bash", "env -S '" + E + "\\_click\\_1\\_2'"),
+            ("Bash", "env -S '" + E + "\\tclick 1 2'"),
+            ("Bash", "env -S '${X} " + E + "'"),
+            # -exec の後ろの単独の { と } で段が切れても、後ろの -exec を読む
+            ("Bash", "find . -exec echo { \\; -exec " + D + " \\;"),
+            ("Bash", "find . -exec echo } \\; -exec " + D + " \\;"),
+            # `{} +` の終わりの後ろの -exec も読む
+            ("Bash", "find . -exec echo {} + -exec " + D + " \\;"),
+            ("Bash", "find . -exec echo {} + -o -exec " + D + " +"),
+            # 見つけたファイルそのものの起動
+            ("Bash", "find target -name ai-cu.exe -exec {} click 1 2 \\;"),
+            ("Bash", "find target/debug/ai-cu.exe -execdir '{}' click 1 2 ';'"),
+            # env -S の値の頭の env のオプションと、長い形の省略
+            ("Bash", "env -S '-i " + D + "'"),
+            ("Bash", "env -S '-u A " + D + "'"),
+            ("Bash", "env -S '--ignore-environment " + D + "'"),
+            ("Bash", "env --split='" + D + "'"),
+            ("Bash", "env --split '" + D + "'"),
+            # 値を取らない sudo -E の後ろの起動先は読む
+            ("Bash", "sudo -E " + D),
         ], True)
         self.assertIsNotNone(g.decide(event("eval " + D), environ={}))
+
+    def test_xargs_replace_opted_in(self):
+        # release のパスでも、置き換えの字のある xargs の起動は止める (読み取りの字が click に替わりうる)
+        self.check([
+            ("Bash", "echo click | xargs -I SHOT target/release/ai-cu.exe SHOT"),
+            ("Bash", "echo click | xargs -0I SHOT target/release/ai-cu.exe SHOT"),
+        ], True, self.OPTED)
 
     def test_still_denied_opted_in(self):
         self.check([

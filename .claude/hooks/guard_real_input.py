@@ -153,6 +153,15 @@ LAUNCHER_NAME_OPTS = {"-u", "-C", "--unset", "--chdir"}
 # 後ろの起動先を読み飛ばす (_launcher_step。D-206)。逆に値を取るものをここに入れると、値を起動先と読み、その後ろの本当の
 # 起動先を読まなくなる (緩む) ので、値を取らないと確かなものだけを入れる
 LAUNCHER_FLAG_OPTS = {"env": {"-i"}, "xargs": {"-i", "-t"}, "sudo": {"-s", "-k", "-i", "-n", "-P"}}
+# その launcher でだけ値を取るオプション (xargs -E x、-L 1、--max-args 1 など。D-207)。全部の launcher に足すと、値を
+# 取らない同じ字 (sudo -E) の後ろの起動先を値と読んで緩むので、launcher ごとに持つ。値が `=` で繋がるだけの長い形
+# (--eof、--replace、--max-lines) と、値を繋いだときだけ取る短い形 (xargs -e、-l、-i) は入れない
+LAUNCHER_ONLY_VALUE_OPTS = {
+    "xargs": {"-E", "-L", "-J", "--max-args", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var"},
+}
+# xargs の、標準入力の語で引数の中の字を置き換えるオプション: -I R、-iR (と -i)、BSD の -J R、--replace[=R]。短いオプションの
+# 塊の中の字 (-0I) も (D-207)
+XARGS_REPLACE = re.compile(r"^(?:-[^-]*[IiJ]|--replace(?:=|$))")
 # 引数がコマンドラインそのものになるシェル: 中身を再帰して見る。値は中身を読む道具 (行の継続の読み。D-193)
 SHELLS = {
     "cmd": None, "powershell": "PowerShell", "pwsh": "PowerShell", "invoke-expression": "PowerShell", "iex": "PowerShell",
@@ -172,6 +181,11 @@ STDIN_LAUNCHERS = {"xargs"}
 POSITIONAL_SHELLS = {"bash", "sh", "zsh"}
 # 後ろの語をコマンドとして走らせる find のオプション (; か {} + まで。D-207)
 FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
+# _brace_variants の、find の -exec がありうる字の印と、単独の `{` / `}` の語 (D-207)
+FIND_EXEC_WORD = re.compile(r"-(?:exec|ok)", re.I)
+LONE_BRACE = re.compile(r"(?<!\S)[{}](?!\S)")
+# env -S の値の中で語の区切りになるエスケープ (\_ は空白、\t \n \v \f \r も) と、後ろを捨てる \c (D-207)
+ENV_SPLIT_SEP = re.compile(r"\\[_tnvfr]")
 # env の、値の文字列を語に分けてコマンドの頭に置くオプション (env -S '<コマンド>'。D-207)。短い形は、値を取らない
 # オプション (-i、-0、-v) を前に繋いだ塊 (-iS) も読む。group 1 は S に繋いだ値 (空なら次の語が値)
 ENV_SPLIT_SHORT = re.compile(r"^-[i0v]*S(.*)$", re.S)
@@ -704,13 +718,19 @@ def _skip_prefix(toks, seen=None):
             if seen is not None:
                 seen.append((i, launcher))
             i += 1
-        elif launched and (t in LAUNCHER_VALUE_OPTS or t in LAUNCHER_NAME_OPTS):
+        elif launched and _launcher_value_opt(t, launcher):
             i += _launcher_step(toks, i, launcher)
         elif launched and (t == "" or t.startswith("-") or NUMBER.match(t) or SLASH_OPT.match(t)):
             i += 1
         else:
             break
     return min(i, len(toks))  # 値の無い末尾のオプション (`timeout -s`) で語の数を越えない (越えると例外で hook が黙って通す。D-206)
+
+
+def _launcher_value_opt(opt, launcher):
+    """引用符を外した語 opt が、launcher (直前の LAUNCHERS の語) の値を取るオプションか (LAUNCHER_VALUE_OPTS、
+    LAUNCHER_NAME_OPTS、その launcher の LAUNCHER_ONLY_VALUE_OPTS。D-207)。_skip_prefix と _head_index の判定はここ 1 か所。"""
+    return opt in LAUNCHER_VALUE_OPTS or opt in LAUNCHER_NAME_OPTS or opt in LAUNCHER_ONLY_VALUE_OPTS.get(launcher, ())
 
 
 def _launcher_step(toks, i, launcher):
@@ -1322,11 +1342,14 @@ def invocations(command, depth=0, tool=None, open_tail=False):
 def _brace_variants(command):
     """`{}` があれば、それを中立の語 `_` に替えた字も足す (D-207)。bash では `{}` はただの語 (find の -exec の引数の置き場) だが、
     段の走査は `{` を開きとして切るので、`find . -exec echo {} \\; -exec <exe> click 1 2 \\;` の 2 つ目の -exec が find の
-    段から外れる。元の字も読むので、足す読み (元の字の開きの読みで、`find . -exec <exe> shot {} \\;` は読み取りでも
-    止まるまま。替えた字だけを読むと、`xargs -I{}` の置き換えや opt-in の release の `{}` を読み落として緩む)。"""
-    if "{}" not in command:
-        return [command]
-    return [command, command.replace("{}", "_")]
+    段から外れる。-exec / -ok の字があれば、単独の `{` と `}` の語 (`-exec echo { \\;`) も替えた字を、もう 1 つ足す (グループの
+    `{ … }` の括弧も替わるので、`{}` だけを替えた字は残す)。元の字も読むので、どれも足す読み (元の字の開きの読みで、
+    `find . -exec <exe> shot {} \\;` は読み取りでも止まるまま。替えた字だけを読むと、`xargs -I{}` の置き換えや opt-in の
+    release の `{}` を読み落として緩む)。"""
+    out = [command, command.replace("{}", "_")]
+    if FIND_EXEC_WORD.search(command):
+        out.append(LONE_BRACE.sub("_", out[1]))
+    return list(dict.fromkeys(out))
 
 
 def _invocations_in(command, depth, tool, open_tail=False, mode=None):
@@ -1408,9 +1431,13 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
         found.extend(
             _segment_head(seg, toks, i, head, _unquote(toks[i]), toks[i + 1:], idx, relax, relax_first, depth, tool, open_tail, mode)
         )
+    replaces = _xargs_replaces(toks, seen, i)
     if STDIN_LAUNCHERS.intersection(prefix) and head not in POSITIONAL_SHELLS and (
         any(k != "wrapped" and _sub_undecided(a) and not _has_safe_flag([_unquote(x) for x in a]) for k, a in found)
         or _stdin_var_target(toks, i, var)
+        # 置き換えの字 (-I R) はサブコマンドにも安全な印にもなりうる (`xargs -I SHOT <exe> SHOT`、`-I --dry-run`) ので、
+        # この段の起動はどれも止める。塊の最後の I (-0I R) の値は読み飛ばせず起動先を取り違えるので、本文の ai-cu でも止める
+        or (replaces and (any(k != "wrapped" for k, _ in found) or _text_mentions_ai_cu(seg)))
     ):
         # 標準入力の語が引数の後ろに足される: この段の起動 (前置きの置き換えだけの語 `"$(which ai-cu)"` の起動も、cmd /c・
         # pwsh -Command・wsl の中身の起動も、起動先が変数の起動も) のサブコマンドが字面で決まっていなければ止める (D-207)
@@ -1425,16 +1452,28 @@ def _env_split_invocations(toks, env, i, depth, tool, open_tail):
         u = _unquote(toks[k])
         value, after = None, k + 1
         short = ENV_SPLIT_SHORT.match(u)
-        if u == "--split-string" and k + 1 < len(toks):
+        name = u.split("=", 1)[0]
+        long = u.startswith("--s") and "--split-string".startswith(name)  # 長い形の省略 (--split、--s。getopt_long)
+        if long and "=" not in u and k + 1 < len(toks):
             value, after = _unquote(toks[k + 1]), k + 2
-        elif u.startswith("--split-string="):
-            value = u[len("--split-string="):]
+        elif long and "=" in u:
+            value = u.split("=", 1)[1]
         elif short and short.group(1):  # -S<値>、-iS<値>
             value = short.group(1)
         elif short and k + 1 < len(toks):  # -S <値>、-iS <値>
             value, after = _unquote(toks[k + 1]), k + 2
         if value is not None:  # 最初の 1 つだけ (値の中の -S は読み直しの中で読む。語ごとに後ろを読み直すと二乗になる)
-            return invocations(" ".join([value] + list(toks[after:])), depth + 1, tool, open_tail)
+            # 値の頭は env のオプションでもよい (`env -S '-i <exe> click'`。シバンの形) ので、env の後ろとして読み直す
+            tail = list(toks[after:])
+            found = invocations(" ".join(["env", value] + tail), depth + 1, tool, open_tail)
+            # env は値の中の \_ などを区切りにし、\c の後ろを捨て、${VAR} を展開する: 区切りを替えた字も読み、
+            # ${ があって ai-cu の名前があれば止める
+            split = ENV_SPLIT_SEP.sub(" ", value.split("\\c", 1)[0])
+            if split != value:
+                found = found + invocations(" ".join(["env", split] + tail), depth + 1, tool, open_tail)
+            if "${" in value and AI_CU_IN_TEXT.search(value + " " + " ".join(tail)):
+                found = found + [("wrapped", [])]
+            return found
     return []
 
 
@@ -1449,13 +1488,25 @@ def _find_exec_invocations(rest, depth, tool, open_tail):
         end = k + 1
         while end < len(rest):
             u = _unquote(rest[end]).lstrip("\\`")
-            if u == ";" or (u == "+" and _unquote(rest[end - 1]) == "{}"):
+            # `{} +` の終わり。`{}` を `_` に替えた字 (_brace_variants) の `_ +` も (元の字は `{` で段が切れて読めない)
+            if u == ";" or (u == "+" and _unquote(rest[end - 1]) in ("{}", "_")):
                 break
             end += 1
         if end > k + 1:
-            found.extend(invocations(" ".join(rest[k + 1:end]), depth + 1, tool, open_tail and end == len(rest)))
+            tail = open_tail and end == len(rest)
+            found.extend(invocations(" ".join(rest[k + 1:end]), depth + 1, tool, tail))
+            if "{}" in rest[k + 1] or _unquote(rest[k + 1]) == "_":
+                # 見つけたファイルそのものを起動する (`find target -name ai-cu.exe -exec {} click 1 2 \\;`): 起動先が
+                # 字面で決まらないので変数の頭として読む
+                found.extend(invocations(" ".join(["$_F"] + list(rest[k + 2:end])), depth + 1, tool, tail))
         k = end + 1
     return found
+
+
+def _xargs_replaces(toks, seen, i):
+    """前置きの xargs (seen) の後ろ、段の頭 toks[i] より前に、置き換えのオプション (XARGS_REPLACE) があるか (D-207)。"""
+    first = next((k for k, name in seen if name in STDIN_LAUNCHERS), None)  # 最初の xargs から 1 回だけ見る (二乗にしない)
+    return first is not None and any(XARGS_REPLACE.match(_unquote(t)) for t in toks[first + 1:i])
 
 
 def _stdin_var_target(toks, i, var):
@@ -1535,7 +1586,7 @@ def _head_index(toks, limit):
     k, launched, duration, launcher = 0, False, False, None  # duration: timeout の後ろで、時間の語を待っている (D-206)
     while k < limit:
         u = _unquote(toks[k])
-        if launched and (u in LAUNCHER_VALUE_OPTS or u in LAUNCHER_NAME_OPTS):  # timeout -s KILL、nice -n 5、env -u A
+        if launched and _launcher_value_opt(u, launcher):  # timeout -s KILL、nice -n 5、env -u A、xargs -E x
             k += _launcher_step(toks, k, launcher)
         elif launched and u.startswith("-"):
             k += 1
