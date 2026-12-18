@@ -2514,6 +2514,18 @@ class CodeRunnerOptions(unittest.TestCase):
             'deno repl --eval "' + js + '"',
         ]), True)
 
+    def test_powershell_spellings(self):
+        W = self.W
+        self.check([("PowerShell", c) for c in (
+            "pwsh --command '" + W + "'",
+            "pwsh \u2013c '" + W + "'",
+            "powershell \u2014Command '" + W + "'",
+            "pwsh -NoProfile --command '" + W + "'",
+            # 前の --command の語 (値の位置) で、本物の -Command の読みが消えない
+            "pwsh -WorkingDirectory --command -Command '" + W + "'",
+        )] + [("Bash", "bash -o --c -c '" + self.D + "'")], True)
+        self.check([("PowerShell", "pwsh --command 'echo hi'")], False)
+
     def test_runner_names_denied(self):
         D = self.D
         py = "import os; os.system('" + D + "')"
@@ -2600,6 +2612,7 @@ class CodeRunnerOptions(unittest.TestCase):
             (lambda k: "node " + "--title x " * k + tail, 3000),
             (lambda k: "awk " * k + "'BEGIN{system(\"" + self.D + "\")}'", 3000),
             (lambda k: "uv run " + "--with x " * k + "python3.13 " + py, 3000),
+            (lambda k: "pwsh " + "-NoProfile " * k + "--command '" + self.W + "'", 3000),
         ):
             with self.subTest(head=make(1)[:14]):
                 self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))

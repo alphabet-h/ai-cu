@@ -97,7 +97,8 @@ launcher の名前のオプション (env -u、env -C、sudo -u など) の値�
 語の basename の途中に変数がある語 (`A$B`、`x${Y}`、`cargo ru$N`) は、語の全体が変数の語と同じに読む (D-208)。
 コードの文字列の実行器は、表に無いオプションの直後の、スクリプトのパスに見えない語 1 つを値と読んで後ろの -e を読み続ける
 (`node --foo x -e …`)。python の名前の族 (python3.13、pythonw、pyw) は python・py と同じに読み、Rscript の -e と、awk の
-system・getline・管の段も本文の ai-cu の名前で止める。uvx・pipx run の後ろも読む。足した頭は今の読みの始まりを動かさない (D-209)。
+system・getline・管の段も本文の ai-cu の名前で止める。uvx・pipx run の後ろも読む。PowerShell の -Command は `--` と長いダッシュの綴り (`pwsh --command`、`pwsh –c`) の後ろも
+中身として読む。足した頭と綴りは今の読みの始まりを動かさない (D-209)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -246,7 +247,9 @@ AWK_EXEC = re.compile(r"system|getline|\s\|&?\s*[\"\w(]")
 # `uv run --with rscript cargo run …` が緩む)、_late_head の別の始まりから読む
 LATE_HEADS = frozenset({"rscript", "uvx", "pipx"}) | AWK_RUNNERS
 # PowerShell の -EncodedCommand (省略の -e・-ec・-enc なども)。値は UTF-16LE の base64 (D-207)
-ENCODED_OPT = re.compile(r"^(?:--?|/|[\u2013\u2014\u2015])(?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)$", re.I)
+# オプションの前置きは `-`・`--`・`/` と長いダッシュ (PWSH_DASH。PWSH_CMD_OPT と共通。D-209)
+PWSH_DASH = r"(?:--?|/|[\u2013\u2014\u2015])"
+ENCODED_OPT = re.compile(r"^" + PWSH_DASH + r"(?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)$", re.I)
 # env -S の値の中で語の区切りになるエスケープ (\_ は空白、\t \n \v \f \r も) と、後ろを捨てる \c (D-207)
 ENV_SPLIT_SEP = re.compile(r"\\[_tnvfr]")
 # env の、値の文字列を語に分けてコマンドの頭に置くオプション (env -S '<コマンド>'。D-207)。短い形は、値を取らない
@@ -257,6 +260,11 @@ ENV_SPLIT_SHORT = re.compile(r"^-[i0v]*S(.*)$", re.S)
 # (MSYS が /c に直して渡す) も。PowerShell の -Command の省略は PWSH_COMMAND から組む (片方だけ直して食い違わないように)
 PWSH_COMMAND = r"c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?|commandwithargs|cwa"
 SHELL_CMD_OPT = re.compile(r"^(?:-[A-Za-z]*c|/{1,2}[ck]|[-/](?:" + PWSH_COMMAND + r"))$", re.I)
+# PowerShell の -Command の `--` と長いダッシュの綴りも含む形 (`pwsh --command`、`pwsh –c`)。SHELL_CMD_OPT は広げず、別の
+# 始まりとして足す (広げると最初の旗が前の値の語に移って `pwsh -WorkingDirectory --command -Command '…'` が緩む)。
+# PWSH_TAIL_OPT も広げない (-EncodedCommand の探しが打ち切られて緩む)。SHELL_LEAD_OPT も広げない (bash の
+# `--rcfile f` の値を中身の頭と読み替える) (D-209)
+PWSH_CMD_OPT = re.compile(r"^" + PWSH_DASH + r"(?:" + PWSH_COMMAND + r")$", re.I)
 # PowerShell の後ろの語を -EncodedCommand として探すのを打ち切るオプション: -Command / -File / -CommandWithArgs
 # (とその省略)。この後ろの語はコマンドかスクリプトの引数 (`pwsh -File b.ps1 -e prod`。D-207)
 PWSH_TAIL_OPT = re.compile(r"^[-/](?:" + PWSH_COMMAND + r"|f(?:i(?:l(?:e)?)?)?)$", re.I)
@@ -1754,11 +1762,12 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
         # -Command '…'`) は、上の読み飛ばしが値の語で止まる。中身の旗の後ろからも読む (足す読み。D-207)
         k = None if head == "eval" else next((j for j, t in enumerate(rest) if SHELL_CMD_OPT.match(_unquote(t))), None)
         if k is not None and rest[k + 1:] != payload:
-            tail = list(rest[k + 1:])
-            while tail and _unquote(tail[0]) in ("--", "-"):
-                tail.pop(0)
-            found.extend(invocations(" ".join(_payload_word(t, mode) for t in tail), depth + 1, SHELLS[head], open_tail))
+            found.extend(_read_after_flag(rest, k, head, mode, depth, open_tail))
         if SHELLS[head] == "PowerShell":
+            # -Command の `--` と長いダッシュの綴り (PWSH_CMD_OPT) の後ろからも読む (足す読み。D-209)
+            k2 = next((j for j, t in enumerate(rest) if PWSH_CMD_OPT.match(_unquote(t))), None)
+            if k2 is not None and k2 != k and rest[k2 + 1:] != payload:
+                found.extend(_read_after_flag(rest, k2, head, mode, depth, open_tail))
             found.extend(_encoded_invocations(rest, depth, open_tail))
     elif head in TEXT_WRAPPERS and _text_mentions_ai_cu(seg):
         found.append(("wrapped", []))
@@ -1775,6 +1784,15 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
     elif head in RUN_WRAPPERS and depth < 3:
         found.extend(_run_wrapper_invocations(head, rest, depth, tool, open_tail))
     return found
+
+
+def _read_after_flag(rest, k, head, mode, depth, open_tail):
+    """シェル head の引数 rest の、中身の旗 rest[k] の後ろ (続く `--` と `-` は飛ばす) を、そのシェルのコマンドとして読む
+    (D-207。D-209 で分けた)。"""
+    tail = list(rest[k + 1:])
+    while tail and _unquote(tail[0]) in ("--", "-"):
+        tail.pop(0)
+    return invocations(" ".join(_payload_word(t, mode) for t in tail), depth + 1, SHELLS[head], open_tail)
 
 
 def _text_mentions_ai_cu(seg):
