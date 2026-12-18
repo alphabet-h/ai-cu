@@ -11,7 +11,7 @@ ai-cu は本物のマウスとキーボードを動かす。開発中に AI が�
 ------------
 - `ai-cu` (または `cargo run ...`) の起動のうち、読み取り専用と分かっているサブコマンド
   (READ_ONLY) 以外。未知のサブコマンドは「実入力かもしれない」として止める (fail-safe)
-- `--dry-run` / `--help` / `--version` が付いていれば通す
+- `--dry-run` / `--help` / `--version` が最初の `--` より前に付いていれば通す (`--` の後ろは値。D-207)
 - 引数なしの起動は通す (端末が無ければ usage を出して終了する設計。CLAUDE.md 参照)
 - 上の 2 つは、起動の直後が置き換えやかっこの開きで、サブコマンドが字面で決まっていないときを除く (D-194)
 - `config` は下位コマンドが読み取り (show / path / get / validate / list) のときだけ通す。
@@ -141,6 +141,7 @@ VALUE_OPTS = {"--config"}
 LAUNCHERS = {
     "env", "time", "timeout", "nohup", "xargs", "exec", "command", "builtin", "call", "sudo", "nice",
     "stdbuf", "setsid", "start", "then", "do", "else", "elif", "if", "while", "until", "!",
+    ".", "source",  # PowerShell の `. <exe>` は exe を走らせ、bash の `. <file>` / `source <file>` は file を読む (D-207)
 }
 # launcher の値付きオプション (timeout -s KILL 5 ai-cu ...、xargs -a FILE ai-cu ... など)
 LAUNCHER_VALUE_OPTS = {"-s", "-k", "-a", "-i", "-I", "-n", "-P", "-d", "-t", "--signal", "--kill-after"}
@@ -156,9 +157,17 @@ LAUNCHER_FLAG_OPTS = {"env": {"-i"}, "xargs": {"-i", "-t"}, "sudo": {"-s", "-k",
 SHELLS = {
     "cmd": None, "powershell": "PowerShell", "pwsh": "PowerShell", "invoke-expression": "PowerShell", "iex": "PowerShell",
     "bash": "Bash", "sh": "Bash", "zsh": "Bash", "wsl": "Bash",
+    "eval": "Bash",  # 引数を空白で繋いでコマンドとして読み直す (D-207)
 }
 # 引数を解釈できない包み。本文のどこかに ai-cu があれば止める
 TEXT_WRAPPERS = {"start-process", "saps"}
+# シェルの中身の旗: bash の -c (短いオプションの塊の最後の c も。-lc、-ec)、cmd の /c と /k、PowerShell の -Command と
+# -CommandWithArgs (と省略)。この後ろが中身 (値を取るオプションが前にあるときの読み。D-207)。Git Bash の `cmd //c`
+# (MSYS が /c に直して渡す) も。PowerShell の -Command の省略は PWSH_COMMAND から組む (片方だけ直して食い違わないように)
+PWSH_COMMAND = r"c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?|commandwithargs|cwa"
+SHELL_CMD_OPT = re.compile(r"^(?:-[A-Za-z]*c|/{1,2}[ck]|[-/](?:" + PWSH_COMMAND + r"))$", re.I)
+# シェルの中身の前で読み飛ばすオプション: -lc、-Command、/c、Git Bash の //c、オプションの終わりの -- と - (D-207)
+SHELL_LEAD_OPT = re.compile(r"^(?:-[A-Za-z]+|/{1,2}[A-Za-z]+|--?)$")
 # スクリプトの実行器。引数のどこかにある ai-cu のパス (手動確認の客 docs/manual-check/mcp_client.py が
 # release のパスを引数に取る形。D-055) を、その起動として見る。パスが変数なら起動先が分からないので止める
 SCRIPT_RUNNERS = {"python", "python3", "py"}
@@ -639,10 +648,25 @@ def _before_mark(args):
 
 
 def _is_known_head(tok):
-    """段の頭なら中身を読む語 (ai-cu、cargo、シェル、包み、スクリプトの実行器) か (D-198)。
-    _segment_invocations の分岐の写し。頭の種類を足すときは両方を直し、テスト test_every_known_head_is_kept にも形を足す。"""
+    """段の頭なら中身を読む語 (ai-cu、cargo、シェル、包み、スクリプトの実行器) か (D-198)。_skip_prefix が launcher の後ろの
+    目印つきの語を頭として止める判定に使う。_segment_invocations の分岐の写し。eval は入れない: 組み込みのコマンドで、
+    パスや目印つきの語は eval にならない (入れると `timeout "$(pwd)/eval" 5 <exe> click 1 2` の時間の語を中身と読んで
+    通る。D-207)。頭の種類を足すときは両方を直し、テスト test_every_known_head_is_kept にも形を足す。"""
     name = _basename(tok)
-    return bool(BIN_NAME.match(name)) or name == "cargo" or name in SHELLS or name in TEXT_WRAPPERS or name in SCRIPT_RUNNERS
+    return (
+        bool(BIN_NAME.match(name))
+        or name == "cargo"
+        or (name in SHELLS and name != "eval")
+        or name in TEXT_WRAPPERS
+        or name in SCRIPT_RUNNERS
+    )
+
+
+def _launcher_name(tok):
+    """語が launcher (LAUNCHERS) なら、その名前 (basename。パスで書いた /usr/bin/env も env)。無ければ None。_skip_prefix と
+    _head_index の判定はここ 1 か所 (D-207)。"""
+    name = _basename(tok)
+    return name if name in LAUNCHERS else None
 
 
 def _skip_prefix(toks):
@@ -650,7 +674,6 @@ def _skip_prefix(toks):
     i, launched, launcher = 0, False, None
     while i < len(toks):
         t = _unquote(toks[i])
-        low = t.lower()
         nxt = _unquote(toks[i + 1]) if i + 1 < len(toks) else ""
         if ENV_ASSIGN.match(t):
             i += 1
@@ -660,8 +683,8 @@ def _skip_prefix(toks):
             i += 1
         elif launched and _has_mark(t) and not _is_known_head(t):  # timeout ${T}s、env -C "$(pwd)/x" (D-198)
             i += 1
-        elif low in LAUNCHERS:
-            launched, launcher = True, low
+        elif _launcher_name(t):  # パスで書いた launcher (/usr/bin/env) も basename で見る (D-207)
+            launched, launcher = True, _launcher_name(t)
             i += 1
         elif launched and (t in LAUNCHER_VALUE_OPTS or t in LAUNCHER_NAME_OPTS):
             i += _launcher_step(toks, i, launcher)
@@ -727,10 +750,17 @@ def _config_sub(rest):
     return split_subcommand(list(rest))[0]
 
 
+def _has_safe_flag(stripped):
+    """引用符を外した引数に、安全な印 (SAFE_FLAGS) が最初の `--` より前にあるか。`--` の後ろは値 (`type -- --dry-run` は
+    文字 --dry-run を打つ。D-207)。"""
+    end = stripped.index("--") if "--" in stripped else len(stripped)
+    return any(a in SAFE_FLAGS for a in stripped[:end])
+
+
 def args_are_safe(args):
     """ai-cu に渡される引数が、読み取り専用 (または dry-run / help) と言えるか。"""
     stripped = [_unquote(a) for a in args]
-    if any(a in SAFE_FLAGS for a in stripped):
+    if _has_safe_flag(stripped):
         return True
     sub, rest = split_subcommand(stripped)
     if sub is None or sub in READ_ONLY:
@@ -1353,10 +1383,20 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
             found.append(("direct", args))
     elif head in SHELLS and depth < 3:
         payload = list(rest)
-        while payload and re.match(r"^[-/][A-Za-z]+$", _unquote(payload[0])):
-            payload.pop(0)  # -lc、-Command、/c など
+        while payload and SHELL_LEAD_OPT.match(_unquote(payload[0])):
+            payload.pop(0)  # -lc、-Command、/c、//c、オプションの終わりの -- と - など (bash -c -- '…'。D-207)
+        while head == "eval" and payload and _unquote(payload[0]).lower() == "eval":
+            payload.pop(0)  # eval eval … は 1 つの eval と同じ (深さの上限で読み落とさない。D-207)
         inner = " ".join(_payload_word(t, mode) for t in payload)
         found.extend(invocations(inner, depth + 1, SHELLS[head], open_tail))
+        # 値を取るシェルのオプションが中身の旗より前にある形 (`bash -o pipefail -c '…'`、`pwsh -ExecutionPolicy Bypass
+        # -Command '…'`) は、上の読み飛ばしが値の語で止まる。中身の旗の後ろからも読む (足す読み。D-207)
+        k = None if head == "eval" else next((j for j, t in enumerate(rest) if SHELL_CMD_OPT.match(_unquote(t))), None)
+        if k is not None and rest[k + 1:] != payload:
+            tail = list(rest[k + 1:])
+            while tail and _unquote(tail[0]) in ("--", "-"):
+                tail.pop(0)
+            found.extend(invocations(" ".join(_payload_word(t, mode) for t in tail), depth + 1, SHELLS[head], open_tail))
     elif head in TEXT_WRAPPERS and any(AI_CU_IN_TEXT.search(f) for f in _word_forms(seg)):  # 語の形 (D-201)
         found.append(("wrapped", []))
     elif head in SCRIPT_RUNNERS:
@@ -1388,10 +1428,11 @@ def _head_index(toks, limit):
         elif duration:  # timeout の時間 (5、${T}、$(…)) は起動先ではない
             duration = False
             k += 1
-        elif ENV_ASSIGN.match(u) or u.lower() in LAUNCHERS:
-            if u.lower() in LAUNCHERS:
-                launched, launcher = True, u.lower()
-            duration = u.lower() == "timeout"
+        elif ENV_ASSIGN.match(u) or _launcher_name(u):
+            name = _launcher_name(u)
+            if name:  # パスで書いた launcher も basename で見る (D-207)
+                launched, launcher = True, name
+            duration = name == "timeout"
             k += 1
         else:
             return k

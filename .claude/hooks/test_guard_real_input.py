@@ -2008,6 +2008,76 @@ class OuterSubstitutions(unittest.TestCase):
                 self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
 
 
+class EvalLaunchers(unittest.TestCase):
+    """引数をコマンドとして読み直す頭と前置きを読む (D-207)。eval はシェルと同じに中身を読み、`.`・`source` とパスで書いた
+    launcher は launcher と読む。シェルの中身は値を取るオプションの後ろの中身の旗からも読む。安全な印は最初の `--`
+    より前だけ数える。"""
+
+    D = "target/debug/ai-cu.exe click 1 2"
+    W = "target\\debug\\ai-cu.exe click 1 2"
+    EXE = "target/debug/ai-cu.exe"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def check(self, cases, denied, environ=None):
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertEqual(g.violation(cmd, environ=environ or {}, tool=tool), denied, cmd)
+
+    def test_denied(self):
+        D, W, E = self.D, self.W, self.EXE
+        self.check([
+            # eval はシェルと同じに中身を読む。シェルの中身の前の -- と - も読み飛ばす
+            ("Bash", "eval " + D),
+            ("Bash", "eval '" + D + "'"),
+            ("Bash", 'eval "' + D + '"'),
+            ("Bash", "command eval '" + D + "'"),
+            ("Bash", 'eval "$X click 1 2"'),
+            ("Bash", "eval eval eval eval " + D),  # 続く eval は 1 つと同じ (深さの上限で読み落とさない)
+            ("Bash", "bash -c -- '" + D + "'"),
+            ("Bash", "sh -c - '" + D + "'"),
+            # 値を取るシェルのオプションが中身の旗より前にある
+            ("Bash", "bash -o pipefail -c '" + D + "'"),
+            ("Bash", "bash -O extglob -c '" + D + "'"),
+            ("PowerShell", "pwsh -ExecutionPolicy Bypass -Command '" + W + "'"),
+            ("PowerShell", 'powershell -NoProfile -ExecutionPolicy Bypass -Command "' + W + '"'),
+            # Git Bash の cmd //c
+            ("Bash", "cmd //c " + D),
+            # `.` と source は次の語を頭と読む (PowerShell の `. <exe>` は exe を走らせる)
+            ("PowerShell", ". " + W),
+            ("Bash", "source " + D),
+            # 安全な印は -- より前だけ (`type -- --dry-run` は文字 --dry-run を打つ)
+            ("Bash", E + " type -- --dry-run"),
+            ("Bash", E + " click 1 2 -- --help"),
+            # パスで書いた launcher も basename で読む
+            ("Bash", "/usr/bin/env " + D),
+            ("Bash", "/usr/bin/time " + D),
+            # eval は _is_known_head に入れない (launcher の後ろの目印つきの語の後ろの時間の語を中身と読まない)
+            ("Bash", 'timeout "$(pwd)/eval" 5 ' + D),
+            ("Bash", 'timeout "$(pwd)/eval" -k 5 ' + D),
+            ("Bash", 'nice "$(pwd)/eval" 5 ' + D),
+        ], True)
+        self.assertIsNotNone(g.decide(event("eval " + D), environ={}))
+
+    def test_allowed(self):
+        E = self.EXE
+        self.check([
+            ("Bash", "eval echo hi"),
+            ("Bash", 'eval "$(ssh-agent -s)"'),
+            ("PowerShell", ". ./profile.ps1"),
+            ("Bash", "source .venv/bin/activate && " + E + " shot"),
+            ("Bash", "bash -lc 'echo hi'"),
+            ("Bash", E + " click --dry-run 1 2"),
+            ("Bash", E + " --dry-run type -- x"),
+            ("Bash", "/usr/bin/env python3 x.py"),
+        ], False)
+
+    def test_stays_fast(self):
+        D = self.D
+        for make, n in ((lambda k: "eval " * k + D, 40000),):
+            with self.subTest(head=make(1)[:12]):
+                self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""
