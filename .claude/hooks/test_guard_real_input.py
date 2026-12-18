@@ -1,5 +1,6 @@
 """guard_real_input.py のテスト。実行: python .claude/hooks/test_guard_real_input.py"""
 
+import base64
 import json
 import os
 import re
@@ -2003,6 +2004,285 @@ class OuterSubstitutions(unittest.TestCase):
             (lambda k: "timeout 5 " * k + '"$(which python)" c.py ' + self.D, 2000),
             (lambda k: "$m = @'\n" + "it's\n" * k + "'@\n" + self.P + self.D, 6000),
             (lambda k: 'echo "$(cat <<EOF\n' + "hi\n" * k + "EOF\n; " + self.D + ')"', 16000),
+        ):
+            with self.subTest(head=make(1)[:12]):
+                self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
+
+
+class EvalLaunchers(unittest.TestCase):
+    """引数をコマンドとして読み直す頭と前置きを読む (D-207)。eval はシェルと同じに中身を読み、`.`・`source` とパスで書いた
+    launcher は launcher と読む。シェルの中身は値を取るオプションの後ろの中身の旗からも読む。安全な印は最初の `--`
+    より前だけ数える。PowerShell の start (Start-Process の別名) は包み、xargs は標準入力が足す語でサブコマンドが
+    決まるかを見る。"""
+
+    D = "target/debug/ai-cu.exe click 1 2"
+    W = "target\\debug\\ai-cu.exe click 1 2"
+    EXE = "target/debug/ai-cu.exe"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    @staticmethod
+    def enc(cmd):
+        return base64.b64encode(cmd.encode("utf-16-le")).decode("ascii")
+
+    def check(self, cases, denied, environ=None):
+        for tool, cmd in cases:
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertEqual(g.violation(cmd, environ=environ or {}, tool=tool), denied, cmd)
+
+    def test_denied(self):
+        D, W, E = self.D, self.W, self.EXE
+        self.check([
+            # eval はシェルと同じに中身を読む。シェルの中身の前の -- と - も読み飛ばす
+            ("Bash", "eval " + D),
+            ("Bash", "eval '" + D + "'"),
+            ("Bash", 'eval "' + D + '"'),
+            ("Bash", "command eval '" + D + "'"),
+            ("Bash", 'eval "$X click 1 2"'),
+            ("Bash", "eval eval eval eval " + D),  # 続く eval は 1 つと同じ (深さの上限で読み落とさない)
+            ("Bash", "bash -c -- '" + D + "'"),
+            ("Bash", "sh -c - '" + D + "'"),
+            # 値を取るシェルのオプションが中身の旗より前にある
+            ("Bash", "bash -o pipefail -c '" + D + "'"),
+            ("Bash", "bash -O extglob -c '" + D + "'"),
+            ("PowerShell", "pwsh -ExecutionPolicy Bypass -Command '" + W + "'"),
+            ("PowerShell", 'powershell -NoProfile -ExecutionPolicy Bypass -Command "' + W + '"'),
+            # Git Bash の cmd //c
+            ("Bash", "cmd //c " + D),
+            # `.` と source は次の語を頭と読む (PowerShell の `. <exe>` は exe を走らせる)
+            ("PowerShell", ". " + W),
+            ("Bash", "source " + D),
+            # 安全な印は -- より前だけ (`type -- --dry-run` は文字 --dry-run を打つ)
+            ("Bash", E + " type -- --dry-run"),
+            ("Bash", E + " click 1 2 -- --help"),
+            # パスで書いた launcher も basename で読む
+            ("Bash", "/usr/bin/env " + D),
+            ("Bash", "/usr/bin/time " + D),
+            # eval は _is_known_head に入れない (launcher の後ろの目印つきの語の後ろの時間の語を中身と読まない)
+            ("Bash", 'timeout "$(pwd)/eval" 5 ' + D),
+            ("Bash", 'timeout "$(pwd)/eval" -k 5 ' + D),
+            ("Bash", 'nice "$(pwd)/eval" 5 ' + D),
+            # PowerShell の start は Start-Process の別名 (本文に ai-cu があれば、読み取りでも止まる)
+            ("PowerShell", 'start target\\debug\\ai-cu.exe -ArgumentList "click 100 200"'),
+            ("PowerShell", "start target\\debug\\ai-cu.exe -Args 'click 1 2'"),
+            ("PowerShell", 'start "" ' + E.replace("/", "\\") + " shot"),
+            ("Bash", "scripts/start x ai-cu"),  # basename が start の道具も start と同じ
+            # xargs は標準入力の語を足す: 字面にサブコマンドが無ければ止める
+            ("Bash", "echo 'click 1 2' | xargs " + E),
+            ("Bash", "printf click | xargs -0 " + E),
+            ("Bash", "echo x | xargs cargo run --"),
+            ("Bash", "echo x | xargs python c.py " + E),
+            ("Bash", "echo x | xargs " + E + " config"),
+            ("Bash", 'echo click | xargs "$(which ai-cu)"'),  # 前置きの置き換えだけの語の起動も
+            ("Bash", "echo click | xargs `which ai-cu`"),
+            # xargs の後ろの cmd /c・pwsh -Command・wsl は足された語をコマンドラインに繋ぐ
+            ("Bash", "echo click | xargs cmd /c " + E.replace("/", "\\")),
+            ("Bash", "echo click | xargs pwsh -Command " + E),
+            ("Bash", "echo click | xargs wsl " + E),
+            # 起動先が変数か出力の決まらない置き換え
+            ("Bash", "echo click | xargs $X"),
+            ("Bash", 'echo click | xargs "${EXE}"'),
+            ("Bash", "echo click | xargs $(cat exe.txt)"),
+            ("Bash", "echo 1 2 | xargs $X click"),  # 字面の click は今までどおり止まる
+            # find の -exec の後ろ
+            ("Bash", "find . -name a.json -exec " + E + " run {} \\;"),
+            ("Bash", "find . -name a.json -exec " + E + " run {} +"),
+            ("Bash", "find . -execdir " + D + " \\;"),
+            ("Bash", "find . -exec " + E + " {} \\;"),
+            ("Bash", "find . -ok " + E + " run {} \\;"),
+            ("Bash", "find . -exec echo {} \\; -exec " + D + " \\;"),  # {} の開きで段が切れても、後ろの -exec を読む
+            # find -exec の {} は元の字の開きの読み (D-194) で、読み取りでも止まる (厳しくなる側。{} を使わない形は通る)
+            ("Bash", "find . -name x -exec " + E + " shot {} \\;"),
+            ("Bash", "find . -name '*.json' -exec " + E + " validate {} +"),
+            # env の -S の値
+            ("Bash", "env -S '" + D + "'"),
+            ("Bash", "env --split-string='" + D + "'"),
+            ("Bash", "env '-S" + D + "'"),
+            ("Bash", "env -i -S '" + D + "'"),
+            ("Bash", "env -iS '" + D + "'"),  # 値を取らないオプションを繋いだ塊
+            ("Bash", "env -vS'" + D + "'"),
+            ("Bash", "/usr/bin/env -S '" + D + "'"),
+            ("Bash", "echo click | xargs env -S 'X=1 " + E + "'"),  # env -S の読み直しの起動も xargs の判定に入る
+            # xargs の置き換えの字はサブコマンドにも安全な印にもなりうる
+            ("Bash", "echo click | xargs -I SHOT " + E + " SHOT 1 2"),
+            ("Bash", "echo click | xargs -ISHOT " + E + " SHOT"),
+            ("Bash", "echo click | xargs -0I SHOT " + E + " SHOT"),
+            ("Bash", "echo click | xargs --replace=SHOT " + E + " SHOT"),
+            ("Bash", "echo click | xargs -J SHOT " + E + " SHOT"),
+            ("Bash", "echo 'click 1 2' | xargs -I --dry-run " + E + " --dry-run"),
+            # xargs だけで値を取るオプション (値を起動先と読まない)
+            ("Bash", "echo 1 | xargs -E x " + E + " click"),
+            ("Bash", "echo 1 | xargs -L 1 " + E + " click"),
+            ("Bash", "echo 1 | xargs --max-args 1 " + E + " click"),
+            ("Bash", "echo click | xargs -E x " + E),
+            # env -S の値の中の区切りのエスケープと ${ }
+            ("Bash", "env -S '" + E + "\\_click\\_1\\_2'"),
+            ("Bash", "env -S '" + E + "\\tclick 1 2'"),
+            ("Bash", "env -S '${X} " + E + "'"),
+            # -exec の後ろの単独の { と } で段が切れても、後ろの -exec を読む
+            ("Bash", "find . -exec echo { \\; -exec " + D + " \\;"),
+            ("Bash", "find . -exec echo } \\; -exec " + D + " \\;"),
+            # `{} +` の終わりの後ろの -exec も読む
+            ("Bash", "find . -exec echo {} + -exec " + D + " \\;"),
+            ("Bash", "find . -exec echo {} + -o -exec " + D + " +"),
+            ("Bash", "find . -exec " + E + " --config _ + click 1 2 \\;"),  # 字面の `_ +` は終わりでない
+            # 見つけたファイルそのものの起動
+            ("Bash", "find target -name ai-cu.exe -exec {} click 1 2 \\;"),
+            ("Bash", "find target/debug/ai-cu.exe -execdir '{}' click 1 2 ';'"),
+            # env -S の値の頭の env のオプションと、長い形の省略
+            ("Bash", "env -S '-i " + D + "'"),
+            ("Bash", "env -S '-u A " + D + "'"),
+            ("Bash", "env -S '--ignore-environment " + D + "'"),
+            ("Bash", "env --split='" + D + "'"),
+            ("Bash", "env --split '" + D + "'"),
+            # 値を取らない sudo -E の後ろの起動先は読む
+            ("Bash", "sudo -E " + D),
+            # 読む頭を足しても、launcher の後ろの目印つきの語の読み飛ばし (_is_known_head) は変えない
+            ("Bash", 'timeout "$(pwd)/node" ' + D),
+            ("Bash", 'timeout "$(pwd)/find" ' + D),
+            ("Bash", 'timeout "$(pwd)/uv" ' + D),
+            ("Bash", 'time "$(pwd)/uv" run ' + D),  # 目印つきの語は段の頭になり、basename で新しい頭の分岐に入る
+            # 後ろからコマンドを走らせる道具
+            ("Bash", "uv run " + D),
+            ("Bash", "uv run --with x " + D),
+            ("Bash", "poetry run " + D),
+            ("Bash", "conda run -n e " + D),
+            ("Bash", "npx " + D),
+            ("Bash", "pnpm exec " + D),
+            ("Bash", "uv run cargo run -- click 1 2"),
+            ("Bash", "uv --directory . run " + D),  # 下位コマンドの前の値つきのオプション
+            ("Bash", "npm --prefix x exec " + D),
+            ("Bash", "npm x " + D),  # npm exec の別名
+            ("PowerShell", "wt " + W),
+            ("PowerShell", "wt -w 0 nt " + W),
+            ("Bash", "uv run cp " + E + " dist/"),  # ai-cu のパスはどこにあっても起動と読む (厳しくなる側)
+            ("Bash", "pnpm exec cp " + E + " dist/"),
+            # コードの文字列の実行器 (本文に ai-cu の名前があれば止める。読み取りの文字列も)
+            ("Bash", "node -e \"require('child_process').execSync('" + D + "')\""),
+            ("Bash", "perl -e 'system(\"" + D + "\")'"),
+            ("Bash", "python -c \"import os; os.system('" + D + "')\""),
+            ("Bash", "node -e \"console.log('ai-cu')\""),
+            # 短いオプションの塊と --eval= の形
+            ("Bash", "node -pe \"require('child_process').execSync('" + D + "')\""),
+            ("Bash", "node --eval=\"require('child_process').execSync('" + D + "')\""),
+            ("Bash", "perl -le 'system(\"" + D + "\")'"),
+            ("Bash", "python -Ic \"import os; os.system('" + D + "')\""),
+            # 値を取る字の後ろの字は値 (塊を getopt の順に読む)。値の後ろの -c / -e は見る
+            ("Bash", "python -Wignore -c \"import os; os.system('" + D + "')\""),
+            ("Bash", "node -r x -e \"x('" + D + "')\""),
+            ("Bash", "node --require x -e \"x('" + D + "')\""),
+            # 道具の後ろのコードの実行器も読む頭 (_reads_command)
+            ("Bash", "uv run node -e \"require('child_process').execSync('ai-cu click 1 2')\""),
+            # 値の表は実行器ごと (perl・ruby の -W は値を取らない。php -d・ruby -I・node -C は値を取る)
+            ("Bash", "perl -W -e 'system(\"" + D + "\")'"),
+            ("Bash", "ruby -W -e 'system(\"" + D + "\")'"),
+            ("Bash", "ruby -I lib -e 'system(\"" + D + "\")'"),
+            ("Bash", "php -d x=1 -r 'system(\"" + D + "\");'"),
+            ("Bash", "node -C dev -e \"require('child_process').execSync('" + D + "')\""),
+            # 標準入力のスクリプト `-` で例外にならない (例外で通すと後ろの段の起動まで通る)
+            ("Bash", "python - && " + D),
+            ("Bash", "node - ; " + D),
+            # -EncodedCommand (省略も)。戻せない値は止める
+            ("PowerShell", "pwsh -EncodedCommand " + self.enc(W)),
+            ("PowerShell", "pwsh -enc " + self.enc(W)),
+            ("PowerShell", "powershell -e " + self.enc(W)),
+            ("PowerShell", "powershell -ec " + self.enc(W)),
+            ("Bash", "pwsh -NoProfile -enc " + self.enc(W)),
+            ("PowerShell", "pwsh -enc ###"),
+            ("PowerShell", "pwsh b.ps1 -e prod"),  # 位置で渡すスクリプトの引数の -e も読む (厳しくなる側)
+            ("PowerShell", "pwsh --enc " + self.enc(W)),  # PowerShell は - を 2 つ重ねた形も受ける
+            ("PowerShell", "pwsh \u2013enc " + self.enc(W)),
+            # 深さの上限の -EncodedCommand は中身を読めないので止める
+            ("Bash", "bash -c \"bash -c 'pwsh -enc " + self.enc("echo hi") + "'\""),
+            # 道具の後ろの launcher と、コマンドの行を 1 語で渡す形
+            ("Bash", "uv run env -S '" + D + "'"),
+            ("Bash", "uv run timeout 5 env -S '" + D + "'"),
+            ("Bash", "uv run env -S ai-cu\\_click\\_1\\_2"),  # 空白の無い値は launcher からの読み直しだけが拾う
+            ("Bash", "npx timeout 5 env -S ai-cu\\_click"),
+            ("Bash", "uv run --with sudo -u cargo run -- click 1 2"),  # 値の語の launcher の後ろも読み落とさない
+            ("Bash", "npm exec -c '" + D + "'"),
+            ("Bash", "yarn exec 'ai-cu click 1 2'"),
+            # xargs の長い形の省略
+            ("Bash", "echo click | xargs --repl=SHOT " + E + " SHOT"),
+            ("Bash", "echo 1 | xargs --delim x " + E + " click"),
+            # 見つけたファイルをパスつきで起動する形
+            ("Bash", "find target -name ai-cu.exe -execdir ./{} click 1 2 \\;"),
+        ], True)
+        self.assertIsNotNone(g.decide(event("eval " + D), environ={}))
+
+    def test_xargs_replace_opted_in(self):
+        # release のパスでも、置き換えの字のある xargs の起動は止める (読み取りの字が click に替わりうる)
+        self.check([
+            ("Bash", "echo click | xargs -I SHOT target/release/ai-cu.exe SHOT"),
+            ("Bash", "echo click | xargs -0I SHOT target/release/ai-cu.exe SHOT"),
+        ], True, self.OPTED)
+
+    def test_still_denied_opted_in(self):
+        self.check([
+            # release のパスでも、標準入力でサブコマンドが決まる xargs は止める (config set になりうる)
+            ("Bash", "echo shot | xargs target/release/ai-cu.exe"),
+            # start の段は、release の読み取りでも止める (D-051 の止めたままの形)
+            ("PowerShell", 'start target\\release\\ai-cu.exe -ArgumentList "shot"'),
+            # コードの文字列の実行器の段も、release の読み取りでも止める
+            ("Bash", "node -e \"require('child_process').execSync('target/release/ai-cu.exe shot')\""),
+        ], True, self.OPTED)
+
+    def test_allowed_opted_in(self):
+        # 手動確認の MCP の客 (D-055) の形: -W の値の字 (c を含む) を -c と読まない
+        self.check([
+            ("Bash", "python -Wignore::ResourceWarning docs/manual-check/mcp_client.py target/release/ai-cu.exe mcp"),
+            ("Bash", "python -X utf8 docs/manual-check/mcp_client.py target/release/ai-cu.exe mcp"),
+        ], False, self.OPTED)
+
+    def test_allowed(self):
+        E = self.EXE
+        self.check([
+            ("Bash", "eval echo hi"),
+            ("Bash", 'eval "$(ssh-agent -s)"'),
+            ("PowerShell", ". ./profile.ps1"),
+            ("Bash", "source .venv/bin/activate && " + E + " shot"),
+            ("Bash", "bash -lc 'echo hi'"),
+            ("Bash", E + " click --dry-run 1 2"),
+            ("Bash", E + " --dry-run type -- x"),
+            ("Bash", "/usr/bin/env python3 x.py"),
+            ("PowerShell", "start notepad"),
+            ("Bash", "echo x | xargs " + E + " shot"),
+            ("Bash", "git ls-files | xargs grep foo"),
+            ("Bash", "echo x | xargs " + E + " --dry-run"),
+            ("Bash", "xargs bash -c '" + E + " shot'"),  # 足した語はシェルの中身に入らない
+            ("Bash", "env -u start " + E + " shot"),  # launcher の値の語は前置きの launcher でない
+            ("Bash", "echo x | xargs $X shot"),
+            ("Bash", "echo x | xargs $X --dry-run"),
+            ("Bash", "git ls-files | xargs $(which wc)"),  # 字面の名前を引くだけの置き換え
+            ("Bash", "find . -name '*.rs' -exec grep -l foo {} \\;"),
+            ("Bash", "find . -name x -exec " + E + " shot \\;"),
+            ("Bash", "find target -name ai-cu.exe -exec ls -l {} \\;"),
+            ("Bash", "env -S 'echo hi'"),
+            ("Bash", "uv run pytest"),
+            ("Bash", "uv --directory . run pytest"),
+            ("Bash", "npm run build"),
+            ("Bash", "npx prettier --check ."),
+            ("Bash", 'node -e "console.log(1)"'),
+            ("PowerShell", "pwsh -enc " + self.enc("echo hi")),
+            # -Command / -File の後ろの -e は -EncodedCommand でない (コマンドかスクリプトの引数)
+            ("PowerShell", "pwsh -File build.ps1 -e prod"),
+            ("PowerShell", "pwsh -NoProfile -Command git grep -e ab"),
+            # コードの実行器のオプションはスクリプトのパスと -m の前だけ見る (スクリプトの引数の ai-cu のフォルダは D-192)
+            ("Bash", "python c.py -c C:/src/ai-cu"),
+            ("Bash", "node s.js -e C:/src/ai-cu"),
+            ("Bash", "python -m mod -c C:/src/ai-cu"),
+            ("Bash", "node -r ts-node/register s.ts -e C:/src/ai-cu"),
+        ], False)
+
+    def test_stays_fast(self):
+        D = self.D
+        for make, n in (
+            (lambda k: "xargs " * k + D, 4000),
+            (lambda k: "start " * k + D, 4000),
+            (lambda k: "env -u A " * k + "-S '" + D + "'", 3000),
+            (lambda k: "find . -exec echo {} \\; " * k + "-exec " + D + " \\;", 1500),
+            (lambda k: "find . -exec echo {} + " * k + "-exec " + D + " \\;", 1500),
+            (lambda k: "uv run --with x " * k + D, 3000),
+            (lambda k: "eval " * k + D, 40000),
         ):
             with self.subTest(head=make(1)[:12]):
                 self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
