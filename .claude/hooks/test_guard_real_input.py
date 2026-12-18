@@ -1,5 +1,6 @@
 """guard_real_input.py のテスト。実行: python .claude/hooks/test_guard_real_input.py"""
 
+import base64
 import json
 import os
 import re
@@ -2019,6 +2020,10 @@ class EvalLaunchers(unittest.TestCase):
     EXE = "target/debug/ai-cu.exe"
     OPTED = {g.OPT_IN_ENV: "1"}
 
+    @staticmethod
+    def enc(cmd):
+        return base64.b64encode(cmd.encode("utf-16-le")).decode("ascii")
+
     def check(self, cases, denied, environ=None):
         for tool, cmd in cases:
             with self.subTest(tool=tool, cmd=cmd):
@@ -2119,6 +2124,7 @@ class EvalLaunchers(unittest.TestCase):
             # `{} +` の終わりの後ろの -exec も読む
             ("Bash", "find . -exec echo {} + -exec " + D + " \\;"),
             ("Bash", "find . -exec echo {} + -o -exec " + D + " +"),
+            ("Bash", "find . -exec " + E + " --config _ + click 1 2 \\;"),  # 字面の `_ +` は終わりでない
             # 見つけたファイルそのものの起動
             ("Bash", "find target -name ai-cu.exe -exec {} click 1 2 \\;"),
             ("Bash", "find target/debug/ai-cu.exe -execdir '{}' click 1 2 ';'"),
@@ -2130,6 +2136,59 @@ class EvalLaunchers(unittest.TestCase):
             ("Bash", "env --split '" + D + "'"),
             # 値を取らない sudo -E の後ろの起動先は読む
             ("Bash", "sudo -E " + D),
+            # 読む頭を足しても、launcher の後ろの目印つきの語の読み飛ばし (_is_known_head) は変えない
+            ("Bash", 'timeout "$(pwd)/node" ' + D),
+            ("Bash", 'timeout "$(pwd)/find" ' + D),
+            ("Bash", 'timeout "$(pwd)/uv" ' + D),
+            ("Bash", 'time "$(pwd)/uv" run ' + D),  # 目印つきの語は段の頭になり、basename で新しい頭の分岐に入る
+            # 後ろからコマンドを走らせる道具
+            ("Bash", "uv run " + D),
+            ("Bash", "uv run --with x " + D),
+            ("Bash", "poetry run " + D),
+            ("Bash", "conda run -n e " + D),
+            ("Bash", "npx " + D),
+            ("Bash", "pnpm exec " + D),
+            ("Bash", "uv run cargo run -- click 1 2"),
+            ("Bash", "uv --directory . run " + D),  # 下位コマンドの前の値つきのオプション
+            ("Bash", "npm --prefix x exec " + D),
+            ("Bash", "npm x " + D),  # npm exec の別名
+            ("PowerShell", "wt " + W),
+            ("PowerShell", "wt -w 0 nt " + W),
+            ("Bash", "uv run cp " + E + " dist/"),  # ai-cu のパスはどこにあっても起動と読む (厳しくなる側)
+            ("Bash", "pnpm exec cp " + E + " dist/"),
+            # コードの文字列の実行器 (本文に ai-cu の名前があれば止める。読み取りの文字列も)
+            ("Bash", "node -e \"require('child_process').execSync('" + D + "')\""),
+            ("Bash", "perl -e 'system(\"" + D + "\")'"),
+            ("Bash", "python -c \"import os; os.system('" + D + "')\""),
+            ("Bash", "node -e \"console.log('ai-cu')\""),
+            # 短いオプションの塊と --eval= の形
+            ("Bash", "node -pe \"require('child_process').execSync('" + D + "')\""),
+            ("Bash", "node --eval=\"require('child_process').execSync('" + D + "')\""),
+            ("Bash", "perl -le 'system(\"" + D + "\")'"),
+            ("Bash", "python -Ic \"import os; os.system('" + D + "')\""),
+            # 値を取る字の後ろの字は値 (塊を getopt の順に読む)。値の後ろの -c / -e は見る
+            ("Bash", "python -Wignore -c \"import os; os.system('" + D + "')\""),
+            ("Bash", "node -r x -e \"x('" + D + "')\""),
+            ("Bash", "node --require x -e \"x('" + D + "')\""),
+            # 道具の後ろのコードの実行器も読む頭 (_reads_command)
+            ("Bash", "uv run node -e \"require('child_process').execSync('ai-cu click 1 2')\""),
+            # 値の表は実行器ごと (perl・ruby の -W は値を取らない。php -d・ruby -I・node -C は値を取る)
+            ("Bash", "perl -W -e 'system(\"" + D + "\")'"),
+            ("Bash", "ruby -W -e 'system(\"" + D + "\")'"),
+            ("Bash", "ruby -I lib -e 'system(\"" + D + "\")'"),
+            ("Bash", "php -d x=1 -r 'system(\"" + D + "\");'"),
+            ("Bash", "node -C dev -e \"require('child_process').execSync('" + D + "')\""),
+            # 標準入力のスクリプト `-` で例外にならない (例外で通すと後ろの段の起動まで通る)
+            ("Bash", "python - && " + D),
+            ("Bash", "node - ; " + D),
+            # -EncodedCommand (省略も)。戻せない値は止める
+            ("PowerShell", "pwsh -EncodedCommand " + self.enc(W)),
+            ("PowerShell", "pwsh -enc " + self.enc(W)),
+            ("PowerShell", "powershell -e " + self.enc(W)),
+            ("PowerShell", "powershell -ec " + self.enc(W)),
+            ("Bash", "pwsh -NoProfile -enc " + self.enc(W)),
+            ("PowerShell", "pwsh -enc ###"),
+            ("PowerShell", "pwsh b.ps1 -e prod"),  # 位置で渡すスクリプトの引数の -e も読む (厳しくなる側)
         ], True)
         self.assertIsNotNone(g.decide(event("eval " + D), environ={}))
 
@@ -2146,7 +2205,16 @@ class EvalLaunchers(unittest.TestCase):
             ("Bash", "echo shot | xargs target/release/ai-cu.exe"),
             # start の段は、release の読み取りでも止める (D-051 の止めたままの形)
             ("PowerShell", 'start target\\release\\ai-cu.exe -ArgumentList "shot"'),
+            # コードの文字列の実行器の段も、release の読み取りでも止める
+            ("Bash", "node -e \"require('child_process').execSync('target/release/ai-cu.exe shot')\""),
         ], True, self.OPTED)
+
+    def test_allowed_opted_in(self):
+        # 手動確認の MCP の客 (D-055) の形: -W の値の字 (c を含む) を -c と読まない
+        self.check([
+            ("Bash", "python -Wignore::ResourceWarning docs/manual-check/mcp_client.py target/release/ai-cu.exe mcp"),
+            ("Bash", "python -X utf8 docs/manual-check/mcp_client.py target/release/ai-cu.exe mcp"),
+        ], False, self.OPTED)
 
     def test_allowed(self):
         E = self.EXE
@@ -2172,6 +2240,20 @@ class EvalLaunchers(unittest.TestCase):
             ("Bash", "find . -name x -exec " + E + " shot \\;"),
             ("Bash", "find target -name ai-cu.exe -exec ls -l {} \\;"),
             ("Bash", "env -S 'echo hi'"),
+            ("Bash", "uv run pytest"),
+            ("Bash", "uv --directory . run pytest"),
+            ("Bash", "npm run build"),
+            ("Bash", "npx prettier --check ."),
+            ("Bash", 'node -e "console.log(1)"'),
+            ("PowerShell", "pwsh -enc " + self.enc("echo hi")),
+            # -Command / -File の後ろの -e は -EncodedCommand でない (コマンドかスクリプトの引数)
+            ("PowerShell", "pwsh -File build.ps1 -e prod"),
+            ("PowerShell", "pwsh -NoProfile -Command git grep -e ab"),
+            # コードの実行器のオプションはスクリプトのパスと -m の前だけ見る (スクリプトの引数の ai-cu のフォルダは D-192)
+            ("Bash", "python c.py -c C:/src/ai-cu"),
+            ("Bash", "node s.js -e C:/src/ai-cu"),
+            ("Bash", "python -m mod -c C:/src/ai-cu"),
+            ("Bash", "node -r ts-node/register s.ts -e C:/src/ai-cu"),
         ], False)
 
     def test_stays_fast(self):
@@ -2181,6 +2263,7 @@ class EvalLaunchers(unittest.TestCase):
             (lambda k: "start " * k + D, 4000),
             (lambda k: "env -u A " * k + "-S '" + D + "'", 3000),
             (lambda k: "find . -exec echo {} \\; " * k + "-exec " + D + " \\;", 1500),
+            (lambda k: "uv run --with x " * k + D, 3000),
             (lambda k: "eval " * k + D, 40000),
         ):
             with self.subTest(head=make(1)[:12]):

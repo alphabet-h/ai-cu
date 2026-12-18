@@ -102,6 +102,7 @@ src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を�
 3. stdout は bytes で書き、reason は ASCII のみ (この PC のコンソールは CP932)
 """
 
+import base64
 import json
 import os
 import re
@@ -184,6 +185,26 @@ FIND_EXEC = {"-exec", "-execdir", "-ok", "-okdir"}
 # _brace_variants の、find の -exec がありうる字の印と、単独の `{` / `}` の語 (D-207)
 FIND_EXEC_WORD = re.compile(r"-(?:exec|ok)", re.I)
 LONE_BRACE = re.compile(r"(?<!\S)[{}](?!\S)")
+# 後ろのどこかの語からコマンドを走らせる道具と、その下位コマンド (None は下位コマンドなし)。オプションの値と起動先を
+# 字面で分けられないので、後ろの読む頭の語 (_reads_command) か変数の語から読み、ai-cu のパスはどこにあっても起動と読む (D-207)
+RUN_WRAPPERS = {
+    "uv": ("run",), "poetry": ("run",), "pipenv": ("run",), "pdm": ("run",), "hatch": ("run",), "conda": ("run",),
+    "pixi": ("run",), "npm": ("exec", "x"), "pnpm": ("exec", "dlx"), "yarn": ("exec", "dlx"),
+    "npx": None, "pnpx": None, "bunx": None, "wt": None,
+}
+# 引数のコードの文字列を走らせる実行器と、そのオプション (長い形か下位コマンドの語, 短い形の字, 次の語を値に取る
+# オプション)。本文のどこかに ai-cu があれば止める (_code_option。D-207)。値の表は実行器ごと: 同じ字でも意味が違う
+# (ruby の -r は値を取り、php の -r はコード。perl・ruby の -W は値を取らない)。表に無い値つきのオプションは、値を
+# スクリプトのパスと読んで打ち切る (止めない側)
+_NODE_VALUES = {"-r", "--require", "--import", "--loader", "-C", "--conditions"}
+CODE_RUNNERS = {
+    "node": ({"--eval", "--print"}, "ep", _NODE_VALUES), "bun": ({"--eval", "--print"}, "ep", _NODE_VALUES),
+    "deno": ({"eval"}, "", set()),
+    "perl": (set(), "eE", set()), "ruby": (set(), "e", {"-I", "-r", "-C"}), "php": (set(), "r", {"-d", "-c", "-z"}),
+    "python": (set(), "c", {"-W", "-X"}), "python3": (set(), "c", {"-W", "-X"}), "py": (set(), "c", {"-W", "-X"}),
+}
+# PowerShell の -EncodedCommand (省略の -e・-ec・-enc なども)。値は UTF-16LE の base64 (D-207)
+ENCODED_OPT = re.compile(r"^[-/](?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)$", re.I)
 # env -S の値の中で語の区切りになるエスケープ (\_ は空白、\t \n \v \f \r も) と、後ろを捨てる \c (D-207)
 ENV_SPLIT_SEP = re.compile(r"\\[_tnvfr]")
 # env の、値の文字列を語に分けてコマンドの頭に置くオプション (env -S '<コマンド>'。D-207)。短い形は、値を取らない
@@ -194,6 +215,9 @@ ENV_SPLIT_SHORT = re.compile(r"^-[i0v]*S(.*)$", re.S)
 # (MSYS が /c に直して渡す) も。PowerShell の -Command の省略は PWSH_COMMAND から組む (片方だけ直して食い違わないように)
 PWSH_COMMAND = r"c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?|commandwithargs|cwa"
 SHELL_CMD_OPT = re.compile(r"^(?:-[A-Za-z]*c|/{1,2}[ck]|[-/](?:" + PWSH_COMMAND + r"))$", re.I)
+# PowerShell の後ろの語を -EncodedCommand として探すのを打ち切るオプション: -Command / -File / -CommandWithArgs
+# (とその省略)。この後ろの語はコマンドかスクリプトの引数 (`pwsh -File b.ps1 -e prod`。D-207)
+PWSH_TAIL_OPT = re.compile(r"^[-/](?:" + PWSH_COMMAND + r"|f(?:i(?:l(?:e)?)?)?)$", re.I)
 # シェルの中身の前で読み飛ばすオプション: -lc、-Command、/c、Git Bash の //c、オプションの終わりの -- と - (D-207)
 SHELL_LEAD_OPT = re.compile(r"^(?:-[A-Za-z]+|/{1,2}[A-Za-z]+|--?)$")
 # スクリプトの実行器。引数のどこかにある ai-cu のパス (手動確認の客 docs/manual-check/mcp_client.py が
@@ -677,7 +701,9 @@ def _before_mark(args):
 
 def _is_known_head(tok):
     """段の頭なら中身を読む語 (ai-cu、cargo、シェル、包み、スクリプトの実行器) か (D-198)。_skip_prefix が launcher の後ろの
-    目印つきの語を頭として止める判定に使う。_segment_head の分岐のうち、後ろの ai-cu を常に読む頭だけの写し。
+    目印つきの語を頭として止める判定に使う。_segment_head の分岐のうち、後ろの ai-cu を常に読む頭だけの写し。find・
+    RUN_WRAPPERS・CODE_RUNNERS (-exec・run・-e が無ければ後ろを読まない頭) はわざと入れない (入れると
+    `timeout "$(pwd)/node" <exe> click 1 2` が通る。それらは _reads_command。D-207)。
     eval は入れない: 組み込みのコマンドで、パスや目印つきの語は eval にならない (入れると `timeout "$(pwd)/eval" 5 <exe> click 1 2` の時間の語を中身と読んで
     通る。D-207)。頭の種類を足すときは両方を直し、テスト test_every_known_head_is_kept にも形を足す。"""
     name = _basename(tok)
@@ -688,6 +714,15 @@ def _is_known_head(tok):
         or name in TEXT_WRAPPERS
         or name in SCRIPT_RUNNERS
     )
+
+
+def _reads_command(tok):
+    """後ろの語をコマンドとして読む頭か: _is_known_head と、find・RUN_WRAPPERS・CODE_RUNNERS (D-207)。RUN_WRAPPERS の後ろの
+    読み直しの始まりを決める。_is_known_head (_skip_prefix が launcher の後ろの目印つきの語を頭として止める判定) には
+    入れない: その頭の分岐は、-exec・run・-e が無ければ後ろの ai-cu を読まないので、今止まる形
+    (`timeout "$(pwd)/node" <exe> click 1 2`) が通るようになる。"""
+    name = _basename(tok)
+    return _is_known_head(tok) or name == "find" or name in RUN_WRAPPERS or name in CODE_RUNNERS
 
 
 def _launcher_name(tok):
@@ -1492,6 +1527,15 @@ def _find_exec_invocations(rest, depth, tool, open_tail):
             if u == ";" or (u == "+" and _unquote(rest[end - 1]) in ("{}", "_")):
                 break
             end += 1
+        if end < len(rest) and _unquote(rest[end - 1]) == "_":
+            # 字面の `_ +` は find の終わりでない: 次の終わりまでを 1 つのコマンドとしても読む (足す読み)
+            far = end + 1
+            while far < len(rest) and not (
+                _unquote(rest[far]).lstrip("\\`") == ";"
+                or (_unquote(rest[far]).lstrip("\\`") == "+" and _unquote(rest[far - 1]) == "{}")
+            ):
+                far += 1
+            found.extend(invocations(" ".join(rest[k + 1:far]), depth + 1, tool, open_tail and far == len(rest)))
         if end > k + 1:
             tail = open_tail and end == len(rest)
             found.extend(invocations(" ".join(rest[k + 1:end]), depth + 1, tool, tail))
@@ -1522,7 +1566,7 @@ def _stdin_var_target(toks, i, var):
 
 def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, depth, tool, open_tail, mode):
     """段の頭の語 toks[i] (basename は head) から読む起動の並び (_segment_invocations の頭の分岐。D-207 で分けた)。
-    頭の種類を足すときは、_is_known_head に入れるか (後ろの ai-cu を常に読む頭だけ) を決める。"""
+    頭の種類を足すときは、_is_known_head に入れるか (後ろの ai-cu を常に読む頭だけ) と _reads_command に入れるかを決める。"""
     found = []
     if BIN_NAME.match(head):
         found.append(("release" if _is_release_path(toks[i]) else "direct", rest))
@@ -1554,20 +1598,95 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
             while tail and _unquote(tail[0]) in ("--", "-"):
                 tail.pop(0)
             found.extend(invocations(" ".join(_payload_word(t, mode) for t in tail), depth + 1, SHELLS[head], open_tail))
+        if SHELLS[head] == "PowerShell":
+            found.extend(_encoded_invocations(rest, depth, open_tail))
     elif head in TEXT_WRAPPERS and _text_mentions_ai_cu(seg):
         found.append(("wrapped", []))
+    elif head in CODE_RUNNERS and _code_option(head, rest) and _text_mentions_ai_cu(seg):
+        found.append(("wrapped", []))  # node -e "…ai-cu…" など、コードの文字列の中の起動 (D-207)
     elif head in SCRIPT_RUNNERS:
         first = relax_first and _plain_prefix(toks, i)
         found.extend(_script_runner_invocations(rest, _runner_relax(idx, relax, first), tool))
     elif head == "find" and depth < 3:
         found.extend(_find_exec_invocations(rest, depth, tool, open_tail))
+    elif head in RUN_WRAPPERS and depth < 3:
+        found.extend(_run_wrapper_invocations(head, rest, depth, tool, open_tail))
     return found
 
 
 def _text_mentions_ai_cu(seg):
-    """段の本文の語の形 (D-201) のどれかに ai-cu の名前があるか。引数を解釈できない包み (TEXT_WRAPPERS と前置きの
-    TEXT_LAUNCHERS) の本文の判定はここ 1 か所 (D-207)。"""
+    """段の本文の語の形 (D-201) のどれかに ai-cu の名前があるか。引数を解釈できない包み (TEXT_WRAPPERS、前置きの
+    TEXT_LAUNCHERS、コードの文字列の CODE_RUNNERS) の本文の判定はここ 1 か所 (D-207)。"""
     return any(AI_CU_IN_TEXT.search(f) for f in _word_forms(seg))
+
+
+def _code_option(head, rest):
+    """引数に、コードの文字列を走らせるオプション (CODE_RUNNERS) があるか (D-207)。長い形は `--eval=…` も、短い形は
+    繋いだ塊 (`-pe`、`-le`、`-Ic`) も読む。下位コマンドの形 (deno eval) は語の一致。実行器のオプションだけを見る:
+    最初の素の語 (スクリプトのパス)、`-` (標準入力のスクリプト)、`--`、`-m` で打ち切り、その実行器の値を取るオプション
+    (CODE_RUNNERS の 3 つ目) の値は読み飛ばす (`python c.py -c <ai-cu という名前のフォルダ>` のスクリプトの引数を読まない。
+    D-165・D-192 の緩めを残す)。"""
+    longs, shorts, values = CODE_RUNNERS[head]
+    k = 0
+    while k < len(rest):
+        u = _unquote(rest[k])
+        if u in longs or (u.startswith("--") and u.split("=", 1)[0] in longs):
+            return True
+        if u in ("-", "--", "-m") or not u.startswith("-"):
+            return False
+        if u[1:2] != "-":  # 短いオプションの塊を getopt の順に読む: 値を取る字の後ろの字はその値 (-Wignore::…、-rts-node)
+            for j, c in enumerate(u[1:], 1):
+                if c in shorts:
+                    return True
+                if "-" + c in values:
+                    if j == len(u) - 1:  # 塊の最後なら値は次の語
+                        k += 1
+                    break
+        elif u in values:
+            k += 1
+        k += 1
+    return False
+
+
+def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
+    """`uv run <コマンド>`、`npx <コマンド>`、`wt <コマンド>` など (RUN_WRAPPERS) の後ろの起動 (D-207)。下位コマンドが要る道具は
+    最初に下位コマンドと同じ字の語の後ろだけを読む (無ければ読まない)。オプションの値と起動先を字面で分けられないので、
+    後ろの最初の読む頭の語 (_reads_command) か変数の語から後ろをコマンドとして読み、ai-cu のパスはどこにあっても起動と
+    読む (スクリプトの実行器の引数と同じ。緩めは当てない)。"""
+    subs = RUN_WRAPPERS[head]
+    args = list(rest)
+    if subs is not None:
+        # 下位コマンドの前に値つきのオプションがありうる (`uv --directory . run …`、`npm --prefix x exec …`) ので、
+        # 最初の素の語でなく、最初に下位コマンドと同じ字の語を探す
+        k = next((j for j, t in enumerate(args) if _unquote(t).lower() in subs), None)
+        if k is None:
+            return []
+        args = args[k + 1:]
+    found = []
+    k = next((j for j, t in enumerate(args) if _reads_command(t) or _var_word(t)), None)
+    if k is not None:
+        found.extend(invocations(" ".join(args[k:]), depth + 1, tool, open_tail))
+    found.extend(_script_runner_invocations(args, False, tool))
+    return found
+
+
+def _encoded_invocations(rest, depth, open_tail):
+    """PowerShell の -EncodedCommand (ENCODED_OPT) の値を UTF-16LE の base64 として戻し、PowerShell のコマンドとして読む。
+    戻せなければ止める (中身が読めない。D-207)。"""
+    found = []
+    for k, t in enumerate(rest[:-1]):
+        if PWSH_TAIL_OPT.match(_unquote(t)):
+            break  # -Command / -File の後ろはコマンドかスクリプトの引数
+        if not ENCODED_OPT.match(_unquote(t)):
+            continue
+        data = re.sub(r"\s", "", _unquote(rest[k + 1]))
+        try:
+            text = base64.b64decode(data + "=" * (-len(data) % 4), validate=True).decode("utf-16-le")
+        except Exception:
+            found.append(("wrapped", []))
+            continue
+        found.extend(invocations(text, depth + 1, "PowerShell", open_tail))
+    return found
 
 
 def _head_position(toks, j):
