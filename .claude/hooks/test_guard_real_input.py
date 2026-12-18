@@ -2523,6 +2523,7 @@ class CodeRunnerOptions(unittest.TestCase):
             "pwsh -NoProfile --command '" + W + "'",
             # 前の --command の語 (値の位置) で、本物の -Command の読みが消えない
             "pwsh -WorkingDirectory --command -Command '" + W + "'",
+            "pwsh -WorkingDirectory --command --command '" + W + "'",
         )] + [("Bash", "bash -o --c -c '" + self.D + "'")], True)
         self.check([("PowerShell", "pwsh --command 'echo hi'")], False)
 
@@ -2536,6 +2537,12 @@ class CodeRunnerOptions(unittest.TestCase):
             "awk 'BEGIN{system(\"" + D + "\")}'",
             "gawk 'BEGIN{\"" + D + "\" | getline}'",
             "mawk '{print | \"" + D + "\"}'",  # system も getline も無いコマンドへの管
+            "awk 'BEGIN{print|\"" + D + "\"}'",  # 空白の無い管
+            "awk 'BEGIN{printf(\"x\")|\"" + D + "\"}'",
+            "awk 'BEGIN{c=\"" + D + "\";print|c}'",
+            "awk 'BEGIN{x=4/2;print|\"" + D + "\"}'",
+            # 値の位置の late head の後ろの late head
+            "uv run --with awk python3.13 -c \"import subprocess;subprocess.run(['target/debug/ai-cu.exe','click'])\"",
             "uvx " + D,
             "pipx run " + D,
             # 語に分かれないコードの文字列: 道具の後ろの「空白を含む語」の読み直しでは起動が見えない
@@ -2560,6 +2567,8 @@ class CodeRunnerOptions(unittest.TestCase):
             "awk -F\"|\" '$2==\"ai-cu\" {print}' x.log",
             "awk 'BEGIN{FS=\"|\"} $2==\"ai-cu\" {print}' x.log",
             "awk -F '|' 'NR>1 && $3==\"ai-cu\" {print $1}' x.log",
+            "awk '/ai-cu|foo/ {print}' x.log",  # 正規表現の | は管でない
+            "awk '$1==\"ai-cu\"||$2==\"x\" {print}' x.log",
             "awk -F, '{print}' x.csv",
             "uvx ruff check",
             "pipx run black .",
@@ -2591,6 +2600,8 @@ class CodeRunnerOptions(unittest.TestCase):
             "node --foo -C dev server -e C:/src/ai-cu",
             "node --foo -rts-node server -e C:/src/ai-cu",
             "perl -I lib x.pl",
+            "perl -MCGI x.pl -e C:/src/ai-cu",  # 繋いだ値の最後の字を、次の語を取る字と読まない
+            "perl -MPOSIX server -e C:/src/ai-cu",
             "node -r ts-node/register s.ts -e C:/src/ai-cu",
             "node --title x app.js -e C:/src/ai-cu",
             "node --foo app.js -e C:/src/ai-cu",  # 表に無いオプションの後ろのスクリプトのパスで打ち切る
@@ -2612,7 +2623,10 @@ class CodeRunnerOptions(unittest.TestCase):
             (lambda k: "node " + "--title x " * k + tail, 3000),
             (lambda k: "awk " * k + "'BEGIN{system(\"" + self.D + "\")}'", 3000),
             (lambda k: "uv run " + "--with x " * k + "python3.13 " + py, 3000),
+            (lambda k: "uv run " + "--with awk " * k + "python3.13 " + py, 3000),
+            (lambda k: "awk '" + "a|\"b\" / " * k + "' ai-cu", 3000),
             (lambda k: "pwsh " + "-NoProfile " * k + "--command '" + self.W + "'", 3000),
+            (lambda k: "pwsh " + "--command " * k + "'" + self.W + "'", 3000),
         ):
             with self.subTest(head=make(1)[:14]):
                 self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
