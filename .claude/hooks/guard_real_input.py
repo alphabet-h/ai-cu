@@ -238,15 +238,14 @@ MODULE_OPT = {"python": "m", "py": "m"}
 SPLIT_VALUES = {"perl": {"I", "M", "m"}, "ruby": {"E"}, "php": {"F"}}
 # 版つきなどの python の名前 (python3、python3.13、pythonw、python3.13t)。_runner_key が python に畳む (D-209)
 PYTHON_NAME = re.compile(r"^pythonw?(?:\d+(?:\.\d+)*)?t?w?$")
-# awk の族と、そのプログラムがコマンドを走らせる印 (system、getline、空白の後ろのコマンドへの管)。プログラムは位置の引数で
-# オプションで見分けられないので、語ごとの形に印があるときだけ本文の ai-cu の名前で止める。管の前に空白を要るのは、
-# 区切りの字の `-F"|"`・`FS="|"` を管と読まないため。空白の無い管 (`print|"cmd"`) は _awk_runs が文字列を除いて見る (D-209)
+# awk の族と、そのプログラムがコマンドを走らせる印 (system、getline、コマンドへの管)。プログラムは位置の引数で
+# オプションで見分けられないので、語ごとに印があるときだけ本文の ai-cu の名前で止める (_awk_runs。D-209)
 AWK_RUNNERS = frozenset({"awk", "gawk", "mawk", "nawk"})
-AWK_EXEC = re.compile(r"system|getline|\s\|&?\s*[\"\w(]")
-AWK_STRING = re.compile(r'"(?:\\.|[^"\\])*"', re.S)
-AWK_STRING_OR_REGEX = re.compile(r'"(?:\\.|[^"\\])*"|/(?:\\.|[^/\\\n])*/', re.S)
-AWK_PIPE_STRING = re.compile(r'(?<!\|)\|&?\s*"')
-AWK_PIPE_NAME = re.compile(r"(?<!\|)\|&?\s*[\w(]")
+AWK_EXEC = re.compile(r"\bsystem\b|\bgetline\b")
+# 管を探す前に除く文字列と正規表現。正規表現の `/` は字の頭か演算子の後ろだけ (割り算の `/` は値の後ろに来る。
+# `x=4/2;print|c;y=1/2` の管を消さない)。先頭の `\\.` は、閉じない引用の後ろの `\"` ごとに末尾まで読み直さないため (二乗)
+AWK_STRING_OR_REGEX = re.compile(r'\\.|"(?:\\.|[^"\\])*"|(?:^|[({,;!~&|=])\s*/(?:\\.|[^/\\\n])*/', re.S)
+AWK_PIPE = re.compile(r'(?<!\|)\|&?\s*["\w(]')
 # D-209 で足した始まり (_late_head の語、PWSH_CMD_OPT の旗) を、前からと後ろからこの数ずつ読む (_end_starts)。1 つだけだと
 # 値の位置の語が後ろの本物を隠し、全部だと二乗になる
 LATE_STARTS = 2
@@ -1772,7 +1771,12 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
             found.extend(_read_after_flag(rest, k, head, mode, depth, open_tail))
         if SHELLS[head] == "PowerShell":
             # -Command の `--` と長いダッシュの綴り (PWSH_CMD_OPT) の後ろからも読む (足す読み。D-209)
-            for k2 in _end_starts(rest, lambda t: PWSH_CMD_OPT.match(_unquote(t))):
+            # 普通の綴り (`-c`) は上の k だけが読む (中身の `git -C <フォルダ>` を旗と読まない)
+            flags, skipped = _end_starts(
+                rest, lambda t: PWSH_CMD_OPT.match(_unquote(t)) and not SHELL_CMD_OPT.match(_unquote(t)))
+            if skipped:
+                found.append(("wrapped", []))
+            for k2 in flags:
                 if k2 != k and rest[k2 + 1:] != payload:
                     found.extend(_read_after_flag(rest, k2, head, mode, depth, open_tail))
             found.extend(_encoded_invocations(rest, depth, open_tail))
@@ -1793,22 +1797,25 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
 
 
 def _end_starts(words, match):
-    """match に当たる語の位置のうち、前から LATE_STARTS 個と後ろから LATE_STARTS 個 (重複なし、前から順。D-209)。"""
+    """match に当たる語の位置のうち、前から LATE_STARTS 個と後ろから LATE_STARTS 個 (重複なし、前から順) と、その間に読まない
+    位置が残り、しかも語に ai-cu の名前があるか (真なら呼び出し側で止める。D-209)。"""
     hits = [j for j, t in enumerate(words) if match(t)]
-    return sorted(set(hits[:LATE_STARTS] + hits[-LATE_STARTS:]))
+    skipped = len(hits) > 2 * LATE_STARTS and _text_mentions_ai_cu(" ".join(words))
+    return sorted(set(hits[:LATE_STARTS] + hits[-LATE_STARTS:])), skipped
 
 
 def _awk_runs(tok):
-    """awk の引数の 1 語に、コマンドを走らせる印があるか (D-209)。語の形のどれかに AWK_EXEC が当たるか、空白の無い管
-    (`print|"cmd"`、`print|c`) がある。空白の無い管は、区切りの字 (`FS="|"`) と正規表現の `|` (`/a|b/`) を除くため、
-    文字列を空にした字で見る。名前への管は正規表現も除いて見る (割り算の `/` で文字列への管を消さないよう分ける)。"""
+    """awk の引数の 1 語に、コマンドを走らせる印があるか (D-209)。語の形のどれかに AWK_EXEC が当たるか、コマンドへの管
+    (`print | "cmd"`、`print|c`) がある。管は、区切りの字 (`FS="|"`) と正規表現の `|` (`/a|b/`) を除くため、文字列と
+    正規表現を空の文字列に替えた字で見る。管は動作の中にしか書けないので、`{` の無い語 (`-F'a|b'`) では見ない。"""
     if any(AWK_EXEC.search(f) for f in _word_forms(tok)):
         return True
+    if "{" not in tok:
+        return False
     s = tok.strip()
     if len(s) > 1 and s[0] == s[-1] and s[0] in "'\"":  # 外の引用符を外す (二重なら中の \" も戻す)
         s = s[1:-1].replace('\\"', '"') if s[0] == '"' else s[1:-1]
-    return bool(AWK_PIPE_STRING.search(AWK_STRING.sub('""', s))
-                or AWK_PIPE_NAME.search(AWK_STRING_OR_REGEX.sub('""', s)))
+    return bool(AWK_PIPE.search(AWK_STRING_OR_REGEX.sub(lambda m: m[0] if m[0][0] == "\\" else '""', s)))
 
 
 def _read_after_flag(rest, k, head, mode, depth, open_tail):
@@ -1822,7 +1829,7 @@ def _read_after_flag(rest, k, head, mode, depth, open_tail):
 
 def _text_mentions_ai_cu(seg):
     """段の本文の語の形 (D-201) のどれかに ai-cu の名前があるか。引数を解釈できない包み (TEXT_WRAPPERS、前置きの
-    TEXT_LAUNCHERS、コードの文字列の CODE_RUNNERS、awk の族 (AWK_RUNNERS。AWK_EXEC が当たる段。D-209)) の本文の判定は
+    TEXT_LAUNCHERS、コードの文字列の CODE_RUNNERS、awk の族 (AWK_RUNNERS。_awk_runs が真の語のある段。D-209)) の本文の判定は
     ここ 1 か所 (D-207)。"""
     return any(AI_CU_IN_TEXT.search(f) for f in _word_forms(seg))
 
@@ -1915,11 +1922,14 @@ def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
     # (`uv run --with a$B cargo …` の始まりが値に移って緩む。語の途中の変数は _script_runner_invocations の側で読む)。
     # _late_head の語 (`uv run python3.13 -c …`) は別の始まりとして足す (値の位置にあっても前の 3 つを動かさない。値の位置の
     # 語の後ろの頭 (`--with awk python3.13 -c …`) も読むよう、前と後ろの数個。D-209)
+    late, skipped = _end_starts(args, _late_head)
+    if skipped:
+        found.append(("wrapped", []))
     starts = {
         next((j for j, t in enumerate(args) if _reads_command(t) or _var_word(t)), None),
         next((j for j, t in enumerate(args) if _reads_command(t)), None),
         next((j for j, t in enumerate(args) if _launcher_name(t)), None),
-        *_end_starts(args, _late_head),
+        *late,
     }
     for k in sorted(s for s in starts if s is not None):
         found.extend(invocations(" ".join(args[k:]), depth + 1, tool, open_tail))

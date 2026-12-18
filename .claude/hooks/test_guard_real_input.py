@@ -2525,7 +2525,10 @@ class CodeRunnerOptions(unittest.TestCase):
             "pwsh -WorkingDirectory --command -Command '" + W + "'",
             "pwsh -WorkingDirectory --command --command '" + W + "'",
         )] + [("Bash", "bash -o --c -c '" + self.D + "'")], True)
-        self.check([("PowerShell", "pwsh --command 'echo hi'")], False)
+        self.check([("PowerShell", "pwsh --command 'echo hi'"),
+                    # 中身の git -C を -Command の旗と読まない
+                    ("PowerShell", "pwsh -Command git -C C:/src/ai-cu log"),
+                    ("Bash", "pwsh -c git -C C:/src/ai-cu status")], False)
 
     def test_runner_names_denied(self):
         D = self.D
@@ -2541,6 +2544,11 @@ class CodeRunnerOptions(unittest.TestCase):
             "awk 'BEGIN{printf(\"x\")|\"" + D + "\"}'",
             "awk 'BEGIN{c=\"" + D + "\";print|c}'",
             "awk 'BEGIN{x=4/2;print|\"" + D + "\"}'",
+            "awk 'BEGIN{c=\"" + D + "\";x=4/2;print|c;y=1/2}'",  # 割り算の / を正規表現と読まない
+            "awk 'BEGIN{print|''\"" + D + "\"}'",
+            "awk 'BEGIN{sys''tem(\"" + D + "\")}'",  # 割った引用は語の形で繋いで読む
+            # 読む始まりの数を超えて並ぶ頭の間に隠れた形
+            "uv run " + "--with awk " * 3 + "python3.13 -c \"import subprocess;subprocess.run(['target/debug/ai-cu.exe'])\" awk awk",
             # 値の位置の late head の後ろの late head
             "uv run --with awk python3.13 -c \"import subprocess;subprocess.run(['target/debug/ai-cu.exe','click'])\"",
             "uvx " + D,
@@ -2568,6 +2576,12 @@ class CodeRunnerOptions(unittest.TestCase):
             "awk 'BEGIN{FS=\"|\"} $2==\"ai-cu\" {print}' x.log",
             "awk -F '|' 'NR>1 && $3==\"ai-cu\" {print $1}' x.log",
             "awk '/ai-cu|foo/ {print}' x.log",  # 正規表現の | は管でない
+            "awk '$1==\"ai-cu\" {print $1 \" | \" $2}' x.log",  # 文字列の中の | も
+            "awk -F\" | \" '$2==\"ai-cu\" {print}' x.md",
+            "awk -F'a|b' '$2==\"ai-cu\" {print}' x.md",
+            "awk 'BEGIN{FS=\" | \"} $2==\"ai-cu\" {print}' x.md",
+            "awk '/foo | bar/ && $2==\"ai-cu\" {print}' x.md",
+            "awk '/filesystem/ && $2==\"ai-cu\"' x.md",
             "awk '$1==\"ai-cu\"||$2==\"x\" {print}' x.log",
             "awk -F, '{print}' x.csv",
             "uvx ruff check",
@@ -2624,7 +2638,9 @@ class CodeRunnerOptions(unittest.TestCase):
             (lambda k: "awk " * k + "'BEGIN{system(\"" + self.D + "\")}'", 3000),
             (lambda k: "uv run " + "--with x " * k + "python3.13 " + py, 3000),
             (lambda k: "uv run " + "--with awk " * k + "python3.13 " + py, 3000),
-            (lambda k: "awk '" + "a|\"b\" / " * k + "' ai-cu", 3000),
+            (lambda k: "awk '{" + "a|\"b\" / " * k + "' ai-cu", 3000),
+            (lambda k: "awk '{\"" + "\\\"" * k + "' ai-cu; " + self.D, 16000),  # 閉じない引用の後ろのエスケープ
+            (lambda k: "awk '{=/" + "\\/" * k + "' ai-cu; " + self.D, 16000),
             (lambda k: "pwsh " + "-NoProfile " * k + "--command '" + self.W + "'", 3000),
             (lambda k: "pwsh " + "--command " * k + "'" + self.W + "'", 3000),
         ):
