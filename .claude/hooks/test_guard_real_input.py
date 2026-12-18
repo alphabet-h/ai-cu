@@ -2198,6 +2198,7 @@ class EvalLaunchers(unittest.TestCase):
             ("Bash", "uv run timeout 5 env -S '" + D + "'"),
             ("Bash", "uv run env -S ai-cu\\_click\\_1\\_2"),  # 空白の無い値は launcher からの読み直しだけが拾う
             ("Bash", "npx timeout 5 env -S ai-cu\\_click"),
+            ("Bash", "uv run --with sudo -u cargo run -- click 1 2"),  # 値の語の launcher の後ろも読み落とさない
             ("Bash", "npm exec -c '" + D + "'"),
             ("Bash", "yarn exec 'ai-cu click 1 2'"),
             # xargs の長い形の省略

@@ -1680,9 +1680,13 @@ def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
             return []
         args = args[k + 1:]
     found = []
-    # launcher (`uv run env -S '…'`、`uv run timeout 5 …`) も読み直しの始まり
-    k = next((j for j, t in enumerate(args) if _reads_command(t) or _var_word(t) or _launcher_name(t)), None)
-    if k is not None:
+    # 最初の読む頭の語か変数の語と、最初の launcher (`uv run env -S '…'`、`uv run timeout 5 …`) の両方から読み直す
+    # (launcher だけにすると、値の語を launcher と読んだとき (`--with sudo -u cargo run …`) 後ろの頭を読み落とす)
+    starts = {
+        next((j for j, t in enumerate(args) if _reads_command(t) or _var_word(t)), None),
+        next((j for j, t in enumerate(args) if _launcher_name(t)), None),
+    }
+    for k in sorted(s for s in starts if s is not None):
         found.extend(invocations(" ".join(args[k:]), depth + 1, tool, open_tail))
     found.extend(_script_runner_invocations(args, False, tool))
     for t in args:
