@@ -12,7 +12,8 @@ ai-cu は本物のマウスとキーボードを動かす。開発中に AI が�
 - `ai-cu` (または `cargo run ...`) の起動のうち、読み取り専用と分かっているサブコマンド
   (READ_ONLY) 以外。未知のサブコマンドは「実入力かもしれない」として止める (fail-safe)
 - `--dry-run` / `--help` / `--version` が最初の `--` より前に付いていれば通す (`--` の後ろは値。D-207)
-- 引数なしの起動は通す (端末が無ければ usage を出して終了する設計。CLAUDE.md 参照)
+- 引数なしの起動は通す (端末が無ければ usage を出して終了する設計。CLAUDE.md 参照)。xargs の後ろは除く
+  (標準入力の語が引数になる。D-207)
 - 上の 2 つは、起動の直後が置き換えやかっこの開きで、サブコマンドが字面で決まっていないときを除く (D-194)
 - `config` は下位コマンドが読み取り (show / path / get / validate / list) のときだけ通す。
   設定ファイルを書き換える下位コマンドは、実機の設定を壊しうるので止める
@@ -24,8 +25,9 @@ ai-cu は本物のマウスとキーボードを動かす。開発中に AI が�
 検証 (fmt、clippy、test、release ビルド、フィクスチャの実機テスト) を通した release ビルド
 `target/release/ai-cu.exe` の起動は、実入力のサブコマンドでも通す。開発中の AI が利用者の代わりに
 手動確認を行うため。`cargo run` とデバッグビルド (`target/debug/...`) は、検証前のコードを実機に
-向けうるので止めたまま。起動先が文字列から分からない形 (`& $exe run ...`、`Start-Process`) も
-止めたまま。実機に触れる一連の確認の前には、利用者の GO を 1 回もらう (CLAUDE.md)。
+向けうるので止めたまま。起動先が文字列から分からない形 (`& $exe run ...`、`Start-Process` と別名の start) も
+止めたまま。xargs の後ろでサブコマンドが字面に無い形と置き換えのオプション (-I) のある形、コードの文字列の実行器
+(node -e、python -c など) の段も、release で読み取りでも止めたまま (D-207)。実機に触れる一連の確認の前には、利用者の GO を 1 回もらう (CLAUDE.md)。
 利用者の実際の設定ファイルが床になり、AI 側から allow を広げる経路は無い (D-010、D-018)。
 
 通すのは、利用者が Claude Code を起動したシェルに環境変数 AI_CU_MANUAL_CHECK (値は空でなければ何でも)
@@ -84,6 +86,12 @@ ai-cu かもしれないと読む。bash のヒアドキュメントがあれば
 ヒアドキュメントの終わりの語は bash と同じく引用符とエスケープを外して読み (`<<'E O'`、`<<E"OF"`)、本文の行を空にして
 終わりの行を残した字も読む。置き換えの中のヒアドキュメントは本文の行を空にした中身を読む。PowerShell のヒアストリング
 (@' … '@、@" … "@) があれば、本文の行を空にした字も読む。道具を問わない (D-206)。
+引数をコマンドとして読み直す頭と前置きも読む: eval はシェルと同じに中身を読み、`.`・source・パスで書いた launcher
+(/usr/bin/env) は launcher と読み、シェルの中身は値を取るオプションの後ろの中身の旗 (`bash -o pipefail -c`) からも読む。
+PowerShell の start は Start-Process と同じに本文の ai-cu を見る。xargs の後ろは、標準入力の語でサブコマンドが決まる
+起動と、置き換えのオプションのある段の起動を止める。find の -exec の後ろ、env の -S の値、uv run・npx・wt などの後ろ、
+PowerShell の -EncodedCommand を戻した字はコマンドとして読み直し、コードの文字列の実行器 (node -e、python -c など) は
+本文の ai-cu の名前で止める。`{}` を中立の語に替えた字も足して読む。安全な印は最初の `--` より前だけ数える (D-207)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -329,6 +337,10 @@ REASON = (
     "earlier statement), and use $( ) instead of backticks; inside bash -c / powershell -Command, "
     "single-quote the payload; put --dry-run/--help before any value that ends with a backslash or "
     "backtick (D-194, D-197). "
+    "--dry-run/--help count only before the first `--`. After xargs, write the subcommand literally and do not use "
+    "-I; after find -exec, do not use {}. "
+    "start (Start-Process) and inline code (node -e, python -c, ...) that mention ai-cu are denied even "
+    "with --dry-run: invoke the ai-cu path directly instead (D-207). "
     "See D-006, D-013 and D-051 in docs/decisions.md."
 ) % (OPT_IN_ENV, ", ".join(sorted(READ_ONLY)), ", ".join(sorted(CONFIG_READ)))
 
