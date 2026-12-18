@@ -2189,6 +2189,22 @@ class EvalLaunchers(unittest.TestCase):
             ("Bash", "pwsh -NoProfile -enc " + self.enc(W)),
             ("PowerShell", "pwsh -enc ###"),
             ("PowerShell", "pwsh b.ps1 -e prod"),  # 位置で渡すスクリプトの引数の -e も読む (厳しくなる側)
+            ("PowerShell", "pwsh --enc " + self.enc(W)),  # PowerShell は - を 2 つ重ねた形も受ける
+            ("PowerShell", "pwsh \u2013enc " + self.enc(W)),
+            # 深さの上限の -EncodedCommand は中身を読めないので止める
+            ("Bash", "bash -c \"bash -c 'pwsh -enc " + self.enc("echo hi") + "'\""),
+            # 道具の後ろの launcher と、コマンドの行を 1 語で渡す形
+            ("Bash", "uv run env -S '" + D + "'"),
+            ("Bash", "uv run timeout 5 env -S '" + D + "'"),
+            ("Bash", "uv run env -S ai-cu\\_click\\_1\\_2"),  # 空白の無い値は launcher からの読み直しだけが拾う
+            ("Bash", "npx timeout 5 env -S ai-cu\\_click"),
+            ("Bash", "npm exec -c '" + D + "'"),
+            ("Bash", "yarn exec 'ai-cu click 1 2'"),
+            # xargs の長い形の省略
+            ("Bash", "echo click | xargs --repl=SHOT " + E + " SHOT"),
+            ("Bash", "echo 1 | xargs --delim x " + E + " click"),
+            # 見つけたファイルをパスつきで起動する形
+            ("Bash", "find target -name ai-cu.exe -execdir ./{} click 1 2 \\;"),
         ], True)
         self.assertIsNotNone(g.decide(event("eval " + D), environ={}))
 
@@ -2263,6 +2279,7 @@ class EvalLaunchers(unittest.TestCase):
             (lambda k: "start " * k + D, 4000),
             (lambda k: "env -u A " * k + "-S '" + D + "'", 3000),
             (lambda k: "find . -exec echo {} \\; " * k + "-exec " + D + " \\;", 1500),
+            (lambda k: "find . -exec echo {} + " * k + "-exec " + D + " \\;", 1500),
             (lambda k: "uv run --with x " * k + D, 3000),
             (lambda k: "eval " * k + D, 40000),
         ):

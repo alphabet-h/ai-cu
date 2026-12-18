@@ -170,7 +170,7 @@ LAUNCHER_ONLY_VALUE_OPTS = {
 }
 # xargs の、標準入力の語で引数の中の字を置き換えるオプション: -I R、-iR (と -i)、BSD の -J R、--replace[=R]。短いオプションの
 # 塊の中の字 (-0I) も (D-207)
-XARGS_REPLACE = re.compile(r"^(?:-[^-]*[IiJ]|--replace(?:=|$))")
+XARGS_REPLACE = re.compile(r"^(?:-[^-]*[IiJ]|--r(?:e(?:p(?:l(?:a(?:c(?:e)?)?)?)?)?)?(?:=|$))")  # 長い形の省略 (--repl) も
 # 引数がコマンドラインそのものになるシェル: 中身を再帰して見る。値は中身を読む道具 (行の継続の読み。D-193)
 SHELLS = {
     "cmd": None, "powershell": "PowerShell", "pwsh": "PowerShell", "invoke-expression": "PowerShell", "iex": "PowerShell",
@@ -212,7 +212,7 @@ CODE_RUNNERS = {
     "python": (set(), "c", {"-W", "-X"}), "python3": (set(), "c", {"-W", "-X"}), "py": (set(), "c", {"-W", "-X"}),
 }
 # PowerShell の -EncodedCommand (省略の -e・-ec・-enc なども)。値は UTF-16LE の base64 (D-207)
-ENCODED_OPT = re.compile(r"^[-/](?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)$", re.I)
+ENCODED_OPT = re.compile(r"^(?:--?|/|[\u2013\u2014\u2015])(?:e|ec|en(?:c(?:o(?:d(?:e(?:d(?:c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)?)?)?)?)?)?)$", re.I)
 # env -S の値の中で語の区切りになるエスケープ (\_ は空白、\t \n \v \f \r も) と、後ろを捨てる \c (D-207)
 ENV_SPLIT_SEP = re.compile(r"\\[_tnvfr]")
 # env の、値の文字列を語に分けてコマンドの頭に置くオプション (env -S '<コマンド>'。D-207)。短い形は、値を取らない
@@ -777,7 +777,11 @@ def _skip_prefix(toks, seen=None):
 def _launcher_value_opt(opt, launcher):
     """引用符を外した語 opt が、launcher (直前の LAUNCHERS の語) の値を取るオプションか (LAUNCHER_VALUE_OPTS、
     LAUNCHER_NAME_OPTS、その launcher の LAUNCHER_ONLY_VALUE_OPTS。D-207)。_skip_prefix と _head_index の判定はここ 1 か所。"""
-    return opt in LAUNCHER_VALUE_OPTS or opt in LAUNCHER_NAME_OPTS or opt in LAUNCHER_ONLY_VALUE_OPTS.get(launcher, ())
+    only = LAUNCHER_ONLY_VALUE_OPTS.get(launcher, ())
+    if opt in LAUNCHER_VALUE_OPTS or opt in LAUNCHER_NAME_OPTS or opt in only:
+        return True
+    # 長い形の省略 (getopt_long は一意な前方を受ける。`xargs --delim x`、`--arg-f f`)
+    return opt.startswith("--") and len(opt) > 3 and any(o.startswith("--") and o.startswith(opt) for o in only)
 
 
 def _launcher_step(toks, i, launcher):
@@ -1540,18 +1544,19 @@ def _find_exec_invocations(rest, depth, tool, open_tail):
                 break
             end += 1
         if end < len(rest) and _unquote(rest[end - 1]) == "_":
-            # 字面の `_ +` は find の終わりでない: 次の終わりまでを 1 つのコマンドとしても読む (足す読み)
+            # 字面の `_ +` は find の終わりでない: 次の終わりまでを 1 つのコマンドとしても読む (足す読み)。次の `_ +` でも
+            # 止める (止めないと `-exec x {} +` の繰り返しで、どの `_ +` からも段の終わりまで読み直して二乗になる)
             far = end + 1
             while far < len(rest) and not (
                 _unquote(rest[far]).lstrip("\\`") == ";"
-                or (_unquote(rest[far]).lstrip("\\`") == "+" and _unquote(rest[far - 1]) == "{}")
+                or (_unquote(rest[far]).lstrip("\\`") == "+" and _unquote(rest[far - 1]) in ("{}", "_"))
             ):
                 far += 1
             found.extend(invocations(" ".join(rest[k + 1:far]), depth + 1, tool, open_tail and far == len(rest)))
         if end > k + 1:
             tail = open_tail and end == len(rest)
             found.extend(invocations(" ".join(rest[k + 1:end]), depth + 1, tool, tail))
-            if "{}" in rest[k + 1] or _unquote(rest[k + 1]) == "_":
+            if "{}" in rest[k + 1] or _unquote(rest[k + 1]).replace("\\", "/").rsplit("/", 1)[-1] == "_":  # `./{}` も
                 # 見つけたファイルそのものを起動する (`find target -name ai-cu.exe -exec {} click 1 2 \\;`): 起動先が
                 # 字面で決まらないので変数の頭として読む
                 found.extend(invocations(" ".join(["$_F"] + list(rest[k + 2:end])), depth + 1, tool, tail))
@@ -1675,10 +1680,17 @@ def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
             return []
         args = args[k + 1:]
     found = []
-    k = next((j for j, t in enumerate(args) if _reads_command(t) or _var_word(t)), None)
+    # launcher (`uv run env -S '…'`、`uv run timeout 5 …`) も読み直しの始まり
+    k = next((j for j, t in enumerate(args) if _reads_command(t) or _var_word(t) or _launcher_name(t)), None)
     if k is not None:
         found.extend(invocations(" ".join(args[k:]), depth + 1, tool, open_tail))
     found.extend(_script_runner_invocations(args, False, tool))
+    for t in args:
+        # コマンドの行を 1 語で渡す形 (`npm exec -c '<exe> click 1 2'`、`yarn exec '…'`): 空白を含み ai-cu の名前がある語は
+        # コマンドとして読み直す
+        u = _unquote(t)
+        if " " in u.strip() and AI_CU_IN_TEXT.search(u):
+            found.extend(invocations(u, depth + 1, tool, open_tail))
     return found
 
 
@@ -1690,6 +1702,9 @@ def _encoded_invocations(rest, depth, open_tail):
         if PWSH_TAIL_OPT.match(_unquote(t)):
             break  # -Command / -File の後ろはコマンドかスクリプトの引数
         if not ENCODED_OPT.match(_unquote(t)):
+            continue
+        if depth + 1 >= 3:  # 深さの上限では中身を読めない。字面に無い中身なので止める側に倒す
+            found.append(("wrapped", []))
             continue
         data = re.sub(r"\s", "", _unquote(rest[k + 1]))
         try:
