@@ -585,7 +585,7 @@ fn schema_element_filter() -> Value {
 
 /// `wait_for` の `timeout_ms` (D-068)
 fn schema_wait_timeout() -> Value {
-    json!({ "type": "integer", "minimum": 0, "maximum": 600000, "description": "待つ上限 (ミリ秒。既定 10000)。クライアントの制限時間より短くする。0 なら 1 回だけ確かめる" })
+    json!({ "type": "integer", "minimum": 0, "maximum": 600000, "description": "待つ上限 (observe なら記録する長さ。ミリ秒。既定 10000)。クライアントの制限時間より短くする。0 なら 1 回だけ確かめる" })
 }
 
 /// `wait_for` の `text` (D-068)
@@ -616,13 +616,18 @@ fn schema_wait_trace() -> Value {
         "maxItems": MAX_TRACE_NAMES,
         "items": { "type": "string", "minLength": 1, "maxLength": MAX_TRACE_NAME_CHARS },
         "description": format!(
-            "待つ間、名前がどれかを含む要素 (大文字小文字を無視) の名前の移り変わりを記録する。確かめるたびに読み ({} 要素まで)、並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す。満たされると waited[].trace、時間切れ (15) なら error.detail.trace。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方を捨てて trace_dropped に数える。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件は途中の名前で満たされない完了の印にする",
+            "待つ間、名前がどれかを含む要素 (大文字小文字を無視) の名前の移り変わりを記録する。確かめるたびに読み ({} 要素まで)、並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す。満たされると waited[].trace、時間切れ (15) なら error.detail.trace。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方を捨てて trace_dropped に数える。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件は途中の名前で満たされない完了の印にする。時間まで記録するだけなら observe: true",
             crate::run::TRACE_READ_LIMIT,
             crate::run::MAX_TRACE_ENTRIES,
             crate::run::MAX_TRACE_ENTRIES_PER_RUN,
             crate::run::MAX_TRACE_CHARS
         ),
     })
+}
+
+/// `wait_for` の `observe` (D-211)。道具の説明は短い句だけにし、細部はここに置く
+fn schema_wait_observe() -> Value {
+    json!({ "type": "boolean", "description": "trace と一緒に使う (既定 false。trace が無ければ invalid_script。element / text / absent / foreground とは使えない)。true なら終わりの条件なしで timeout_ms まで名前の移り変わりを記録し、成功で waited[].trace に返す (状態の変わる時刻を測る)。記録の長さはクライアントの制限時間より短くする。対象の窓を 1 度も読めなければ wait_timeout (unmet の window)。trace の語に合う名前が 1 度も出なければ waited[].note に注意が付く" })
 }
 
 /// 画面の待ち (`wait_stable` と screenshot の settle。D-081) の `stable_ms`。範囲は script の定数から作る (scroll の clicks の上限と同じ流儀)
@@ -740,7 +745,7 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "properties": screenshot_props(Some(t("screenshot"))), "required": ["type", "path"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("focus"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("close"), "process": schema_window(), "title": schema_close_title(), "hwnd": schema_hwnd() }, "required": ["type", "process", "title"] },
-            { "type": "object", "additionalProperties": false, "properties": { "type": t("wait_for"), "process": schema_window(), "title": schema_window_title(), "hwnd": schema_hwnd(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "or_host": schema_wait_or_host(), "trace": schema_wait_trace(), "timeout_ms": schema_wait_timeout() }, "required": ["type", "process"] },
+            { "type": "object", "additionalProperties": false, "properties": { "type": t("wait_for"), "process": schema_window(), "title": schema_window_title(), "hwnd": schema_hwnd(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "or_host": schema_wait_or_host(), "trace": schema_wait_trace(), "observe": schema_wait_observe(), "timeout_ms": schema_wait_timeout() }, "required": ["type", "process"] },
             { "type": "object", "additionalProperties": false, "description": "画面が落ち着くまで待つ (直前のフレームとの差が threshold 以下の比較が stable_ms 続けば満たす)", "properties": { "type": t("wait_stable"), "region": schema_region(), "window": schema_capture_window(), "stable_ms": schema_stable_ms(), "threshold": schema_threshold("直前のフレームとの差 (変わった点の割合) の許容 (既定 0)"), "timeout_ms": schema_screen_timeout(MIN_STABLE_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS) }, "required": ["type"] },
             { "type": "object", "additionalProperties": false, "description": "画面が変わるまで待つ (待ち始めの画像との差が threshold を超えれば満たす)", "properties": { "type": t("wait_change"), "region": schema_region(), "window": schema_capture_window(), "threshold": schema_threshold("待ち始めの画像 (基準) との差 (変わった点の割合) の下限 (既定 0.001)。狭い region ではキャレットの点滅でも超えうる"), "timeout_ms": schema_screen_timeout(1, DEFAULT_WAIT_FOR_TIMEOUT_MS) }, "required": ["type"] },
             { "type": "object", "additionalProperties": false, "description": "窓の大きさを変える (左上は動かさない。前面は変えず入力も送らない。最小化・最大化の窓は断る)。結果の resized[] に実際の frame と client、exact (狙いに届いたか)", "properties": { "type": t("resize"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd(), "width": schema_resize_size("幅"), "height": schema_resize_size("高さ"), "logical": schema_resize_logical(), "area": schema_resize_area() }, "required": ["type", "process", "width", "height"] },
@@ -878,10 +883,10 @@ pub fn tools() -> Vec<Value> {
             "wait_for",
             "条件がそろうまで待つ",
             &format!(
-                "対象のウィンドウ (process、title)、その要素 (element の name / name_exact / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。{CLIPPED_NOTE} (clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。{}。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground。or_host: true も付けると端末が前面でも満たす)。trace で待つ間の名前の移り変わりを返す。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない",
+                "対象のウィンドウ (process、title)、その要素 (element の name / name_exact / type。UI Automation)、または要素の文字列 (text) が出るまで (absent なら消えるまで) 待つ。固定の wait と「撮って見直す」往復の代わりに使う (起動やクリックの後にウィンドウ、ダイアログ、文字列を待つ)。条件は一番細かい指定で決まる (text > element > window)。250 ms ごとに確かめ、timeout_ms (既定 10000) を超えると wait_timeout (何も送っていない。同じ条件で繰り返し待たず、windows / find / text / shot で状態と条件を見直す)。満たされると結果の waited[] に窓と要素 (center はそのまま click に渡せる) が入る。{CLIPPED_NOTE} (clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。{}。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note が付き、次に確かめる道具 (windows / find / text) を示す (UIA に要素を出さないアプリでは、見えている要素も無いと判定されて空振りする)。foreground: true なら対象の窓が前面になるまで待つ (focus が断られて人に前面にしてもらうとき。待つ間は人のマウスで止めない。満たされない段は unmet の foreground。or_host: true も付けると端末が前面でも満たす)。trace で待つ間の名前の移り変わりを返す (observe: true も付けると、条件なしで timeout_ms まで記録して成功で返す)。人の操作を待つ間は、時間切れの後に同じ条件で待ち直してよい (この場合だけ「同じ条件で繰り返し待たない」の例外)。読むだけで何も送らない。撮影の許可が要る。timeout_ms はクライアントの制限時間 (Codex は既定 60 秒) より短くする。shot を付けると、満たされた後に撮る。dry_run なら装置に触れない",
                 crate::elements::wait_matches_note()
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_window_title(), "hwnd": schema_hwnd(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "or_host": schema_wait_or_host(), "trace": schema_wait_trace(), "timeout_ms": schema_wait_timeout() })), "required": ["process"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_window_title(), "hwnd": schema_hwnd(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "or_host": schema_wait_or_host(), "trace": schema_wait_trace(), "observe": schema_wait_observe(), "timeout_ms": schema_wait_timeout() })), "required": ["process"] }),
             read_only(),
         ),
         tool(
@@ -1360,6 +1365,9 @@ struct WaitForArgs {
     /// 待つ間の名前の移り変わりを記録する語 (D-169)
     #[serde(default)]
     trace: Option<Vec<String>>,
+    /// 終わりの条件なしで timeout_ms まで trace を記録する (D-211)。trace が無い・条件との組は script の検査が断る
+    #[serde(default)]
+    observe: bool,
     timeout_ms: Option<u64>,
     shot: Option<ShotArgs>,
     #[serde(default)]
@@ -2407,6 +2415,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         foreground: a.foreground,
                         or_host: a.or_host,
                         trace: a.trace,
+                        observe: a.observe,
                         timeout_ms: a.timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
                         hwnd: a.hwnd,
                     },
@@ -5716,6 +5725,130 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(d.contains("trace で待つ間の名前の移り変わりを返す"), "{d}");
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
+    }
+
+    /// 道具 wait_for の observe (D-211): 終わりの条件なしで timeout_ms まで記録し、成功で waited[0].trace を返す。
+    /// trace 無しは操作列と同じ文で 3。何も送らない。時計は実時間なので、回数は断言しない (D-085)
+    #[test]
+    fn mcp_wait_for_observe_tool_records_and_succeeds() {
+        let dir = unique_temp_dir("mcp-wait-for-observe");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        {
+            let mut w = f.world.borrow_mut();
+            let mut info = crate::testing::window("notepad.exe", "TargetClass");
+            info.hwnd = 0x20;
+            info.title = "a.txt".into();
+            w.top = vec![crate::device::TopWindow {
+                info,
+                rect: Some(crate::geometry::Rect::new(100, 100, 800, 600)),
+                minimized: false,
+            }];
+            w.elements = vec![(
+                0x20,
+                crate::elements::UiElement {
+                    name: "試聴 停止中".into(),
+                    control_type: "text".into(),
+                    automation_id: String::new(),
+                    class: String::new(),
+                    rect: Some(crate::geometry::Rect::new(110, 200, 200, 20)),
+                    enabled: true,
+                    offscreen: false,
+                    clipped: false,
+                    focused: false,
+                    password: false,
+                    toggle: None,
+                    selected: None,
+                    expanded: None,
+                    text: None,
+                },
+            )];
+        }
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        let r = reply(
+            &mut s,
+            &call(
+                1,
+                "wait_for",
+                json!({ "process": "notepad.exe", "trace": ["試聴"], "observe": true, "timeout_ms": 200 }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["ok"], true, "{v}");
+        let w = &v["waited"][0];
+        assert!(w["elapsed_ms"].as_u64().unwrap() >= 200, "{v}");
+        let t = w["trace"].as_array().expect("trace");
+        assert_eq!(t.len(), 1, "{v}");
+        assert_eq!(t[0]["names"], json!(["試聴 停止中"]), "{v}");
+        assert!(w["note"].is_null(), "{v}");
+
+        // trace 無しは形の誤り。文は道具と run の操作列で同じ
+        let bad = json!({ "process": "notepad.exe", "observe": true, "timeout_ms": 0 });
+        let mut action = bad.clone();
+        action["type"] = json!("wait_for");
+        for (id, tool, args) in [
+            (2, "wait_for", bad),
+            (3, "run", json!({ "actions": [action] })),
+        ] {
+            let r = reply(&mut s, &call(id, tool, args));
+            assert_eq!(r["result"]["isError"], true, "{r}");
+            assert_eq!(exit_code(&r), 3, "{r}");
+            assert_eq!(
+                text_json(&r)["issues"][0]["message"],
+                "wait_for の observe は trace と一緒に使う (記録する名前が要る)",
+                "{r}"
+            );
+        }
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// wait_for の observe (D-211) は、道具 wait_for の inputSchema と run の操作列の schema の両方に同じ形であり、
+    /// trace と timeout_ms の説明が案内する。道具の説明は 2048 字の上限に収まる
+    #[test]
+    fn mcp_wait_for_observe_in_schemas() {
+        let list = tools();
+        let tool = |name: &str| list.iter().find(|t| t["name"] == name).unwrap().clone();
+        let wf = tool("run")["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["properties"]["type"]["const"] == "wait_for")
+            .unwrap()
+            .clone();
+        for p in [
+            tool("wait_for")["inputSchema"]["properties"].clone(),
+            wf["properties"].clone(),
+        ] {
+            assert_eq!(p["observe"]["type"], "boolean", "{p}");
+            let d = p["observe"]["description"].as_str().unwrap();
+            for w in [
+                "trace と一緒に使う",
+                "invalid_script",
+                "timeout_ms まで",
+                "waited[].trace",
+                "waited[].note",
+                "wait_timeout",
+                "クライアントの制限時間",
+            ] {
+                assert!(d.contains(w), "{w}: {d}");
+            }
+            let d = p["trace"]["description"].as_str().unwrap();
+            assert!(d.contains("observe: true"), "{d}");
+            let d = p["timeout_ms"]["description"].as_str().unwrap();
+            assert!(d.contains("observe"), "{d}");
+        }
+        assert_eq!(
+            tool("wait_for")["inputSchema"]["properties"]["observe"],
+            wf["properties"]["observe"]
+        );
+        let d = tool("wait_for")["description"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(d.contains("observe: true"), "{d}");
         assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 

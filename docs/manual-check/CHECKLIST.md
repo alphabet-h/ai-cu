@@ -1445,9 +1445,9 @@ target/release/ai-cu.exe run target/manual-check/s41-b.json > target/manual-chec
 
 結果が違ったときは、D-168 の実装を疑う: (a) でカーソルの動いた数が 5 でなければ展開 (`plan::plan` の `Action::Key`) か、束の間の待ちが短すぎてアプリが落としている (`interval_ms` を上げて比べる)、(b) で `keys_sent` が無ければ実行器の `batches_sent` と `with_progress` の `key_repeats` の引き当て、数が目で数えた行と食い違えば `batches_sent` の加算の位置を疑う。
 
-## 42. wait_for の trace (D-169)
+## 42. wait_for の trace と observe (D-169、D-211)
 
-`wait-for --trace` が、待つ間に変わる要素の名前 (メモ帳の状態バーの行と列) の移り変わりを時刻つきで `waited[0].trace` に返すこと、時間切れの 15 でも `error.detail.trace` に件が入ることを確かめる。wait-for は読むだけで、入力はメモ帳への `type` だけ (AI の操作列が送る)。
+`wait-for --trace` が、待つ間に変わる要素の名前 (メモ帳の状態バーの行と列) の移り変わりを時刻つきで `waited[0].trace` に返すこと、時間切れの 15 でも `error.detail.trace` に件が入ること、`--observe` を付けると終わりの条件なしで時間まで記録して成功で返ること (D-211) を確かめる。wait-for は読むだけで、入力はメモ帳への `type` だけ (AI の操作列が送る)。
 基本の層は手順 0 の設定 (allow に notepad) のまま。基本の層の `allow.actions` を書いているなら `wait_for`、`screenshot` (wait_for の撮影の許可。D-153)、`focus`、`type` が並んでいることを `target/release/ai-cu.exe config show` で確かめる (無ければ 4 になる。AI は設定を書き換えず、そのまま記録して止まる)。`AI_CU_MANUAL_CHECK=1` のセッションで、release のパスを文字どおり書き、GO を 1 回もらってから行う。撮影はしない。
 シェルから一手ずつの `type` を打つと前面が端末のままで 7 になるので、先頭に `focus` を置いた操作列のファイルを `run` で送る (手順 41 と同じ形)。
 
@@ -1478,11 +1478,19 @@ target/release/ai-cu.exe wait-for notepad.exe --name ai-cu-no-such-name --trace 
 - [ ] 終了コード `15`、`"code":"wait_timeout"`、`error.detail.unmet` が `element`
 - [ ] `error.detail.trace` に最初の件 (`elapsed_ms` が小さく (最初の判定の読みの時間だけで、0 とは限らない)、`names` に今の列の名前) が入っていて、`trace_dropped` が無い
 
+(c) 時間まで記録して成功で返る (observe): AI が次を打ち、人は何もしない。
+
+```
+target/release/ai-cu.exe wait-for notepad.exe --trace 列 --observe --timeout-ms 2000
+```
+- [ ] 終了コード `0`、`waited[0].elapsed_ms` が 2000 以上
+- [ ] `waited[0].trace` に今の列の名前の件があり、`waited[0].note` が無い
+
 後片付け: 人がメモ帳を保存せずに閉じる。
 
-記録する値: 使った release の版 (`target/release/ai-cu.exe --version`)、準備の `find` で見た状態バーの名前、各コマンドの終了コードと出力の JSON、(a) の `trace` の件の数と `elapsed_ms` の並び。「実施の記録」の節のとおり、手元に日付つきで書く。
+記録する値: 使った release の版 (`target/release/ai-cu.exe --version`)、準備の `find` で見た状態バーの名前、各コマンドの終了コードと出力の JSON、(a) の `trace` の件の数と `elapsed_ms` の並び、(c) の `waited[0]` の `elapsed_ms` と `checks`。「実施の記録」の節のとおり、手元に日付つきで書く。
 
-結果が違ったときは、(a) で wait-for が 15 になり、`error.detail.trace` の最後の件の `names` に打ち終えた列が見えていて `run` が数秒で終わっていれば、まず渡した `--name` の語がその名前に含まれているかを見る。含まれていなければ語の書き方が今のメモ帳と違う (準備の `find` の名前から語を取り直して打ち直す)。含まれているのに 15 なら終わりの条件の照合 (`ElementQuery` の `name` の部分一致、`matches_except_focus`) を疑う。それ以外は D-169 の実装を疑う: (a) で件が 1 つだけなら記録の判定 (`NameTrace::push` の前の件との比較) か、読みの名前の照合 (`ElementQuery` の `name_any`)、題名が入っていれば窓の根の除外 (`names_only`) と `trace_read` の題名・タイトルバーの除外、(a) で wait-for が 15 になり `run` が約 20 秒待っていれば wait_for が入力の錠を取っていないかを疑い、(b) で `error.detail.trace` が無ければ 15 の detail に記録を足す所 (`finish_trace`) を疑う。
+結果が違ったときは、(a) で wait-for が 15 になり、`error.detail.trace` の最後の件の `names` に打ち終えた列が見えていて `run` が数秒で終わっていれば、まず渡した `--name` の語がその名前に含まれているかを見る。含まれていなければ語の書き方が今のメモ帳と違う (準備の `find` の名前から語を取り直して打ち直す)。含まれているのに 15 なら終わりの条件の照合 (`ElementQuery` の `name` の部分一致、`matches_except_focus`) を疑う。それ以外は D-169 の実装を疑う: (a) で件が 1 つだけなら記録の判定 (`NameTrace::push` の前の件との比較) か、読みの名前の照合 (`ElementQuery` の `name_any`)、題名が入っていれば窓の根の除外 (`names_only`) と `trace_read` の題名・タイトルバーの除外、(a) で wait-for が 15 になり `run` が約 20 秒待っていれば wait_for が入力の錠を取っていないかを疑い、(b) で `error.detail.trace` が無ければ 15 の detail に記録を足す所 (`finish_trace`) を疑う。(c) は D-211 の実装を疑う: 15 なら窓を読めた印 (`NameTrace` の `read_once`) か `wait_for_loop` の observe の判定、2000 ms より早く返れば同じ判定の時間の条件、`note` が付けば名前が出た印 (`named_once`) か語の照合 (`ElementQuery` の `name_any`)。
 
 ## 43. 窓の最小化 (minimize、D-182)
 

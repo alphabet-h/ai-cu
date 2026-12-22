@@ -222,11 +222,12 @@ impl ShotWindow {
 
 /// `wait_for` が満たされた記録 (D-068)。`window` と `element` は無ければキーごと省く (null は出さない)。
 /// `window` は満たされたときに見ていたウィンドウ (`absent` でウィンドウ自身が消えたなら無し)、`element` は
-/// 要素か文字列の条件が「ある」で満たされたときの要素 (`center` つき。文字列は入れない)
+/// 要素か文字列の条件が「ある」で満たされたときの要素 (`center` つき。文字列は入れない)。
+/// `observe` (D-211) では、`window` は最後の確かめで見たウィンドウ (そのとき無ければ無し) で、`element` は無い
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WaitInfo {
     pub action_index: usize,
-    /// 待ち始めてから満たされるまで (ミリ秒)
+    /// 待ち始めてから満たされるまで (ミリ秒)。`observe` では記録した長さ (`timeout_ms` 以上。D-211)
     pub elapsed_ms: u64,
     /// 確かめた回数 (最初の判定を含む)
     pub checks: usize,
@@ -241,7 +242,8 @@ pub struct WaitInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub element: Option<serde_json::Value>,
     /// `absent` が最初の判定で満たされたときの注意 (`timeout_ms` 0 は除く。D-070)。最初の確認で既に無かったことと、
-    /// 次に確かめる道具 (windows / find / text) を書く。無ければキーごと省く
+    /// 次に確かめる道具 (windows / find / text) を書く。`or_host` が起動した側の前面で満たされたとき (D-199) と、
+    /// `observe` で語に合う名前が 1 度も出なかったとき (D-211) にも付く。無ければキーごと省く
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
     /// `wait_for` の `trace` の記録 (待つ間の名前の移り変わり。D-169)。trace の無い待ちと画面の待ちでは省く
@@ -274,6 +276,10 @@ pub enum WaitFront {
 /// `or_host` の待ちが起動した側の前面で満たされたときの `waited[].note` (D-199)。`ok: true` を「対象が前面になった」と
 /// 読み違えないように、対象は前面でないことと次の手 (focus は人の操作の直後を断る) を書く
 pub(crate) const HOST_FRONT_NOTE: &str = "前面は ai-cu を起動した側の端末で、対象の窓は前面でない。対象を前面にするには focus を使う (人の操作の直後は user_active で断られるので、数秒空ける)";
+
+/// `observe` の待ちで、`trace` の語に合う名前が 1 度も出なかったときの `waited[].note` (D-211)。成功のまま返すので、
+/// 語の書き間違いや UI Automation に要素を出さないアプリを「出なかった」と読み違えないように、確かめ方を書く
+pub(crate) const OBSERVE_NO_NAMES_NOTE: &str = "trace の語を名前に含む要素は、どの回の読みにも出なかった (窓の題名と同じ名前とタイトルバーは数えない)。find で今の名前を確かめる。UI Automation に要素を出さないアプリでは、画面に見えていても出ない";
 
 /// 前面の窓 `fg` が ai-cu を起動した側 (`host_pids`。D-055) の窓か。pid が 0 (前面が読めない、システムの窓) は数えない。
 /// wait_for の `or_host` の判定 (D-199)、focus の補助の起動と断りの分類、restore の前面の条件と `foreground_is_host`、
@@ -371,8 +377,13 @@ impl TraceEntry {
 
 /// 1 つの `wait_for` の `trace` の記録 (D-169)。件の数が `entry_cap` を超えるか、名前の文字数の合計が `char_cap` を
 /// 超える間、古い方から捨てて `dropped` に数える (足したばかりの件も、収まらなければ捨てる)。「前の件と同じか」は
-/// 捨てた後も最後に読んだ件 (`last`) と比べる
+/// 捨てた後も最後に読んだ件 (`last`) と比べる。`read_once` と `named_once` は、足さなかった読みと捨てた件も含む
+/// すべての読みから決まる (observe の成否と note が予算に依らないように。D-211)
 struct NameTrace {
+    /// 窓を読めた (`window_missing` でない) 読みが 1 度でもあったか (D-211。件が捨てられても残る)
+    read_once: bool,
+    /// 名前が 1 つでもあった読みが 1 度でもあったか (D-211。件が捨てられても残る)
+    named_once: bool,
     entries: std::collections::VecDeque<TraceEntry>,
     chars: usize,
     char_cap: usize,
@@ -384,6 +395,8 @@ struct NameTrace {
 impl NameTrace {
     fn new(char_cap: usize, entry_cap: usize) -> NameTrace {
         NameTrace {
+            read_once: false,
+            named_once: false,
             entries: std::collections::VecDeque::new(),
             chars: 0,
             char_cap,
@@ -394,6 +407,8 @@ impl NameTrace {
     }
 
     fn push(&mut self, e: TraceEntry) {
+        self.read_once |= !e.window_missing;
+        self.named_once |= !e.names.is_empty();
         if self.last.as_ref().is_some_and(|l| l.same_reading(&e)) {
             return;
         }
@@ -1966,6 +1981,8 @@ struct WaitSpec<'a> {
     or_host: bool,
     /// 待つ間、名前がどれかを含む要素の名前の移り変わりを記録する (D-169)
     trace: Option<&'a [String]>,
+    /// 終わりの条件なしで `timeout_ms` まで `trace` を記録し、成功で返す (D-211)
+    observe: bool,
     timeout_ms: u64,
 }
 
@@ -2001,6 +2018,9 @@ impl WaitSpec<'_> {
         }
         if let Some(t) = self.trace {
             s.push_str(&format!(", trace={t:?}"));
+        }
+        if self.observe {
+            s.push_str(", observe=true");
         }
         s.push_str(&format!(", absent={}", self.absent));
         s
@@ -2712,6 +2732,7 @@ impl Executor<'_> {
                         foreground,
                         or_host,
                         trace,
+                        observe,
                         timeout_ms,
                     } => {
                         let spec = WaitSpec {
@@ -2724,6 +2745,7 @@ impl Executor<'_> {
                             foreground: *foreground,
                             or_host: *or_host,
                             trace: trace.as_deref(),
+                            observe: *observe,
                             timeout_ms: *timeout_ms,
                         };
                         self.wait_for(i, &spec, state, ctx).map_err(|e| e.at(i))?;
@@ -4207,7 +4229,9 @@ impl Executor<'_> {
     /// 返る前にマウスの見張りの基準を外す。次の `check_user_mouse` (続く操作、失敗の撮影) が今のカーソルから見張りを
     /// 始め直す (監視なしで始めた枝。D-167)。
     /// `trace` があれば、各回の判定の後に名前だけを 1 回読み (`trace_read`)、変わった回だけ件を足して、満たされたら
-    /// `waited[].trace`、15 なら `error.detail.trace` に返す (他の失敗では返さない。D-169)
+    /// `waited[].trace`、15 なら `error.detail.trace` に返す (他の失敗では返さない。D-169)。
+    /// `observe` なら終わりの条件を持たず、`timeout_ms` まで記録を続けて成功で返す。途中や最後で窓が無くなっても
+    /// 続け、窓を 1 度も読めなかったときだけ 15 (D-211)
     fn wait_for(
         &mut self,
         i: usize,
@@ -4243,13 +4267,22 @@ impl Executor<'_> {
             let obs = self.observe_wait(spec, ctx)?;
             checks += 1;
             let now = self.clock.now_ms();
+            let elapsed = now.saturating_sub(start);
             // 条件の判定の後に、同じ窓を名前だけ 1 回読む (条件の読みとは別の読み。D-169)
             if let (Some(names), Some(t)) = (spec.trace, trace.as_mut()) {
                 let mut e = self.trace_read(names, spec, &obs, ctx)?;
-                e.elapsed_ms = now.saturating_sub(start);
+                e.elapsed_ms = elapsed;
                 t.push(e);
             }
-            if obs.present != spec.absent {
+            // observe は終わりの条件を持たず、時間が来たときに窓を 1 度でも読めていれば満たす。1 度も読めなければ
+            // 下の 15 に落ちる (実行ファイル名の書き間違いを「変化なしの成功」にしない。D-211)
+            let met = if spec.observe {
+                elapsed >= spec.timeout_ms && trace.as_ref().is_some_and(|t| t.read_once)
+            } else {
+                obs.present != spec.absent
+            };
+            if met {
+                let nameless = spec.observe && trace.as_ref().is_some_and(|t| !t.named_once);
                 let (trace, trace_dropped) = finish_trace(trace.take(), ctx);
                 // 要素だけの条件が「ある」で満たされた回だけ、合う要素を数える (D-195)。数える読みを打つのは、
                 // 判定の読みが飛ばした要素を持たず、ほかにも合う要素があるとき (`more`) だけ。判定で
@@ -4267,7 +4300,7 @@ impl Executor<'_> {
                     };
                 ctx.waited.push(WaitInfo {
                     action_index: i,
-                    elapsed_ms: now.saturating_sub(start),
+                    elapsed_ms: elapsed,
                     checks,
                     window: obs.window.as_ref().map(|w| ShotWindow::of(&w.info)),
                     rect: None,
@@ -4283,6 +4316,8 @@ impl Executor<'_> {
                     // or_host が起動した側の前面で満たされたら、対象は前面でないことと次の手 (D-199。absent とは組めない)
                     note: if obs.front == Some(WaitFront::Host) {
                         Some(HOST_FRONT_NOTE)
+                    } else if nameless {
+                        Some(OBSERVE_NO_NAMES_NOTE)
                     } else {
                         (spec.absent && checks == 1 && spec.timeout_ms > 0)
                             .then(|| absent_note(obs.unmet, obs.textless))
@@ -4296,7 +4331,6 @@ impl Executor<'_> {
                 });
                 return Ok(());
             }
-            let elapsed = now.saturating_sub(start);
             if elapsed >= spec.timeout_ms {
                 let last = if obs.unmet == "foreground" {
                     // 窓はあって前面の段で満たされなかった (D-167)
@@ -16546,6 +16580,7 @@ mod tests {
             foreground: false,
             or_host: false,
             trace: Some(&names),
+            observe: false,
             timeout_ms: 5000,
         };
         // 残りが 3 件なら、5 件のうち古い 2 つを捨てる
@@ -16641,6 +16676,199 @@ mod tests {
         let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
         let e = r.unwrap_err();
         assert_eq!(e.kind.exit_code(), 8, "{e}");
+    }
+
+    // --- 時間まで記録するだけの wait_for の observe (D-211) ---
+
+    fn observe_wait_json(timeout_ms: u64) -> String {
+        wait_json(r#","trace":["生成中"],"observe":true"#, timeout_ms)
+    }
+
+    /// observe は窓があってもすぐには満たさず、timeout_ms まで名前の移り変わりを記録して成功で返す。同じ画面で observe を
+    /// 外せば 1 回ですぐ返る。timeout_ms 0 は 1 回だけ読んで成功
+    #[test]
+    fn wait_for_observe_records_until_timeout_and_succeeds() {
+        let observed = || {
+            let mut w = wait_world();
+            w.elements = vec![named("生成中 10%")];
+            w.elements_seq = vec![(2, vec![named("生成中 20%")])];
+            w.shared()
+        };
+        let world = observed();
+        let s = script(&observe_wait_json(1000));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let wi = &report.waited[0];
+        assert_eq!(wi.elapsed_ms, 1000);
+        assert_eq!(wi.checks, 5);
+        assert_eq!(
+            serde_json::to_value(&wi.trace).unwrap(),
+            serde_json::json!([
+                {"elapsed_ms": 0, "names": ["生成中 10%"]},
+                {"elapsed_ms": 500, "names": ["生成中 20%"]},
+            ])
+        );
+        assert_eq!(wi.window.as_ref().map(|w| w.hwnd), Some(0x20));
+        assert_eq!(wi.note, None);
+        assert_eq!(wi.element, None);
+        assert_eq!(wi.matches, None);
+        assert_eq!(wi.front, None);
+        assert_eq!(world.borrow().ui_element_calls, 5, "trace の読みだけ");
+        assert!(world.borrow().sent.is_empty(), "読むだけ");
+        // observe を外すと、窓があるので 1 回ですぐ返る (今までどおり)
+        let world = observed();
+        let s = script(&wait_json(r#","trace":["生成中"]"#, 1000));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        assert_eq!(report.waited[0].checks, 1);
+        assert_eq!(report.waited[0].elapsed_ms, 0);
+        // timeout_ms 0 は 1 回だけ読む
+        let world = observed();
+        let s = script(&observe_wait_json(0));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        assert_eq!(report.waited[0].checks, 1);
+        assert_eq!(report.waited[0].trace.as_ref().map(Vec::len), Some(1));
+    }
+
+    /// 窓を 1 度も読めなければ、「変化なしの成功」にせず今までどおり 15 (unmet は window)
+    #[test]
+    fn wait_for_observe_without_window_times_out() {
+        let mut w = World::new();
+        w.foreground = Some(terminal());
+        let world = w.shared();
+        let s = script(&observe_wait_json(600));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        let d = wait_timeout(&e);
+        assert_eq!(d["unmet"], "window", "{d}");
+        assert_eq!(d["checks"], 4, "{d}");
+        assert_eq!(
+            d["trace"],
+            serde_json::json!([{"elapsed_ms": 0, "names": [], "window_missing": true}])
+        );
+        assert!(e.message.contains(", observe=true"), "{}", e.message);
+        assert!(e.message.contains(NAMED_WINDOW_SCOPE_NOTE), "{}", e.message);
+    }
+
+    /// 1 度でも窓を読めたら、途中で消えて最後まで無くても、時間まで続けて成功。始めに無くて途中で出る形も成功
+    #[test]
+    fn wait_for_observe_keeps_recording_when_window_goes_away() {
+        let s = script(&observe_wait_json(1000));
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 10%")];
+        w.top_seq = vec![(2, Vec::new())];
+        let world = w.shared();
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let wi = &report.waited[0];
+        assert_eq!((wi.elapsed_ms, wi.checks), (1000, 5));
+        assert!(wi.window.is_none(), "最後の確かめで窓が無い");
+        assert_eq!(wi.note, None);
+        assert_eq!(
+            serde_json::to_value(&wi.trace).unwrap(),
+            serde_json::json!([
+                {"elapsed_ms": 0, "names": ["生成中 10%"]},
+                {"elapsed_ms": 500, "names": [], "window_missing": true},
+            ])
+        );
+        let mut w = wait_world();
+        let shown = std::mem::take(&mut w.top);
+        w.elements = vec![named("生成中 10%")];
+        w.top_seq = vec![(2, shown)];
+        let world = w.shared();
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let wi = &report.waited[0];
+        assert_eq!((wi.elapsed_ms, wi.checks), (1000, 5));
+        assert_eq!(wi.window.as_ref().map(|w| w.hwnd), Some(0x20));
+        assert_eq!(
+            serde_json::to_value(&wi.trace).unwrap(),
+            serde_json::json!([
+                {"elapsed_ms": 0, "names": [], "window_missing": true},
+                {"elapsed_ms": 500, "names": ["生成中 10%"]},
+            ])
+        );
+    }
+
+    /// 語に合う名前が 1 度も出なければ、成功のまま note が付く (窓の題名と同じ名前しか無いときも)。
+    /// 途中の 1 回だけでも出ていれば付かない
+    #[test]
+    fn wait_for_observe_notes_when_no_name_matched() {
+        let note = |elements: Vec<(usize, UiElement)>, later: Vec<(usize, UiElement)>| {
+            let mut w = wait_world();
+            w.elements = elements;
+            w.elements_seq = vec![(1, later), (2, vec![done_mark()])];
+            let world = w.shared();
+            let s = script(&wait_json(
+                r#","trace":["生成中","メモ帳"],"observe":true"#,
+                600,
+            ));
+            let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+            r.unwrap().waited[0].note
+        };
+        assert_eq!(
+            note(vec![done_mark()], vec![done_mark()]),
+            Some(OBSERVE_NO_NAMES_NOTE)
+        );
+        let title = || vec![named("a.txt - メモ帳")];
+        assert_eq!(note(title(), title()), Some(OBSERVE_NO_NAMES_NOTE));
+        assert_eq!(note(vec![done_mark()], vec![named("生成中 10%")]), None);
+    }
+
+    /// 件が予算で捨てられても、窓を読めたことと名前が出たことは残る (observe の成否と note が予算に依らない。D-211)
+    #[test]
+    fn name_trace_remembers_names_after_dropping() {
+        let mut t = NameTrace::new(MAX_TRACE_CHARS, 0);
+        assert!(!t.read_once && !t.named_once);
+        t.push(TraceEntry {
+            window_missing: true,
+            ..entry(Vec::new())
+        });
+        assert!(!t.read_once && !t.named_once, "窓の無い読みは数えない");
+        t.push(entry(Vec::new()));
+        assert!(t.read_once && !t.named_once);
+        t.push(entry(strs(&["生成中 10%"])));
+        assert!(t.entries.is_empty(), "件は残らない");
+        assert!(t.read_once && t.named_once);
+        // run の件の予算が残っていない observe でも成功し、note は付かない
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 10%")];
+        let names = strs(&["生成中"]);
+        let spec = WaitSpec {
+            process: "notepad.exe",
+            title: None,
+            hwnd: None,
+            element: None,
+            text: None,
+            absent: false,
+            foreground: false,
+            or_host: false,
+            trace: Some(&names),
+            observe: true,
+            timeout_ms: 500,
+        };
+        let (r, waited, _, _) = direct_wait(&w.shared(), &spec, MAX_TRACE_CHARS, 0);
+        r.unwrap();
+        assert_eq!(waited[0].trace, Some(Vec::new()));
+        assert_eq!(waited[0].trace_dropped, Some(1));
+        assert_eq!(waited[0].note, None);
+    }
+
+    /// 記録の途中で人がマウスを動かすと、今の待ちと同じく 6 で止まる (前面の待ちのような見逃しはしない)
+    #[test]
+    fn wait_for_observe_stops_on_user_mouse() {
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 10%")];
+        w.cursor_moves_after_reads = vec![(2, FAR)];
+        let world = w.shared();
+        let s = script(&observe_wait_json(5000));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind.exit_code(), 6, "{e}");
+        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert!(world.borrow().now_ms < 5000, "時間まで待たない");
+        assert!(world.borrow().sent.is_empty());
     }
 
     /// trace の無い待ちの出力は今までどおり (trace と trace_dropped のキーが無い)
