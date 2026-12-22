@@ -21,7 +21,7 @@ use ratatui::widgets::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::config::{self, Config, normalize_class, normalize_process};
+use crate::config::{self, Config, DiskState, SaveError, normalize_class, normalize_process};
 use crate::device::{InputLock, WindowInfo};
 use crate::error::AppError;
 use crate::geometry::Rect;
@@ -815,6 +815,55 @@ pub fn widening_changes(old: &Config, new: &Config) -> Vec<String> {
     out
 }
 
+/// 保存の直前に、ファイルが TUI の外で変わっていたときの確認の行 (D-213)。
+/// `now` は今のファイルの状態、`cfg` はこれから書く設定。許可を広げる変更は、開いたときの値ではなく
+/// 今のファイルと比べる (人が後から足した deny が消えることを見せる)
+fn overwrite_lines(path: &Path, now: &DiskState, cfg: &Config) -> Vec<String> {
+    let mut lines = vec![format!(
+        "開いた後 (か前の保存の後) に、このファイルが TUI の外で変わった: {}",
+        path.display()
+    )];
+    let (base, answer) = match now.config() {
+        Ok(None) => {
+            lines.push("今はファイルが無い。y で作り直す".into());
+            (Config::default(), "y で上書きする")
+        }
+        Ok(Some(disk)) => {
+            let names: Vec<String> = fields()
+                .into_iter()
+                .filter(|f| field_changed(&disk, cfg, *f))
+                .map(Field::location)
+                .collect();
+            lines.push(if names.is_empty() {
+                "このまま保存しても、今のファイルから変わる項目は無い".into()
+            } else {
+                format!(
+                    "このまま保存すると、今のファイルから変わる項目: {}",
+                    names.join("、")
+                )
+            });
+            (disk, "y で上書きする (今のファイルは .bak に残る)")
+        }
+        Err(why) => {
+            lines.push(format!("今のファイルは設定として読めない: {why}"));
+            (
+                Config::default(),
+                "y で上書きする (雛形から書き直し、今のファイルは .broken-<時刻>.bak に残る)",
+            )
+        }
+    };
+    lines.extend(
+        widening_changes(&base, cfg)
+            .iter()
+            .map(|w| format!("⚠ {w}")),
+    );
+    lines.push(answer.into());
+    lines.push(
+        "今のファイルから編集し直すなら、取りやめて q で閉じ (破棄して終了)、開き直す".into(),
+    );
+    lines
+}
+
 /// 実入力が有効で、対象のアプリと画面がまったく絞られていないか。
 pub fn unrestricted(cfg: &Config) -> bool {
     cfg.general.input_enabled
@@ -970,7 +1019,14 @@ pub enum LockState {
 pub enum Pending {
     Enable(Field),
     SetList(Side, ListKind, Vec<String>),
-    Save { then_quit: bool },
+    Save {
+        then_quit: bool,
+    },
+    /// ファイルが TUI の外で変わっていたのを見せた後の上書き。`seen` は見せた中身で、`y` で新しい基準になる (D-213)
+    Overwrite {
+        then_quit: bool,
+        seen: DiskState,
+    },
 }
 
 /// 候補の一覧の 1 行。
@@ -1089,8 +1145,11 @@ pub struct App {
     pub windows: Option<Vec<WindowCandidate>>,
     /// 領域の雛形 (名前, 矩形)
     pub screens: Vec<(String, Rect)>,
-    /// 開いたファイルが読めなかった (保存すると雛形で置き換え、元は .broken-*.bak に残す)
+    /// 開いたファイルが読めなかったので、変更が無くても未保存として扱う印。
+    /// 雛形で置き換えるかどうかは、保存の直前に読んだ中身で決まる (`config::save_if_unchanged`。D-213)
     pub replace_broken: bool,
+    /// 開いたとき (か前の保存) のファイルの状態。保存の直前に、ここから変わっていないかを比べる (D-213)
+    disk: DiskState,
     /// 作業ディレクトリの操作列 JSON (None は未読み込み)
     pub scripts: Option<Vec<ScriptCandidate>>,
     /// 最後に検査した操作列 (次に開いたとき入力欄に入れておく)
@@ -1143,6 +1202,7 @@ impl App {
             windows: None,
             screens: Vec::new(),
             replace_broken: false,
+            disk: DiskState::Missing,
             scripts: None,
             last_script: None,
             env: ThemeEnv::default(),
@@ -1183,29 +1243,32 @@ impl App {
     /// ファイルから読む。無ければ・読めなければ雛形 (D-117) の値で開く。
     /// 基準 (saved) は既定 (ディスクで効いている値。D-018 の閉じる側)。読めなければ復旧の導線を状態行に出す。
     pub fn load(target: Target) -> App {
-        let path = target.path.clone();
-        if !path.exists() {
-            let mut app = App::new(target, Config::default());
-            open_with_template(&mut app);
-            app.set_status(
-                StatusKind::Info,
-                "新しい設定ファイル (まだ無い)。雛形の値で表示中。s で作成する",
-            );
-            return app;
-        }
-        match Config::load(&path) {
-            Ok(cfg) => App::new(target, cfg),
-            Err(e) => {
+        // 設定と比べる基準を同じバイトから作る (読み直すと、間の変更を見落とす。D-213)
+        let disk = DiskState::read(&target.path);
+        let mut app = match disk.config() {
+            Ok(Some(cfg)) => App::new(target, cfg),
+            Ok(None) => {
+                let mut app = App::new(target, Config::default());
+                open_with_template(&mut app);
+                app.set_status(
+                    StatusKind::Info,
+                    "新しい設定ファイル (まだ無い)。雛形の値で表示中。s で作成する",
+                );
+                app
+            }
+            Err(why) => {
                 let mut app = App::new(target, Config::default());
                 open_with_template(&mut app);
                 app.replace_broken = true;
                 app.set_status(
                     StatusKind::Warn,
-                    format!("読めない: {} / 雛形の値で表示中。s で保存すると置き換え、元は .broken-<時刻>.bak に残る", e.message),
+                    format!("読めない: {why} / 雛形の値で表示中。s で保存すると置き換え、元は .broken-<時刻>.bak に残る"),
                 );
                 app
             }
-        }
+        };
+        app.disk = disk;
+        app
     }
 
     fn set_status(&mut self, kind: StatusKind, text: impl Into<String>) {
@@ -1484,10 +1547,11 @@ impl App {
         }
     }
 
-    /// 保存の結果を反映する。
-    pub fn on_saved(&mut self, result: Result<(), String>) {
+    /// 保存の結果を反映する。ファイルが TUI の外で変わっていたら、上書きの確認を出す (D-213)。
+    pub fn on_saved(&mut self, result: Result<DiskState, SaveError>, then_quit: bool) {
         match result {
-            Ok(()) => {
+            Ok(written) => {
+                self.disk = written;
                 self.saved = self.config.clone();
                 self.replace_broken = false;
                 self.set_status(
@@ -1495,7 +1559,20 @@ impl App {
                     format!("保存した: {}", self.target.path.display()),
                 );
             }
-            Err(e) => self.set_status(StatusKind::Error, format!("保存できない: {e}")),
+            Err(SaveError::Changed(seen)) => {
+                self.overlay = Overlay::Confirm {
+                    title: "保存の確認: ファイルが変わっている".into(),
+                    lines: overwrite_lines(&self.target.path, &seen, &self.config),
+                    pending: Pending::Overwrite { then_quit, seen },
+                };
+                self.set_status(
+                    StatusKind::Warn,
+                    "まだ保存していない: ファイルが TUI の外で変わった",
+                );
+            }
+            Err(SaveError::Failed(e)) => {
+                self.set_status(StatusKind::Error, format!("保存できない: {}", e.message));
+            }
         }
     }
 
@@ -2203,12 +2280,11 @@ impl App {
                         self.clamp_row();
                         self.set_status(StatusKind::Ok, "変更した (s で保存、u で元に戻す)");
                     }
-                    Pending::Save { then_quit } => {
-                        return if then_quit {
-                            Effect::SaveAndQuit
-                        } else {
-                            Effect::Save
-                        };
+                    Pending::Save { then_quit } => return save_effect(then_quit),
+                    Pending::Overwrite { then_quit, seen } => {
+                        // 見せた中身を基準にする。その後にまた変わっていれば、また確認になる
+                        self.disk = seen;
+                        return save_effect(then_quit);
                     }
                 }
             }
@@ -2370,11 +2446,6 @@ impl App {
             self.set_status(StatusKind::Error, format!("保存しない: {e}"));
             return Effect::None;
         }
-        let save = if then_quit {
-            Effect::SaveAndQuit
-        } else {
-            Effect::Save
-        };
         if !self.dirty() {
             if then_quit {
                 return Effect::Quit;
@@ -2384,7 +2455,7 @@ impl App {
         }
         let widening = widening_changes(&self.saved, &self.config);
         if widening.is_empty() {
-            return save;
+            return save_effect(then_quit);
         }
         let mut lines = vec!["次の変更は、許可を広げる (安全を緩める):".to_string()];
         lines.extend(widening.iter().map(|w| format!("⚠ {w}")));
@@ -2394,6 +2465,15 @@ impl App {
             pending: Pending::Save { then_quit },
         };
         Effect::None
+    }
+}
+
+/// 保存の Effect (保存して終了なら `SaveAndQuit`)
+fn save_effect(then_quit: bool) -> Effect {
+    if then_quit {
+        Effect::SaveAndQuit
+    } else {
+        Effect::Save
     }
 }
 
@@ -4119,12 +4199,12 @@ fn apply_effect(app: &mut App, effect: &Effect, runner: &mut dyn ScriptRunner) -
         Effect::None => {}
         Effect::Quit => return Some(0),
         Effect::Save | Effect::SaveAndQuit => {
-            let r = config::save_with(&app.target.path, &app.config, app.replace_broken)
-                .map_err(|e| e.message);
+            let then_quit = *effect == Effect::SaveAndQuit;
+            let r = config::save_if_unchanged(&app.target.path, &app.config, &app.disk);
             let ok = r.is_ok();
-            app.on_saved(r);
-            // 保存して終了: 失敗したら開いたままにして、エラーを見せる
-            if ok && *effect == Effect::SaveAndQuit {
+            app.on_saved(r, then_quit);
+            // 保存して終了: 失敗したか確認が要るなら開いたままにして、理由を見せる
+            if ok && then_quit {
                 return Some(0);
             }
         }
@@ -5039,7 +5119,7 @@ mod tests {
         let text = draw(&a, 120, 32);
         assert!(has(&text, "⚠ 実入力を有効にする"), "{text}");
         assert_eq!(a.update(&press(KeyCode::Char('y'))), Effect::Save);
-        a.on_saved(Ok(()));
+        a.on_saved(Ok(DiskState::Missing), false);
         assert!(!a.dirty());
         select(&mut a, Field::MaxActions);
         a.update(&press(KeyCode::Enter));
@@ -7514,8 +7594,8 @@ mod tests {
         assert!(a.replace_broken);
         assert!(a.status.contains(".bak"), "{}", a.status);
         assert_eq!(a.update(&press(KeyCode::Char('s'))), Effect::Save);
-        config::save_with(&a.target.path, &a.config, a.replace_broken).unwrap();
-        a.on_saved(Ok(()));
+        assert_eq!(apply_save(&mut a, Effect::Save), None);
+        assert_eq!(a.status_kind, StatusKind::Ok, "{}", a.status);
         // 置き換えた設定は雛形 (D-117) の値で、雛形の deny.processes が残る
         let loaded = Config::load(&f).unwrap();
         assert_eq!(loaded, Config::parse(config::TEMPLATE).unwrap());
@@ -7563,8 +7643,8 @@ mod tests {
         assert!(a.dirty());
         assert!(widening_changes(&a.saved, &a.config).is_empty());
         assert_eq!(a.update(&press(KeyCode::Char('s'))), Effect::Save);
-        config::save_with(&a.target.path, &a.config, a.replace_broken).unwrap();
-        a.on_saved(Ok(()));
+        assert_eq!(apply_save(&mut a, Effect::Save), None);
+        assert_eq!(a.status_kind, StatusKind::Ok, "{}", a.status);
         assert_eq!(Config::load(&f).unwrap(), template_config());
         assert!(!a.dirty());
     }
@@ -7854,5 +7934,208 @@ mod tests {
         assert!(!hold_input_lock(&mut a, &mut lock));
         let text = draw(&a, 200, 40);
         assert!(has(&text, "別の ai-cu が画面を操作中"), "{text}");
+    }
+
+    // -----------------------------------------------------------------------
+    // 保存の前の読み直しと上書きの確認 (D-213)
+    // -----------------------------------------------------------------------
+
+    /// 保存の Effect を、端末での実行と同じ `apply_effect` で実際のファイルに行う
+    fn apply_save(a: &mut App, effect: Effect) -> Option<i32> {
+        let mut runner = RecordingRunner {
+            report: report(r#"{"type":"click","x":10,"y":10}"#, ENABLED),
+            foreground: None,
+            calls: Vec::new(),
+            ran: Vec::new(),
+        };
+        apply_effect(a, &effect, &mut runner)
+    }
+
+    /// `text` を書いたファイルを TUI で開いたもの
+    fn open_file(tag: &str, text: &str) -> (App, PathBuf) {
+        let t = missing_target(tag);
+        let f = t.path.clone();
+        std::fs::write(&f, text).unwrap();
+        (App::load(t), f)
+    }
+
+    /// 上書きの確認の行 (その画面でなければ落とす)
+    fn overwrite_dialog(a: &App) -> String {
+        match &a.overlay {
+            Overlay::Confirm {
+                title,
+                lines,
+                pending: Pending::Overwrite { .. },
+            } => {
+                assert_eq!(title, "保存の確認: ファイルが変わっている");
+                lines.join("\n")
+            }
+            other => panic!("上書きの確認でない: {other:?} / {}", a.status),
+        }
+    }
+
+    const ON_DISK: &str =
+        "version = 1\n[general]\ninput_enabled = true\n[deny]\nprocesses = [\"cmd.exe\"]\n";
+
+    fn read(f: &Path) -> String {
+        std::fs::read_to_string(f).unwrap()
+    }
+
+    /// 開いた後に消えたら、作り直す前に、許可が戻ることを見せて確認する。フォルダに替わったら確認でなく失敗
+    #[test]
+    fn tui_save_treats_missing_file_as_changed() {
+        let (mut a, f) = open_file("tui-vanished", ON_DISK);
+        a.config.limits.max_actions = 5;
+        std::fs::remove_file(&f).unwrap();
+        let effect = a.update(&press(KeyCode::Char('s')));
+        assert_eq!(effect, Effect::Save);
+        assert_eq!(apply_save(&mut a, effect), None);
+        let text = overwrite_dialog(&a);
+        assert!(text.contains("今はファイルが無い"), "{text}");
+        assert!(text.contains("⚠ 実入力を有効にする"), "{text}");
+        assert!(!text.contains(".bak"), "{text}");
+        assert!(!f.exists());
+        // 確認の間に同じパスがフォルダに替わった
+        std::fs::create_dir(&f).unwrap();
+        let effect = a.update(&press(KeyCode::Char('y')));
+        assert_eq!(apply_save(&mut a, effect), None);
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(a.status_kind, StatusKind::Error);
+        assert!(a.status.starts_with("保存できない"), "{}", a.status);
+        assert!(a.dirty());
+    }
+
+    /// 開いたとき読めなかった設定を人が直したら、黙って雛形に置き換えない。`y` なら直した中身に差分編集する
+    #[test]
+    fn tui_save_does_not_replace_repaired_file_silently() {
+        let (mut a, f) = open_file("tui-repaired", "version = 1\n[general\n");
+        assert!(a.replace_broken);
+        let repaired = "# 直した人のコメント\nversion = 1\n[deny]\nkeys = [\"ctrl+w\"]\n";
+        std::fs::write(&f, repaired).unwrap();
+        let effect = a.update(&press(KeyCode::Char('s')));
+        assert_eq!(apply_save(&mut a, effect), None);
+        overwrite_dialog(&a);
+        assert_eq!(read(&f), repaired);
+        let effect = a.update(&press(KeyCode::Char('y')));
+        assert_eq!(apply_save(&mut a, effect), None);
+        assert!(read(&f).contains("# 直した人のコメント"), "{}", read(&f));
+        assert_eq!(Config::load(&f).unwrap(), a.config);
+        assert_eq!(read(&f.with_file_name("config.toml.bak")), repaired);
+        assert!(!a.dirty());
+    }
+
+    #[test]
+    fn tui_save_conflict_asks_and_y_overwrites() {
+        let (mut a, f) = open_file("tui-conflict", ON_DISK);
+        let path = f.display().to_string();
+        a.config.limits.max_actions = 5;
+        let outside = ON_DISK.replace("\"cmd.exe\"", "\"cmd.exe\", \"secret.exe\"");
+        std::fs::write(&f, &outside).unwrap();
+        let save = |a: &mut App, key: char| {
+            let effect = a.update(&press(KeyCode::Char(key)));
+            assert_eq!(effect, Effect::Save);
+            assert_eq!(apply_save(a, effect), None);
+        };
+        save(&mut a, 's');
+        assert_eq!(a.status_kind, StatusKind::Warn);
+        assert!(a.status.starts_with("まだ保存していない"), "{}", a.status);
+        let text = overwrite_dialog(&a);
+        let deny = Field::List(Side::Deny, ListKind::Processes).location();
+        for want in [
+            path.as_str(),
+            deny.as_str(),
+            Field::MaxActions.location().as_str(),
+            "⚠ 拒否リストの",
+            "secret.exe",
+            "(今のファイルは .bak に残る)",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        let drawn = draw(&a, 120, 32);
+        println!("{drawn}");
+        assert!(
+            has(&drawn, "ファイルが変わっている") && has(&drawn, "secret.exe"),
+            "{drawn}"
+        );
+        // 取りやめ: ファイルは外の中身のまま、未保存のまま
+        assert_eq!(a.update(&press(KeyCode::Char('n'))), Effect::None);
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(read(&f), outside);
+        assert!(a.dirty());
+        // また保存すると、また確認
+        save(&mut a, 's');
+        overwrite_dialog(&a);
+        // 確認の間にまた変わったら、上書きせずにまた確認
+        let again = outside.replace("secret.exe", "other.exe");
+        std::fs::write(&f, &again).unwrap();
+        save(&mut a, 'y');
+        let text = overwrite_dialog(&a);
+        assert!(text.contains("other.exe"), "{text}");
+        assert_eq!(read(&f), again);
+        save(&mut a, 'y');
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(a.status_kind, StatusKind::Ok, "{}", a.status);
+        assert!(!a.dirty());
+        assert_eq!(Config::load(&f).unwrap(), a.config);
+        assert_eq!(read(&f.with_file_name("config.toml.bak")), again);
+        // 保存の後は、書いた中身が基準になる
+        a.config.limits.max_actions = 4;
+        save(&mut a, 's');
+        assert_eq!(a.status_kind, StatusKind::Ok, "{}", a.status);
+    }
+
+    #[test]
+    fn tui_save_and_quit_conflict_stays_open_then_quits() {
+        let (mut a, f) = open_file("tui-conflict-quit", ON_DISK);
+        a.config.limits.max_actions = 5;
+        std::fs::write(&f, ON_DISK.replace("cmd.exe", "secret.exe")).unwrap();
+        a.update(&press(KeyCode::Char('q')));
+        let effect = a.update(&press(KeyCode::Char('s')));
+        assert_eq!(effect, Effect::SaveAndQuit);
+        assert_eq!(apply_save(&mut a, effect), None);
+        overwrite_dialog(&a);
+        let effect = a.update(&press(KeyCode::Char('y')));
+        assert_eq!(effect, Effect::SaveAndQuit);
+        assert_eq!(apply_save(&mut a, effect), Some(0));
+        assert_eq!(Config::load(&f).unwrap(), a.config);
+    }
+
+    /// 外で読めない中身に変わったときも、確認の後なら雛形から書き直し、元を別の名前に残す
+    #[test]
+    fn tui_save_conflict_with_broken_file_replaces_on_y() {
+        for (tag, outside, reason) in [
+            (
+                "tui-conflict-toml",
+                "version = 1\n[general\n",
+                "TOML として読めない",
+            ),
+            (
+                "tui-conflict-key",
+                "version = 1\nalow = 1\n",
+                "設定の書式が不正",
+            ),
+        ] {
+            let (mut a, f) = open_file(tag, ON_DISK);
+            a.config.limits.max_actions = 5;
+            std::fs::write(&f, outside).unwrap();
+            let effect = a.update(&press(KeyCode::Char('s')));
+            assert_eq!(apply_save(&mut a, effect), None);
+            let text = overwrite_dialog(&a);
+            for want in [reason, ".broken-", "⚠ 実入力を有効にする"] {
+                assert!(text.contains(want), "{want}: {text}");
+            }
+            assert_eq!(read(&f), outside);
+            let effect = a.update(&press(KeyCode::Char('y')));
+            assert_eq!(apply_save(&mut a, effect), None);
+            assert_eq!(a.status_kind, StatusKind::Ok, "{}", a.status);
+            assert_eq!(Config::load(&f).unwrap(), a.config);
+            let broken: Vec<PathBuf> = std::fs::read_dir(f.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.display().to_string().contains("config.toml.broken-"))
+                .collect();
+            assert_eq!(broken.len(), 1, "{broken:?}");
+            assert_eq!(read(&broken[0]), outside);
+        }
     }
 }

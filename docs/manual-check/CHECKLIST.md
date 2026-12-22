@@ -94,6 +94,18 @@ Windows Terminal で、引数なしで起動する。画面は 2 ペイン (左:
 - [ ] 端末の幅を 80 桁未満にする → 1 ペインになり、戻すと 2 ペインに戻る
 - [ ] 終了後、端末の表示が元に戻っている (カーソルや入力の表示が崩れていない)。設定ファイルは変わっていない (保存していないので)
 
+開いた後にファイルが外で変わったときの保存 (D-213)。実際の設定ではなく、一時ファイルで行う。
+
+```powershell
+New-Item -ItemType Directory -Force "<repo>\target\manual-check" | Out-Null
+$tmpcfg = "<repo>\target\manual-check\s5-conflict.toml"
+"version = 1" | Set-Content -Encoding ascii $tmpcfg
+& $cu --config=$tmpcfg
+```
+- [ ] TUI を開いたまま、エディタで `$tmpcfg` の末尾に `[deny]` と `keys = ["ctrl+w"]` の 2 行を足して保存する。TUI で「最大の操作数」を 500 に下げて `s` → 「保存の確認: ファイルが変わっている」が出て、変わる項目に拒否リストのキーが、⚠ に `ctrl+w` の削除が並ぶ
+- [ ] `y` 以外のキー → 取りやめになり、エディタで開き直しても `ctrl+w` が残っている。TUI は未保存のまま
+- [ ] もう一度 `s` → また確認が出る。`y` → 「保存した」になり、`$tmpcfg` に 500 が入り、`$tmpcfg.bak` にエディタで保存した中身 (`ctrl+w`) がある
+
 端末でない起動は、TUI にせずに usage を出す。
 
 ```powershell
