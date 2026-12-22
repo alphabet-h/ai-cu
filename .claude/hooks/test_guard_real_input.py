@@ -2648,6 +2648,112 @@ class CodeRunnerOptions(unittest.TestCase):
                 self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n))
 
 
+class WrapperValueStarts(unittest.TestCase):
+    """uv run・npx などのオプションの値の位置の語 (`--with node`、`--with nice`、`--with $X`) が、後ろの起動の読みの始まりを
+    奪わない (D-214)。始まりは種類ごとに前から 2 個と後ろから 2 個で、間に残れば ai-cu か cargo の名前で止める。"""
+
+    C = "cargo run -- click 1 2"
+    D = "target/debug/ai-cu.exe click 1 2"
+    REL = "target/release/ai-cu.exe"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def check(self, cmds, denied, environ=None):
+        for cmd in cmds:
+            for tool in ("Bash", "PowerShell"):
+                with self.subTest(tool=tool, cmd=cmd):
+                    self.assertEqual(g.violation(cmd, environ=environ or {}, tool=tool), denied, cmd)
+
+    def test_denied(self):
+        C = self.C
+        self.check([
+            "uv run --with node " + C,
+            "uv run --python python3 " + C,
+            "uv run --with find " + C,
+            "uv run --with poetry " + C,
+            "uv run --with uv " + C,
+            "uv run --with cargo " + C,
+            "npx --package node " + C,
+            "conda run -n node " + C,
+            "uv run --with node --with bash " + C,
+            "uv run --with node bash -c '" + C + "'",
+            "uv run --with node npx --package bash " + C,
+            "uv run --with nice --with foo env -S '" + C + "'",
+            'uv run --with $X "$(cat exe.txt)" click 1 2',
+            # 読む頭の始まりだけが拾う (変数の始まりは前後 2 個ずつが他の変数で埋まる)
+            "uv run --with $X --with $Y --with node bash -c '$EXE click 1 2' $A $B",
+        ], True)
+
+    def test_hidden_between_starts_denied(self):
+        C = self.C
+        self.check([
+            "uv run --with node --with bash --with find " + C + " node bash",
+            "uv run --with node --with bash --with find C:/x/bin/cargo.exe run -- click 1 2 node bash",
+            "uv run --with node --with bash --with find CARGO.EXE run -- click 1 2 node bash",
+            "uv run --with nice --with time --with foo env -S '" + C + "' nice time",
+            "pwsh --command a --command b --command '" + C + "' --command c --command d",
+        ], True)
+
+    def test_uncovered_starts_denied(self):
+        """厳しくなる側: 値の語に隠れていた段が読まれ、前からの規則 (コードの文字列、start、変数の後ろの操作の名前、cargo の
+        サブコマンドの位置の変数) に当たる。値の語が無ければ前から止まる形で、release の読み取りでも opt-in でも止める。"""
+        cmds = [
+            "uv run --with node python -c 'print(1)' " + self.REL + " windows",
+            "uv run --with nice --with foo start " + self.REL + " shot",
+            'uv run tool.py $A "$(cat f)" run',
+            "uv run --with node cargo $SUB",
+        ]
+        self.check(cmds, True)
+        self.check(cmds, True, self.OPTED)
+
+    def test_many_starts_denied(self):
+        """厳しくなる側: 始まりが 5 つ以上並ぶ段は、読み取りでも opt-in でも止める。"""
+        cmds = [
+            "uv run --with node --with bash --with find --with perl cargo build",
+            "uv run " + self.REL + " windows node bash find perl",
+            "pwsh --command a --command b --command c --command d --command 'cargo build'",
+        ]
+        self.check(cmds, True)
+        self.check(cmds, True, self.OPTED)
+
+    def test_still_denied(self):
+        self.check([
+            "uv run " + self.C,
+            "uv run --with node " + self.D,
+            "uv run --with bash " + self.C,
+        ], True)
+
+    def test_allowed(self):
+        self.check([
+            "uv run --with node cargo test",
+            "uv run --with node cargo run -- validate x.json",
+            "uv run --with node cargo run -- shot --window notepad.exe",
+            "uv run pytest -k node tests",
+            "npx eslint src node bash find",
+            "npx tsc . time do if start docs",
+            "uv run --with $X pytest $Y $Z",
+            "uv run --with node --with bash --with find --with perl --with ruby pytest",
+            "npx tool node bash find perl ruby Cargo.toml cargo-deny",
+            "npx tool node bash find perl ruby my-cargo",
+            "uv run cargo test $A $B $C $D $E",
+            "uv run " + self.REL + " windows --a $A --b $B --c $C --d $D --e $E",
+        ], False)
+
+    def test_allowed_opted_in(self):
+        client = "python docs/manual-check/mcp_client.py " + self.REL + " mcp"
+        self.check([
+            "uv run --with node " + client,
+            "uv run " + client + " -- $A $B $C $D $E",
+        ], False, self.OPTED)
+
+    def test_stays_fast(self):
+        for make, n in (
+            (lambda k: "uv run " * k, 3000),
+            (lambda k: "npx " + "env uv run node $X " * k, 1000),
+        ):
+            with self.subTest(head=make(1)[:14]):
+                assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n)
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""
