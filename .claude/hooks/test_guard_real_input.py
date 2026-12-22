@@ -2988,6 +2988,140 @@ class OneWordCommands(unittest.TestCase):
                 assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n)
 
 
+class PayloadQuotes(unittest.TestCase):
+    """シェルの中身、env の -S の値、道具に渡す 1 語を取り出すとき、内側の引用符を残した字も読む。道具の下位コマンドより前の
+    1 語、名前に `.` や `:` を含むオプションの値、`:` で繋いだ値も読む (D-217)。"""
+
+    C = "cargo run -- click 1 2"
+    D = "target/debug/ai-cu.exe click 1 2"
+    REL = "target/release/ai-cu.exe"
+    CARGO = '"C:/x y/cargo.exe" run -- click 1 2'
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def check(self, cmds, denied, environ=None):
+        for cmd in cmds:
+            for tool in ("Bash", "PowerShell"):
+                with self.subTest(tool=tool, cmd=cmd, opted=bool(environ)):
+                    self.assertEqual(g.violation(cmd, environ=environ or {}, tool=tool), denied, cmd)
+
+    def both(self, cmds, denied):
+        self.check(cmds, denied)
+        self.check(cmds, denied, self.OPTED)
+
+    def test_shell_payload_denied(self):
+        call = "\"npx --call='" + self.C + "'\""
+        self.both([head + call for head in (
+            "bash -c ", "bash -lc ", "bash -o pipefail -c ", "cmd /c ", "eval ", "pwsh -Command ", "pwsh --command ",
+            "env -S ", "env -S", "env -iS ", "env --split-string ", "env --split-string=",
+        )] + [
+            "bash -c 'npx --call=\"" + self.C + "\"'",
+            "env -S \"npx --call='cargo\\_run\\_--\\_click\\_1\\_2'\"",
+        ], True)
+
+    def test_nested_word_denied(self):
+        self.both([
+            "npx -c 'npx --call=\"" + self.C + "\"'",
+            "npx -c \"npx --call='" + self.C + "'\"",
+            "npx --call='npx --call=\"" + self.C + "\"'",
+        ], True)
+
+    def test_quoted_path_denied(self):
+        debug = '"C:/x y/target/debug/ai-cu.exe" click 1 2'
+        self.both([head + "'" + self.CARGO + "'" for head in (
+            "npx -c ", "bash -c ", "eval ", "cmd /c ", "env -S ", "env --split-string ",
+        )] + [
+            "npx -c '" + debug + "'",
+            "bash -c '" + debug + "'",
+            "env -S '\"C:/x y/cargo.exe\"\\_run\\_--\\_click'",
+        ], True)
+
+    def test_rejoined_words_denied(self):
+        """`cmd /c` や wsl に複数の語を渡す形。語ごとの引用符を残して繋ぐ。"""
+        self.both([
+            "cmd /c npx --call='" + self.C + "'",
+            'cmd /c npx "--call=' + self.C + '"',
+            "wsl npx --call='" + self.C + "'",
+            "cmd /c " + self.CARGO,
+            'cmd /c "C:/x y/target/debug/ai-cu.exe" click 1 2',
+        ], True)
+
+    def test_option_shapes_denied(self):
+        C = self.C
+        self.both([
+            "npm --call='" + C + "' exec",
+            "npm --call='" + self.D + "' exec",
+            "npm -c '" + C + "' exec",
+            "npx --a.b='" + C + "'",
+            "npx --a:b='" + C + "'",
+            "npx -Command:'" + C + "'",
+        ], True)
+
+    def test_release_needs_opt_in(self):
+        cmds = ["bash -c '\"C:/x y/" + self.REL + "\" click 1 2'"]
+        self.check(cmds, True)
+        self.check(cmds, False, self.OPTED)
+
+    def test_still_denied(self):
+        self.both([
+            "bash -c \"npx -c '" + self.C + "'\"",
+            "bash -c \"npx --call='" + self.D + "'\"",
+            'npx "-c' + self.C + '"',
+            "npx --call='" + self.CARGO + "'",
+            "env -S'" + self.CARGO + "'",
+            "env --split-string='" + self.CARGO + "'",
+            # エスケープした引用符 (エスケープの読みが読む) と、継ぎ足した引用符
+            'bash -c "npx --call=\\"' + self.C + '\\""',
+            'bash -c "\\"C:/x y/cargo.exe\\" run -- click 1 2"',
+            "bash -c 'npx --call='\"'\"'" + self.C + "'\"'\"''",
+        ], True)
+
+    def test_stricter_denied(self):
+        """厳しくなる側: 下位コマンドと同じ字の語が後ろにある道具の、前の引数の文 (`x` は npm exec の別名)。新しく読めた中身が、
+        直に書けば opt-in の有無によらず止まる段 (start、コードの文字列の実行器) のとき。下位コマンドの前に繋いだ release の実入力。"""
+        start = "start " + self.REL + " shot"
+        node = '"C:/x y/node.exe" -e "x(1)" ' + self.REL + " shot"
+        self.both([
+            "npm --title='" + self.C + "' run x",
+            "bash -c \"npx --call='" + start + "'\"",
+            "bash -c '" + node + "'",
+            "cmd /c " + node,
+            "npm --call='" + start + "' exec",
+            "npm --title='" + start + "' run x",
+            "npx --a.b='" + start + "'",
+            "npm --call='" + self.REL + " click 1 2' exec",
+        ], True)
+
+    def test_allowed(self):
+        self.both([
+            "bash -c \"npx --call='cargo test'\"",
+            "bash -c \"npx --call='cargo run -- shot'\"",
+            "bash -c '\"C:/x y/cargo.exe\" run -- shot'",
+            "bash -c '\"C:/x y/" + self.REL + "\" shot'",
+            "bash -c \"git commit -m '" + self.C + "'\"",
+            "bash -c 'grep \"" + self.C + "\" f'",
+            "eval 'echo \"" + self.C + "\"'",
+            "wsl grep '" + self.C + "' f",
+            "npm -c '" + self.C + "' test",
+            "npx prettier --a:b='docs cargo'",
+            'npx tool "--title=fix: cargo run fails"',
+            "npm --call='" + self.REL + " shot' exec",
+            "npx --a.b='" + self.REL + " shot'",
+            # エスケープした引用符の中の文
+            'bash -c "echo \\"' + self.C + '\\""',
+            'bash -c "grep -rn \\"ai-cu click\\" docs"',
+            'bash -c "git commit -m \\"ai-cu run fix\\""',
+        ], False)
+
+    def test_stays_fast(self):
+        for make, n in (
+            (lambda k: "bash -c \"npx --a='" + "cargo x " * k + "'\"", 300),
+            (lambda k: "cmd /c " + "npx --a='cargo x' " * k, 100),
+            (lambda k: "bash -c \"npx --call='npx -c \\\"" + "cargo x " * k + "\\\"'\"", 200),
+        ):
+            with self.subTest(head=make(1)[:24]):
+                assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n)
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""
