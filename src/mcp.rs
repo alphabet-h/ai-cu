@@ -151,17 +151,10 @@ fn log_line(unix_ms: u128, msg: &str) -> String {
 const LOG_LINE_MAX_BYTES: usize = 4096;
 
 /// ログの記録の本文を 1 行に収める (D-140)。制御文字 (改行、復帰、U+0085 を含む) と
-/// U+2028・U+2029 を `\u{a}` の形に置き換え、`LOG_LINE_MAX_BYTES` を超えたら文字の境目で切って
+/// U+2028・U+2029 を `\u{a}` の形に置き換え (`text::escape_line_breaks`)、`LOG_LINE_MAX_BYTES` を超えたら文字の境目で切って
 /// 「…(切った)」を付ける。clientInfo.name のような相手の決める文字が行を割らないように、出口で 1 回掛ける
 fn sanitize_log(msg: &str) -> String {
-    let mut out = String::with_capacity(msg.len());
-    for c in msg.chars() {
-        if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
-            out.push_str(&format!("\\u{{{:x}}}", c as u32));
-        } else {
-            out.push(c);
-        }
-    }
+    let mut out = crate::text::escape_line_breaks(msg);
     if out.len() > LOG_LINE_MAX_BYTES {
         let mut end = LOG_LINE_MAX_BYTES;
         while !out.is_char_boundary(end) {
