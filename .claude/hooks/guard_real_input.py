@@ -27,7 +27,8 @@ ai-cu は本物のマウスとキーボードを動かす。開発中に AI が�
 手動確認を行うため。`cargo run` とデバッグビルド (`target/debug/...`) は、検証前のコードを実機に
 向けうるので止めたまま。起動先が文字列から分からない形 (`& $exe run ...`、`Start-Process` と別名の start) も
 止めたまま。xargs の後ろでサブコマンドが字面に無い形と置き換えのオプション (-I) のある形、コードの文字列の実行器
-(node -e、python -c など) の段も、release で読み取りでも止めたまま (D-207)。awk の system・getline・管の段も同じ (D-209)。実機に触れる一連の確認の前には、利用者の GO を 1 回もらう (CLAUDE.md)。
+(node -e、python -c など) の段も、release で読み取りでも止めたまま (D-207)。awk の system・getline・管の段も同じ (D-209)。
+uv run などの後ろに同じ種類の始まり (変数の語を除く) が 5 つ以上並ぶ段も同じ (D-214)。実機に触れる一連の確認の前には、利用者の GO を 1 回もらう (CLAUDE.md)。
 利用者の実際の設定ファイルが床になり、AI 側から allow を広げる経路は無い (D-010、D-018)。
 
 通すのは、利用者が Claude Code を起動したシェルに環境変数 AI_CU_MANUAL_CHECK (値は空でなければ何でも)
@@ -99,6 +100,9 @@ launcher の名前のオプション (env -u、env -C、sudo -u など) の値�
 (`node --foo x -e …`)。python の名前の族 (python3.13、pythonw、pyw) は python・py と同じに読み、Rscript の -e と、awk の
 system・getline・管の段も本文の ai-cu の名前で止める。uvx・pipx run の後ろも読む。PowerShell の -Command は `--` と長いダッシュの綴り (`pwsh --command`、`pwsh –c`) の後ろも
 中身として読む。足した頭と綴りは今の読みの始まりを動かさない (D-209)。
+uv run・npx などの後ろは、変数の語・読む頭・launcher・D-209 で足した頭のそれぞれについて、前から 2 個と後ろから 2 個の語から
+コマンドとして読み直す (道具のオプションの値の語 (`uv run --with node cargo run …`) が後ろの本物を隠さないように)。変数の語を
+除く種類が 5 つ以上並んで間に読まない始まりが残れば、本文に ai-cu か cargo の名前があるときに止める (D-214)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -246,11 +250,13 @@ AWK_EXEC = re.compile(r"\bsystem\b|\bgetline\b")
 # `x=4/2;print|c;y=1/2` の管を消さない)。先頭の `\\.` は、閉じない引用の後ろの `\"` ごとに末尾まで読み直さないため (二乗)
 AWK_STRING_OR_REGEX = re.compile(r'\\.|"(?:\\.|[^"\\])*"|(?:^|[({,;!~&|=])\s*/(?:\\.|[^/\\\n])*/', re.S)
 AWK_PIPE = re.compile(r'(?<!\|)\|&?\s*["\w(]')
-# D-209 で足した始まり (_late_head の語、PWSH_CMD_OPT の旗) を、前からと後ろからこの数ずつ読む (_end_starts)。1 つだけだと
-# 値の位置の語が後ろの本物を隠し、全部だと二乗になる
+# 道具の後ろの読み直しの始まり (_run_wrapper_invocations。種類ごと) と PWSH_CMD_OPT の旗を、前からと後ろからこの数ずつ読む
+# (_end_starts。D-209、D-214)。1 つだけだと値の位置の語が後ろの本物を隠し、全部だとほぼ二乗になる
 LATE_STARTS = 2
-# D-209 で足した頭。_reads_command では偽にし (道具の後ろの読み直しの今の始まりが値の語に移ると
-# `uv run --with rscript cargo run …` が緩む)、_late_head の別の始まりから読む
+# 読まない始まりが残る段で、ai-cu の名前と並べて見るコマンドとしての cargo (_text_may_launch。D-214)。パスの `/cargo` と
+# `cargo.exe` は数え、`Cargo.toml`・`cargo-deny`・`my-cargo` は数えない
+CARGO_IN_TEXT = re.compile(r"(?<![\w.-])cargo(?:\.exe)?(?![\w.-])", re.I)
+# D-209 で足した頭。_reads_command では偽にし (読む頭の始まりの数を値の位置の語で使わない)、_late_head の別の始まりから読む
 LATE_HEADS = frozenset({"rscript", "uvx", "pipx"}) | AWK_RUNNERS
 # PowerShell の -EncodedCommand (省略の -e・-ec・-enc なども)。値は UTF-16LE の base64 (D-207)
 # オプションの前置きは `-`・`--`・`/` と長いダッシュ (PWSH_DASH。PWSH_CMD_OPT と共通。D-209)
@@ -824,8 +830,8 @@ def _reads_command(tok):
     """後ろの語をコマンドとして読む頭か: _is_known_head と、find・RUN_WRAPPERS・CODE_RUNNERS (D-207)。RUN_WRAPPERS の後ろの
     読み直しの始まりを決める。_is_known_head (_skip_prefix が launcher の後ろの目印つきの語を頭として止める判定) には
     入れない: その頭の分岐は、-exec・run・-e が無ければ後ろの ai-cu を読まないので、今止まる形
-    (`timeout "$(pwd)/node" <exe> click 1 2`) が通るようになる。D-209 で足した頭 (LATE_HEADS) は偽: 真にすると、最初の
-    読む頭の語が値の位置の語に移って `uv run --with rscript cargo run -- click 1 2` が緩む (_late_head の始まりから読む)。"""
+    (`timeout "$(pwd)/node" <exe> click 1 2`) が通るようになる。D-209 で足した頭 (LATE_HEADS) は偽: 真にすると、
+    読む頭の始まりの数 (前と後ろの LATE_STARTS 個。D-214) を値の位置の語が使う (_late_head の始まりから読む)。"""
     name = _basename(tok)
     if name in LATE_HEADS:
         return False
@@ -1798,9 +1804,9 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
 
 def _end_starts(words, match):
     """match に当たる語の位置のうち、前から LATE_STARTS 個と後ろから LATE_STARTS 個 (重複なし、前から順) と、その間に読まない
-    位置が残り、しかも語に ai-cu の名前があるか (真なら呼び出し側で止める。D-209)。"""
+    位置が残り、しかも語に ai-cu か cargo の名前があるか (_text_may_launch。真なら呼び出し側で止める。D-209、D-214)。"""
     hits = [j for j, t in enumerate(words) if match(t)]
-    skipped = len(hits) > 2 * LATE_STARTS and _text_mentions_ai_cu(" ".join(words))
+    skipped = len(hits) > 2 * LATE_STARTS and _text_may_launch(" ".join(words))
     return sorted(set(hits[:LATE_STARTS] + hits[-LATE_STARTS:])), skipped
 
 
@@ -1830,8 +1836,14 @@ def _read_after_flag(rest, k, head, mode, depth, open_tail):
 def _text_mentions_ai_cu(seg):
     """段の本文の語の形 (D-201) のどれかに ai-cu の名前があるか。引数を解釈できない包み (TEXT_WRAPPERS、前置きの
     TEXT_LAUNCHERS、コードの文字列の CODE_RUNNERS、awk の族 (AWK_RUNNERS。_awk_runs が真の語のある段。D-209)) の本文の判定は
-    ここ 1 か所 (D-207)。"""
+    ここ 1 か所 (D-207)。読まない始まりが残る段の判定 (_text_may_launch) も使う。"""
     return any(AI_CU_IN_TEXT.search(f) for f in _word_forms(seg))
+
+
+def _text_may_launch(text):
+    """本文に ai-cu を起動しうる名前があるか: ai-cu の名前か、語の形のどれかにコマンドとしての cargo (CARGO_IN_TEXT)。
+    `cargo run -- click 1 2` には ai-cu の名前が無い (D-214)。"""
+    return _text_mentions_ai_cu(text) or any(CARGO_IN_TEXT.search(f) for f in _word_forms(text))
 
 
 def _code_stop(head, u):
@@ -1902,10 +1914,9 @@ def _code_option(head, rest):
 def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
     """`uv run <コマンド>`、`npx <コマンド>`、`wt <コマンド>` など (RUN_WRAPPERS) の後ろの起動 (D-207)。下位コマンドが要る道具は
     最初に下位コマンドと同じ字の語の後ろだけを読む (無ければ読まない)。オプションの値と起動先を字面で分けられないので、
-    後ろの (1) 最初の、読む頭の語 (_reads_command) か変数の語 (2) 最初の読む頭の語 (D-208) (3) 最初の launcher
-    (4) _late_head の語の前と後ろの数個 (_end_starts。D-209) から後ろをコマンドとして読み、ai-cu のパスはどこにあっても起動と読む (スクリプトの実行器の引数と同じ。緩めは
-    当てない)。語の途中の変数 (_undetermined_word) は始まりにしない (始まりが値の語に移って `uv run --with a$B cargo …` が
-    緩む。語の途中の変数は _script_runner_invocations の側で読む)。"""
+    後ろの変数の語・読む頭の語 (_reads_command)・launcher・_late_head の語の、それぞれ前と後ろの数個 (_end_starts。D-209、
+    D-214) から後ろをコマンドとして読み、ai-cu のパスはどこにあっても起動と読む (スクリプトの実行器の引数と同じ。緩めは
+    当てない)。語の途中の変数 (_undetermined_word) は始まりにしない (_script_runner_invocations の側で読む)。"""
     subs = RUN_WRAPPERS[head]
     args = list(rest)
     if subs is not None:
@@ -1916,22 +1927,18 @@ def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
             return []
         args = args[k + 1:]
     found = []
-    # 最初の読む頭の語か変数の語、最初の読む頭の語 (`uv run --with $X cargo run …` は前の始まりが値の $X になる。D-208)、
-    # 最初の launcher (`uv run env -S '…'`、`uv run timeout 5 …`) から読み直す (launcher だけにすると、値の語を launcher と
-    # 読んだとき (`--with sudo -u cargo run …`) 後ろの頭を読み落とす)。語の途中の変数 (_undetermined_word) は始まりにしない
-    # (`uv run --with a$B cargo …` の始まりが値に移って緩む。語の途中の変数は _script_runner_invocations の側で読む)。
-    # _late_head の語 (`uv run python3.13 -c …`) は別の始まりとして足す (値の位置にあっても前の 3 つを動かさない。値の位置の
-    # 語の後ろの頭 (`--with awk python3.13 -c …`) も読むよう、前と後ろの数個。D-209)
-    late, skipped = _end_starts(args, _late_head)
-    if skipped:
-        found.append(("wrapped", []))
-    starts = {
-        next((j for j, t in enumerate(args) if _reads_command(t) or _var_word(t)), None),
-        next((j for j, t in enumerate(args) if _reads_command(t)), None),
-        next((j for j, t in enumerate(args) if _launcher_name(t)), None),
-        *late,
-    }
-    for k in sorted(s for s in starts if s is not None):
+    # 変数の語、読む頭の語、launcher (`uv run env -S '…'`、`uv run timeout 5 …`)、_late_head の語 (`uv run python3.13 -c …`) の
+    # それぞれについて、前と後ろの数個から読み直す。種類ごとに分けるのは、別の種類の値の語に始まりを奪われないため
+    # (`--with $X cargo run …`、`--with sudo -u cargo run …`)。数個ずつなのは、同じ種類の値の語 (`--with node cargo run …`) に
+    # 奪われないため (D-214)。間に読まない始まりが残れば止めるが、変数の語だけは止めない (`uv run cargo test $A $B $C $D $E`
+    # のように引数に並べるのは普通の形)
+    starts = set()
+    for match in (_var_word, _reads_command, _launcher_name, _late_head):
+        hits, skipped = _end_starts(args, match)
+        starts.update(hits)
+        if skipped and match is not _var_word:
+            found.append(("wrapped", []))
+    for k in sorted(starts):
         found.extend(invocations(" ".join(args[k:]), depth + 1, tool, open_tail))
     found.extend(_script_runner_invocations(args, False, tool))
     for t in args:
