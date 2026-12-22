@@ -1822,7 +1822,8 @@ def _find_exec_invocations(rest, depth, tool, open_tail):
             if "{}" in rest[k + 1] or _unquote(rest[k + 1]).replace("\\", "/").rsplit("/", 1)[-1] == "_":  # `./{}` も
                 # 見つけたファイルそのものを起動する (`find target -name ai-cu.exe -exec {} click 1 2 \\;`): 起動先が
                 # 字面で決まらないので変数の頭として読む
-                found.extend(invocations(" ".join(["$_F"] + list(rest[k + 2:end])), depth + 1, tool, tail))
+                words = ["$_F"] + list(rest[k + 2:end])
+                found.extend(invocations(_launch_text(" ".join(words), words, tool), depth + 1, tool, tail))
         k = end + 1
     return found
 

@@ -3328,6 +3328,7 @@ class MemberLaunch(unittest.TestCase):
             "find . -exec $x.Exe click 1 2 {} +",
             "find . -exec $x.Exe c.py {} + target/debug/ai-cu.exe click 1 2 \\;",
             "find . -exec $PY c.py $x.Exe click 1 2 \\;",
+            "find . -name python.exe -exec {} c.py $x.Exe click 1 2 \\;",
         ], True)
 
     def test_payload_denied(self):
