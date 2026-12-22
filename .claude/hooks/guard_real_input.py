@@ -107,9 +107,11 @@ uv run・npx などの後ろは、変数の語・読む頭・launcher・D-209 �
 外した字も足して読む。`target/release/ai-cu.cmd` は release のパスと読まない。名前と拡張子の間に引用符が挟まる語
 (`npx".cmd"`) は読まない (D-215)。
 uv run・npx などの引数の 1 語がコマンドの行のとき (`npx -c 'cargo run …'`、`yarn exec '…'`) は、語に ai-cu か cargo の名前があれば
-コマンドとして読み直す。オプションに繋いだ値 (`npx --call='…'`、`npx -c='…'`、`-x'…'`) も読む。シェルの中身の中で繋いだ値
-(`bash -c "npx --call='cargo run …'"`) と、空白を含むパスを引用して 1 語の頭に置いた形 (`npx -c '"C:/x y/cargo.exe" run …'`) は、
-内側の引用符が落ちて読めない (D-216)。
+コマンドとして読み直す。オプションに繋いだ値 (`npx --call='…'`、`npx -c='…'`、`-x'…'`) も読む (D-216)。
+シェルの中身、env の -S の値、道具に渡す 1 語は、両端の引用符を続けて外した字に加えて、対の引用符を 1 組だけ外した字と、複数の
+語なら引用符を残して繋いだ字も読む (`bash -c "npx --call='cargo run …'"`、`npx -c '"C:/x y/cargo.exe" run …'`、
+`cmd /c npx --call='cargo run …'`)。道具の下位コマンドより前の 1 語 (`npm --call='…' exec`)、名前に `.` や `:` を含む
+オプションの値 (`--a.b='…'`)、`:` で繋いだ値 (`-Command:'…'`) も読む (D-217)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -266,8 +268,13 @@ LATE_STARTS = 2
 # 使う (_one_word_commands。D-216)
 CARGO_IN_TEXT = re.compile(r"(?<![\w.-])cargo(?:\.exe)?(?![\w.-])", re.I)
 # 道具のオプションに繋いだ値 (_one_word_commands。D-216)。npm は `=` で割り、先頭の `-` を何個でも外すので、`--call=…`・
-# `-c=…`・`-call=…` を受ける。`-x…` は、値を短いオプションに直に繋ぐ道具のため
-ATTACHED_VALUES = (re.compile(r"^--?[\w-]+=(.+)$", re.S), re.compile(r"^-[A-Za-z](.+)$", re.S))
+# `-c=…`・`-call=…` を受ける。`-x…` は、値を短いオプションに直に繋ぐ道具のため。名前は `.` や `:` を含んでもよい
+# (`--a.b=…`)。`:` で繋ぐ形 (`-Command:…`) の名前から `=` を除くのは、`--title=fix: …` の文の途中を値と読まないため (D-217)
+ATTACHED_VALUES = (
+    re.compile(r"^--?[^\s=]+=(.+)$", re.S),
+    re.compile(r"^--?[^\s:=]+:(.+)$", re.S),
+    re.compile(r"^-[A-Za-z](.+)$", re.S),
+)
 # D-209 で足した頭。_reads_command では偽にし (読む頭の始まりの数を値の位置の語で使わない)、_late_head の別の始まりから読む
 LATE_HEADS = frozenset({"rscript", "uvx", "pipx"}) | AWK_RUNNERS
 # PowerShell の -EncodedCommand (省略の -e・-ec・-enc なども)。値は UTF-16LE の base64 (D-207)
@@ -391,6 +398,7 @@ _ESC = "[" + re.escape(ESCAPES) + "]"
 ESC_BEFORE = re.compile(_ESC + r"[\s'\"]")  # エスケープで語の切れ目や引用符の読みが変わりうる
 ESC_IN_DQ = re.compile(_ESC + "([" + re.escape(ESCAPES) + "'\"])")  # 二重引用符の中で、エスケープが外れる字
 ESC_ANY = re.compile(_ESC + "(.)", re.S)  # 引用符の外は、どの字でも外れる
+ESC_QUOTE = re.compile(_ESC + "['\"]")  # エスケープした引用符 (_payload_texts。D-217)
 ESC_SEP = re.compile(_ESC + "(?:[" + re.escape(SEP_CHARS) + r"]|\$\()")  # エスケープした区切りの字と $( (D-200)
 # PowerShell のバッククォートのエスケープ (`` ai`-cu ``)。バッククォートは区切りの字でもあるので、語が段の走査で切れる。
 # 後ろに空白以外の字が続けば、エスケープした区切りで切らない分け方 (D-200) も足す (D-201)
@@ -781,6 +789,27 @@ def _payload_word(tok, mode):
     if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
         return ESC_IN_DQ.sub(r"\1", t[1:-1])
     return ESC_ANY.sub(r"\1", _unquote(tok))
+
+
+def _peel(tok):
+    """語 tok の両端の対の引用符を 1 組だけ外した字。対でなければ字のまま。_unquote は両端の引用符を続けて外すので、中身の
+    端にある内側の引用符 (`"npx --call='…'"` の閉じ) も落とす (D-217)。"""
+    t = tok.strip().replace(BARE, "")
+    return t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "'\"" else t
+
+
+def _payload_texts(toks, mode):
+    """語の並び toks をコマンドの行に組み直した字の並び (重複を除く。どれも読む)。語ごとに _payload_word を通した字、対の
+    引用符を 1 組だけ外した字 (`bash -c '…'` の中身)、語が複数なら引用符を残した字 (`cmd /c npx --call='…'`。D-217)。
+    エスケープした引用符 (ESC_QUOTE) があれば、エスケープを読まない読みでは 1 つ目だけにする: その読みは `\\"` を閉じと
+    読んで語を割り間違え、`bash -c "grep \\"ai-cu click\\" docs"` の文を起動と読む。中身はエスケープの読みが読む。"""
+    forms = [" ".join(_payload_word(t, mode) for t in toks)]
+    if mode not in ("esc", "ansi") and any(ESC_QUOTE.search(t) for t in toks):
+        return forms
+    forms.append(" ".join(_peel(t) for t in toks))
+    if len(toks) > 1:
+        forms.append(" ".join(toks).replace(BARE, ""))
+    return list(dict.fromkeys(forms))
 
 
 def _has_mark(tok):
@@ -1665,7 +1694,7 @@ def _segment_reading(seg, toks, i, seen, values, idx, relax, relax_first, depth,
     if depth < 3:
         env = next((k for k, name in seen if name == "env"), None)
         if env is not None:
-            found.extend(_env_split_invocations(toks, env, i, depth, tool, open_tail))
+            found.extend(_env_split_invocations(toks, env, i, depth, tool, open_tail, mode))
     if TEXT_LAUNCHERS.intersection(prefix) and _text_mentions_ai_cu(seg):
         found.append(("wrapped", []))  # PowerShell の start <exe> -ArgumentList '…' (D-207)
     head = None
@@ -1688,32 +1717,34 @@ def _segment_reading(seg, toks, i, seen, values, idx, relax, relax_first, depth,
     return found, head
 
 
-def _env_split_invocations(toks, env, i, depth, tool, open_tail):
+def _env_split_invocations(toks, env, i, depth, tool, open_tail, mode):
     """env の -S / --split-string の値 (語に分けてコマンドの頭に置く) を、後ろの語と繋いだコマンドとして読む (D-207)。
-    env は前置きで launcher と読んだ env の位置 (_skip_prefix の seen)。toks[env + 1:i + 1] の最初の 1 つだけを見る。"""
+    env は前置きで launcher と読んだ env の位置 (_skip_prefix の seen)。toks[env + 1:i + 1] の最初の 1 つだけを見る。
+    value は引用符を外した値、raw は引用符を残した値 (_payload_texts に渡して、内側の引用符を残した字も読む。D-217)。"""
     for k in range(env + 1, min(i + 1, len(toks))):
-        u = _unquote(toks[k])
-        value, after = None, k + 1
+        u, w = _unquote(toks[k]), _peel(toks[k])
+        value, raw, after = None, None, k + 1
         short = ENV_SPLIT_SHORT.match(u)
         name = u.split("=", 1)[0]
         long = u.startswith("--s") and "--split-string".startswith(name)  # 長い形の省略 (--split、--s。getopt_long)
         if long and "=" not in u and k + 1 < len(toks):
-            value, after = _unquote(toks[k + 1]), k + 2
+            value, raw, after = _unquote(toks[k + 1]), toks[k + 1], k + 2
         elif long and "=" in u:
-            value = u.split("=", 1)[1]
+            value, raw = u.split("=", 1)[1], w.split("=", 1)[1]
         elif short and short.group(1):  # -S<値>、-iS<値>
-            value = short.group(1)
+            value, raw = short.group(1), (ENV_SPLIT_SHORT.match(w) or short).group(1)
         elif short and k + 1 < len(toks):  # -S <値>、-iS <値>
-            value, after = _unquote(toks[k + 1]), k + 2
+            value, raw, after = _unquote(toks[k + 1]), toks[k + 1], k + 2
         if value is not None:  # 最初の 1 つだけ (値の中の -S は読み直しの中で読む。語ごとに後ろを読み直すと二乗になる)
             # 値の頭は env のオプションでもよい (`env -S '-i <exe> click'`。シバンの形) ので、env の後ろとして読み直す
             tail = list(toks[after:])
-            found = invocations(" ".join(["env", value] + tail), depth + 1, tool, open_tail)
             # env は値の中の \_ などを区切りにし、\c の後ろを捨て、${VAR} を展開する: 区切りを替えた字も読み、
             # ${ があって ai-cu の名前があれば止める
-            split = ENV_SPLIT_SEP.sub(" ", value.split("\\c", 1)[0])
-            if split != value:
-                found = found + invocations(" ".join(["env", split] + tail), depth + 1, tool, open_tail)
+            texts = [value, *_payload_texts([raw], mode)]
+            texts += [ENV_SPLIT_SEP.sub(" ", v.split("\\c", 1)[0]) for v in texts]
+            found = []
+            for v in dict.fromkeys(texts):
+                found.extend(invocations(" ".join(["env", v] + tail), depth + 1, tool, open_tail))
             if "${" in value and AI_CU_IN_TEXT.search(value + " " + " ".join(tail)):
                 found = found + [("wrapped", [])]
             return found
@@ -1808,8 +1839,8 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
             payload.pop(0)  # -lc、-Command、/c、//c、オプションの終わりの -- と - など (bash -c -- '…'。D-207)
         while head == "eval" and payload and _unquote(payload[0]).lower() == "eval":
             payload.pop(0)  # eval eval … は 1 つの eval と同じ (深さの上限で読み落とさない。D-207)
-        inner = " ".join(_payload_word(t, mode) for t in payload)
-        found.extend(invocations(inner, depth + 1, SHELLS[head], open_tail))
+        for inner in _payload_texts(payload, mode):
+            found.extend(invocations(inner, depth + 1, SHELLS[head], open_tail))
         # 値を取るシェルのオプションが中身の旗より前にある形 (`bash -o pipefail -c '…'`、`pwsh -ExecutionPolicy Bypass
         # -Command '…'`) は、上の読み飛ばしが値の語で止まる。中身の旗の後ろからも読む (足す読み。D-207)
         k = None if head == "eval" else next((j for j, t in enumerate(rest) if SHELL_CMD_OPT.match(_unquote(t))), None)
@@ -1838,7 +1869,7 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
     elif head == "find" and depth < 3:
         found.extend(_find_exec_invocations(rest, depth, tool, open_tail))
     elif head in RUN_WRAPPERS and depth < 3:
-        found.extend(_run_wrapper_invocations(head, rest, depth, tool, open_tail))
+        found.extend(_run_wrapper_invocations(head, rest, depth, tool, open_tail, mode))
     return found
 
 
@@ -1870,7 +1901,10 @@ def _read_after_flag(rest, k, head, mode, depth, open_tail):
     tail = list(rest[k + 1:])
     while tail and _unquote(tail[0]) in ("--", "-"):
         tail.pop(0)
-    return invocations(" ".join(_payload_word(t, mode) for t in tail), depth + 1, SHELLS[head], open_tail)
+    found = []
+    for inner in _payload_texts(tail, mode):
+        found.extend(invocations(inner, depth + 1, SHELLS[head], open_tail))
+    return found
 
 
 def _text_mentions_ai_cu(seg):
@@ -1887,11 +1921,19 @@ def _text_may_launch(text):
     return _text_mentions_ai_cu(text) or any(CARGO_IN_TEXT.search(f) for f in _word_forms(text))
 
 
-def _one_word_commands(u):
-    """道具の引数の 1 語 u (引用符を外した字) から、コマンドの行として読み直す字の並び (D-216)。u の全体と、オプションに
-    繋いだ値 (ATTACHED_VALUES に当たるものをどれも) のうち、途中に語の切れ目があり、ai-cu か cargo の名前があるもの。"""
-    hits = [rx.match(u) for rx in ATTACHED_VALUES]
-    return [x for x in [u] + [m[1] for m in hits if m] if any(c in x.strip() for c in BLANKS) and _text_may_launch(x)]
+def _one_word_commands(tok, mode):
+    """道具の引数の 1 語 tok (引用符を残した字) から、コマンドの行として読み直す字の並び (D-216)。語の全体と、オプションに
+    繋いだ値 (ATTACHED_VALUES に当たるものをどれも) の、引用符を外した字 (内側の引用符を残した字も。_payload_texts。D-217) の
+    うち、途中に語の切れ目があり、ai-cu か cargo の名前があるもの。"""
+    # 早い打ち切りは切れ目だけで見る。名前 (_text_may_launch) は語の全体では見えないことがある (`"-ccargo run …"`)
+    if not any(c in tok.strip() for c in BLANKS):
+        return []
+    whole = [_unquote(tok), *_payload_texts([tok], mode)]
+    forms = list(whole)
+    for u in whole:
+        for m in filter(None, (rx.match(u) for rx in ATTACHED_VALUES)):
+            forms += [_unquote(m[1]), m[1], *_payload_texts([m[1]], mode)]
+    return [x for x in dict.fromkeys(forms) if any(c in x.strip() for c in BLANKS) and _text_may_launch(x)]
 
 
 def _code_stop(head, u):
@@ -1959,9 +2001,10 @@ def _code_option(head, rest):
     return False
 
 
-def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
+def _run_wrapper_invocations(head, rest, depth, tool, open_tail, mode):
     """`uv run <コマンド>`、`npx <コマンド>`、`wt <コマンド>` など (RUN_WRAPPERS) の後ろの起動 (D-207)。下位コマンドが要る道具は
-    最初に下位コマンドと同じ字の語の後ろだけを読む (無ければ読まない)。オプションの値と起動先を字面で分けられないので、
+    最初に下位コマンドと同じ字の語の後ろだけを読む (無ければ読まない)。ただしコマンドの行の 1 語 (_one_word_commands) は、
+    下位コマンドより前の語も読む (`npm --call='…' exec`。D-217)。オプションの値と起動先を字面で分けられないので、
     後ろの変数の語・読む頭の語 (_reads_command)・launcher・_late_head の語の、それぞれ前と後ろの数個 (_end_starts。D-209、
     D-214) から後ろをコマンドとして読み、ai-cu のパスはどこにあっても起動と読む (スクリプトの実行器の引数と同じ。緩めは
     当てない)。語の途中の変数 (_undetermined_word) は始まりにしない (_script_runner_invocations の側で読む)。"""
@@ -1989,10 +2032,10 @@ def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
     for k in sorted(starts):
         found.extend(invocations(" ".join(args[k:]), depth + 1, tool, open_tail))
     found.extend(_script_runner_invocations(args, False, tool))
-    for t in args:
+    for t in rest:
         # コマンドの行を 1 語で渡す形 (`npm exec -c '<exe> click 1 2'`、`yarn exec '…'`、`npx --call='…'`): 語の切れ目を含み
-        # ai-cu か cargo の名前がある語は、コマンドとして読み直す (D-216)
-        for x in _one_word_commands(_unquote(t)):
+        # ai-cu か cargo の名前がある語は、コマンドとして読み直す (D-216)。下位コマンドより前の語も (D-217)
+        for x in _one_word_commands(t, mode):
             found.extend(invocations(x, depth + 1, tool, open_tail))
     return found
 
