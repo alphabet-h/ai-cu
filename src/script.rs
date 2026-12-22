@@ -476,7 +476,11 @@ pub enum Action {
         /// (1〜8 個、各 1〜100 文字)。省略すると記録しない (D-169)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace: Option<Vec<String>>,
-        /// 待つ上限 (既定 10000、最大 600000)。0 は 1 回だけ確かめる
+        /// true なら終わりの条件なしで `timeout_ms` まで `trace` を記録し、成功で返す。`trace` が要り、
+        /// element / text / absent / foreground とは組めない (D-211)
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        observe: bool,
+        /// 待つ上限 (既定 10000、最大 600000)。0 は 1 回だけ確かめる。`observe` なら記録する長さ
         #[serde(default = "default_wait_for_timeout")]
         timeout_ms: u64,
     },
@@ -891,6 +895,7 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             or_host,
             absent,
             trace,
+            observe,
             timeout_ms,
             ..
         } => {
@@ -909,6 +914,18 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             }
             if *or_host && *absent {
                 return Some("wait_for の or_host は absent と一緒に使えない".into());
+            }
+            // 時間まで記録するだけの待ち (D-211)。終わりの条件と両方書くと、どちらで終わったのかが結果から読めない
+            if *observe && trace.is_none() {
+                return Some(
+                    "wait_for の observe は trace と一緒に使う (記録する名前が要る)".into(),
+                );
+            }
+            if *observe && (element.is_some() || text.is_some() || *absent || *foreground) {
+                return Some(
+                    "wait_for の observe は element / text / absent / foreground と一緒に使えない (終わりの条件なしで timeout_ms まで記録する)"
+                        .into(),
+                );
             }
             if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
                 return Some("wait_for の title は省略するか、空でない文字列にする".into());
@@ -1947,6 +1964,7 @@ mod tests {
                 foreground: false,
                 or_host: false,
                 trace: None,
+                observe: false,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
                 hwnd: None,
             }
@@ -1967,6 +1985,7 @@ mod tests {
                 foreground: false,
                 or_host: false,
                 trace: None,
+                observe: false,
                 timeout_ms: 500,
                 hwnd: None,
             }
@@ -2007,6 +2026,7 @@ mod tests {
             foreground: false,
             or_host: false,
             trace: None,
+            observe: false,
             timeout_ms: 100,
             hwnd: None,
         };
@@ -2322,6 +2342,7 @@ mod tests {
                 foreground: true,
                 or_host: false,
                 trace: None,
+                observe: false,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
                 hwnd: None,
             }
@@ -2375,6 +2396,7 @@ mod tests {
                 foreground: true,
                 or_host: true,
                 trace: None,
+                observe: false,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
                 hwnd: None,
             }
@@ -2442,6 +2464,7 @@ mod tests {
                 foreground: false,
                 or_host: false,
                 trace: Some(vec!["生成中".into(), "エンジン".into()]),
+                observe: false,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
                 hwnd: None,
             }
@@ -2457,6 +2480,85 @@ mod tests {
         assert!(v.get("trace").is_none(), "{v}");
     }
 
+    /// wait_for の observe (D-211): trace と一緒に読め、false はシリアライズに出さない
+    #[test]
+    fn script_wait_for_observe_parses_and_skips_false_in_output() {
+        let s = Script::from_json(
+            r#"{"version":1,"actions":[{"type":"wait_for","process":"notepad.exe","trace":["生成中"],"observe":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.actions[0],
+            Action::WaitFor {
+                process: "notepad.exe".into(),
+                title: None,
+                element: None,
+                text: None,
+                absent: false,
+                foreground: false,
+                or_host: false,
+                trace: Some(vec!["生成中".into()]),
+                observe: true,
+                timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
+                hwnd: None,
+            }
+        );
+        assert!(shape_issue(&s.actions[0]).is_none());
+        let v = serde_json::to_value(&s.actions[0]).unwrap();
+        assert_eq!(v["observe"], true);
+        let mut off = s.actions[0].clone();
+        if let Action::WaitFor { observe, .. } = &mut off {
+            *observe = false;
+        }
+        let v = serde_json::to_value(&off).unwrap();
+        assert!(v.get("observe").is_none(), "{v}");
+        assert_eq!(v["trace"], serde_json::json!(["生成中"]), "{v}");
+    }
+
+    /// wait_for の observe (D-211) は trace が要り、終わりの条件 (element / text / absent / foreground) とは組めない
+    #[test]
+    fn script_wait_for_observe_requires_trace_and_rejects_conditions() {
+        let issue = |fields: &str| {
+            let a = Script::from_json(&format!(
+                r#"{{"version":1,"actions":[{{"type":"wait_for","process":"notepad.exe","observe":true{fields}}}]}}"#
+            ))
+            .unwrap()
+            .actions
+            .remove(0);
+            shape_issue(&a)
+        };
+        assert_eq!(
+            issue("").as_deref(),
+            Some("wait_for の observe は trace と一緒に使う (記録する名前が要る)")
+        );
+        for cond in [
+            r#""element":{"name":"完了"}"#,
+            r#""text":"完了""#,
+            r#""absent":true"#,
+            r#""foreground":true"#,
+            r#""foreground":true,"or_host":true"#,
+        ] {
+            assert_eq!(
+                issue(&format!(r#","trace":["生成中"],{cond}"#)).as_deref(),
+                Some(
+                    "wait_for の observe は element / text / absent / foreground と一緒に使えない (終わりの条件なしで timeout_ms まで記録する)"
+                ),
+                "{cond}"
+            );
+        }
+        // foreground の無い or_host は、or_host の検査が先に断る
+        assert_eq!(
+            issue(r#","trace":["生成中"],"or_host":true"#).as_deref(),
+            Some("wait_for の or_host は foreground: true と一緒に使う")
+        );
+        assert_eq!(issue(r#","trace":["生成中"]"#), None);
+        assert_eq!(
+            issue(r#","title":"メモ","hwnd":48,"trace":["生成中"],"timeout_ms":0"#),
+            None,
+            "窓の名指しと timeout_ms とは組める"
+        );
+    }
+
     /// wait_for の trace の形の誤り (D-169): 空の配列、個数の超過、空白だけの語、文字数の超過は
     /// `wait_for の trace` で始まる文で断る。上限ちょうど (8 個、100 文字) と foreground との組は通る
     #[test]
@@ -2470,6 +2572,7 @@ mod tests {
             foreground,
             or_host: false,
             trace: Some(trace),
+            observe: false,
             timeout_ms: 100,
             hwnd: None,
         };

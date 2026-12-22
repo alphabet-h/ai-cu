@@ -921,6 +921,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             or_host: *or_host,
             // 無ければ None (出力を今と変えない)。個数や文字数の形の誤りは script の検査が断る (D-169)
             trace: (!trace.is_empty()).then(|| trace.clone()),
+            observe: false,
             timeout_ms: timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
             hwnd: *hwnd,
         },
@@ -5345,6 +5346,7 @@ mod tests {
                 foreground: false,
                 or_host: false,
                 trace: None,
+                observe: false,
                 timeout_ms: DEFAULT_WAIT_FOR_TIMEOUT_MS,
                 hwnd: None,
             }]

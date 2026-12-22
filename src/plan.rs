@@ -128,6 +128,9 @@ pub enum Step {
         /// 待つ間に名前の移り変わりを記録する語 (D-169)。無ければ出力に出さない
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace: Option<Vec<String>>,
+        /// 終わりの条件なしで `timeout_ms` まで記録する (D-211)。false は出力に出さない
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        observe: bool,
         timeout_ms: u64,
     },
     /// 画面が落ち着く / 変わるまで待つ (D-081)。撮る対象は `Capture` と同じ (`window` は撮るたびに矩形を解く)。
@@ -593,6 +596,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             foreground,
             or_host,
             trace,
+            observe,
             timeout_ms,
         } => vec![Step::WaitFor {
             process: process.clone(),
@@ -604,6 +608,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             foreground: *foreground,
             or_host: *or_host,
             trace: trace.clone(),
+            observe: *observe,
             timeout_ms: *timeout_ms,
         }],
         Action::WaitStable {
@@ -1391,6 +1396,7 @@ mod tests {
                     foreground: false,
                     or_host: false,
                     trace: None,
+                    observe: false,
                     timeout_ms: 0,
                 },
                 "wait_for",
@@ -1594,6 +1600,7 @@ mod tests {
             foreground: false,
             or_host: false,
             trace: None,
+            observe: false,
             timeout_ms: 1234,
             hwnd: None,
         })
@@ -1609,6 +1616,7 @@ mod tests {
                 foreground: false,
                 or_host: false,
                 trace: None,
+                observe: false,
                 timeout_ms: 1234,
                 hwnd: None,
             }]
@@ -1634,6 +1642,7 @@ mod tests {
             foreground: false,
             or_host: false,
             trace: None,
+            observe: false,
             timeout_ms: 0,
             hwnd: None,
         })
@@ -1658,6 +1667,7 @@ mod tests {
             foreground,
             or_host: false,
             trace: None,
+            observe: false,
             timeout_ms: 0,
             hwnd: None,
         };
@@ -1688,6 +1698,7 @@ mod tests {
             foreground: true,
             or_host,
             trace: None,
+            observe: false,
             timeout_ms: 0,
             hwnd: None,
         };
@@ -1702,6 +1713,33 @@ mod tests {
         assert_eq!(v["foreground"], true, "{v}");
     }
 
+    /// wait_for の observe (D-211) はステップに写り、ドライランの出力に true のときだけ出る
+    #[test]
+    fn plan_wait_for_observe_in_dry_run_only_when_true() {
+        let action = |observe| Action::WaitFor {
+            process: "notepad.exe".into(),
+            title: None,
+            element: None,
+            text: None,
+            absent: false,
+            foreground: false,
+            or_host: false,
+            trace: Some(vec!["生成中".into()]),
+            observe,
+            timeout_ms: 0,
+            hwnd: None,
+        };
+        let on = plan(&action(true)).unwrap();
+        assert!(matches!(on[0], Step::WaitFor { observe: true, .. }));
+        let v = serde_json::to_value(&on[0]).unwrap();
+        assert_eq!(v["observe"], true, "{v}");
+        let off = plan(&action(false)).unwrap();
+        assert!(matches!(off[0], Step::WaitFor { observe: false, .. }));
+        let v = serde_json::to_value(&off[0]).unwrap();
+        assert!(v.get("observe").is_none(), "{v}");
+        assert_eq!(v["trace"], serde_json::json!(["生成中"]), "{v}");
+    }
+
     /// wait_for の trace (D-169) はステップにそのまま写り、ドライランの出力にはあるときだけ出る
     #[test]
     fn plan_wait_for_trace_in_dry_run_only_when_present() {
@@ -1714,6 +1752,7 @@ mod tests {
             foreground: false,
             or_host: false,
             trace,
+            observe: false,
             timeout_ms: 0,
             hwnd: None,
         };

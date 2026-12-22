@@ -2529,6 +2529,7 @@ pub fn action_summary(a: &Action) -> String {
             foreground,
             or_host,
             trace,
+            observe,
             ..
         } => {
             let mut s = format!("{kind} {process}");
@@ -2567,6 +2568,9 @@ pub fn action_summary(a: &Action) -> String {
             // trace は語の個数だけ (D-169)
             if let Some(names) = trace {
                 s.push_str(&format!(" trace×{}", names.len()));
+            }
+            if *observe {
+                s.push_str(" observe");
             }
             s
         }
@@ -7344,6 +7348,7 @@ mod tests {
             foreground: false,
             or_host: false,
             trace: None,
+            observe: false,
             timeout_ms: 0,
         };
         assert_eq!(
@@ -7417,6 +7422,15 @@ mod tests {
         assert_eq!(
             action_summary(&tr.actions[0]),
             "wait_for notepad.exe element=完了 absent trace×2"
+        );
+        // 時間まで記録するだけの待ち (D-211) は trace の次に observe
+        let ob = crate::script::Script::from_json(
+            r#"{"version":1,"actions":[{"type":"wait_for","process":"notepad.exe","trace":["生成中"],"observe":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            action_summary(&ob.actions[0]),
+            "wait_for notepad.exe trace×1 observe"
         );
         // 名前の完全一致 (D-195) は name の次、type の前に name_exact:"…"。name_exact だけでも要約が空にならない
         let exact = crate::script::Script::from_json(

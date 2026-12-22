@@ -2407,6 +2407,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         foreground: a.foreground,
                         or_host: a.or_host,
                         trace: a.trace,
+                        observe: false,
                         timeout_ms: a.timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
                         hwnd: a.hwnd,
                     },
