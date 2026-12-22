@@ -759,6 +759,17 @@ impl FloorSource {
     }
 }
 
+/// TUI で編集するファイルが、どの層のものか (題名の札に出す。D-213)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditLayer {
+    /// 追加の層 (`--config` か `AI_CU_CONFIG`)。allow は基本の層より広げられない
+    Overlay,
+    /// 基本の層: 既定の場所 (人間の設定)
+    DefaultFloor,
+    /// 基本の層: 開発シェルで `AI_CU_DEV_FLOOR` が指すファイル
+    DevFloor,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigPaths {
     pub floor: FloorSource,
@@ -769,11 +780,16 @@ pub struct ConfigPaths {
 
 impl ConfigPaths {
     /// 表示と編集の対象: コマンドラインの指定、環境変数、既定の場所の順で最初のもの (CLAUDE.md)。
-    pub fn edit_target(&self) -> Option<PathBuf> {
-        self.cli_overlay
-            .clone()
-            .or_else(|| self.env_overlay.clone())
-            .or_else(|| self.floor.path().map(Path::to_path_buf))
+    /// どの層のファイルかも、場所を決めるここで返す (D-213)。
+    pub fn edit_target(&self) -> Option<(PathBuf, EditLayer)> {
+        if let Some(p) = self.cli_overlay.as_ref().or(self.env_overlay.as_ref()) {
+            return Some((p.clone(), EditLayer::Overlay));
+        }
+        match &self.floor {
+            FloorSource::Default(p) => Some((p.clone(), EditLayer::DefaultFloor)),
+            FloorSource::DevFloor(p) => Some((p.clone(), EditLayer::DevFloor)),
+            FloorSource::Absent(_) => None,
+        }
     }
 }
 
@@ -1833,11 +1849,20 @@ mod tests {
             FloorSource::Default(PathBuf::from("target/floor.toml"))
         );
         assert_eq!(p.env_overlay, Some(PathBuf::from("env.toml")));
-        assert_eq!(p.edit_target(), Some(PathBuf::from("cli.toml")));
+        assert_eq!(
+            p.edit_target(),
+            Some((PathBuf::from("cli.toml"), EditLayer::Overlay))
+        );
         let p = resolve_paths(None, &env, &loc);
-        assert_eq!(p.edit_target(), Some(PathBuf::from("env.toml")));
+        assert_eq!(
+            p.edit_target(),
+            Some((PathBuf::from("env.toml"), EditLayer::Overlay))
+        );
         let p = resolve_paths(None, &MapEnv::default(), &loc);
-        assert_eq!(p.edit_target(), Some(PathBuf::from("target/floor.toml")));
+        assert_eq!(
+            p.edit_target(),
+            Some((PathBuf::from("target/floor.toml"), EditLayer::DefaultFloor))
+        );
     }
 
     #[test]
@@ -1846,12 +1871,17 @@ mod tests {
         let env = MapEnv::new(&[(ENV_DEV_FORBID, "1")]);
         let p = resolve_paths(None, &env, &TripwireLocator);
         assert!(matches!(p.floor, FloorSource::Absent(_)));
+        assert_eq!(p.edit_target(), None);
         assert!(p.dev_mode);
         let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, "target/x.toml")]);
         let p = resolve_paths(None, &env, &TripwireLocator);
         assert_eq!(
             p.floor,
             FloorSource::DevFloor(PathBuf::from("target/x.toml"))
+        );
+        assert_eq!(
+            p.edit_target(),
+            Some((PathBuf::from("target/x.toml"), EditLayer::DevFloor))
         );
         // 値が "0" や空でも、変数があれば開発シェル (既定の場所を引かない)
         for v in ["0", ""] {

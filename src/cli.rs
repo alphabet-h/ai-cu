@@ -1295,11 +1295,8 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
     match cli.command {
         None => match tui_decision(ctx.stdin_tty, ctx.stdout_tty, ctx.env) {
             TuiDecision::Launch => match paths.edit_target() {
-                Some(path) => Outcome::Tui {
-                    target: crate::tui::Target {
-                        path,
-                        overlay: paths.cli_overlay.is_some() || paths.env_overlay.is_some(),
-                    },
+                Some((path, layer)) => Outcome::Tui {
+                    target: crate::tui::Target { path, layer },
                     paths,
                 },
                 None => Outcome::err(AppError::new(
@@ -2333,7 +2330,7 @@ fn paths_json(p: &ConfigPaths) -> Value {
         "floor": floor,
         "env_overlay": p.env_overlay.as_ref().map(|x| x.display().to_string()),
         "cli_overlay": p.cli_overlay.as_ref().map(|x| x.display().to_string()),
-        "edit_target": p.edit_target().map(|x| x.display().to_string()),
+        "edit_target": p.edit_target().map(|(x, _)| x.display().to_string()),
         "dev_mode": p.dev_mode,
     })
 }
@@ -3577,7 +3574,7 @@ mod tests {
                     target,
                     crate::tui::Target {
                         path: PathBuf::from("target/x.toml"),
-                        overlay: false
+                        layer: crate::config::EditLayer::DevFloor
                     }
                 );
                 // TUI からの実行は、この層 (床 + 追加の層) で判定する (D-044)
@@ -3601,7 +3598,7 @@ mod tests {
                     target,
                     crate::tui::Target {
                         path: PathBuf::from("target/y.toml"),
-                        overlay: true
+                        layer: crate::config::EditLayer::Overlay
                     }
                 );
                 assert_eq!(paths.cli_overlay, Some(PathBuf::from("target/y.toml")));
@@ -4020,8 +4017,25 @@ mod tests {
             Outcome::Json { code: 0, value, .. } => {
                 assert_eq!(value["paths"]["dev_mode"], true);
                 assert_eq!(value["paths"]["floor"]["kind"], "absent");
+                assert_eq!(value["paths"]["edit_target"], Value::Null);
             }
             other => panic!("{other:?}"),
+        }
+        // 編集する層 (D-213) は出力に足さず、edit_target はパスの文字列のまま
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, "target/x.toml")]);
+        for (args, expected) in [
+            (&["config", "path"][..], "target/x.toml"),
+            (
+                &["config", "path", "--config=target/y.toml"][..],
+                "target/y.toml",
+            ),
+        ] {
+            match go(args, &env, "", &mut NoDevices, (false, false)) {
+                Outcome::Json { code: 0, value, .. } => {
+                    assert_eq!(value["paths"]["edit_target"], expected);
+                }
+                other => panic!("{other:?}"),
+            }
         }
     }
 

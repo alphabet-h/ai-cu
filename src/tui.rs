@@ -21,7 +21,9 @@ use ratatui::widgets::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::config::{self, Config, DiskState, SaveError, normalize_class, normalize_process};
+use crate::config::{
+    self, Config, DiskState, EditLayer, SaveError, normalize_class, normalize_process,
+};
 use crate::device::{InputLock, WindowInfo};
 use crate::error::AppError;
 use crate::geometry::Rect;
@@ -983,8 +985,8 @@ pub struct WindowCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub path: PathBuf,
-    /// 追加の層 (`--config` か `AI_CU_CONFIG`)。allow は床より広げられない
-    pub overlay: bool,
+    /// どの層のファイルか (題名の札に出す。`ConfigPaths::edit_target` が決める。D-213)
+    pub layer: EditLayer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3130,13 +3132,18 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
 
     // 題名: ファイルと層の種類と未保存の件数
-    let layer = if app.target.overlay {
-        Span::styled(
+    let layer = match app.target.layer {
+        EditLayer::Overlay => Span::styled(
             " [追加の層: allow は基本の層より広げられない]",
             Style::new().fg(th.warn),
-        )
-    } else {
-        Span::styled(" [基本の層: 既定の場所]", Style::new().fg(th.muted))
+        ),
+        EditLayer::DefaultFloor => {
+            Span::styled(" [基本の層: 既定の場所]", Style::new().fg(th.muted))
+        }
+        EditLayer::DevFloor => Span::styled(
+            format!(" [基本の層: 開発シェル ({})]", config::ENV_DEV_FLOOR),
+            Style::new().fg(th.muted),
+        ),
     };
     let mut t = vec![
         Span::styled(
@@ -4281,15 +4288,15 @@ mod tests {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
     }
 
-    fn target(overlay: bool) -> Target {
+    fn target(layer: EditLayer) -> Target {
         Target {
             path: PathBuf::from("target/test-tmp/tui.toml"),
-            overlay,
+            layer,
         }
     }
 
     fn app() -> App {
-        App::new(target(false), Config::default())
+        App::new(target(EditLayer::DefaultFloor), Config::default())
     }
 
     fn select(a: &mut App, f: Field) {
@@ -5073,7 +5080,7 @@ mod tests {
     fn tui_removing_last_allow_item_confirms_and_undo_restores() {
         let mut cfg = Config::default();
         cfg.allow.processes = vec!["notepad.exe".into()];
-        let mut a = App::new(target(false), cfg);
+        let mut a = App::new(target(EditLayer::DefaultFloor), cfg);
         select(&mut a, Field::List(Side::Allow, ListKind::Processes));
         a.update(&press(KeyCode::Enter));
         a.update(&press(KeyCode::Char('d')));
@@ -5723,7 +5730,7 @@ mod tests {
     fn tui_quit_dialog_save_still_confirms_widening_and_then_quits() {
         let mut cfg = Config::default();
         cfg.deny.processes = vec!["cmd.exe".into()];
-        let mut a = App::new(target(false), cfg);
+        let mut a = App::new(target(EditLayer::DefaultFloor), cfg);
         select(&mut a, Field::List(Side::Deny, ListKind::Processes));
         a.update(&press(KeyCode::Enter));
         a.update(&press(KeyCode::Char('d')));
@@ -5760,7 +5767,7 @@ mod tests {
     fn tui_checklist_reads_aliases_and_keeps_unlisted_entries() {
         let mut cfg = Config::default();
         cfg.allow.actions = vec!["Click".into(), "wait".into()];
-        let mut a = App::new(target(false), cfg);
+        let mut a = App::new(target(EditLayer::DefaultFloor), cfg);
         select(&mut a, Field::List(Side::Allow, ListKind::Actions));
         a.update(&press(KeyCode::Enter));
         a.update(&press(KeyCode::Enter));
@@ -5856,15 +5863,47 @@ mod tests {
     fn tui_banner_warns_when_unrestricted_and_overlay_title() {
         let mut cfg = Config::default();
         cfg.general.input_enabled = true;
-        let text = draw(&App::new(target(true), cfg.clone()), 120, 32);
+        let text = draw(&App::new(target(EditLayer::Overlay), cfg.clone()), 120, 32);
         assert!(has(&text, "どのアプリ、どの画面にも実入力できる"), "{text}");
         assert!(
             has(&text, "追加の層: allow は基本の層より広げられない"),
             "{text}"
         );
         cfg.allow.processes = vec!["notepad.exe".into()];
-        let text = draw(&App::new(target(false), cfg), 120, 32);
+        let text = draw(&App::new(target(EditLayer::DefaultFloor), cfg), 120, 32);
         assert!(!has(&text, "どのアプリ、どの画面にも"), "{text}");
+    }
+
+    /// 編集するファイルがどの層かを、題名の札で分ける (D-213)
+    #[test]
+    fn title_labels_each_edit_layer() {
+        let labels = [
+            (
+                EditLayer::Overlay,
+                "[追加の層: allow は基本の層より広げられない]",
+            ),
+            (EditLayer::DefaultFloor, "[基本の層: 既定の場所]"),
+            (
+                EditLayer::DevFloor,
+                "[基本の層: 開発シェル (AI_CU_DEV_FLOOR)]",
+            ),
+        ];
+        for (layer, own) in labels {
+            let text = draw(&App::new(target(layer), Config::default()), 120, 32);
+            let title = text.lines().next().unwrap();
+            for (_, label) in labels {
+                assert_eq!(
+                    has(title, label),
+                    label == own,
+                    "{layer:?} {label}\n{title}"
+                );
+            }
+            assert_eq!(
+                has(title, "既定の場所"),
+                layer == EditLayer::DefaultFloor,
+                "{title}"
+            );
+        }
     }
 
     #[test]
@@ -5932,7 +5971,8 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(120, 32)).unwrap();
         t.draw(|f| render(&a, f)).unwrap();
         assert_eq!(
-            App::new(target(false), Config::default()).update(&Event::Resize(60, 20)),
+            App::new(target(EditLayer::DefaultFloor), Config::default())
+                .update(&Event::Resize(60, 20)),
             Effect::None
         );
         t.backend_mut().resize(60, 20);
@@ -7589,7 +7629,7 @@ mod tests {
         std::fs::write(&f, "version = 1\n[general\n").unwrap();
         let mut a = App::load(Target {
             path: f.clone(),
-            overlay: false,
+            layer: EditLayer::DefaultFloor,
         });
         assert!(a.replace_broken);
         assert!(a.status.contains(".bak"), "{}", a.status);
@@ -7625,7 +7665,7 @@ mod tests {
         let dir = crate::testing::unique_temp_dir(tag);
         Target {
             path: dir.join("config.toml"),
-            overlay: false,
+            layer: EditLayer::DefaultFloor,
         }
     }
 
@@ -7670,7 +7710,7 @@ mod tests {
         assert!(!path.exists());
         let mut a = App::load(Target {
             path,
-            overlay: false,
+            layer: EditLayer::DefaultFloor,
         });
         select(&mut a, Field::List(Side::Deny, ListKind::Processes));
         let text = draw(&a, 120, 32);

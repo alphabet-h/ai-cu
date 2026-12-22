@@ -58,7 +58,7 @@ TOML。allow と deny を、操作の種類、プロセス、ウィンドウク�
 
 - 基本の層 (人間の設定): `%APPDATA%\ai-cu\config.toml` (`SHGetKnownFolderPath` で引く。環境変数の `APPDATA` は読まない)。無ければ「何も許可しない層」になる
 - 追加の層: 環境変数 `AI_CU_CONFIG`、`--config=PATH` の順に重ねる。操作は、すべての層が許可したときだけ実行する。指定したファイルが無ければ設定エラー
-- TUI で編集するファイルは、`--config`、`AI_CU_CONFIG`、既定の場所の順で最初のもの
+- TUI で編集するファイルは、`--config`、`AI_CU_CONFIG`、既定の場所の順で最初のもの。どの層のファイルかは、画面の題名の札で分かる (`[追加の層: …]` か `[基本の層: …]`)
 - `ai-cu config path` で解決結果を、`ai-cu config show` で各層の中身を確かめられる
 
 新しい設定の既定の deny ([README の「はじめかた」](../../README.md#はじめかた)) の判断は D-117。
