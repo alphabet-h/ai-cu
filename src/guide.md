@@ -93,7 +93,7 @@ ai-cu wait-for notepad.exe --title "保存の確認" --absent                   
 - 250 ミリ秒の待ちを挟んで確かめ、`timeout_ms` (既定 10 秒。MCP ではクライアントの制限時間より短く) を超えると終了コード 15。満たされると `waited[].element.center` をそのまま `click` に渡せる。`absent` が即時に満たされたら `note` を読む
 - 名前が別の要素の名前の一部になっているなら、`element.name_exact` (CLI は `--name-exact`) で完全一致にする。要素の条件が「ある」で満たされると `waited[].matches` に合う要素の数が出る (10 まで。超えたら `matches_truncated`。数が確かでない回は出ない)。複数なら `element` は最初の要素。`tree` の行と `trace` の名前で末尾が「…」のものは切られているので、`name_exact` には `find` の `name` を使う (それも切られていれば `name`。D-195)
 - `text` は値 (入力欄の値、文書の本文) を持つ要素だけを見る。名前に状態を出すアプリでは `text` を使わず、待つ字を `element.name` (CLI は `--name`) に入れる。値を持たない要素だけなら 15 の `unmet` は `text` で、message に数が出る (D-154)
-- `trace` (語の配列) を付けると、名前がどれかの語を含む要素の名前の移り変わりを `waited[].trace` (15 なら `error.detail.trace`) に時刻つきで返す。終わりの条件は完了の印にする (D-169)
+- `trace` (語の配列) を付けると、名前がどれかの語を含む要素の名前の移り変わりを `waited[].trace` (15 なら `error.detail.trace`) に時刻つきで返す。終わりの条件は完了の印にする (D-169)。変わる時刻を測るだけなら `observe: true` (CLI は `--observe`) で条件なしに `timeout_ms` まで記録し、成功で返す (D-211)
 
 点の色を確かめるなら `pixel` (読むだけ。撮って画像から読む代わりに使う)。
 
@@ -140,7 +140,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 }
 ```
 
-- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`key_down` / `key_up` (`keys`。run の中だけ)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`or_host`、`trace`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)
+- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`key_down` / `key_up` (`keys`。run の中だけ)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`or_host`、`trace`、`observe`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)
 - Ctrl / Shift / Alt を押したままクリックする (Ctrl での複数選択など) には、`click` / `double_click` に `modifiers` (例 `["ctrl"]`) を書く。修飾キーは前面の窓に届くので、座標の下の窓に加えて前面の窓も許可された窓であること (違えば 7。先に `focus`)
 - `click` は押してすぐ離す。押した後に描き直す UI では `hold_ms` (例 400) で押して保つ
 - 詳しい書式は `ai-cu schema`。未知のフィールドは拒否される (終了コード 3)
@@ -265,7 +265,7 @@ ai-cu は MCP サーバー (`ai-cu mcp`) としても動く。そのときは、
 
 ## ほかのコマンド
 
-- `ai-cu wait-for PROCESS [--title TEXT] [--hwnd N] [--name TEXT] [--name-exact TEXT] [--type TYPE] [--text TEXT] [--absent] [--foreground] [--or-host] [--trace NAME] [--timeout-ms MS]`: 条件がそろうまで待つ (撮影の許可が要る)
+- `ai-cu wait-for PROCESS [--title TEXT] [--hwnd N] [--name TEXT] [--name-exact TEXT] [--type TYPE] [--text TEXT] [--absent] [--foreground] [--or-host] [--trace NAME] [--observe] [--timeout-ms MS]`: 条件がそろうまで待つ (撮影の許可が要る)
 - `ai-cu pixel X,Y [X,Y ...]`: 画面の点の色を `#RRGGBB` で読む (撮影の許可が要る。上の「要素を探す (find) と文字列を読む (text)」)
 - `ai-cu config show`: いま有効な許可と拒否
 - `ai-cu validate <file>`: 実行せずに検証する
