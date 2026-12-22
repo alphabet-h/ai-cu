@@ -106,6 +106,10 @@ uv run・npx などの後ろは、変数の語・読む頭・launcher・D-209 �
 知っている名前 (cargo、ai-cu、上の頭の名前) に .com・.bat・.cmd・.ps1 が付いた語 (`npx.cmd`、`cargo.bat`) があれば、拡張子を
 外した字も足して読む。`target/release/ai-cu.cmd` は release のパスと読まない。名前と拡張子の間に引用符が挟まる語
 (`npx".cmd"`) は読まない (D-215)。
+uv run・npx などの引数の 1 語がコマンドの行のとき (`npx -c 'cargo run …'`、`yarn exec '…'`) は、語に ai-cu か cargo の名前があれば
+コマンドとして読み直す。オプションに繋いだ値 (`npx --call='…'`、`npx -c='…'`、`-x'…'`) も読む。シェルの中身の中で繋いだ値
+(`bash -c "npx --call='cargo run …'"`) と、空白を含むパスを引用して 1 語の頭に置いた形 (`npx -c '"C:/x y/cargo.exe" run …'`) は、
+内側の引用符が落ちて読めない (D-216)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -258,8 +262,12 @@ AWK_PIPE = re.compile(r'(?<!\|)\|&?\s*["\w(]')
 # (_end_starts。D-209、D-214)。1 つだけだと値の位置の語が後ろの本物を隠し、全部だとほぼ二乗になる
 LATE_STARTS = 2
 # 読まない始まりが残る段で、ai-cu の名前と並べて見るコマンドとしての cargo (_text_may_launch。D-214)。パスの `/cargo` と
-# `cargo.exe` は数え、`Cargo.toml`・`cargo-deny`・`my-cargo` は数えない
+# `cargo.exe` は数え、`Cargo.toml`・`cargo-deny`・`my-cargo` は数えない。道具に 1 語で渡すコマンドの行を読み直す条件にも
+# 使う (_one_word_commands。D-216)
 CARGO_IN_TEXT = re.compile(r"(?<![\w.-])cargo(?:\.exe)?(?![\w.-])", re.I)
+# 道具のオプションに繋いだ値 (_one_word_commands。D-216)。npm は `=` で割り、先頭の `-` を何個でも外すので、`--call=…`・
+# `-c=…`・`-call=…` を受ける。`-x…` は、値を短いオプションに直に繋ぐ道具のため
+ATTACHED_VALUES = (re.compile(r"^--?[\w-]+=(.+)$", re.S), re.compile(r"^-[A-Za-z](.+)$", re.S))
 # D-209 で足した頭。_reads_command では偽にし (読む頭の始まりの数を値の位置の語で使わない)、_late_head の別の始まりから読む
 LATE_HEADS = frozenset({"rscript", "uvx", "pipx"}) | AWK_RUNNERS
 # PowerShell の -EncodedCommand (省略の -e・-ec・-enc なども)。値は UTF-16LE の base64 (D-207)
@@ -1874,8 +1882,16 @@ def _text_mentions_ai_cu(seg):
 
 def _text_may_launch(text):
     """本文に ai-cu を起動しうる名前があるか: ai-cu の名前か、語の形のどれかにコマンドとしての cargo (CARGO_IN_TEXT)。
-    `cargo run -- click 1 2` には ai-cu の名前が無い (D-214)。"""
+    `cargo run -- click 1 2` には ai-cu の名前が無い (D-214)。道具に 1 語で渡すコマンドの行を読み直す条件にも使う
+    (_one_word_commands。D-216)。"""
     return _text_mentions_ai_cu(text) or any(CARGO_IN_TEXT.search(f) for f in _word_forms(text))
+
+
+def _one_word_commands(u):
+    """道具の引数の 1 語 u (引用符を外した字) から、コマンドの行として読み直す字の並び (D-216)。u の全体と、オプションに
+    繋いだ値 (ATTACHED_VALUES に当たるものをどれも) のうち、途中に語の切れ目があり、ai-cu か cargo の名前があるもの。"""
+    hits = [rx.match(u) for rx in ATTACHED_VALUES]
+    return [x for x in [u] + [m[1] for m in hits if m] if any(c in x.strip() for c in BLANKS) and _text_may_launch(x)]
 
 
 def _code_stop(head, u):
@@ -1974,11 +1990,10 @@ def _run_wrapper_invocations(head, rest, depth, tool, open_tail):
         found.extend(invocations(" ".join(args[k:]), depth + 1, tool, open_tail))
     found.extend(_script_runner_invocations(args, False, tool))
     for t in args:
-        # コマンドの行を 1 語で渡す形 (`npm exec -c '<exe> click 1 2'`、`yarn exec '…'`): 空白を含み ai-cu の名前がある語は
-        # コマンドとして読み直す
-        u = _unquote(t)
-        if " " in u.strip() and AI_CU_IN_TEXT.search(u):
-            found.extend(invocations(u, depth + 1, tool, open_tail))
+        # コマンドの行を 1 語で渡す形 (`npm exec -c '<exe> click 1 2'`、`yarn exec '…'`、`npx --call='…'`): 語の切れ目を含み
+        # ai-cu か cargo の名前がある語は、コマンドとして読み直す (D-216)
+        for x in _one_word_commands(_unquote(t)):
+            found.extend(invocations(x, depth + 1, tool, open_tail))
     return found
 
 
