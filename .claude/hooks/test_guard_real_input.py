@@ -2874,6 +2874,120 @@ class LaunchExtensions(unittest.TestCase):
                 assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n)
 
 
+class OneWordCommands(unittest.TestCase):
+    """道具 (npx・npm exec・yarn exec など) に 1 語で渡すコマンドの行の cargo run も、ai-cu のパスと同じに読む。オプションに
+    繋いだ値 (`--call='…'`) も読む (D-216)。"""
+
+    C = "cargo run -- click 1 2"
+    D = "target/debug/ai-cu.exe click 1 2"
+    REL = "target/release/ai-cu.exe"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def check(self, cmds, denied, environ=None):
+        for cmd in cmds:
+            for tool in ("Bash", "PowerShell"):
+                with self.subTest(tool=tool, cmd=cmd, opted=bool(environ)):
+                    self.assertEqual(g.violation(cmd, environ=environ or {}, tool=tool), denied, cmd)
+
+    def both(self, cmds, denied):
+        self.check(cmds, denied)
+        self.check(cmds, denied, self.OPTED)
+
+    def test_denied(self):
+        C = self.C
+        self.both([
+            "npx -c '" + C + "'",
+            'npx -c "' + C + '"',
+            "npx --call '" + C + "'",
+            "npm exec -c '" + C + "'",
+            "pnpm exec -c '" + C + "'",
+            "yarn exec '" + C + "'",
+            "wt '" + C + "'",
+            "npx concurrently '" + C + "' 'npm start'",
+            "npx nodemon --exec '" + C + "'",
+            "npx cross-env X=1 '" + C + "'",
+            "npx -c 'cd x && " + C + "'",
+            "npx -c 'cargo.cmd run -- click 1 2'",
+            "npx -c 'C:/x/cargo.exe run -- click 1 2'",
+            "npx -c '\"cargo\" run -- click 1 2'",
+            "npx -c 'npx -c \"" + C + "\"'",
+            # 語の切れ目がタブだけの形
+            "npx -c 'cargo\trun\t--\tclick'",
+            "npx -c 'target/debug/ai-cu.exe\tclick\t1\t2'",
+        ], True)
+
+    def test_attached_value_denied(self):
+        C = self.C
+        self.both([
+            "npx --call='" + C + "'",
+            'npx --call="' + C + '"',
+            "npx -c'" + C + "'",
+            "npx -c='" + C + "'",
+            'npx -c="' + C + '"',
+            "npx -call='" + C + "'",
+            'npx "-cA=1 ' + C + '"',
+            "npm exec --call='" + C + "'",
+            "npm exec -c='" + C + "'",
+        ], True)
+
+    def test_still_denied(self):
+        D = self.D
+        self.both([
+            "npx -c '" + D + "'",
+            "npx --call='" + D + "'",
+            "npx -c'" + D + "'",
+            "npx -c='" + D + "'",
+            "npx -c 'ai\"-cu\" click 1 2'",
+            "npx -c 'ai-cu click 1 2'",
+            # オプションに繋いだ release のパスは、opt-in でも前から止まる
+            "npx --call='" + self.REL + " click 1 2'",
+        ], True)
+
+    def test_stricter_denied(self):
+        """厳しくなる側: 引数の文が cargo の実行の行と同じ字か、読む頭からその行が続く字のとき (文の途中でも、区切りや置き換えの
+        後ろなら同じ)。繋いだ値の中が、直に書けば opt-in の有無によらず止まる段 (start、サブコマンドが字面に無い xargs) のとき。"""
+        self.both([
+            "uv run x.py --body 'use `" + self.C + "` to test'",
+            "uv run x.py --body 'fix\n\ncargo run fails'",
+            "uv run x.py --body 'done; " + self.C + "'",
+            "uv run x.py --body 'fix (cargo run click)'",
+            "uv run tool.py --title 'time cargo run click'",
+            "uv run python c.py 'cargo run -- x'",
+            "npx -c 'cargo $SUB'",
+            "npx --call='start " + self.REL + " shot'",
+            "npx -c'start " + self.REL + " shot'",
+            "npx --call='xargs " + self.REL + "'",
+        ], True)
+
+    def test_allowed(self):
+        self.check([
+            "npx -c 'cargo test'",
+            "npx --call='cargo build --release'",
+            "npx -c 'cargo run -- shot'",
+            "npx --call='cargo run -- shot'",
+            "npx -c='cargo run -- shot'",
+            "npx nodemon -x 'cargo test'",
+            "npx concurrently 'cargo watch' 'npm run dev'",
+            "npx commitlint 'fix: cargo run -- click 1 2 を直す'",
+            "uv run pytest -k 'cargo and run'",
+            "uv run pytest -k 'not cargo'",
+            "npx prettier 'docs/cargo run.md'",
+            "npx tool --title='my-cargo run click'",
+        ], False)
+
+    def test_allowed_opted_in(self):
+        self.check(["npx -c '" + self.REL + " click 1 2'"], False, self.OPTED)
+
+    def test_stays_fast(self):
+        for make, n in (
+            (lambda k: "npx " + "'cargo x' " * k + self.D, 1000),
+            (lambda k: "npx -c '" + "cargo x " * k + "'", 2000),
+            (lambda k: "npx " + "--a='cargo x' " * k + self.D, 1000),
+        ):
+            with self.subTest(head=make(1)[:14]):
+                assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n)
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""
@@ -2953,6 +3067,12 @@ class ManifestPath(unittest.TestCase):
             "cargo run click 1,2 -- shot",
             "cargo run -q click -- windows",
         ]
+
+    def test_one_word_command_is_not_relaxed(self):
+        # 別のクレートの緩めは直に書いた 1 段だけ: 道具に 1 語で渡すと、シェルの中と同じに止まる (D-216)
+        cmd = f"cargo run --manifest-path {self.m('probe')} -- a"
+        self.assertFalse(g.violation(cmd, environ={}), cmd)
+        self.assertTrue(g.violation(f"npx -c '{cmd}'", environ={}), cmd)
 
     def test_lone_cr_is_a_statement_break_in_powershell(self):
         # PowerShell は単独の CR でも文を分けるので、1 段と数えない
