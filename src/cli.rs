@@ -509,7 +509,7 @@ pub enum Command {
         /// 繰り返し可、8 個まで (各 100 文字まで)。結果の waited[].trace と、時間切れ (15) の error.detail.trace に入る
         #[arg(long = "trace", value_name = "NAME")]
         trace: Vec<String>,
-        /// 待つ上限 (ミリ秒。既定 10000、最大 600000)。0 は 1 回だけ確かめる。超えたら終了コード 15
+        /// 待つ上限 (ミリ秒。既定 10000、最大 600000。ただし待ちの合計は limits.max_duration_ms − 1000 までで、既定の設定では 599000)。0 は 1 回だけ確かめる。超えたら終了コード 15
         #[arg(long, value_name = "MS")]
         timeout_ms: Option<u64>,
         #[command(flatten)]
@@ -2374,6 +2374,12 @@ pub fn schema() -> Value {
         "[{}] (省略可。押したままクリックする。{CLICK_MODIFIERS_NOTE})",
         click_modifier_names().join(" | ")
     );
+    // 1 つの待ちの上限の隣に書く、待ちの合計の上限 (D-210)
+    let wait_total = format!(
+        "待ちの合計は limits.max_duration_ms − {} まで (既定の設定で {})。超えると 4",
+        crate::validate::DEADLINE_MARGIN_MS,
+        crate::validate::wait_cap_ms(crate::config::Limits::default().max_duration_ms)
+    );
     json!({
         "ok": true,
         "version": SCRIPT_VERSION,
@@ -2394,13 +2400,13 @@ pub fn schema() -> Value {
             "key": { "keys": format!("組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)。{KEY_SYMBOL_NOTE}"), "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS) },
             "key_down": { "keys": format!("押したままにするキー。{KEY_HOLD_NOTE}"), "備考": format!("押下 1 つを送り、後の待ちは無い。操作の種類 (許可の名前) は key で、deny.keys / allow.keys と組み込みの拒否はこのキーに掛かる。同時に {} キーまで。押したままの間は、{KEY_HOLD_BLOCKED_NOTE} を書けず、閉じ忘れ・重ねとともに検証で 3。押したままの間のキーの束は、key_down のときの前面のプロセスにだけ送る (違えば 7 target_changed)。止まったら後始末で離し、失敗の出力の最上位の released_keys に離したキーが入る (続けるなら残りの操作の先頭に key_down を足して送る)。強制終了と panic では離せない (D-189)", crate::script::MAX_HELD_KEYS), "例": { "type": "key_down", "keys": "enter" } },
             "key_up": { "keys": format!("離すキー。{KEY_HOLD_NOTE}"), "備考": format!("key_down で押したままのキーを離す (押したままでなければ 3)。離しは許可のキーの規則に掛けない。後に {} ミリ秒待つ (D-189)", crate::plan::KEY_SETTLE_MS) },
-            "wait": { "ms": "待つミリ秒 (最大 600000)" },
-            "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と一緒なら region はその窓の中の撮る範囲 (画面の座標)。窓に収まらなければ終了コード 12 (reason region_outside_window))", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": format!("保存する画像の縮尺 (0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数。既定 1)。2 以上は最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)"), "max_edge": format!("長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る。拡大 (scale が 2 以上) は、長辺が max_edge (無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない"), "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下)。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
+            "wait": { "ms": format!("待つミリ秒 (最大 600000。{wait_total})") },
+            "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と一緒なら region はその窓の中の撮る範囲 (画面の座標)。窓に収まらなければ終了コード 12 (reason region_outside_window))", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": format!("保存する画像の縮尺 (0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数。既定 1)。2 以上は最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)"), "max_edge": format!("長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る。拡大 (scale が 2 以上) は、長辺が max_edge (無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない"), "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下。{wait_total})。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
             "focus": { "process": "実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回す。権限で断られれば 7) を SetForegroundWindow で前面にする。既に前面なら何もしない。最小化は復元しない (restore で戻してから focus する)。人が操作中 (capture.min_idle_ms) なら 10。できなければ終了コード 11 (何も送らない)。成功の出力の focused に、前面にしたウィンドウが入る。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、focused の title は null", "hwnd": HWND_NOTE },
             "close": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "必須。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回すので、title がポップアップと本体の両方に当たると本体に届く。権限で断られれば 7) に WM_CLOSE を 1 回置く。前面は変えず、前面でなくても届く。対象が前面で人が操作中 (capture.min_idle_ms) なら 10。見つからなければ 12 (何もしない)。閉じるか (保存の確認を出すか) はアプリが決める。同じ操作列で自分の入力の後に置いた close は、送り終えてから 200 ミリ秒空けて WM_CLOSE を置く (待つ間も停止を見る。--dry-run の計画には出ない)。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理されるので、別の呼び出しの直後や応答の遅いアプリでは打った字が届く前に閉じうる (確かめるなら × の位置を click するか、前に wait を置く)。成功の出力の closed に、閉じようとしたウィンドウと gone (1 秒のうちに見える窓から消えたか。破棄とは限らない) と hidden (破棄されず隠れただけ。トレイに入るアプリで、プロセスは動いている) が入る。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら撮って確かめる。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと close は 4", "hwnd": HWND_NOTE },
-            "wait_for": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "element": { "name": "省略可。要素の名前に含む文字列 (部分一致。完全一致は name_exact)", "name_exact": "省略可。要素の名前の完全一致 (大文字小文字を区別。find の結果の name をそのまま書く。切られた名前 (name_truncated) には使えない)", "type": "省略可。要素の種類 (find --help の一覧)" }, "text": "省略可。要素の文字列に含む文字列 (改行は LF にそろえる。大文字小文字を区別。パスワードの要素は読まずに飛ばす。値を持たない要素は読まない (名前の変化を待つなら text を外し、待つ字を element.name に入れる))", "absent": "真偽 (既定 false)。true なら無くなるまで待つ", "foreground": "真偽 (既定 false)。true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。対象が開いたダイアログが前面でも前面と数える。element / text と一緒に使えない。待つ間は人のマウスで止めない。満たされない段は unmet の foreground", "or_host": "真偽 (既定 false)。foreground: true と一緒に使う (無ければ 3。absent とは使えない)。対象の窓か、ai-cu を起動した側の端末のどちらかが前面になれば満たし、どちらだったかを waited[].front (target / host) に出す。host なら対象は前面でないので、waited[].note の次の手のとおり数秒空けて focus する。対象の窓が無い・最小化なら端末が前面でも満たさない (unmet の window)。端末が前面なのに満たされないなら、その端末は起動した側に数えられていない (D-199)", "trace": format!("省略可。文字列の配列 (1 以上 {} 個以下、各 1 以上 {} 文字以下、空白だけは不可)。待つ間、名前がどれかを含む要素 (大文字小文字を無視) を確かめるたびに読み (1 回 {} 要素まで)、名前の並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す (window_missing は窓が無い回、truncated は読みが上限で切れた回)。満たされると waited[].trace、時間切れ (15) なら error.detail.trace に入る。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方から捨て、捨てた数を trace_dropped に出す。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件 (element / text) は途中の名前で満たされない完了の印にする", crate::script::MAX_TRACE_NAMES, crate::script::MAX_TRACE_NAME_CHARS, crate::run::TRACE_READ_LIMIT, crate::run::MAX_TRACE_ENTRIES, crate::run::MAX_TRACE_ENTRIES_PER_RUN, crate::run::MAX_TRACE_CHARS), "timeout_ms": "上限 (既定 10000、最大 600000)。超えたら終了コード 15 (何も送らない)", "備考": format!("条件は一番細かい指定 (text > element > window)。foreground は窓の段の条件で element / text と使えない。250 ms ごとに確かめる。満たされると結果の waited[] に窓と要素 (center) が入る。{CLIPPED_NOTE} (waited[].element の clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。{}。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note に注意が付く", crate::elements::wait_matches_note()) },
-            "wait_stable": { "region": "省略可。撮る矩形 (screenshot と同じ。window と一緒なら window の中の撮る範囲 (画面の座標)。窓に収まらなければ 12。両方省略は全画面で、既定の設定では拒否)", "window": { "process": "省略可。撮る対象のウィンドウ (screenshot と同じ探し方。撮るたびに矩形を解く)", "title": "省略可", "hwnd": HWND_NOTE }, "stable_ms": "静けさが続く長さ (既定 300、100 以上 60000 以下)", "threshold": "直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": "上限 (既定 10000、stable_ms 以上 600000 以下)。超えたら終了コード 15 (unmet: stable。何も送らない)", "備考": "100 ms ごとに撮り、長辺 256 に縮めて比べる。window だけのときは、窓が動けば変わったと数える。window と region の併用で窓が動いて region が窓から外れたら 12 で止まる。撮るたびに screenshot と同じ判定 (撮影の許可、deny の窓、ロック) を通す。満たされると結果の waited[] に rect が入る" },
-            "wait_change": { "region": "省略可 (wait_stable と同じ)", "window": "省略可 (wait_stable と同じ)", "threshold": "待ち始めの画像 (基準) との差がこれを超えたら変わった (0 以上 1 未満。既定 0.001)", "timeout_ms": "上限 (既定 10000、1 以上 600000 以下)。超えたら終了コード 15 (unmet: change。何も送らない)", "備考": "100 ms ごとに撮り、基準と比べる (直前ではない)。狭い region ではキャレットの点滅でも満たしうる。満たされると結果の waited[] に rect と changed_ratio が入る" },
+            "wait_for": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "element": { "name": "省略可。要素の名前に含む文字列 (部分一致。完全一致は name_exact)", "name_exact": "省略可。要素の名前の完全一致 (大文字小文字を区別。find の結果の name をそのまま書く。切られた名前 (name_truncated) には使えない)", "type": "省略可。要素の種類 (find --help の一覧)" }, "text": "省略可。要素の文字列に含む文字列 (改行は LF にそろえる。大文字小文字を区別。パスワードの要素は読まずに飛ばす。値を持たない要素は読まない (名前の変化を待つなら text を外し、待つ字を element.name に入れる))", "absent": "真偽 (既定 false)。true なら無くなるまで待つ", "foreground": "真偽 (既定 false)。true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。対象が開いたダイアログが前面でも前面と数える。element / text と一緒に使えない。待つ間は人のマウスで止めない。満たされない段は unmet の foreground", "or_host": "真偽 (既定 false)。foreground: true と一緒に使う (無ければ 3。absent とは使えない)。対象の窓か、ai-cu を起動した側の端末のどちらかが前面になれば満たし、どちらだったかを waited[].front (target / host) に出す。host なら対象は前面でないので、waited[].note の次の手のとおり数秒空けて focus する。対象の窓が無い・最小化なら端末が前面でも満たさない (unmet の window)。端末が前面なのに満たされないなら、その端末は起動した側に数えられていない (D-199)", "trace": format!("省略可。文字列の配列 (1 以上 {} 個以下、各 1 以上 {} 文字以下、空白だけは不可)。待つ間、名前がどれかを含む要素 (大文字小文字を無視) を確かめるたびに読み (1 回 {} 要素まで)、名前の並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す (window_missing は窓が無い回、truncated は読みが上限で切れた回)。満たされると waited[].trace、時間切れ (15) なら error.detail.trace に入る。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方から捨て、捨てた数を trace_dropped に出す。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件 (element / text) は途中の名前で満たされない完了の印にする", crate::script::MAX_TRACE_NAMES, crate::script::MAX_TRACE_NAME_CHARS, crate::run::TRACE_READ_LIMIT, crate::run::MAX_TRACE_ENTRIES, crate::run::MAX_TRACE_ENTRIES_PER_RUN, crate::run::MAX_TRACE_CHARS), "timeout_ms": format!("上限 (既定 10000、最大 600000。{wait_total})。超えたら終了コード 15 (何も送らない)"), "備考": format!("条件は一番細かい指定 (text > element > window)。foreground は窓の段の条件で element / text と使えない。250 ms ごとに確かめる。満たされると結果の waited[] に窓と要素 (center) が入る。{CLIPPED_NOTE} (waited[].element の clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。{}。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note に注意が付く", crate::elements::wait_matches_note()) },
+            "wait_stable": { "region": "省略可。撮る矩形 (screenshot と同じ。window と一緒なら window の中の撮る範囲 (画面の座標)。窓に収まらなければ 12。両方省略は全画面で、既定の設定では拒否)", "window": { "process": "省略可。撮る対象のウィンドウ (screenshot と同じ探し方。撮るたびに矩形を解く)", "title": "省略可", "hwnd": HWND_NOTE }, "stable_ms": "静けさが続く長さ (既定 300、100 以上 60000 以下)", "threshold": "直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("上限 (既定 10000、stable_ms 以上 600000 以下。{wait_total})。超えたら終了コード 15 (unmet: stable。何も送らない)"), "備考": "100 ms ごとに撮り、長辺 256 に縮めて比べる。window だけのときは、窓が動けば変わったと数える。window と region の併用で窓が動いて region が窓から外れたら 12 で止まる。撮るたびに screenshot と同じ判定 (撮影の許可、deny の窓、ロック) を通す。満たされると結果の waited[] に rect が入る" },
+            "wait_change": { "region": "省略可 (wait_stable と同じ)", "window": "省略可 (wait_stable と同じ)", "threshold": "待ち始めの画像 (基準) との差がこれを超えたら変わった (0 以上 1 未満。既定 0.001)", "timeout_ms": format!("上限 (既定 10000、1 以上 600000 以下。{wait_total})。超えたら終了コード 15 (unmet: change。何も送らない)"), "備考": "100 ms ごとに撮り、基準と比べる (直前ではない)。狭い region ではキャレットの点滅でも満たしうる。満たされると結果の waited[] に rect と changed_ratio が入る" },
             "resize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、resized の title は null", "hwnd": HWND_NOTE, "width": format!("幅 (1 以上 {RESIZE_MAX} 以下)"), "height": format!("高さ (1 以上 {RESIZE_MAX} 以下)"), "logical": "真偽 (既定 false = 物理ピクセル)。true なら論理の大きさで、窓が載っている画面の有効 DPI / 96 で物理に換算する (四捨五入)。換算後が上限を超えれば実行時に 3 (validate と dry_run では見えない)。DPI を読めなければ 8", "area": "client | frame (既定 client = 中身。frame は見えている枠)", "備考": "左上は動かさず、前面も Z 順も変えず、入力も送らない。最小化・最大化の窓は 7 (reason minimized / maximized。元に戻さない。最小化は restore で戻せる)、無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding。要求が後から効いて重なるので送らない)、対象が前面で人が操作中なら 10、見つからなければ 12、大きさの読みが壊れていれば (中身か枠が外側より大きい) 8。成功の出力の resized[] に frame と client (物理の矩形)、requested (物理の狙い)、dpi、exact (1 秒のうちに基準が狙いに届いたか。false なら frame と client が実際の大きさ) が入る", "例": { "type": "resize", "process": "notepad.exe", "width": 1280, "height": 720, "logical": true } },
             "minimize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、minimized の title は null", "hwnd": HWND_NOTE, "備考": "窓を最小化する (入力は送らない)。対象 (か対象が開いたダイアログ) が前面なら、人の最小化のボタンと同じく前面は次の窓に移る (許可の外の窓に移れば、続く入力は 7。そのときは focus する)。前面でなければ前面は変えない。もう最小化なら何も送らず成功 (changed: false)。最大化の窓も最小化する。無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding)、対象が前面で人が操作中なら 10、見つからなければ 12。成功の出力の minimized[] に changed、reached (1 秒のうちに最小化に届いたか)、maximized が入る", "例": { "type": "minimize", "process": "notepad.exe" } },
             "restore": { "process": "実行ファイル名 (focus と同じ探し方。合う窓のうち最小化の窓を先に選ぶ)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最小化の窓 (無ければ最前のウィンドウ)。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、restored の title は null", "hwnd": HWND_NOTE, "備考": "最小化の窓を前面を変えずに戻す (入力は送らない。前面にするのは続く focus)。前面が ai-cu を起動した側 (端末) か対象と同じプロセスの窓のときだけ戻す。そうでなければ (前面が無いときも) 7 (reason front_elsewhere。error.detail に前面の window と foreground_is_host。人間に頼むか、端末か同じアプリが前面のときにやり直す)。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding)、人が操作中なら前面によらず 10、見つからなければ 12、ロック中は 14。成功の出力の restored[] に changed、reached (1 秒のうちに最小化でなくなったか)、maximized (戻した後に最大化か) が入る", "例": { "type": "restore", "process": "notepad.exe" } },
@@ -6049,6 +6055,46 @@ mod tests {
             help.contains(&format!("{} 文字まで", crate::script::MAX_TRACE_NAME_CHARS)),
             "{help}"
         );
+    }
+
+    /// 待ちの上限を書く所 (`schema()` の 5 つの欄と `wait-for` の `--timeout-ms` の help) は、1 つの待ちの上限に
+    /// 加えて、待ちの合計の上限 (既定の設定で通る値) も言う。数は定数と既定の設定に合う (D-210)
+    #[test]
+    fn wait_limits_in_schema_and_help_say_value_that_fits_defaults() {
+        let max = crate::script::MAX_SINGLE_WAIT_MS.to_string();
+        let margin = format!(
+            "limits.max_duration_ms − {}",
+            crate::validate::DEADLINE_MARGIN_MS
+        );
+        let cap = crate::validate::wait_cap_ms(crate::config::Limits::default().max_duration_ms)
+            .to_string();
+        let check = |name: &str, text: &str| {
+            for needle in [&max, &margin, &cap] {
+                assert!(text.contains(needle.as_str()), "{name} に {needle}: {text}");
+            }
+        };
+        let s = schema();
+        for path in [
+            "wait/ms",
+            "screenshot/settle/timeout_ms",
+            "wait_for/timeout_ms",
+            "wait_stable/timeout_ms",
+            "wait_change/timeout_ms",
+        ] {
+            let text = s["actions"].pointer(&format!("/{path}")).unwrap();
+            check(path, text.as_str().unwrap());
+        }
+        let cmd = Cli::command();
+        let help = cmd
+            .find_subcommand("wait-for")
+            .unwrap()
+            .get_arguments()
+            .find(|a| a.get_id() == "timeout_ms")
+            .unwrap()
+            .get_help()
+            .unwrap()
+            .to_string();
+        check("--timeout-ms", &help);
     }
 
     /// `wait-for --name-exact` は Action の element.name_exact に写る (対象は位置引数の PROCESS)。--name-exact だけでも

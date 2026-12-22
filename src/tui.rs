@@ -2726,13 +2726,13 @@ fn preflight_issue_lines(r: &PreflightReport) -> Vec<String> {
         ));
     }
     if let Some(kind) = r.validation.error_kind() {
-        let hint = issues
-            .iter()
-            .find_map(|i| i.hint.clone())
-            .unwrap_or_else(|| kind.hint().to_string());
+        // 次の手と直し方は、終了コードと添字を決めた最初の問題のもの (`Validation::first_issue`。D-079、D-210)
+        let first = r.validation.first_issue();
+        let hint = first
+            .and_then(|i| i.hint.as_deref())
+            .unwrap_or_else(|| kind.hint());
         lines.push(format!("次の手: {hint}"));
-        // 直し方は、終了コードと添字を決めた最初の問題のもの (`Validation::first_issue`。D-079)
-        if let Some(fix) = r.validation.first_issue().and_then(|i| i.fix.as_deref()) {
+        if let Some(fix) = first.and_then(|i| i.fix.as_deref()) {
             lines.push(format!("直し方: {fix}"));
         }
     }
@@ -6112,6 +6112,29 @@ mod tests {
         let shown = lines.iter().filter(|l| l.contains("actions[")).count();
         assert_eq!(shown, 8, "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("他 12 件")), "{lines:?}");
+    }
+
+    /// 事前検査の「次の手」は最初の問題 (`Validation::first_issue`) のもの: 形の誤りと時間の超過が重なっても
+    /// 形の誤りの次の手のままで、時間の超過だけなら時間の hint が出る (D-210)
+    #[test]
+    fn preflight_next_step_comes_from_first_issue() {
+        let next = |r: &PreflightReport| {
+            preflight_issue_lines(r)
+                .iter()
+                .find_map(|l| l.strip_prefix("次の手: ").map(str::to_string))
+                .expect("次の手の行")
+        };
+        let over = r#"{"type":"wait","ms":600000}"#;
+        let both = report(&format!(r#"{over},{{"type":"wait","ms":600001}}"#), ENABLED);
+        assert_eq!(
+            both.validation.issues.len(),
+            2,
+            "{:?}",
+            both.validation.issues
+        );
+        assert_eq!(next(&both), crate::error::ErrorKind::InvalidScript.hint());
+        let only = next(&report(over, ENABLED));
+        assert!(only.contains("599000 ms 以下"), "{only}");
     }
 
     /// 実行の失敗と事前検査の問題に fix があれば、次の手の下に「直し方:」の 1 行を出す。無ければ出さない (D-079)
