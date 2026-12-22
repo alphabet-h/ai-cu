@@ -2442,36 +2442,49 @@ class LauncherNameVarValue(unittest.TestCase):
 
     def test_embedded_var(self):
         FV, FU, BARE = g.FOLDED_VAR, g.FOLDED_UNK, g.BARE
-        for tool, word, want in (
-            ("Bash", "A$B", True),
-            ("Bash", '"A$B"', True),
-            ("Bash", "'A$B'", False),
-            ("Bash", "$HOME/x", False),
-            ("Bash", "$HOME/to$X", True),
-            ("PowerShell", "$_.Name", False),
-            ("PowerShell", "$x[0]", False),
-            ("PowerShell", FV + ".Name", False),
-            ("Bash", FV + ".Name", True),
-            ("PowerShell", FU + ".Name", False),
-            ("Bash", FU + ".Name", True),
-            ("Bash", "$X.exe", True),
-            ("PowerShell", '"$n.exe"', True),
-            ("PowerShell", '"$d\\$n.exe"', True),
-            ("PowerShell", "$env:X.Y", False),
-            ("Bash", "$env:ProgramFilesDockerdocker.exe" + BARE, False),
-            (None, "$env:ProgramFilesDockerdocker.exe" + BARE, False),
-            ("Bash", "x" + FV, True),
-            ("Bash", FV + "/bin/go", False),
-            ("Bash", FU + "/bin/go", False),
-            ("Bash", FV + "y", True),
-            ("Bash", "a" + FU + "b", True),
-            ("Bash", "$X", False),
-            ("Bash", FV, False),
-            ("Bash", "a-b", False),
-            ("Bash", "'A$B", True),
+        for expr, word, want in (  # expr は PowerShell の式の位置か (D-218)
+            (False, "A$B", True),
+            (False, '"A$B"', True),
+            (False, "'A$B'", False),
+            (False, "$HOME/x", False),
+            (False, "$HOME/to$X", True),
+            (True, "$_.Name", False),
+            (False, "$_.Name", True),
+            (True, "$x[0]", False),
+            (False, "$x[0]", True),
+            (True, FV + ".Name", False),
+            (False, FV + ".Name", True),
+            (True, FU + ".Name", False),
+            (False, FU + ".Name", True),
+            (False, "$X.exe", True),
+            (True, '"$n.exe"', True),
+            (True, '"$d\\$n.exe"', True),
+            (True, "$env:X.Y", False),
+            (False, "$env:X.Y", True),
+            (False, "$env:ProgramFilesDockerdocker.exe" + BARE, False),
+            (True, "$env:ProgramFilesDockerdocker.exe" + BARE, False),
+            # 添字の中の `/` と `\` はパスの区切りでない。添字の後ろの区切りは区切り (D-218)
+            (False, "$x['a/b']", True),
+            (False, FV + "['a/b']", True),
+            (False, "$x[$y['a/b']]", True),
+            (False, "$x[$y['a']/b]", True),
+            (False, "$x[0]/bin/go", False),
+            (False, "$x['d'].Dir\\go.exe", False),
+            (False, FV + "[0]/bin/go", False),
+            (False, "$x[a/bash", False),
+            (False, "$x]['a/b'", False),
+            (False, "x" + FV, True),
+            (False, FV + "/bin/go", False),
+            (False, FU + "/bin/go", False),
+            (False, FV + "y", True),
+            (False, "a" + FU + "b", True),
+            (False, "$X", False),
+            (False, FV, False),
+            (False, "a-b", False),
+            (False, "'A$B", True),
         ):
-            with self.subTest(tool=tool, word=word):
-                self.assertEqual(g._embedded_var(word, tool), want)
+            with self.subTest(expr=expr, word=word):
+                self.assertEqual(g._embedded_var(word, expr), want)
 
 
 class CodeRunnerOptions(unittest.TestCase):
@@ -3233,6 +3246,200 @@ class ManifestPath(unittest.TestCase):
         for cmd in self.denied():
             with self.subTest(cmd=cmd):
                 self.assertTrue(g.violation(cmd, environ={}), cmd)
+
+
+class MemberLaunch(unittest.TestCase):
+    """PowerShell のメンバーの参照 (`$x.Exe`、`$x['exe']`) は、段の頭の式 (`{ $_.Name -eq 'move' }`) でだけ外し、`&`・`.`・
+    launcher の後ろと引数の位置では、変数の語と同じに読む (D-218)。"""
+
+    D = "target/debug/ai-cu.exe click 1 2"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def check(self, cmds, denied, tools=("PowerShell",), envs=None):
+        for cmd in cmds:
+            for tool in tools:
+                for env in envs or ({}, self.OPTED):
+                    with self.subTest(tool=tool, cmd=cmd, opted=bool(env)):
+                        self.assertEqual(g.violation(cmd, environ=env, tool=tool), denied, cmd)
+
+    def test_call_denied(self):
+        self.check([
+            "& $cfg.Exe click 1 2",
+            "&$cfg.Exe click 1 2",
+            "& ${x}.Exe click 1 2",
+            "& $x.Tools.Exe click 1 2",
+            "& $x.'Exe' click 1 2",
+            "& $env:X.Y click 1 2",
+            "& $x.Exe --config t.toml click 1 2",
+            "& $x.Exe run a.json",
+            "& $x.Exe " + self.D,
+            "& $x.Python c.py target/debug/ai-cu.exe mcp",
+            "$r = & $x.Exe click 1 2",
+            "ls | & $x.Exe click 1 2",
+            "if ($a) { & $x.Exe click 1 2 }",
+            "cd x; & $x.Exe click 1 2",
+            "cd x && & $x.Exe click 1 2",
+            "& $x.Exe click 1 2 2>&1",
+        ], True)
+
+    def test_dot_and_launcher_denied(self):
+        self.check([
+            ". $x.Exe click 1 2",
+            ". ${x}.Exe click 1 2",  # `${x}` と `$( )` の形は、読み飛ばした語 (_segment_reading の h) として読む
+            "$r = . $x.Exe click 1 2",
+            "sudo $x.Exe click 1 2",
+            "sudo ${x}.Exe click 1 2",
+            "env $(cat p).Exe click 1 2",
+            "start $x.Exe click 1 2",
+            "time $x.Exe click 1 2",
+            "env -u A$B $x.Exe click 1 2",
+            "echo x | xargs $x.Exe",
+        ], True)
+
+    def test_index_denied(self):
+        self.check([
+            "& $x[0] click 1 2",
+            "& $cfg['exe'] click 1 2",
+            '& $cfg["my exe"] click 1 2',
+            "& $cfg['a/b'] click 1 2",
+            "& ${cfg}['a/b'] click 1 2",
+            "& $x['a\\b'].Exe click 1 2",
+            "& $x.Tools['a/b'].Exe click 1 2",
+            "& $x[$y['a/b']] click 1 2",
+            "& $x[$y['a']/b] click 1 2",
+        ], True)
+
+    def test_unbalanced_index_stays_denied(self):
+        # Bash の `[` はただの字。閉じない `[` の後ろの区切りは区切りのまま (伏せると中身を読まなくなって緩む)
+        self.check([
+            "$x[/bash -c '" + self.D + "'",
+            "$x[a/bash -c '" + self.D + "'",
+            "$x[/npx -c '" + self.D + "'",
+            "$x[/cargo $X",
+        ], True, ("Bash", "PowerShell"))
+
+    def test_argument_denied(self):
+        self.check([
+            "uv run $x.Exe click 1 2",
+            "npx $x.Exe click 1 2",
+            "python c.py $x.Exe click 1 2",
+            "cargo $x.Sub -- click 1 2",
+            "find . -exec $x.Exe click 1 2 \\;",
+            "find . -exec $x.Exe click 1 2 {} +",
+            "find . -exec $x.Exe c.py {} + target/debug/ai-cu.exe click 1 2 \\;",
+            "find . -exec $PY c.py $x.Exe click 1 2 \\;",
+        ], True)
+
+    def test_payload_denied(self):
+        self.check([
+            "pwsh -c '& $x.Exe click 1 2'",
+            "iex '& $x.Exe click 1 2'",
+            "pwsh -c $x.Exe click 1 2",
+            "pwsh -Command $x.Exe click 1 2",
+            "pwsh -ExecutionPolicy Bypass -Command $x.Exe click 1 2",
+            "iex $x.Exe click 1 2",
+            # 中身の頭が素の変数でも、値が起動先なので後ろの参照は引数
+            "pwsh -c $PY c.py $x.Exe click 1 2",
+            "pwsh -ExecutionPolicy Bypass -c $PY c.py $x.Exe click 1 2",
+            "iex $PY c.py $x.Exe click 1 2",
+        ], True, ("Bash", "PowerShell"))
+
+    def test_empty_payload(self):
+        # 中身の語が無くても例外を出さない (hook の例外は止めない側に倒れる)
+        self.check(["pwsh", "pwsh -c", "pwsh -Command --", "pwsh -ExecutionPolicy Bypass -Command", "iex", "bash -c",
+                    "find . -exec", "find . -exec \\;"], False, ("Bash", "PowerShell"))
+
+    def test_settled_denied(self):
+        self.check(["& $x.Python c.py target/debug/ai-cu.exe (echo click) 1 2"], True)
+
+    def test_settled_allowed(self):
+        # 確かな部分の読み直しでも、頭が & の後ろの参照だと分かる (サブコマンドは読み取り)
+        self.check([
+            "& $x.Python c.py target/debug/ai-cu.exe shot (echo x)",
+            "& $x.Python c.py target/debug/ai-cu.exe validate (Get-Item a)",
+        ], False)
+
+    def test_release_needs_opt_in(self):
+        cmd = ["& $x.Python c.py target/release/ai-cu.exe click 1 2"]
+        self.check(cmd, True, envs=({},))
+        self.check(cmd, False, envs=(self.OPTED,))
+
+    def test_directory_allowed(self):
+        self.check([
+            "& $x.Dir\\bin\\go.exe run .",
+            "& $x['d']/bin/go.exe run .",
+            "& $x.Dirs[0]\\bin\\go.exe run .",
+            "& $x[0].Dir\\gradlew.bat run",
+            ". $x[0]/lib.ps1 run",
+            "python c.py $x[0]/a.txt run",
+            "pwsh -c '& $P/bin/go.exe run .'",
+            "pwsh -File $PSScriptRoot/x.ps1 run",
+            "pwsh -File $PSScriptRoot\\x.ps1 build",
+        ], False)
+
+    def test_expression_allowed(self):
+        self.check([
+            "Get-Item x | Where-Object { $_.Name -eq 'move' }",
+            "ls | ? { $_.Name -eq 'run' -or $_.Kind -eq 'click' }",
+            "$x.Run()",
+            "$x.Name -eq 'run'",
+            "$ok = $x.Name -eq 'run'",
+            "$a = 1; $x.Name -eq 'move'",
+            "if ($x.Name -eq 'run') { echo a }",
+            "& { $_.Name -eq 'move' }",
+            # 頭が変数の式の、2 つ目からの参照と、読み飛ばす語 (`${x}`) が頭の式
+            "ls | Where-Object { $kind -eq 'foo' -and $_.Name -eq 'run' }",
+            "$ok = $a -eq 'x' -and $x.Name -eq 'run'",
+            "$_ -match 'foo' -and $x.Name -eq 'move'",
+            "${a} -eq 'x' -and $x.Name -eq 'run'",
+            "${x}.Name -eq 'run'",
+            "${x}.Kind -eq 'foo' -and $x.Name -eq 'run'",
+            "pwsh -c '$_.Name -eq \"move\"'",
+            "pwsh -c '$kind -eq \"foo\" -and $_.Name -eq \"run\"'",
+            "pwsh -c $x.Exe",
+            "find . -exec $x.Exe shot \\;",
+            "& $x.Exe",
+            "& $x.Exe shot",
+            "& $x.Exe validate a.json",
+            "& $x.Exe build",
+            ". $x.Profile",
+            "python c.py $x.Name",
+            "cargo test $x.Name",
+            "echo $x.Name run",
+        ], False)
+
+    def test_stricter_denied(self):
+        # 起動先が字面で決まらない頭の偽陽性 (`& $npm run build` と同じ族)。D-218 の厳しくなる側
+        self.check([
+            "& $npm.Source run build",
+            "& $x.Exe cp target/debug/ai-cu.exe dist/",
+            "python tool.py $x.Name run",
+            "cargo $x.Sub",
+            "cargo -p $x.Name test",
+            "! $x.Enabled -eq 'run'",
+            "$a && $x.Name -eq 'run'",
+            "pwsh -c $x.Name -eq 'run'",
+            "pwsh -c $kind -eq 'foo' -and $_.Name -eq 'run'",
+            # シェルの中身のエスケープの読みが `\` を落とす (拡張子の無い `& $P\bin\go run .` は前から止まる)
+            "pwsh -c '& $P\\bin\\go.exe run .'",
+            "pwsh -c '. $PSScriptRoot\\lib.ps1 run'",
+            "pwsh -c '& $x.Dir\\bin\\go.exe run .'",
+            "pwsh -c '& \"$env:ProgramFiles\\Docker\\docker.exe\" run hello-world'",
+            "pwsh -File $PSScriptRoot\\x.ps1 run",
+            "pwsh -File $x.Path run",
+            "pwsh $x.Path run",
+        ], True)
+        self.check(["$cfg['a/b'] click 1 2"], True, ("Bash",))
+
+    def test_stays_fast(self):
+        D = self.D
+        for make, n in (
+            (lambda k: "& $x.Exe " * k + D, 3000),
+            (lambda k: "& $x['a/b'] " * k + D, 3000),
+            (lambda k: "& $x" + ".a[0]" * k + " " + D, 20000),
+        ):
+            with self.subTest(head=make(1)[:16]):
+                self.assertTrue(assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="PowerShell"), n))
 
 
 class ReleaseOptIn(unittest.TestCase):
