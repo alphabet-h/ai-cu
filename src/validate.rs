@@ -18,6 +18,21 @@ use crate::script::{
 /// 待ちの合計に足す、実行の余裕 (送信、ガードの確認、撮影の時間)
 pub const DEADLINE_MARGIN_MS: u64 = 1000;
 
+/// 待ちの合計の上限: `limits.max_duration_ms` から実行の余裕を引いた値 (D-210)。検証の hint と `ai-cu schema` が使う
+pub fn wait_cap_ms(max_duration_ms: u64) -> u64 {
+    max_duration_ms.saturating_sub(DEADLINE_MARGIN_MS)
+}
+
+/// 待ちの上限で断ったときの次の手 (D-210): 縮める量と待ちの合計の上限。`max_duration_ms` は判定と同じ、
+/// 合成した上限 (`Policy::max_duration_ms`) を渡す。`BUILTIN_HINT` と同じく、呼ばれ方 (CLI / MCP) に依らない文にする
+fn duration_hint(total_sleep_ms: u64, max_duration_ms: u64) -> String {
+    let cap = wait_cap_ms(max_duration_ms);
+    let over = total_sleep_ms.saturating_sub(cap);
+    format!(
+        "待ちの合計の上限による拒否。縮められる待ち (timeout_ms、wait の ms、key の interval_ms など) を合わせて {over} ms 以上縮め、待ちの合計を {cap} ms 以下にすれば、設定を変えずに通る ({cap} は limits.max_duration_ms の {max_duration_ms} から実行の余裕 {DEADLINE_MARGIN_MS} を引いた値)。focus や close などの決まった待ちは縮められない。縮められないか、縮めると用が足りないときだけ、error.fix があれば、その文をそのまま人間に伝える (設定は自分で書き換えない)"
+    )
+}
+
 /// 設定に関係なく効く保存先の規則 (形と既存ファイル) の断りに付ける次の手 (D-075)。
 /// `BUILTIN_HINT` と同じく、呼ばれ方 (CLI / MCP) に依らない文にする
 pub const SAVE_PATH_HINT: &str = "保存先の規則 (.png のファイル、PNG でない既存ファイルを上書きしない) は設定では緩められない。人間に頼まず path を直す";
@@ -72,7 +87,7 @@ pub struct Issue {
     /// `invalid_script` (形の誤り) か `policy_denied` (設定による拒否)
     pub code: &'static str,
     pub message: String,
-    /// 状況に合わせた次の手 (組み込みの拒否など)。無ければ終了コードの既定
+    /// 状況に合わせた次の手 (組み込みの拒否、待ちの上限など)。無ければ終了コードの既定
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
     /// 設定による拒否の、当たった設定のキー (`policy::CONFIG_RULES` のどれか、`builtin`、`save_path`。D-079)
@@ -222,7 +237,9 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
     // (focus が前面になるのを待つ上限、close で消えるのを待つ上限と自分の入力の後に置く前の間 (D-174)、resize と minimize と restore の読み直しの上限、clipboard を開き直す上限、
     // wait_for、wait_stable、wait_change、screenshot の settle の timeout_ms も数える)
     if let Err(d) = policy.check_duration(total_sleep, DEADLINE_MARGIN_MS) {
-        issues.push(Issue::denied(None, d));
+        let mut issue = Issue::denied(None, d);
+        issue.hint = Some(duration_hint(total_sleep, policy.max_duration_ms()));
+        issues.push(issue);
     }
     Validation {
         issues,
@@ -1318,6 +1335,54 @@ mod tests {
             v.issues
         );
         assert!(v.issues[0].message.contains("待ちの合計"), "{:?}", v.issues);
+        // 断られても、hint だけで通る値と縮める量が分かる。fix (人間向けの設定の直し方) は今までどおり (D-210)
+        assert_eq!(
+            wait_cap_ms(crate::config::Limits::default().max_duration_ms),
+            n
+        );
+        let hint = v.issues[0].hint.as_deref().expect("時間の hint");
+        assert!(hint.contains("599000 ms 以下"), "{hint}");
+        assert!(hint.contains("1 ms 以上縮め"), "{hint}");
+        assert!(v.issues[0].fix.is_some(), "{:?}", v.issues);
+    }
+
+    /// 待ちの上限の hint は、合成した上限 (層の最小値) から縮める量と合計の上限を言い、そのとおり縮めると
+    /// ちょうど通る。CLI の書き方は含まない。決まった待ちだけで超えたら、縮められないと言う (D-210)
+    #[test]
+    fn validate_duration_hint_says_amount_that_fits() {
+        let layer = |toml: &str| {
+            let cfg = Config::parse(&format!("version = 1\n{toml}")).unwrap();
+            Layer::from_config(&cfg, "t").unwrap()
+        };
+        let p = Policy::new(vec![
+            layer(&format!("{ENABLED}[limits]\nmax_duration_ms = 5000\n")),
+            layer(&format!("{ENABLED}[limits]\nmax_duration_ms = 2500\n")),
+        ]);
+        let run = |timeout: u64| {
+            validate(
+                &script(&format!(
+                    r#"{{"type":"wait","ms":1000}},{{"type":"wait_for","process":"notepad.exe","timeout_ms":{timeout}}}"#
+                )),
+                &p,
+                None,
+            )
+        };
+        let v = run(1200);
+        assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+        let hint = v.issues[0].hint.as_deref().expect("時間の hint");
+        assert!(hint.contains("て 700 ms 以上縮め"), "{hint}");
+        assert!(hint.contains(" 1500 ms 以下"), "{hint}");
+        assert!(!hint.contains("--"), "CLI の書き方を含まない: {hint}");
+        assert!(run(500).ok(), "hint の量だけ縮めると通る");
+        assert_eq!(run(501).error_kind(), Some(ErrorKind::PolicyDenied));
+        // 決まった待ち (close) だけで超える
+        let tight = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 2000\n"));
+        let close = script(r#"{"type":"close","process":"notepad.exe","title":"a"}"#);
+        let v = validate(&close, &tight, None);
+        assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+        assert_eq!(v.issues[0].rule, Some("limits.max_duration_ms"));
+        let hint = v.issues[0].hint.as_deref().expect("時間の hint");
+        assert!(hint.contains("決まった待ちは縮められない"), "{hint}");
     }
 
     /// 画面の待ち (D-081) は screenshot と同じ撮影の規則に通る: region の画面外は 3、全画面 (region の省略と
@@ -1795,6 +1860,11 @@ mod tests {
             v.issues
         );
         assert!(v.issues.iter().all(|i| i.action_index.is_none()));
+        // 時間の hint は時間の問題にだけ付き、最初の問題 (max_actions) の error.hint を置き換えない (D-210)
+        assert_eq!(v.issues[0].hint, None);
+        assert!(v.issues[1].hint.is_some(), "{:?}", v.issues);
+        let e = crate::run::first_issue_error(&v, "x".into()).unwrap();
+        assert_eq!(e.hint, None);
     }
 
     /// 既にあるファイルが PNG でなければ (名前が .png でも) 撮る前に断り、設定で緩められない hint を付ける (D-075)

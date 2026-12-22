@@ -229,7 +229,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 | 1 | internal | ai-cu の不具合。入力と出力を控えて人間に伝える |
 | 2 | usage | 引数を直す。`ai-cu --help` を見る |
 | 3 | invalid_script | JSON を直す。`ai-cu schema` で書式を確かめる |
-| 4 | policy_denied | 設定で拒否された。回避せず、何を許可してほしいかを人間に伝える (`error.fix` があればそのまま人間に伝える。設定は書き換えない)。組み込みの拒否なら別の手段を使い、保存先の規則 (.png など) なら path を直す |
+| 4 | policy_denied | 設定で拒否。回避せず、何を許可してほしいかを人間に伝える (`error.fix` があればそのまま。設定は書き換えない)。組み込みの拒否なら別の手段を使い、保存先の規則なら path を直す、待ちの上限なら `hint` に従う |
 | 5 | config | 設定ファイルが壊れている。人間に直してもらう |
 | 6 | stopped | 人間がマウスを動かした、または停止の目印などで止まった。勝手に再実行せず、人間に確かめる |
 | 7 | foreground_guard | `reason` が `target_changed` (`type` か repeat の `key` の途中で前面が別のアプリに変わった。残りだけを送り、全文を打ち直さない) か `partial` が true なら途中まで行った (入力か前面化を一部起こした。drag か `hold_ms` の click の途中で断られたら押したボタンは離してあり、drag なら `detail.point` が断った点)。`partial` が false なら失敗した操作の入力は送っていない。届く先の窓が許可されていないか、前面にない。`windows` で確かめる。`partial` が true なら打ち直さず `hint` に従う。`executed` が 0 で `partial` も false なら操作列の先頭に `focus` を置いて再試行する。許可の外れなら、`error.fix` があればそのまま人間に伝える (設定は書き換えない)。`reason` が `host_unknown` (MCP で、ai-cu を起動した側を特定できない) なら `focus` や再試行で変わらない。撮影の 7 (拒否されたウィンドウが見えている) も含め `hint` に従う |

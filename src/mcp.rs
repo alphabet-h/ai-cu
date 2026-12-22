@@ -3729,6 +3729,24 @@ mod tests {
         assert!(world.borrow().sent.is_empty());
     }
 
+    /// 待ちの上限で断った hint は、既定の文に置き換わらずに通る値を言う。CLI の書き方は含まない (D-210)
+    #[test]
+    fn mcp_wait_over_duration_limit_hint_says_value_that_fits() {
+        let dir = unique_temp_dir("mcp-wait-limit");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let mut s = f.server(paths(&floor));
+        let args = json!({ "process": "notepad.exe", "timeout_ms": 600000 });
+        let r = reply(&mut s, &call(1, "wait_for", args));
+        assert_eq!(exit_code(&r), 4, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["error"]["code"], "policy_denied", "{v}");
+        assert_eq!(v["error"]["rule"], "limits.max_duration_ms", "{v}");
+        let hint = v["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("599000 ms 以下"), "{hint}");
+        assert!(!hint.contains("--"), "{hint}");
+    }
+
     #[test]
     fn mcp_dry_run_run_and_step_output_plan_without_devices() {
         let dir = unique_temp_dir("mcp-dry");
