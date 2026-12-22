@@ -2754,6 +2754,126 @@ class WrapperValueStarts(unittest.TestCase):
                 assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n)
 
 
+class LaunchExtensions(unittest.TestCase):
+    """知っている名前に .com・.bat・.cmd・.ps1 が付いた起動 (`npx.cmd`、`cargo.bat`、`python.bat`) も、拡張子の無い名前と同じに
+    読む (D-215)。拡張子を外した字を足して読むだけで、元の字の読みは残す。"""
+
+    C = "cargo run -- click 1 2"
+    D = "target/debug/ai-cu.exe click 1 2"
+    REL = "target/release/ai-cu.exe"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def check(self, cmds, denied, environ=None):
+        for cmd in cmds:
+            for tool in ("Bash", "PowerShell"):
+                with self.subTest(tool=tool, cmd=cmd, opted=bool(environ)):
+                    self.assertEqual(g.violation(cmd, environ=environ or {}, tool=tool), denied, cmd)
+
+    def both(self, cmds, denied):
+        self.check(cmds, denied)
+        self.check(cmds, denied, self.OPTED)
+
+    def test_denied(self):
+        C, D = self.C, self.D
+        self.both([
+            "cargo.cmd run -- click 1 2",
+            "cargo.bat run -- click 1 2",
+            "CARGO.CMD run -- click 1 2",
+            "cargo.com run -- click 1 2",
+            '"C:/x y/cargo.cmd" run -- click 1 2',
+            ".\\cargo.ps1 run -- click 1 2",
+            "npx.cmd " + C,
+            "npx.cmd -c '" + D + "'",
+            "\"C:/Program Files/nodejs/npx.cmd\" -c '" + D + "'",
+            "npm.cmd exec -c '" + D + "'",
+            "npx.ps1 " + D,
+            "python.bat c.py " + D,
+            "python3.13.bat c.py target/debug/ai-cu.exe mcp",
+            "pyw.bat c.py " + D,
+            "node.cmd -e \"x('target/debug/ai-cu.exe')\"",
+            "bash.cmd -c '" + D + "'",
+            "find.bat . -exec " + D + " \\;",
+            "sudo.cmd " + D,
+            "timeout 5 npx.cmd " + D,
+            "cmd /c npx.cmd " + C,
+            "uv.cmd run rscript.bat -e 'system(\"" + D + "\")'",
+            "ai-cu.cmd click 1 2",
+            "target/release/ai-cu.cmd click 1 2",  # 検証したのは ai-cu.exe だけ
+            "Start-Process ai-cu.cmd click",
+            "ai_cu.bat click 1 2",
+            "$(which cargo.cmd) run -- click 1 2",
+        ], True)
+
+    def test_encoded_denied(self):
+        value = base64.b64encode(("npx.cmd " + self.C).encode("utf-16-le")).decode("ascii")
+        self.both(["pwsh -EncodedCommand " + value], True)
+
+    def test_still_denied(self):
+        """前から止まる形: cargo の形は、外した字だけを読むと cargo の頭と読んで後ろの起動を見失う (元の字の読みで止まる)。
+        node の形は外した字でも止まる。"""
+        self.both(['timeout "$(x)/cargo.cmd" ' + self.D, 'timeout "$(x)/node.cmd" ' + self.D], True)
+
+    def test_versioned_python_after_launcher_denied(self):
+        self.both(['time "$(x)/python3.13" c.py target/debug/ai-cu.exe mcp', 'time "$(x)/python3.13" c.py ai-cu.exe mcp'], True)
+
+    def test_stricter_denied(self):
+        """厳しくなる側: 拡張子の無い名前なら読み取りでも opt-in でも止まる段は、拡張子つきでも同じに止まる。"""
+        self.both([
+            "./start.bat " + self.REL + " shot",
+            "node.cmd -e \"x('" + self.REL + "')\"",
+            "python.bat -c \"x('" + self.REL + "')\"",
+            "xargs.cmd " + self.REL,
+            "awk.cmd 'BEGIN{system(\"" + self.REL + " windows\")}'",
+            "npx.cmd " + self.REL + " windows node bash find perl",
+            "Start-Process.cmd " + self.REL + " shot",
+        ], True)
+
+    def test_name_boundaries(self):
+        for cmd in ("my-cargo.cmd x", "x.cargo.cmd x", "cargo.cmd.txt x", "cargo.bat-old x"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(g._ext_variants(cmd), [cmd])
+        self.both(["my-ai-cu.cmd click 1 2"], False)
+
+    def test_every_table_name(self):
+        """頭の表のどの名前も、.exe 以外の起動の拡張子を外す (表に頭を足したときに漏れないように、期待する名前は表から作る)。"""
+        tables = (g.LAUNCHERS, g.SHELLS, g.TEXT_WRAPPERS, g.RUN_WRAPPERS, g.CODE_RUNNERS, g.SCRIPT_RUNNERS, g.LATE_HEADS)
+        names = {n for t in tables for n in t if n[0].isalpha()} | {"cargo", "find", "pyw"}
+        for name in sorted(names):
+            for ext in (".com", ".bat", ".cmd", ".ps1"):
+                with self.subTest(name=name + ext):
+                    self.assertEqual(g._ext_variants(name + ext + " x"), [name + ext + " x", name + " x"])
+            for ext in (".exe", ".js", ".txt", ""):
+                with self.subTest(name=name + ext):
+                    self.assertEqual(g._ext_variants(name + ext + " x"), [name + ext + " x"])
+
+    def test_allowed(self):
+        self.check([
+            "cargo.cmd test",
+            "cargo.cmd run -- shot",
+            "npx.cmd playwright test",
+            "npm.cmd run build",
+            "ai-cu.cmd windows",
+            "./start.bat dev",
+            "git add start.cmd npx.cmd",
+            "git log -- cargo.cmd",
+            "my-cargo.cmd run -- click 1 2",
+            "cargo.cmd.txt run -- click 1 2",
+            "node.js run -- click 1 2",
+            "$PY run.cmd",
+        ], False)
+
+    def test_allowed_opted_in(self):
+        self.check([self.REL + " click 1 2", "npx.cmd " + self.REL + " click 1 2"], False, self.OPTED)
+
+    def test_stays_fast(self):
+        for make, n in (
+            (lambda k: "npx.cmd " * k + self.D, 1000),
+            (lambda k: "python1.1" * k + ".cmd", 20000),
+        ):
+            with self.subTest(head=make(1)[:14]):
+                assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n)
+
+
 class ManifestPath(unittest.TestCase):
     """1 段のコマンドで、`cargo run --manifest-path <絶対パス>` が ai-cu でない別のクレートを指すなら、
     その引数を ai-cu の引数と読まない (D-165)。読めない・ai-cu らしい・workspace・相対は止める。"""

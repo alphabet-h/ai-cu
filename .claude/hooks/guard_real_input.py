@@ -103,6 +103,9 @@ system・getline・管の段も本文の ai-cu の名前で止める。uvx・pip
 uv run・npx などの後ろは、変数の語・読む頭・launcher・D-209 で足した頭のそれぞれについて、前から 2 個と後ろから 2 個の語から
 コマンドとして読み直す (道具のオプションの値の語 (`uv run --with node cargo run …`) が後ろの本物を隠さないように)。変数の語を
 除く種類が 5 つ以上並んで間に読まない始まりが残れば、本文に ai-cu か cargo の名前があるときに止める (D-214)。
+知っている名前 (cargo、ai-cu、上の頭の名前) に .com・.bat・.cmd・.ps1 が付いた語 (`npx.cmd`、`cargo.bat`) があれば、拡張子を
+外した字も足して読む。`target/release/ai-cu.cmd` は release のパスと読まない。名前と拡張子の間に引用符が挟まる語
+(`npx".cmd"`) は読まない (D-215)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
@@ -241,7 +244,8 @@ MODULE_OPT = {"python": "m", "py": "m"}
 # 読む (`perl -I/usr/share/perl5 x.pl …` の `e` を、D-209 の前と同じにコードの字と読んで止める)
 SPLIT_VALUES = {"perl": {"I", "M", "m"}, "ruby": {"E"}, "php": {"F"}}
 # 版つきなどの python の名前 (python3、python3.13、pythonw、python3.13t)。_runner_key が python に畳む (D-209)
-PYTHON_NAME = re.compile(r"^pythonw?(?:\d+(?:\.\d+)*)?t?w?$")
+_PYTHON_NAME = r"pythonw?(?:\d+(?:\.\d+)*)?t?w?"  # EXT_NAME も同じ字から組む (D-215)
+PYTHON_NAME = re.compile("^" + _PYTHON_NAME + "$")
 # awk の族と、そのプログラムがコマンドを走らせる印 (system、getline、コマンドへの管)。プログラムは位置の引数で
 # オプションで見分けられないので、語ごとに印があるときだけ本文の ai-cu の名前で止める (_awk_runs。D-209)
 AWK_RUNNERS = frozenset({"awk", "gawk", "mawk", "nawk"})
@@ -320,7 +324,8 @@ BARE_VAR = re.compile(r"^(?:\$\{?[A-Za-z_][\w:]*\}?|" + FOLDED_VAR + r")$")
 VAR_IN_WORD = re.compile(r"\$\{?[A-Za-z_]")
 NUMBER = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 SLASH_OPT = re.compile(r"^/[A-Za-z]{1,3}$")
-BIN_NAME = re.compile(r"^ai[-_]cu(?:-[0-9a-f]{8,})?$")
+_AI_CU_NAME = r"ai[-_]cu(?:-[0-9a-f]{8,})?"  # EXT_NAME も同じ字から組む (D-215)
+BIN_NAME = re.compile("^" + _AI_CU_NAME + "$")
 # 検証を通した release ビルドの起動 (D-051)。パスの区切りは / に揃えて小文字で比べる
 RELEASE_PATH = re.compile(r"(?:^|/)target/release/ai[-_]cu(?:\.exe)?$")
 # release ビルドからの実入力を通す、セッション単位の opt-in。利用者が Claude Code を起動するシェルで設定する
@@ -336,8 +341,20 @@ CONT_PWSH = re.compile(r"(?<!`)((?:``)*)`\r?\n")  # PowerShell のバックク�
 _BASH_CONT = (CONT_BASH, "", (None, '"'))
 _PWSH_CONT = (CONT_PWSH, " ", (None,))
 CONT_RULES = {"Bash": (_BASH_CONT,), "Monitor": (_BASH_CONT,), "PowerShell": (_PWSH_CONT,)}
-# ai-cu という名前のフォルダの判定 (D-165)。拡張子の無い名前に OS やシェルが補いうる拡張子 (PATHEXT も足す)
+# 拡張子の無い名前に OS やシェルが補いうる拡張子。ai-cu という名前のフォルダの判定 (D-165。PATHEXT も足す) と、起動の名前の
+# 拡張子を外す読み (EXT_NAME。D-215) が使う。足すと名前の読みも広がる (`.js` を足すと `node.js` の字まで node に替わる)
 LAUNCH_EXTS = (".exe", ".com", ".bat", ".cmd", ".ps1")
+# .exe 以外の起動の拡張子が付いた、知っている名前 (`npx.cmd`、`cargo.bat`、`python3.13.bat`)。group 1 は ai-cu の名前、group 2 は
+# 頭の表の名前。拡張子を外した字を足して読む (_ext_variants。D-215)。名前は表から組むので、表に足した頭も読む (英字で始まらない
+# `.` と `!` はファイルの名前にならないので除く)。境目は CARGO_IN_TEXT と同じ (`my-cargo.cmd`、`cargo.cmd.txt` は当たらない)
+EXT_HEADS = sorted(
+    n for n in {"cargo", "find", "pyw", *LAUNCHERS, *SHELLS, *TEXT_WRAPPERS, *RUN_WRAPPERS, *CODE_RUNNERS, *SCRIPT_RUNNERS, *LATE_HEADS}
+    if n[0].isalpha()
+)
+EXT_NAME = re.compile(
+    r"(?<![\w.-])(?:(" + _AI_CU_NAME + r")|(" + "|".join(map(re.escape, EXT_HEADS)) + "|" + _PYTHON_NAME + r"))\.(?:"
+    + "|".join(re.escape(e[1:]) for e in LAUNCH_EXTS if e != ".exe")
+    + r")(?![\w.-])", re.I)
 FD_DUP = re.compile(r"[0-9]?>&[0-9]")  # 2>&1 などの記述子の写し (段の繋ぎではない)
 REDIRECT_TARGET = re.compile(r">>?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
 ESCAPES = "\\`"  # bash の \ と PowerShell のバッククォート。引用符の走査で道具を問わず見る (D-193)。語の走査でも見る (D-197)。置き換えの走査だけは道具ごとの 1 字を見る (D-198)。
@@ -426,6 +443,7 @@ def _basename_start(word):
 
 
 def _basename(tok):
+    """語の basename (小文字、.exe を除く)。.cmd などの他の拡張子はここで外さず、外した字を足して読む (_ext_variants。D-215)。"""
     u = _unquote(tok)
     t = u[_basename_start(u):].lower()
     return t[:-4] if t.endswith(".exe") else t
@@ -814,7 +832,7 @@ def _is_known_head(tok):
     eval は入れない: 組み込みのコマンドで、パスや目印つきの語は eval にならない (入れると `timeout "$(pwd)/eval" 5 <exe> click 1 2` の時間の語を中身と読んで
     通る。D-207)。頭の種類を足すときは両方を直し、テスト test_every_known_head_is_kept にも形を足す。
     例外: python の名前の族 (_runner_key で畳む python3.13 など) は入れない。当たる語を増やすと読みの始まりが移って、今止まる
-    形が緩みうる (launcher の後ろの `time "$(x)/python3.13" c.py <exe> mcp` は範囲の外)。LATE_HEADS の名前は _reads_command
+    形が緩みうる (`time "$(x)/python3.13" c.py <exe> mcp` は、ここで頭と読まなくても止まる。テストで固定。D-215)。LATE_HEADS の名前は _reads_command
     でも偽 (D-209)。"""
     name = _basename(tok)
     return (
@@ -1188,6 +1206,17 @@ def _cargo_run_args(rest, relax=False, tool=None):
     return prog if prog is not None else pos
 
 
+def _ext_variants(command):
+    """読む文字列の並び: 元の字と、起動の拡張子の付いた知っている名前 (EXT_NAME) があれば、その拡張子を外した字 (D-215)。
+    名前の読み (_basename) は .exe だけを外すので、`npx.cmd <起動>` や `cargo.bat run …` の頭を知らない名前と読んでいた。
+    _basename で外さないのは、知っている頭が増えると読みの始まりが動き、今止まる形が緩むため (`timeout "$(x)/cargo.cmd" <起動>` は、
+    元の字では目印つきの語を読み飛ばして後ろの起動で止まり、cargo の頭と読むと通る)。元の字の読みも残すので、どれも足す読み。
+    ai-cu の名前は `./` を前に付ける: `target/release/ai-cu.cmd` を、検証済みの release のパス (_is_release_path) と
+    読まない (検証したのは ai-cu.exe だけ)。名前 (_basename) と本文 (AI_CU_IN_TEXT) の判定には当たったまま。"""
+    bare = EXT_NAME.sub(lambda m: "./" + m[1] if m[1] else m[2], command)
+    return list(dict.fromkeys([command, bare]))
+
+
 def _cr_variants(command):
     """読む文字列の並び: 元の字と、単独の CR (CR LF の CR を除く) があれば、それを改行に替えた字 (D-203)。
     PowerShell は単独の CR を改行と同じに読む (文の切れ目・行のコメントの終わり・バッククォートの後ろの行の継続)。
@@ -1493,7 +1522,8 @@ def invocations(command, depth=0, tool=None, open_tail=False):
     置き換えを畳んだ読み (_folded_invocations) も足す (D-198)。単独の CR を改行に替えた字も読む (_cr_variants。D-203)。
     ヒアドキュメントの本文 (D-204 の読みでは終わりの語も) を空にした字と、引用しない本文から引用符を除いた字も読む
     (_heredoc_variants。D-204、D-206)。PowerShell のヒアストリングの本文を空にした字も読む (_herestring_variants。D-206)。
-    `{}` を中立の語に替えた字も読む (_brace_variants。D-207)。"""
+    `{}` を中立の語に替えた字も読む (_brace_variants。D-207)。知っている名前の .cmd・.bat などの拡張子を外した字も読む
+    (_ext_variants。D-215)。"""
     if depth == 0:
         _MEMO.clear()
     key = (command, depth, tool, open_tail)
@@ -1501,7 +1531,8 @@ def invocations(command, depth=0, tool=None, open_tail=False):
         found = []
         texts = dict.fromkeys(
             t
-            for v in _cr_variants(command or "")
+            for e in _ext_variants(command or "")
+            for v in _cr_variants(e)
             for h in _heredoc_variants(v)
             for s in _herestring_variants(h)
             for b in _brace_variants(s)
@@ -1745,6 +1776,7 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
     """段の頭の語 toks[i] (basename は head) から読む起動の並び (_segment_reading の頭の分岐。D-207 で分けた)。
     頭の種類を足すときは、_is_known_head に入れるか (後ろの ai-cu を常に読む頭だけ) と _reads_command に入れるかを決める。
     今の読みの始まりを動かしたくなければ LATE_HEADS に入れる (_reads_command は偽、_late_head の始まりになる。D-209)。
+    新しい表を作ったら、EXT_HEADS にも入れる (`<名前>.cmd` の起動の読み。D-215)。
     起動先が字面で決まらない頭 (_undetermined_word。語の途中の変数も。D-208) は、ai-cu の名前の次、ほかの名前で決まる頭の分岐より前に見る。"""
     found = []
     runner = _runner_key(head)  # python の名前の族を畳んだ名前 (D-209)
