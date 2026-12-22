@@ -29,6 +29,7 @@ pub mod runner;
 pub mod script;
 #[doc(hidden)]
 pub mod testing;
+mod text;
 pub mod tui;
 pub mod validate;
 pub mod win32;

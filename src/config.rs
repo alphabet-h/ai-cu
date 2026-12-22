@@ -648,10 +648,18 @@ impl Config {
         Ok(cfg)
     }
 
+    /// ファイルのバイトを設定として読む (`load` と、TUI の開くときと保存の前の比べが同じ読みを使う)。
+    fn from_bytes(bytes: &[u8]) -> Result<Config, String> {
+        // 文は `std::fs::read_to_string` の誤りと同じにする
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| "読めない: stream did not contain valid UTF-8".to_string())?;
+        Config::parse(text)
+    }
+
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
-        let text = std::fs::read_to_string(path)
+        let bytes = std::fs::read(path)
             .map_err(|e| ConfigError::new(Some(path), format!("読めない: {e}")))?;
-        Config::parse(&text).map_err(|m| ConfigError::new(Some(path), m))
+        Config::from_bytes(&bytes).map_err(|m| ConfigError::new(Some(path), m))
     }
 }
 
@@ -751,6 +759,17 @@ impl FloorSource {
     }
 }
 
+/// TUI で編集するファイルが、どの層のものか (題名の札に出す。D-213)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditLayer {
+    /// 追加の層 (`--config` か `AI_CU_CONFIG`)。allow は基本の層より広げられない
+    Overlay,
+    /// 基本の層: 既定の場所 (人間の設定)
+    DefaultFloor,
+    /// 基本の層: 開発シェルで `AI_CU_DEV_FLOOR` が指すファイル
+    DevFloor,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigPaths {
     pub floor: FloorSource,
@@ -761,11 +780,16 @@ pub struct ConfigPaths {
 
 impl ConfigPaths {
     /// 表示と編集の対象: コマンドラインの指定、環境変数、既定の場所の順で最初のもの (CLAUDE.md)。
-    pub fn edit_target(&self) -> Option<PathBuf> {
-        self.cli_overlay
-            .clone()
-            .or_else(|| self.env_overlay.clone())
-            .or_else(|| self.floor.path().map(Path::to_path_buf))
+    /// どの層のファイルかも、場所を決めるここで返す (D-213)。
+    pub fn edit_target(&self) -> Option<(PathBuf, EditLayer)> {
+        if let Some(p) = self.cli_overlay.as_ref().or(self.env_overlay.as_ref()) {
+            return Some((p.clone(), EditLayer::Overlay));
+        }
+        match &self.floor {
+            FloorSource::Default(p) => Some((p.clone(), EditLayer::DefaultFloor)),
+            FloorSource::DevFloor(p) => Some((p.clone(), EditLayer::DevFloor)),
+            FloorSource::Absent(_) => None,
+        }
     }
 }
 
@@ -1046,40 +1070,99 @@ fn to_i64(v: u64) -> Result<i64, String> {
     i64::try_from(v).map_err(|_| format!("値が大きすぎる: {v}"))
 }
 
-/// 設定を保存する。既存のファイルは `.bak` に写し、一時ファイルに書いてから置き換える。
-pub fn save(path: &Path, cfg: &Config) -> Result<(), ConfigError> {
-    save_with(path, cfg, false)
+/// 設定ファイルのディスクでの状態 (保存の前に、開いたときから変わっていないかを比べる。D-213)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskState {
+    Missing,
+    Content(Vec<u8>),
+    /// ファイルそのものを読めない (権限、フォルダなど)。中身が設定として読めないのは `Content`
+    Unreadable(String),
 }
 
-/// `replace_broken` が真なら、既存の内容 (読めなかった設定) を引き継がず雛形から書く。元は `.bak` に残る。
-pub fn save_with(path: &Path, cfg: &Config, replace_broken: bool) -> Result<(), ConfigError> {
-    let existing = if path.exists() {
-        Some(
-            std::fs::read(path)
-                .map_err(|e| ConfigError::new(Some(path), format!("読めない: {e}")))?,
-        )
-    } else {
-        None
-    };
-    let base = if replace_broken {
-        None
-    } else {
-        match &existing {
-            Some(bytes) => Some(
-                String::from_utf8(bytes.clone())
-                    .map_err(|_| ConfigError::new(Some(path), "UTF-8 ではない"))?,
-            ),
-            None => None,
+impl DiskState {
+    pub fn read(path: &Path) -> DiskState {
+        match std::fs::read(path) {
+            Ok(bytes) => DiskState::Content(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskState::Missing,
+            Err(e) => DiskState::Unreadable(format!("読めない: {e}")),
         }
-    };
-    let text = render_edit(base.as_deref(), cfg).map_err(|m| ConfigError::new(Some(path), m))?;
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| ConfigError::new(Some(path), format!("フォルダを作れない: {e}")))?;
     }
-    if existing.is_some() {
-        // 読めなかった元の設定は、普段の .bak (次の保存で上書きされる) とは別の名前に残す
-        let bak = if replace_broken {
+
+    /// 設定として読んだ値。ファイルが無ければ `None`、読めなければ理由
+    pub fn config(&self) -> Result<Option<Config>, String> {
+        match self {
+            DiskState::Missing => Ok(None),
+            DiskState::Content(bytes) => Config::from_bytes(bytes).map(Some),
+            DiskState::Unreadable(why) => Err(why.clone()),
+        }
+    }
+
+    /// 中身はあるが設定として読めないときの理由 (保存すると雛形から置き換える)
+    pub fn broken(&self) -> Option<String> {
+        match self {
+            DiskState::Content(_) => self.config().err(),
+            DiskState::Missing | DiskState::Unreadable(_) => None,
+        }
+    }
+}
+
+/// `save_if_unchanged` が保存しなかった理由
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveError {
+    /// 見ていた状態から変わっていた (何も書いていない)。今の状態を持つ
+    Changed(DiskState),
+    Failed(ConfigError),
+}
+
+/// 今の状態 `now` に `cfg` を書いても、`seen` を見ていた人の知らない変更が消えないか (D-213)。
+/// どちらも設定として読めるなら値で比べる (差分編集はコメントを残すので、値が同じなら失うものが無い)。
+/// 無くなった・現れたは変わったに数える
+fn unchanged_since(seen: &DiskState, now: &DiskState, cfg: &Config) -> bool {
+    if seen == now {
+        return true;
+    }
+    match (seen, now) {
+        (DiskState::Content(s), DiskState::Content(n)) => {
+            match (Config::from_bytes(s), Config::from_bytes(n)) {
+                (Ok(s), Ok(n)) => n == s || n == *cfg,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// `seen` から変わっていなければ保存し、書いた中身を返す。変わっていれば何も書かずに `Changed` (D-213)。
+///
+/// 今の中身が設定として読めれば差分編集で書き、元を `.bak` に写す。読めなければ雛形から書き、
+/// 元を `.broken-<時刻>.bak` に残す (普段の `.bak` は次の保存で上書きされるので分ける)。
+/// 読み直しから置き換えまでのごく短い間の変更は見ない (docs/reference/config.md の限界)。
+pub fn save_if_unchanged(
+    path: &Path,
+    cfg: &Config,
+    seen: &DiskState,
+) -> Result<DiskState, SaveError> {
+    let fail = |m: String| SaveError::Failed(ConfigError::new(Some(path), m));
+    let now = DiskState::read(path);
+    if let DiskState::Unreadable(why) = &now {
+        return Err(fail(why.clone()));
+    }
+    if !unchanged_since(seen, &now, cfg) {
+        return Err(SaveError::Changed(now));
+    }
+    let broken = now.broken().is_some();
+    let base = match &now {
+        DiskState::Content(bytes) if !broken => {
+            Some(std::str::from_utf8(bytes).map_err(|_| fail("UTF-8 ではない".into()))?)
+        }
+        _ => None,
+    };
+    let text = render_edit(base, cfg).map_err(fail)?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| fail(format!("フォルダを作れない: {e}")))?;
+    }
+    if matches!(now, DiskState::Content(_)) {
+        let bak = if broken {
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -1088,15 +1171,32 @@ pub fn save_with(path: &Path, cfg: &Config, replace_broken: bool) -> Result<(), 
         } else {
             sibling(path, ".bak")
         };
-        std::fs::copy(path, &bak)
-            .map_err(|e| ConfigError::new(Some(path), format!("バックアップを作れない: {e}")))?;
+        std::fs::copy(path, &bak).map_err(|e| fail(format!("バックアップを作れない: {e}")))?;
     }
-    let tmp = sibling(path, ".tmp");
-    std::fs::write(&tmp, text.as_bytes())
-        .map_err(|e| ConfigError::new(Some(path), format!("一時ファイルに書けない: {e}")))?;
-    std::fs::rename(&tmp, path)
-        .map_err(|e| ConfigError::new(Some(path), format!("置き換えられない: {e}")))?;
-    Ok(())
+    let bytes = text.into_bytes();
+    write_then_rename(path, &bytes).map_err(fail)?;
+    Ok(DiskState::Content(bytes))
+}
+
+/// 自分の一時ファイル (`<名前>.<pid>.tmp`) に書いてディスクに流してから、`path` に置き換える。
+/// 失敗したら一時ファイルを消す (名前に pid が入り、次の保存で上書きされるとは限らないため)。
+fn write_then_rename(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let tmp = sibling(path, &format!(".{}.tmp", std::process::id()));
+    let mut file =
+        std::fs::File::create(&tmp).map_err(|e| format!("一時ファイルに書けない: {e}"))?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    // 開いたままでは置き換えも削除もできない
+    drop(file);
+    let result = written
+        .map_err(|e| format!("一時ファイルに書けない: {e}"))
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| format!("置き換えられない: {e}")));
+    if result.is_err() {
+        // 消せなくても、元の誤りを返す
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -1111,6 +1211,21 @@ mod tests {
 
     fn test_dir(name: &str) -> PathBuf {
         crate::testing::unique_temp_dir(&format!("config-{name}"))
+    }
+
+    /// 今のディスクの状態を見たものとして保存する
+    fn save(path: &Path, cfg: &Config) -> Result<DiskState, SaveError> {
+        save_if_unchanged(path, cfg, &DiskState::read(path))
+    }
+
+    /// `dir` の直下の名前 (名前順)
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
     }
 
     /// TOML の誤りの文に元の行の中身と抜き出しが載らず、位置と文だけが載る (D-140)
@@ -1734,11 +1849,20 @@ mod tests {
             FloorSource::Default(PathBuf::from("target/floor.toml"))
         );
         assert_eq!(p.env_overlay, Some(PathBuf::from("env.toml")));
-        assert_eq!(p.edit_target(), Some(PathBuf::from("cli.toml")));
+        assert_eq!(
+            p.edit_target(),
+            Some((PathBuf::from("cli.toml"), EditLayer::Overlay))
+        );
         let p = resolve_paths(None, &env, &loc);
-        assert_eq!(p.edit_target(), Some(PathBuf::from("env.toml")));
+        assert_eq!(
+            p.edit_target(),
+            Some((PathBuf::from("env.toml"), EditLayer::Overlay))
+        );
         let p = resolve_paths(None, &MapEnv::default(), &loc);
-        assert_eq!(p.edit_target(), Some(PathBuf::from("target/floor.toml")));
+        assert_eq!(
+            p.edit_target(),
+            Some((PathBuf::from("target/floor.toml"), EditLayer::DefaultFloor))
+        );
     }
 
     #[test]
@@ -1747,12 +1871,17 @@ mod tests {
         let env = MapEnv::new(&[(ENV_DEV_FORBID, "1")]);
         let p = resolve_paths(None, &env, &TripwireLocator);
         assert!(matches!(p.floor, FloorSource::Absent(_)));
+        assert_eq!(p.edit_target(), None);
         assert!(p.dev_mode);
         let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, "target/x.toml")]);
         let p = resolve_paths(None, &env, &TripwireLocator);
         assert_eq!(
             p.floor,
             FloorSource::DevFloor(PathBuf::from("target/x.toml"))
+        );
+        assert_eq!(
+            p.edit_target(),
+            Some((PathBuf::from("target/x.toml"), EditLayer::DevFloor))
         );
         // 値が "0" や空でも、変数があれば開発シェル (既定の場所を引かない)
         for v in ["0", ""] {
@@ -1891,5 +2020,138 @@ mod tests {
         let text = std::fs::read_to_string(&f).unwrap();
         assert!(text.contains("# ai-cu の設定ファイル"));
         assert_eq!(Config::load(&f).unwrap(), cfg);
+    }
+
+    const OPENED: &str =
+        "# 人のコメント\nversion = 1\n\n[deny]\nprocesses = [\"cmd.exe\"]\nkeys = []\n";
+
+    /// `text` を書いたファイルと、それを開いたときの状態と設定
+    fn opened(name: &str, text: &str) -> (PathBuf, DiskState, Config) {
+        let f = test_dir(name).join("config.toml");
+        std::fs::write(&f, text).unwrap();
+        let seen = DiskState::read(&f);
+        let cfg = seen.config().ok().flatten().unwrap_or_default();
+        (f, seen, cfg)
+    }
+
+    /// 開いた後に人が足した deny を、黙って上書きしない (D-213)
+    #[test]
+    fn config_save_refuses_when_disk_changed() {
+        let (f, seen, mut cfg) = opened("changed", OPENED);
+        cfg.limits.max_actions = 5;
+        let outside = OPENED.replace("keys = []", "keys = [\"ctrl+w\"]");
+        std::fs::write(&f, &outside).unwrap();
+        let e = save_if_unchanged(&f, &cfg, &seen).unwrap_err();
+        assert_eq!(
+            e,
+            SaveError::Changed(DiskState::Content(outside.clone().into_bytes()))
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), outside);
+        assert_eq!(
+            names(f.parent().unwrap()),
+            ["config.toml"],
+            ".bak も一時ファイルも無い"
+        );
+    }
+
+    #[test]
+    fn config_save_unchanged_returns_written_state() {
+        let (f, seen, mut cfg) = opened("unchanged", OPENED);
+        cfg.limits.max_actions = 5;
+        let state = save_if_unchanged(&f, &cfg, &seen).unwrap();
+        assert_eq!(state, DiskState::read(&f));
+        cfg.limits.max_actions = 6;
+        let state = save_if_unchanged(&f, &cfg, &state).unwrap();
+        assert_eq!(state, DiskState::read(&f));
+        assert_eq!(Config::load(&f).unwrap(), cfg);
+        assert_eq!(
+            names(f.parent().unwrap()),
+            ["config.toml", "config.toml.bak"]
+        );
+    }
+
+    /// 値が同じなら、コメントや改行だけの変更では断らない。読めない中身は値で比べられないので、改行だけの差でも断る
+    #[test]
+    fn config_save_ignores_comment_and_newline_changes() {
+        let (f, seen, mut cfg) = opened("comment", OPENED);
+        cfg.limits.max_actions = 5;
+        let outside = format!("# 後から足したコメント\n{OPENED}").replace('\n', "\r\n");
+        std::fs::write(&f, outside).unwrap();
+        save_if_unchanged(&f, &cfg, &seen).unwrap();
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.contains("# 後から足したコメント"), "{text}");
+        assert!(text.contains("# 人のコメント"), "{text}");
+        assert_eq!(Config::load(&f).unwrap(), cfg);
+
+        // ディスクの値が、これから書く値と同じ
+        let (f, seen, mut cfg) = opened("same-value", OPENED);
+        cfg.deny.keys = vec!["ctrl+w".into()];
+        std::fs::write(&f, OPENED.replace("keys = []", "keys = [\"ctrl+w\"]")).unwrap();
+        save_if_unchanged(&f, &cfg, &seen).unwrap();
+        assert_eq!(Config::load(&f).unwrap(), cfg);
+
+        // 開いたときの中身が設定として読めない
+        let broken = "version = 1\n[general\n";
+        let (f, seen, cfg) = opened("broken-newline", broken);
+        assert!(seen.broken().is_some());
+        let outside = broken.replace('\n', "\r\n");
+        std::fs::write(&f, &outside).unwrap();
+        assert_eq!(
+            save_if_unchanged(&f, &cfg, &seen),
+            Err(SaveError::Changed(DiskState::Content(outside.into_bytes())))
+        );
+    }
+
+    #[test]
+    fn config_save_treats_missing_and_new_file_as_changed() {
+        // 開いた後に消えた
+        let (f, seen, cfg) = opened("vanished", OPENED);
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(
+            save_if_unchanged(&f, &cfg, &seen),
+            Err(SaveError::Changed(DiskState::Missing))
+        );
+        assert!(!f.exists());
+        // 無いファイルとして開いた後に現れた
+        std::fs::write(&f, OPENED).unwrap();
+        assert_eq!(
+            save_if_unchanged(&f, &Config::default(), &DiskState::Missing),
+            Err(SaveError::Changed(DiskState::Content(OPENED.into())))
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), OPENED);
+        // 同じパスがフォルダに替わった: 読めないので、変わったではなく失敗
+        std::fs::remove_file(&f).unwrap();
+        std::fs::create_dir(&f).unwrap();
+        match save_if_unchanged(&f, &cfg, &seen) {
+            Err(SaveError::Failed(e)) => assert!(e.message.contains("読めない"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// 一時ファイルの名前は自分だけのもの (固定の名前 `config.toml.tmp` を他が使っていても保存できる)
+    #[test]
+    fn config_save_uses_own_temp_name() {
+        let (f, seen, mut cfg) = opened("temp-name", OPENED);
+        let dir = f.parent().unwrap();
+        std::fs::create_dir(dir.join("config.toml.tmp")).unwrap();
+        cfg.limits.max_actions = 5;
+        save_if_unchanged(&f, &cfg, &seen).unwrap();
+        assert_eq!(Config::load(&f).unwrap(), cfg);
+        assert_eq!(
+            names(dir),
+            ["config.toml", "config.toml.bak", "config.toml.tmp"],
+            "残るのは先にあったフォルダだけ"
+        );
+    }
+
+    #[test]
+    fn write_then_rename_cleans_up_on_failure() {
+        let dir = test_dir("rename-fails");
+        let f = dir.join("config.toml");
+        std::fs::create_dir(&f).unwrap();
+        std::fs::write(f.join("inside"), "x").unwrap();
+        let e = write_then_rename(&f, b"version = 1\n").unwrap_err();
+        assert!(e.contains("置き換えられない"), "{e}");
+        assert_eq!(names(&dir), ["config.toml"]);
     }
 }

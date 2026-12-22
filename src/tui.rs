@@ -21,14 +21,17 @@ use ratatui::widgets::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::config::{self, Config, normalize_class, normalize_process};
+use crate::config::{
+    self, Config, DiskState, EditLayer, SaveError, normalize_class, normalize_process,
+};
 use crate::device::{InputLock, WindowInfo};
 use crate::error::AppError;
 use crate::geometry::Rect;
 use crate::keys::KeyCombo;
+use crate::plan::normalize_newlines_crlf;
 use crate::run::RunReport;
 use crate::runner::{FirstBatch, PreflightReport, ScriptRunner};
-use crate::script::{Action, ActionKind, ClickModifier};
+use crate::script::{Action, ActionKind, Button, ClickModifier, Script};
 
 pub mod theme;
 pub use theme::{Theme, ThemeEnv};
@@ -42,6 +45,8 @@ pub const RUN_COUNTDOWN_MS: u64 = 5000;
 const TICK_MS: u64 = 250;
 /// 実行後に、端末に届いた打鍵を読み捨てるときの猶予 (推定。D-045)
 const DRAIN_GRACE_MS: u64 = 150;
+/// 実行の確認で PageUp / PageDown が送る操作の数 (D-213)
+const CONFIRM_PAGE: usize = 5;
 /// 結果の画面に出す問題と撮影の行数の上限
 const MAX_ISSUE_LINES: usize = 8;
 const MAX_SHOT_LINES: usize = 5;
@@ -815,6 +820,55 @@ pub fn widening_changes(old: &Config, new: &Config) -> Vec<String> {
     out
 }
 
+/// 保存の直前に、ファイルが TUI の外で変わっていたときの確認の行 (D-213)。
+/// `now` は今のファイルの状態、`cfg` はこれから書く設定。許可を広げる変更は、開いたときの値ではなく
+/// 今のファイルと比べる (人が後から足した deny が消えることを見せる)
+fn overwrite_lines(path: &Path, now: &DiskState, cfg: &Config) -> Vec<String> {
+    let mut lines = vec![format!(
+        "開いた後 (か前の保存の後) に、このファイルが TUI の外で変わった: {}",
+        path.display()
+    )];
+    let (base, answer) = match now.config() {
+        Ok(None) => {
+            lines.push("今はファイルが無い。y で作り直す".into());
+            (Config::default(), "y で上書きする")
+        }
+        Ok(Some(disk)) => {
+            let names: Vec<String> = fields()
+                .into_iter()
+                .filter(|f| field_changed(&disk, cfg, *f))
+                .map(Field::location)
+                .collect();
+            lines.push(if names.is_empty() {
+                "このまま保存しても、今のファイルから変わる項目は無い".into()
+            } else {
+                format!(
+                    "このまま保存すると、今のファイルから変わる項目: {}",
+                    names.join("、")
+                )
+            });
+            (disk, "y で上書きする (今のファイルは .bak に残る)")
+        }
+        Err(why) => {
+            lines.push(format!("今のファイルは設定として読めない: {why}"));
+            (
+                Config::default(),
+                "y で上書きする (雛形から書き直し、今のファイルは .broken-<時刻>.bak に残る)",
+            )
+        }
+    };
+    lines.extend(
+        widening_changes(&base, cfg)
+            .iter()
+            .map(|w| format!("⚠ {w}")),
+    );
+    lines.push(answer.into());
+    lines.push(
+        "今のファイルから編集し直すなら、取りやめて q で閉じ (破棄して終了)、開き直す".into(),
+    );
+    lines
+}
+
 /// 実入力が有効で、対象のアプリと画面がまったく絞られていないか。
 pub fn unrestricted(cfg: &Config) -> bool {
     cfg.general.input_enabled
@@ -934,8 +988,8 @@ pub struct WindowCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub path: PathBuf,
-    /// 追加の層 (`--config` か `AI_CU_CONFIG`)。allow は床より広げられない
-    pub overlay: bool,
+    /// どの層のファイルか (題名の札に出す。`ConfigPaths::edit_target` が決める。D-213)
+    pub layer: EditLayer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -970,7 +1024,14 @@ pub enum LockState {
 pub enum Pending {
     Enable(Field),
     SetList(Side, ListKind, Vec<String>),
-    Save { then_quit: bool },
+    Save {
+        then_quit: bool,
+    },
+    /// ファイルが TUI の外で変わっていたのを見せた後の上書き。`seen` は見せた中身で、`y` で新しい基準になる (D-213)
+    Overwrite {
+        then_quit: bool,
+        seen: DiskState,
+    },
 }
 
 /// 候補の一覧の 1 行。
@@ -1030,9 +1091,11 @@ pub enum Overlay {
         filter: LineEditor,
         cursor: usize,
     },
-    /// 事前検査の結果を見て、`y` で武装する
+    /// 事前検査の結果を見て、`y` で武装する。`top` は操作の一覧の先頭に出す番号 (0 から件数 - 1。
+    /// 一覧が入りきるときは使わない。D-213)
     RunConfirm {
         report: PreflightReport,
+        top: usize,
     },
     /// 実行までのカウントダウン。`self_window` は武装の瞬間の前面 (`set_self_window` で入る)
     Countdown {
@@ -1089,8 +1152,11 @@ pub struct App {
     pub windows: Option<Vec<WindowCandidate>>,
     /// 領域の雛形 (名前, 矩形)
     pub screens: Vec<(String, Rect)>,
-    /// 開いたファイルが読めなかった (保存すると雛形で置き換え、元は .broken-*.bak に残す)
+    /// 開いたファイルが読めなかったので、変更が無くても未保存として扱う印。
+    /// 雛形で置き換えるかどうかは、保存の直前に読んだ中身で決まる (`config::save_if_unchanged`。D-213)
     pub replace_broken: bool,
+    /// 開いたとき (か前の保存) のファイルの状態。保存の直前に、ここから変わっていないかを比べる (D-213)
+    disk: DiskState,
     /// 作業ディレクトリの操作列 JSON (None は未読み込み)
     pub scripts: Option<Vec<ScriptCandidate>>,
     /// 最後に検査した操作列 (次に開いたとき入力欄に入れておく)
@@ -1143,6 +1209,7 @@ impl App {
             windows: None,
             screens: Vec::new(),
             replace_broken: false,
+            disk: DiskState::Missing,
             scripts: None,
             last_script: None,
             env: ThemeEnv::default(),
@@ -1183,29 +1250,32 @@ impl App {
     /// ファイルから読む。無ければ・読めなければ雛形 (D-117) の値で開く。
     /// 基準 (saved) は既定 (ディスクで効いている値。D-018 の閉じる側)。読めなければ復旧の導線を状態行に出す。
     pub fn load(target: Target) -> App {
-        let path = target.path.clone();
-        if !path.exists() {
-            let mut app = App::new(target, Config::default());
-            open_with_template(&mut app);
-            app.set_status(
-                StatusKind::Info,
-                "新しい設定ファイル (まだ無い)。雛形の値で表示中。s で作成する",
-            );
-            return app;
-        }
-        match Config::load(&path) {
-            Ok(cfg) => App::new(target, cfg),
-            Err(e) => {
+        // 設定と比べる基準を同じバイトから作る (読み直すと、間の変更を見落とす。D-213)
+        let disk = DiskState::read(&target.path);
+        let mut app = match disk.config() {
+            Ok(Some(cfg)) => App::new(target, cfg),
+            Ok(None) => {
+                let mut app = App::new(target, Config::default());
+                open_with_template(&mut app);
+                app.set_status(
+                    StatusKind::Info,
+                    "新しい設定ファイル (まだ無い)。雛形の値で表示中。s で作成する",
+                );
+                app
+            }
+            Err(why) => {
                 let mut app = App::new(target, Config::default());
                 open_with_template(&mut app);
                 app.replace_broken = true;
                 app.set_status(
                     StatusKind::Warn,
-                    format!("読めない: {} / 雛形の値で表示中。s で保存すると置き換え、元は .broken-<時刻>.bak に残る", e.message),
+                    format!("読めない: {why} / 雛形の値で表示中。s で保存すると置き換え、元は .broken-<時刻>.bak に残る"),
                 );
                 app
             }
-        }
+        };
+        app.disk = disk;
+        app
     }
 
     fn set_status(&mut self, kind: StatusKind, text: impl Into<String>) {
@@ -1277,7 +1347,7 @@ impl App {
                         StatusKind::Info,
                         "検証 OK。内容を確かめて y で実行 (5 秒のカウントダウン)",
                     );
-                    self.overlay = Overlay::RunConfirm { report };
+                    self.overlay = Overlay::RunConfirm { report, top: 0 };
                 } else {
                     let n = report.validation.issues.len();
                     self.overlay = Overlay::RunResult {
@@ -1484,10 +1554,11 @@ impl App {
         }
     }
 
-    /// 保存の結果を反映する。
-    pub fn on_saved(&mut self, result: Result<(), String>) {
+    /// 保存の結果を反映する。ファイルが TUI の外で変わっていたら、上書きの確認を出す (D-213)。
+    pub fn on_saved(&mut self, result: Result<DiskState, SaveError>, then_quit: bool) {
         match result {
-            Ok(()) => {
+            Ok(written) => {
+                self.disk = written;
                 self.saved = self.config.clone();
                 self.replace_broken = false;
                 self.set_status(
@@ -1495,7 +1566,20 @@ impl App {
                     format!("保存した: {}", self.target.path.display()),
                 );
             }
-            Err(e) => self.set_status(StatusKind::Error, format!("保存できない: {e}")),
+            Err(SaveError::Changed(seen)) => {
+                self.overlay = Overlay::Confirm {
+                    title: "保存の確認: ファイルが変わっている".into(),
+                    lines: overwrite_lines(&self.target.path, &seen, &self.config),
+                    pending: Pending::Overwrite { then_quit, seen },
+                };
+                self.set_status(
+                    StatusKind::Warn,
+                    "まだ保存していない: ファイルが TUI の外で変わった",
+                );
+            }
+            Err(SaveError::Failed(e)) => {
+                self.set_status(StatusKind::Error, format!("保存できない: {}", e.message));
+            }
         }
     }
 
@@ -1667,7 +1751,7 @@ impl App {
             Overlay::ScriptPicker { filter, cursor } => {
                 return self.on_script_picker(k, filter, cursor);
             }
-            Overlay::RunConfirm { report } => return self.on_run_confirm(k, report),
+            Overlay::RunConfirm { report, top } => return self.on_run_confirm(k, report, top),
             Overlay::Countdown { .. } => return self.on_countdown(k),
             // 実行中はキーを受け付けない (同期実行なので届かないが、届いても何もしない)
             Overlay::Running { .. } => return Effect::None,
@@ -2203,12 +2287,11 @@ impl App {
                         self.clamp_row();
                         self.set_status(StatusKind::Ok, "変更した (s で保存、u で元に戻す)");
                     }
-                    Pending::Save { then_quit } => {
-                        return if then_quit {
-                            Effect::SaveAndQuit
-                        } else {
-                            Effect::Save
-                        };
+                    Pending::Save { then_quit } => return save_effect(then_quit),
+                    Pending::Overwrite { then_quit, seen } => {
+                        // 見せた中身を基準にする。その後にまた変わっていれば、また確認になる
+                        self.disk = seen;
+                        return save_effect(then_quit);
                     }
                 }
             }
@@ -2313,7 +2396,25 @@ impl App {
     }
 
     /// 確認の画面: `y` で武装してカウントダウンへ。前面のウィンドウ (自分の端末) を取ってもらう。
-    fn on_run_confirm(&mut self, k: KeyEvent, report: PreflightReport) -> Effect {
+    /// 上下のキーは操作の一覧を送るだけ (D-213)。他のキーは取りやめ
+    fn on_run_confirm(&mut self, k: KeyEvent, report: PreflightReport, top: usize) -> Effect {
+        let last = report.actions().saturating_sub(1);
+        let scrolled = match k.code {
+            KeyCode::Up => Some(top.saturating_sub(1)),
+            KeyCode::Down => Some(top + 1),
+            KeyCode::PageUp => Some(top.saturating_sub(CONFIRM_PAGE)),
+            KeyCode::PageDown => Some(top + CONFIRM_PAGE),
+            KeyCode::Home => Some(0),
+            KeyCode::End => Some(last),
+            _ => None,
+        };
+        if let Some(to) = scrolled {
+            self.overlay = Overlay::RunConfirm {
+                report,
+                top: to.min(last),
+            };
+            return Effect::None;
+        }
         match k.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 self.overlay = Overlay::Countdown {
@@ -2370,11 +2471,6 @@ impl App {
             self.set_status(StatusKind::Error, format!("保存しない: {e}"));
             return Effect::None;
         }
-        let save = if then_quit {
-            Effect::SaveAndQuit
-        } else {
-            Effect::Save
-        };
         if !self.dirty() {
             if then_quit {
                 return Effect::Quit;
@@ -2384,7 +2480,7 @@ impl App {
         }
         let widening = widening_changes(&self.saved, &self.config);
         if widening.is_empty() {
-            return save;
+            return save_effect(then_quit);
         }
         let mut lines = vec!["次の変更は、許可を広げる (安全を緩める):".to_string()];
         lines.extend(widening.iter().map(|w| format!("⚠ {w}")));
@@ -2394,6 +2490,15 @@ impl App {
             pending: Pending::Save { then_quit },
         };
         Effect::None
+    }
+}
+
+/// 保存の Effect (保存して終了なら `SaveAndQuit`)
+fn save_effect(then_quit: bool) -> Effect {
+    if then_quit {
+        Effect::SaveAndQuit
+    } else {
+        Effect::Save
     }
 }
 
@@ -2452,8 +2557,14 @@ pub fn hold_input_lock(app: &mut App, lock: &mut dyn InputLock) -> bool {
 // 実行の画面に出す文 (純関数)
 // ---------------------------------------------------------------------------
 
-/// 操作の 1 行要約 (結果の画面で、失敗した操作の中身を見せる)。
+/// 操作の 1 行要約 (実行の確認の一覧と、結果の画面の失敗した操作)。題名などに書ける、行の表示を割る文字は
+/// `\u{a}` の形にする (1 件が 1 行のまま読めて、端末の表示も崩れない。D-213)
 pub fn action_summary(a: &Action) -> String {
+    crate::text::escape_line_breaks(&raw_summary(a))
+}
+
+/// `action_summary` の中身 (行の表示を割る文字を替える前)
+fn raw_summary(a: &Action) -> String {
     // 押したまま (D-189) は許可の名前が key なので、型の名前 (key_down / key_up) を出す
     let kind = a.type_name();
     match a {
@@ -2488,23 +2599,54 @@ pub fn action_summary(a: &Action) -> String {
             }
             line
         }
-        Action::Drag { from, to, .. } => {
-            format!("{kind} ({}, {}) → ({}, {})", from.x, from.y, to.x, to.y)
+        Action::Drag {
+            from, to, button, ..
+        } => {
+            let mut line = format!("{kind} ({}, {}) → ({}, {})", from.x, from.y, to.x, to.y);
+            // 左以外のボタンだけ添える (D-213)
+            if *button != Button::Left {
+                line.push_str(&format!(" {button:?}").to_lowercase());
+            }
+            line
         }
         Action::Move { x, y } => format!("{kind} ({x}, {y})"),
         Action::Scroll {
-            clicks, horizontal, ..
-        } => format!(
-            "{kind} {clicks} ノッチ{}",
-            if *horizontal { " (横)" } else { "" }
-        ),
-        Action::Type { text, .. } => format!("{kind} {} 文字", text.chars().count()),
+            x,
+            y,
+            clicks,
+            horizontal,
+        } => {
+            // 先に移る座標があれば添える (届く先。D-213)
+            let at = match (x, y) {
+                (Some(x), Some(y)) => format!(" ({x}, {y})"),
+                _ => String::new(),
+            };
+            format!(
+                "{kind}{at} {clicks} ノッチ{}",
+                if *horizontal { " (横)" } else { "" }
+            )
+        }
+        Action::Type { text, .. } => {
+            format!(
+                "{kind} {} 文字{}",
+                text.chars().count(),
+                enter_tab_label(text)
+            )
+        }
         // 回数は 2 以上のときだけ添える (D-168)
         Action::Key { keys, repeat, .. } if *repeat >= 2 => format!("{kind} {keys} ×{repeat}"),
         Action::Key { keys, .. } => format!("{kind} {keys}"),
         Action::KeyDown { keys } | Action::KeyUp { keys } => format!("{kind} {keys}"),
         Action::Wait { ms } => format!("{kind} {ms} ms"),
-        Action::Screenshot { path, .. } => format!("{kind} → {path}"),
+        Action::Screenshot {
+            path,
+            region,
+            window,
+            ..
+        } => format!(
+            "{kind} {} → {path}",
+            capture_target_summary(region.as_ref(), window.as_ref())
+        ),
         // 名指しの hwnd があれば添える (実行の確認で狙いが見える。D-180)
         Action::Focus {
             process,
@@ -2636,7 +2778,25 @@ pub fn action_summary(a: &Action) -> String {
     }
 }
 
-/// 撮る対象の要約 (画面の待ち。D-081): window はプロセス (と題名)、region は矩形、
+/// `type` の要約に添える改行とタブの数 (D-213)。文は出さないが、改行は Enter、タブは Tab として届き、許可の確認を
+/// 通しうるので数は出す。どちらも無ければ空。改行の数え方は、CR・LF・CRLF をそれぞれ 1 つとみなす
+/// `plan::normalize_newlines_crlf` に任せる (送る Enter の数と一致する)
+fn enter_tab_label(text: &str) -> String {
+    let newlines = normalize_newlines_crlf(text).matches("\r\n").count();
+    let tabs = text.matches('\t').count();
+    let parts: Vec<String> = [("改行", newlines), ("タブ", tabs)]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join("、"))
+    }
+}
+
+/// 撮る対象の要約 (撮影と画面の待ち。D-081、D-213): window はプロセス (と題名)、region は矩形、
 /// 両方あれば「プロセス (と題名) 矩形」(窓の中の範囲。D-178)、両方無ければ全画面
 fn capture_target_summary(
     region: Option<&crate::script::Region>,
@@ -2826,7 +2986,7 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
     }
     if r.unrestricted {
         lines.push(
-            "⚠ 許可リスト (アプリ、クラス、領域) が空: どのアプリにも送れる設定。自分の端末には送らない"
+            "⚠ 許可リスト (アプリ、クラス、領域) が空: どのアプリにも送れる設定。外すのはこの端末だけで、AI を動かしている別の端末には、拒否リストに無ければ届く"
                 .into(),
         );
     }
@@ -2836,6 +2996,89 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
     ));
     lines.push("実行中はキーでは止められない。止めるにはマウスを大きく動かす".into());
     lines
+}
+
+/// 確認の画面の操作の一覧。番号は 0 から (失敗の画面の `actions[i]` と同じ。D-213)
+fn operation_lines(script: &Script) -> Vec<String> {
+    script
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| format!("[{i}] {}", action_summary(a)))
+        .collect()
+}
+
+/// 確認の画面のキーの案内。`↑↓` は、足しても 1 行に収まる幅のときだけ付ける (折れると注意の行が減る。D-213)
+fn run_confirm_keys(area_w: u16) -> String {
+    let y = format!("y 実行 ({} 秒後)", RUN_COUNTDOWN_MS / 1000);
+    let cancel = "Esc など 取りやめる";
+    let long = format!("{y}   ↑↓ 操作を見る   {cancel}");
+    if UnicodeWidthStr::width(long.as_str()) <= usize::from(area_w.saturating_sub(2)) {
+        long
+    } else {
+        format!("{y}   {cancel}")
+    }
+}
+
+/// 確認の画面の本文 (D-213)。今までの行 `base` を先に置き、残りの高さに操作の一覧 `ops` を出す。
+/// 入りきれば先頭から全部 (`top` は使わない)。入りきらなければ `top` から入るだけ出し、残りを空の行で埋めて
+/// 枠の高さを変えない。1 件も出せなければ、`base` は一覧の無いときと同じに切り、案内の上の空の行で知らせる
+fn run_confirm_body(area: TuiRect, base: &[String], ops: &[String], top: usize) -> DialogBody {
+    let n = ops.len();
+    let last = n.saturating_sub(1);
+    let head_all = format!("操作の中身 ({n} 件):");
+    let head_part = |a: usize, b: usize| format!("操作の中身 ([{a}]〜[{b}] / {n} 件。↑↓ で送る):");
+    let hidden = format!("⚠ 操作 {n} 件は入りきらない (端末を広げる)");
+    // 見出しは送る位置で長さが変わるので、一番長い形で幅と高さを決める
+    let head_max = head_part(last, last);
+    let fit = DialogFit::new(
+        area,
+        base.iter()
+            .chain(ops)
+            .chain([&head_max, &hidden])
+            .map(String::as_str),
+        &run_confirm_keys(area.width),
+    );
+    let mut rows = fit.wrap(base);
+    if n == 0 {
+        return fit.body(rows);
+    }
+    let room = fit.budget.saturating_sub(rows.len());
+    let mut all = wrap_chars(&head_all, fit.inner_w);
+    all.extend(fit.wrap(ops));
+    if all.len() <= room {
+        rows.extend(all);
+        return fit.body(rows);
+    }
+    let head_h = wrap_chars(&head_max, fit.inner_w).len();
+    if room <= head_h {
+        let mut body = fit.body(rows);
+        body.gap = hidden;
+        return body;
+    }
+    let list_h = room - head_h;
+    let first = top.min(last);
+    let mut shown = wrap_chars(&ops[first], fit.inner_w);
+    let mut end = first;
+    if shown.len() > list_h {
+        shown.truncate(list_h);
+        if let Some(row) = shown.last_mut() {
+            while UnicodeWidthStr::width(row.as_str()) + 1 > fit.inner_w && row.pop().is_some() {}
+            row.push('…');
+        }
+    }
+    for (i, op) in ops.iter().enumerate().skip(first + 1) {
+        let next = wrap_chars(op, fit.inner_w);
+        if shown.len() + next.len() > list_h {
+            break;
+        }
+        shown.extend(next);
+        end = i;
+    }
+    rows.extend(wrap_chars(&head_part(first, end), fit.inner_w));
+    rows.extend(shown);
+    rows.resize(fit.budget, String::new());
+    fit.body(rows)
 }
 
 fn countdown_lines(r: &PreflightReport, remaining_ms: u64) -> Vec<String> {
@@ -3050,13 +3293,18 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
 
     // 題名: ファイルと層の種類と未保存の件数
-    let layer = if app.target.overlay {
-        Span::styled(
+    let layer = match app.target.layer {
+        EditLayer::Overlay => Span::styled(
             " [追加の層: allow は基本の層より広げられない]",
             Style::new().fg(th.warn),
-        )
-    } else {
-        Span::styled(" [基本の層: 既定の場所]", Style::new().fg(th.muted))
+        ),
+        EditLayer::DefaultFloor => {
+            Span::styled(" [基本の層: 既定の場所]", Style::new().fg(th.muted))
+        }
+        EditLayer::DevFloor => Span::styled(
+            format!(" [基本の層: 開発シェル ({})]", config::ENV_DEV_FLOOR),
+            Style::new().fg(th.muted),
+        ),
     };
     let mut t = vec![
         Span::styled(
@@ -3136,14 +3384,15 @@ pub fn render(app: &App, frame: &mut Frame) {
             Tone::Info,
             th,
         ),
-        Overlay::RunConfirm { report } => render_dialog(
+        Overlay::RunConfirm { report, top } => draw_dialog(
             frame,
             dialog_area,
             "実行の確認",
-            &confirm_lines(report),
-            &format!(
-                "y 実行 ({} 秒後)   Esc など 取りやめる",
-                RUN_COUNTDOWN_MS / 1000
+            run_confirm_body(
+                dialog_area,
+                &confirm_lines(report),
+                &operation_lines(&report.script),
+                *top,
             ),
             if report.unrestricted {
                 Tone::Danger
@@ -3308,6 +3557,7 @@ fn key_tags(app: &App) -> Vec<KeyTag> {
         Overlay::Help => vec![tag("何かキー", "閉じる").keep()],
         Overlay::RunConfirm { .. } => vec![
             tag("y", format!("実行 ({} 秒後)", RUN_COUNTDOWN_MS / 1000)).keep(),
+            tag("↑↓", "操作を見る"),
             tag("Esc など", "取りやめる").keep(),
         ],
         Overlay::Countdown { .. } => vec![tag("Esc / q", "取りやめ").keep()],
@@ -3890,6 +4140,75 @@ fn render_script_picker(
     frame.render_stateful_widget(list, list_area, &mut state);
 }
 
+/// ダイアログの幅と折り返しと高さの割り付け。どのダイアログもここで決める
+struct DialogFit {
+    /// 枠を含む幅
+    w: u16,
+    /// 枠の中の幅
+    inner_w: usize,
+    /// 本文に使える行数 (キーの案内と、その上の空の行を除く)
+    budget: usize,
+    keys_rows: Vec<String>,
+}
+
+/// 割り付けの済んだダイアログの中身。上から本文、空の行 (`gap`)、キーの案内
+struct DialogBody {
+    w: u16,
+    rows: Vec<String>,
+    /// 本文とキーの案内の間の行。ふだんは空で、実行の確認が入りきらない知らせに使う (D-213)
+    gap: String,
+    keys_rows: Vec<String>,
+}
+
+impl DialogFit {
+    /// `lines` は幅を決める行 (本文に出しうる行)
+    fn new<'a>(area: TuiRect, lines: impl Iterator<Item = &'a str>, keys: &'a str) -> Self {
+        let content_w = lines
+            .chain([keys])
+            .map(UnicodeWidthStr::width)
+            .max()
+            .unwrap_or(20);
+        let w = u16::try_from(content_w)
+            .unwrap_or(u16::MAX)
+            .saturating_add(4)
+            .min(area.width)
+            .max(20.min(area.width));
+        // 長い行は自分で文字単位に折る (ratatui の単語単位の折り返しと高さの見積もりがずれないように)
+        let inner_w = usize::from(w.saturating_sub(2)).max(1);
+        let keys_rows = wrap_chars(keys, inner_w);
+        let budget = usize::from(area.height.saturating_sub(2))
+            .saturating_sub(keys_rows.len() + 1)
+            .max(1);
+        DialogFit {
+            w,
+            inner_w,
+            budget,
+            keys_rows,
+        }
+    }
+
+    fn wrap(&self, lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .flat_map(|l| wrap_chars(l, self.inner_w))
+            .collect()
+    }
+
+    /// 折った本文を中身にする。収まらなければ本文を省略し、キーの案内は必ず出す
+    fn body(self, mut rows: Vec<String>) -> DialogBody {
+        if rows.len() > self.budget {
+            rows.truncate(self.budget.saturating_sub(1));
+            rows.push("…(省略)".into());
+        }
+        DialogBody {
+            w: self.w,
+            rows,
+            gap: String::new(),
+            keys_rows: self.keys_rows,
+        }
+    }
+}
+
 fn render_dialog(
     frame: &mut Frame,
     area: TuiRect,
@@ -3899,31 +4218,22 @@ fn render_dialog(
     tone: Tone,
     th: &Theme,
 ) {
+    let fit = DialogFit::new(area, lines.iter().map(String::as_str), keys);
+    let rows = fit.wrap(lines);
+    draw_dialog(frame, area, title, fit.body(rows), tone, th);
+}
+
+fn draw_dialog(
+    frame: &mut Frame,
+    area: TuiRect,
+    title: &str,
+    body: DialogBody,
+    tone: Tone,
+    th: &Theme,
+) {
     let color = tone.color(th);
-    let content_w = lines
-        .iter()
-        .map(|l| UnicodeWidthStr::width(l.as_str()))
-        .chain([UnicodeWidthStr::width(keys)])
-        .max()
-        .unwrap_or(20);
-    let w = u16::try_from(content_w)
-        .unwrap_or(u16::MAX)
-        .saturating_add(4)
-        .min(area.width)
-        .max(20.min(area.width));
-    // 長い行は自分で文字単位に折る (ratatui の単語単位の折り返しと高さの見積もりがずれないように)。
-    // 収まらなければ本文を省略し、キーの案内は必ず出す
-    let inner_w = usize::from(w.saturating_sub(2)).max(1);
-    let mut wrapped: Vec<String> = lines.iter().flat_map(|l| wrap_chars(l, inner_w)).collect();
-    let keys_rows = wrap_chars(keys, inner_w);
-    let budget = usize::from(area.height.saturating_sub(2))
-        .saturating_sub(keys_rows.len() + 1)
-        .max(1);
-    if wrapped.len() > budget {
-        wrapped.truncate(budget.saturating_sub(1));
-        wrapped.push("…(省略)".into());
-    }
-    let rows = wrapped.len() + 1 + keys_rows.len();
+    let w = body.w;
+    let rows = body.rows.len() + 1 + body.keys_rows.len();
     let h = u16::try_from(rows)
         .unwrap_or(u16::MAX)
         .saturating_add(2)
@@ -3936,13 +4246,14 @@ fn render_dialog(
     };
     clear_wide_left_of(frame.buffer_mut(), r);
     frame.render_widget(Clear, r);
-    let mut text: Vec<Line> = wrapped
+    let mut text: Vec<Line> = body
+        .rows
         .into_iter()
         .map(|l| Line::styled(l, body_style(th)))
         .collect();
-    text.push(Line::raw(""));
+    text.push(Line::styled(body.gap, Style::new().fg(th.warn)));
     text.extend(
-        keys_rows
+        body.keys_rows
             .into_iter()
             .map(|k| Line::styled(k, Style::new().fg(color).add_modifier(Modifier::BOLD))),
     );
@@ -3994,7 +4305,7 @@ fn help_lines() -> Vec<String> {
         "項目の一覧: ↑↓ 選ぶ / Enter・→ 開く (総スイッチは切り替え)",
         "一覧の編集: ↑↓ 選ぶ / Enter 編集・追加 / a 追加 / d 削除 / ← 戻る",
         "どこでも: s・Ctrl+S 保存 / u・Ctrl+Z 元に戻す / ?・F1 ヘルプ / q 終了 (主画面では Esc も) / Ctrl+C 終了",
-        "操作列の実行: r で JSON を選ぶ → 検証 → y → 5 秒後に実行 (保存済みの設定で判定。未保存なら先に s)",
+        "操作列の実行: r で JSON を選ぶ → 検証 → 確認 (↑↓ で送る) → y → 5 秒後に実行 (保存済みの設定で判定。未保存なら先に s)",
         "実行中はマウスを大きく動かすと止まる。自分の端末のウィンドウには送らない",
         "",
         "判定の規則: 組み込みの拒否 > 拒否リスト > 許可リスト",
@@ -4119,12 +4430,12 @@ fn apply_effect(app: &mut App, effect: &Effect, runner: &mut dyn ScriptRunner) -
         Effect::None => {}
         Effect::Quit => return Some(0),
         Effect::Save | Effect::SaveAndQuit => {
-            let r = config::save_with(&app.target.path, &app.config, app.replace_broken)
-                .map_err(|e| e.message);
+            let then_quit = *effect == Effect::SaveAndQuit;
+            let r = config::save_if_unchanged(&app.target.path, &app.config, &app.disk);
             let ok = r.is_ok();
-            app.on_saved(r);
-            // 保存して終了: 失敗したら開いたままにして、エラーを見せる
-            if ok && *effect == Effect::SaveAndQuit {
+            app.on_saved(r, then_quit);
+            // 保存して終了: 失敗したか確認が要るなら開いたままにして、理由を見せる
+            if ok && then_quit {
                 return Some(0);
             }
         }
@@ -4201,15 +4512,15 @@ mod tests {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
     }
 
-    fn target(overlay: bool) -> Target {
+    fn target(layer: EditLayer) -> Target {
         Target {
             path: PathBuf::from("target/test-tmp/tui.toml"),
-            overlay,
+            layer,
         }
     }
 
     fn app() -> App {
-        App::new(target(false), Config::default())
+        App::new(target(EditLayer::DefaultFloor), Config::default())
     }
 
     fn select(a: &mut App, f: Field) {
@@ -4993,7 +5304,7 @@ mod tests {
     fn tui_removing_last_allow_item_confirms_and_undo_restores() {
         let mut cfg = Config::default();
         cfg.allow.processes = vec!["notepad.exe".into()];
-        let mut a = App::new(target(false), cfg);
+        let mut a = App::new(target(EditLayer::DefaultFloor), cfg);
         select(&mut a, Field::List(Side::Allow, ListKind::Processes));
         a.update(&press(KeyCode::Enter));
         a.update(&press(KeyCode::Char('d')));
@@ -5039,7 +5350,7 @@ mod tests {
         let text = draw(&a, 120, 32);
         assert!(has(&text, "⚠ 実入力を有効にする"), "{text}");
         assert_eq!(a.update(&press(KeyCode::Char('y'))), Effect::Save);
-        a.on_saved(Ok(()));
+        a.on_saved(Ok(DiskState::Missing), false);
         assert!(!a.dirty());
         select(&mut a, Field::MaxActions);
         a.update(&press(KeyCode::Enter));
@@ -5643,7 +5954,7 @@ mod tests {
     fn tui_quit_dialog_save_still_confirms_widening_and_then_quits() {
         let mut cfg = Config::default();
         cfg.deny.processes = vec!["cmd.exe".into()];
-        let mut a = App::new(target(false), cfg);
+        let mut a = App::new(target(EditLayer::DefaultFloor), cfg);
         select(&mut a, Field::List(Side::Deny, ListKind::Processes));
         a.update(&press(KeyCode::Enter));
         a.update(&press(KeyCode::Char('d')));
@@ -5680,7 +5991,7 @@ mod tests {
     fn tui_checklist_reads_aliases_and_keeps_unlisted_entries() {
         let mut cfg = Config::default();
         cfg.allow.actions = vec!["Click".into(), "wait".into()];
-        let mut a = App::new(target(false), cfg);
+        let mut a = App::new(target(EditLayer::DefaultFloor), cfg);
         select(&mut a, Field::List(Side::Allow, ListKind::Actions));
         a.update(&press(KeyCode::Enter));
         a.update(&press(KeyCode::Enter));
@@ -5776,15 +6087,47 @@ mod tests {
     fn tui_banner_warns_when_unrestricted_and_overlay_title() {
         let mut cfg = Config::default();
         cfg.general.input_enabled = true;
-        let text = draw(&App::new(target(true), cfg.clone()), 120, 32);
+        let text = draw(&App::new(target(EditLayer::Overlay), cfg.clone()), 120, 32);
         assert!(has(&text, "どのアプリ、どの画面にも実入力できる"), "{text}");
         assert!(
             has(&text, "追加の層: allow は基本の層より広げられない"),
             "{text}"
         );
         cfg.allow.processes = vec!["notepad.exe".into()];
-        let text = draw(&App::new(target(false), cfg), 120, 32);
+        let text = draw(&App::new(target(EditLayer::DefaultFloor), cfg), 120, 32);
         assert!(!has(&text, "どのアプリ、どの画面にも"), "{text}");
+    }
+
+    /// 編集するファイルがどの層かを、題名の札で分ける (D-213)
+    #[test]
+    fn title_labels_each_edit_layer() {
+        let labels = [
+            (
+                EditLayer::Overlay,
+                "[追加の層: allow は基本の層より広げられない]",
+            ),
+            (EditLayer::DefaultFloor, "[基本の層: 既定の場所]"),
+            (
+                EditLayer::DevFloor,
+                "[基本の層: 開発シェル (AI_CU_DEV_FLOOR)]",
+            ),
+        ];
+        for (layer, own) in labels {
+            let text = draw(&App::new(target(layer), Config::default()), 120, 32);
+            let title = text.lines().next().unwrap();
+            for (_, label) in labels {
+                assert_eq!(
+                    has(title, label),
+                    label == own,
+                    "{layer:?} {label}\n{title}"
+                );
+            }
+            assert_eq!(
+                has(title, "既定の場所"),
+                layer == EditLayer::DefaultFloor,
+                "{title}"
+            );
+        }
     }
 
     #[test]
@@ -5852,7 +6195,8 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(120, 32)).unwrap();
         t.draw(|f| render(&a, f)).unwrap();
         assert_eq!(
-            App::new(target(false), Config::default()).update(&Event::Resize(60, 20)),
+            App::new(target(EditLayer::DefaultFloor), Config::default())
+                .update(&Event::Resize(60, 20)),
             Effect::None
         );
         t.backend_mut().resize(60, 20);
@@ -6240,6 +6584,349 @@ mod tests {
                 hwnd: None
             }),
             "focus notepad.exe \"メモ\""
+        );
+    }
+
+    // 実行の確認の、操作の一覧 (D-213)
+
+    /// ダイアログの枠の中の行 (全角の後ろのセルと行末の空白を除いた文字のまま)
+    fn dialog_rows(t: &Terminal<TestBackend>) -> Vec<String> {
+        let buf = t.backend().buffer();
+        let (x0, y0, y1) = double_box(buf, buf.area.width);
+        let x1 = (x0 + 1..buf.area.width)
+            .find(|&x| buf[(x, y0)].symbol() == "╗")
+            .expect("右上の角");
+        (y0 + 1..y1)
+            .map(|y| {
+                let mut line = String::new();
+                let mut x = x0 + 1;
+                while x < x1 {
+                    let cell = &buf[(x, y)];
+                    line.push_str(cell.symbol());
+                    x += cell.cell_width().max(1);
+                }
+                line.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    fn confirm_app(actions_json: &str, floor_toml: &str) -> App {
+        let mut a = app();
+        a.on_preflight(Ok(report(actions_json, floor_toml)));
+        assert!(
+            matches!(a.overlay, Overlay::RunConfirm { top: 0, .. }),
+            "{:?}",
+            a.overlay
+        );
+        a
+    }
+
+    fn confirm_top(a: &App) -> usize {
+        match &a.overlay {
+            Overlay::RunConfirm { top, .. } => *top,
+            other => panic!("確認の画面でない: {other:?}"),
+        }
+    }
+
+    /// 今までの行 (注意と停止の手段) を、枠の中の幅で折ったもの
+    fn base_rows(a: &App, inner_w: usize) -> Vec<String> {
+        match &a.overlay {
+            Overlay::RunConfirm { report, .. } => confirm_lines(report)
+                .iter()
+                .flat_map(|l| wrap_chars(l, inner_w))
+                .map(|l| l.trim_end().to_string())
+                .collect(),
+            other => panic!("確認の画面でない: {other:?}"),
+        }
+    }
+
+    /// 最初がキー入力で、残りは番号と同じ座標の move
+    fn key_then_moves(n: usize) -> String {
+        std::iter::once(r#"{"type":"key","keys":"a"}"#.to_string())
+            .chain((1..n).map(|i| format!(r#"{{"type":"move","x":{i},"y":{i}}}"#)))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn key_or_move_line(i: usize) -> String {
+        if i == 0 {
+            "[0] key a".into()
+        } else {
+            format!("[{i}] move ({i}, {i})")
+        }
+    }
+
+    const KEYS_LONG: &str = "y 実行 (5 秒後)   ↑↓ 操作を見る   Esc など 取りやめる";
+    const KEYS_SHORT: &str = "y 実行 (5 秒後)   Esc など 取りやめる";
+
+    #[test]
+    fn tui_run_confirm_lists_operations() {
+        let a = confirm_app(
+            r#"{"type":"type","text":"himitsu\n"},{"type":"key","keys":"ctrl+s"},{"type":"click","x":10,"y":20},{"type":"close","process":"notepad.exe","title":"メモ"}"#,
+            ENABLED,
+        );
+        let t = draw_term(&a, 140, 40);
+        println!("{}", buffer_text(&t));
+        let rows = dialog_rows(&t);
+        let at = rows
+            .iter()
+            .position(|l| l == "操作の中身 (4 件):")
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(
+            rows[at + 1..],
+            [
+                "[0] type 8 文字 (改行 1)",
+                "[1] key ctrl+s",
+                "[2] click (10, 20) left",
+                "[3] close notepad.exe \"メモ\"",
+                "",
+                KEYS_LONG,
+            ]
+        );
+        assert!(!buffer_text(&t).contains("himitsu"), "文は出さない");
+    }
+
+    #[test]
+    fn tui_run_confirm_scroll_keys_do_not_cancel_or_arm() {
+        let mut a = confirm_app(&key_then_moves(8), ENABLED);
+        for (code, want) in [
+            (KeyCode::Up, 0),
+            (KeyCode::Down, 1),
+            (KeyCode::Down, 2),
+            (KeyCode::Up, 1),
+            (KeyCode::PageDown, 6),
+            (KeyCode::PageDown, 7),
+            (KeyCode::Down, 7),
+            (KeyCode::PageUp, 2),
+            (KeyCode::PageUp, 0),
+            (KeyCode::End, 7),
+            (KeyCode::Home, 0),
+        ] {
+            assert_eq!(a.update(&press(code)), Effect::None, "{code:?}");
+            assert_eq!(confirm_top(&a), want, "{code:?}");
+        }
+        for code in [KeyCode::Esc, KeyCode::Char('n')] {
+            let mut b = a.clone();
+            assert_eq!(b.update(&press(code)), Effect::None);
+            assert_eq!(b.overlay, Overlay::None, "{code:?}");
+            assert_eq!(b.status, "取りやめた");
+        }
+        // 送った後でも y は武装する
+        a.update(&press(KeyCode::Down));
+        assert_eq!(a.update(&press(KeyCode::Char('y'))), Effect::ArmRun);
+        assert!(matches!(a.overlay, Overlay::Countdown { .. }));
+    }
+
+    #[test]
+    fn tui_run_confirm_small_terminal_keeps_warnings_and_reaches_last() {
+        const N: usize = 30;
+        let mut a = confirm_app(&key_then_moves(N), ENABLED);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut heights = std::collections::BTreeSet::new();
+        for top in 0..N {
+            assert_eq!(confirm_top(&a), top);
+            let t = draw_term(&a, 80, 24);
+            if top == 0 || top == N - 1 {
+                println!("{}", buffer_text(&t));
+            }
+            let rows = dialog_rows(&t);
+            heights.insert(rows.len());
+            // 今までの行 (⚠ と停止の手段を含む) は省略されず、先頭に並ぶ
+            let base = base_rows(&a, 78);
+            for needle in [
+                "⚠ 最初の操作はキー入力",
+                "⚠ 許可リスト",
+                "停止: マウスを",
+                "実行中はキーでは止められない",
+            ] {
+                assert!(base.iter().any(|l| l.starts_with(needle)), "{needle}");
+            }
+            assert_eq!(rows[..base.len()], base[..], "top={top}");
+            assert_eq!(rows.last().unwrap(), KEYS_LONG);
+            // 見出しの範囲と、出ている行の番号が一致する
+            let listed: Vec<&String> = rows[base.len() + 1..rows.len() - 2]
+                .iter()
+                .filter(|l| !l.is_empty())
+                .collect();
+            assert!(!listed.is_empty(), "top={top}\n{rows:#?}");
+            for (k, line) in listed.iter().enumerate() {
+                assert_eq!(**line, key_or_move_line(top + k), "top={top}");
+                seen.insert(top + k);
+            }
+            assert_eq!(
+                rows[base.len()],
+                format!(
+                    "操作の中身 ([{top}]〜[{}] / {N} 件。↑↓ で送る):",
+                    top + listed.len() - 1
+                )
+            );
+            assert_eq!(a.update(&press(KeyCode::Down)), Effect::None);
+        }
+        assert_eq!(seen.len(), N, "どの操作も送れば見える");
+        assert_eq!(heights.len(), 1, "送っても枠の高さが変わらない");
+
+        // 先頭の 1 件だけで枠より長い
+        let long = format!(
+            r#"{{"type":"close","process":"notepad.exe","title":"{}"}},{{"type":"move","x":1,"y":1}},{{"type":"move","x":2,"y":2}}"#,
+            "長".repeat(500)
+        );
+        let mut a = confirm_app(&long, ENABLED);
+        let t = draw_term(&a, 80, 24);
+        println!("{}", buffer_text(&t));
+        let rows = dialog_rows(&t);
+        let base = base_rows(&a, 78);
+        assert_eq!(rows[..base.len()], base[..]);
+        assert_eq!(rows[base.len()], "操作の中身 ([0]〜[0] / 3 件。↑↓ で送る):");
+        assert!(rows[base.len() + 1].starts_with("[0] close notepad.exe \"長長"));
+        assert!(rows[rows.len() - 3].ends_with("長…"), "{rows:#?}");
+        assert_eq!(rows.last().unwrap(), KEYS_LONG);
+        a.update(&press(KeyCode::Down));
+        let rows = dialog_rows(&draw_term(&a, 80, 24));
+        assert_eq!(rows[base.len() + 1], "[1] move (1, 1)");
+    }
+
+    #[test]
+    fn tui_run_confirm_too_small_says_operations_hidden() {
+        const HIDDEN: &str = "⚠ 操作 30 件は入りきらない (端末を広げる)";
+        let a = confirm_app(&key_then_moves(30), ENABLED);
+        // 幅 50 桁では、キーの行に ↑↓ を足すと折れるので付けない
+        for (w, keys) in [(80u16, KEYS_LONG), (50, KEYS_SHORT)] {
+            let base = base_rows(&a, usize::from(w) - 2);
+            // 今までの行、空の行、キーの行、枠 2 行、最下行のキーの案内
+            let exact = u16::try_from(base.len()).unwrap() + 1 + 1 + 2 + 1;
+            let mut hidden = base.clone();
+            hidden.extend([HIDDEN.to_string(), keys.to_string()]);
+            // ちょうど収まる高さと、見出しの 1 行だけ余る高さ
+            for h in [exact, exact + 1] {
+                let t = draw_term(&a, w, h);
+                println!("{}", buffer_text(&t));
+                assert_eq!(dialog_rows(&t), hidden, "{w}x{h}");
+            }
+            // もう 1 行あれば操作が 1 件出て、知らせは消える
+            let rows = dialog_rows(&draw_term(&a, w, exact + 2));
+            assert_eq!(rows[..base.len()], base[..]);
+            assert_eq!(rows[base.len() + 1], "[0] key a", "{w}");
+            assert!(!rows.iter().any(|l| l == HIDDEN), "{rows:#?}");
+            // 1 行足りなければ、今までと同じに末尾を省略し、知らせは残る
+            let rows = dialog_rows(&draw_term(&a, w, exact - 1));
+            let mut cut = base[..base.len() - 2].to_vec();
+            cut.extend(["…(省略)".to_string(), HIDDEN.into(), keys.into()]);
+            assert_eq!(rows, cut, "{w}");
+        }
+    }
+
+    #[test]
+    fn tui_run_confirm_all_fit_ignores_top() {
+        let mut a = confirm_app(&key_then_moves(5), ENABLED);
+        let before = dialog_rows(&draw_term(&a, 140, 40));
+        a.update(&press(KeyCode::End));
+        assert_eq!(confirm_top(&a), 4);
+        let after = dialog_rows(&draw_term(&a, 140, 40));
+        assert!(after.contains(&"[0] key a".to_string()), "{after:#?}");
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn tui_run_confirm_key_bar_drops_scroll_hint_first() {
+        let a = confirm_app(&key_then_moves(3), ENABLED);
+        let bar = |w: u16| row(&draw_term(&a, w, 30), 29);
+        assert!(has(&bar(80), KEYS_LONG), "{}", bar(80));
+        assert!(has(&bar(50), KEYS_SHORT), "{}", bar(50));
+        assert!(!has(&bar(50), "操作を見る"));
+    }
+
+    #[test]
+    fn action_summary_escapes_control_chars() {
+        let close = Action::Close {
+            process: "notepad.exe".into(),
+            title: "a\nb\u{1b}c\u{2028}d".into(),
+            hwnd: None,
+        };
+        let want = "close notepad.exe \"a\\u{a}b\\u{1b}c\\u{2028}d\"";
+        assert_eq!(action_summary(&close), want);
+        let script = Script::from_json(
+            r#"{"version":1,"actions":[{"type":"close","process":"notepad.exe","title":"a\nb\u001bc\u2028d"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(operation_lines(&script), [format!("[0] {want}")]);
+        let e = AppError::new(crate::error::ErrorKind::ForegroundGuard, "x").at(0);
+        assert!(error_lines(&e, Some(&script)).contains(&format!("actions[0]: {want}")));
+    }
+
+    #[test]
+    fn action_summary_shows_newlines_and_tabs_of_type() {
+        for (text, want) in [
+            ("abcde", "type 5 文字"),
+            ("abcd\n", "type 5 文字 (改行 1)"),
+            ("a\rb\r", "type 4 文字 (改行 2)"),
+            ("a\r\nb", "type 4 文字 (改行 1)"),
+            ("a\r\n\n\rb", "type 6 文字 (改行 3)"),
+            ("a\tb", "type 3 文字 (タブ 1)"),
+            ("a\n\t\t", "type 4 文字 (改行 1、タブ 2)"),
+        ] {
+            let line = action_summary(&Action::Type {
+                text: text.into(),
+                interval_ms: 0,
+            });
+            assert_eq!(line, want, "{text:?}");
+            // 数は、計画が実際に送る Enter と Tab の数と一致する
+            let sent = |want_vk: u16| {
+                crate::plan::text_events(text)
+                    .iter()
+                    .flatten()
+                    .filter(|e| {
+                        matches!(e, crate::device::InputEvent::Key { vk, down: true, .. } if *vk == want_vk)
+                    })
+                    .count()
+            };
+            let shown = |name: &str| {
+                line.split_once(name).map_or(0, |(_, rest)| {
+                    rest.chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect::<String>()
+                        .parse::<usize>()
+                        .unwrap()
+                })
+            };
+            assert_eq!(shown("改行 "), sent(0x0D), "{text:?}");
+            assert_eq!(shown("タブ "), sent(0x09), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn action_summary_shows_where_input_lands() {
+        let s = Script::from_json(
+            r#"{"version":1,"actions":[
+                {"type":"drag","from":{"x":1,"y":2},"to":{"x":3,"y":4}},
+                {"type":"drag","from":{"x":1,"y":2},"to":{"x":3,"y":4},"button":"right"},
+                {"type":"scroll","clicks":-2},
+                {"type":"scroll","x":5,"y":6,"clicks":3,"horizontal":true},
+                {"type":"screenshot","path":"a.png"},
+                {"type":"screenshot","path":"a.png","region":{"x":1,"y":2,"w":30,"h":40}},
+                {"type":"screenshot","path":"a.png","window":{"process":"app.exe","title":"メモ"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            operation_lines(&s),
+            [
+                "[0] drag (1, 2) → (3, 4)",
+                "[1] drag (1, 2) → (3, 4) right",
+                "[2] scroll -2 ノッチ",
+                "[3] scroll (5, 6) 3 ノッチ (横)",
+                "[4] screenshot 全画面 → a.png",
+                "[5] screenshot 1,2,30,40 → a.png",
+                "[6] screenshot app.exe \"メモ\" → a.png",
+            ]
+        );
+    }
+
+    #[test]
+    fn tui_run_confirm_empty_allow_warns_about_ai_terminal() {
+        let click = r#"{"type":"click","x":1,"y":1}"#;
+        assert!(
+            confirm_lines(&report(click, ENABLED)).contains(
+                &"⚠ 許可リスト (アプリ、クラス、領域) が空: どのアプリにも送れる設定。外すのはこの端末だけで、AI を動かしている別の端末には、拒否リストに無ければ届く".to_string()
+            )
         );
     }
 
@@ -7509,13 +8196,13 @@ mod tests {
         std::fs::write(&f, "version = 1\n[general\n").unwrap();
         let mut a = App::load(Target {
             path: f.clone(),
-            overlay: false,
+            layer: EditLayer::DefaultFloor,
         });
         assert!(a.replace_broken);
         assert!(a.status.contains(".bak"), "{}", a.status);
         assert_eq!(a.update(&press(KeyCode::Char('s'))), Effect::Save);
-        config::save_with(&a.target.path, &a.config, a.replace_broken).unwrap();
-        a.on_saved(Ok(()));
+        assert_eq!(apply_save(&mut a, Effect::Save), None);
+        assert_eq!(a.status_kind, StatusKind::Ok, "{}", a.status);
         // 置き換えた設定は雛形 (D-117) の値で、雛形の deny.processes が残る
         let loaded = Config::load(&f).unwrap();
         assert_eq!(loaded, Config::parse(config::TEMPLATE).unwrap());
@@ -7545,7 +8232,7 @@ mod tests {
         let dir = crate::testing::unique_temp_dir(tag);
         Target {
             path: dir.join("config.toml"),
-            overlay: false,
+            layer: EditLayer::DefaultFloor,
         }
     }
 
@@ -7563,8 +8250,8 @@ mod tests {
         assert!(a.dirty());
         assert!(widening_changes(&a.saved, &a.config).is_empty());
         assert_eq!(a.update(&press(KeyCode::Char('s'))), Effect::Save);
-        config::save_with(&a.target.path, &a.config, a.replace_broken).unwrap();
-        a.on_saved(Ok(()));
+        assert_eq!(apply_save(&mut a, Effect::Save), None);
+        assert_eq!(a.status_kind, StatusKind::Ok, "{}", a.status);
         assert_eq!(Config::load(&f).unwrap(), template_config());
         assert!(!a.dirty());
     }
@@ -7590,7 +8277,7 @@ mod tests {
         assert!(!path.exists());
         let mut a = App::load(Target {
             path,
-            overlay: false,
+            layer: EditLayer::DefaultFloor,
         });
         select(&mut a, Field::List(Side::Deny, ListKind::Processes));
         let text = draw(&a, 120, 32);
@@ -7854,5 +8541,208 @@ mod tests {
         assert!(!hold_input_lock(&mut a, &mut lock));
         let text = draw(&a, 200, 40);
         assert!(has(&text, "別の ai-cu が画面を操作中"), "{text}");
+    }
+
+    // -----------------------------------------------------------------------
+    // 保存の前の読み直しと上書きの確認 (D-213)
+    // -----------------------------------------------------------------------
+
+    /// 保存の Effect を、端末での実行と同じ `apply_effect` で実際のファイルに行う
+    fn apply_save(a: &mut App, effect: Effect) -> Option<i32> {
+        let mut runner = RecordingRunner {
+            report: report(r#"{"type":"click","x":10,"y":10}"#, ENABLED),
+            foreground: None,
+            calls: Vec::new(),
+            ran: Vec::new(),
+        };
+        apply_effect(a, &effect, &mut runner)
+    }
+
+    /// `text` を書いたファイルを TUI で開いたもの
+    fn open_file(tag: &str, text: &str) -> (App, PathBuf) {
+        let t = missing_target(tag);
+        let f = t.path.clone();
+        std::fs::write(&f, text).unwrap();
+        (App::load(t), f)
+    }
+
+    /// 上書きの確認の行 (その画面でなければ落とす)
+    fn overwrite_dialog(a: &App) -> String {
+        match &a.overlay {
+            Overlay::Confirm {
+                title,
+                lines,
+                pending: Pending::Overwrite { .. },
+            } => {
+                assert_eq!(title, "保存の確認: ファイルが変わっている");
+                lines.join("\n")
+            }
+            other => panic!("上書きの確認でない: {other:?} / {}", a.status),
+        }
+    }
+
+    const ON_DISK: &str =
+        "version = 1\n[general]\ninput_enabled = true\n[deny]\nprocesses = [\"cmd.exe\"]\n";
+
+    fn read(f: &Path) -> String {
+        std::fs::read_to_string(f).unwrap()
+    }
+
+    /// 開いた後に消えたら、作り直す前に、許可が戻ることを見せて確認する。フォルダに替わったら確認でなく失敗
+    #[test]
+    fn tui_save_treats_missing_file_as_changed() {
+        let (mut a, f) = open_file("tui-vanished", ON_DISK);
+        a.config.limits.max_actions = 5;
+        std::fs::remove_file(&f).unwrap();
+        let effect = a.update(&press(KeyCode::Char('s')));
+        assert_eq!(effect, Effect::Save);
+        assert_eq!(apply_save(&mut a, effect), None);
+        let text = overwrite_dialog(&a);
+        assert!(text.contains("今はファイルが無い"), "{text}");
+        assert!(text.contains("⚠ 実入力を有効にする"), "{text}");
+        assert!(!text.contains(".bak"), "{text}");
+        assert!(!f.exists());
+        // 確認の間に同じパスがフォルダに替わった
+        std::fs::create_dir(&f).unwrap();
+        let effect = a.update(&press(KeyCode::Char('y')));
+        assert_eq!(apply_save(&mut a, effect), None);
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(a.status_kind, StatusKind::Error);
+        assert!(a.status.starts_with("保存できない"), "{}", a.status);
+        assert!(a.dirty());
+    }
+
+    /// 開いたとき読めなかった設定を人が直したら、黙って雛形に置き換えない。`y` なら直した中身に差分編集する
+    #[test]
+    fn tui_save_does_not_replace_repaired_file_silently() {
+        let (mut a, f) = open_file("tui-repaired", "version = 1\n[general\n");
+        assert!(a.replace_broken);
+        let repaired = "# 直した人のコメント\nversion = 1\n[deny]\nkeys = [\"ctrl+w\"]\n";
+        std::fs::write(&f, repaired).unwrap();
+        let effect = a.update(&press(KeyCode::Char('s')));
+        assert_eq!(apply_save(&mut a, effect), None);
+        overwrite_dialog(&a);
+        assert_eq!(read(&f), repaired);
+        let effect = a.update(&press(KeyCode::Char('y')));
+        assert_eq!(apply_save(&mut a, effect), None);
+        assert!(read(&f).contains("# 直した人のコメント"), "{}", read(&f));
+        assert_eq!(Config::load(&f).unwrap(), a.config);
+        assert_eq!(read(&f.with_file_name("config.toml.bak")), repaired);
+        assert!(!a.dirty());
+    }
+
+    #[test]
+    fn tui_save_conflict_asks_and_y_overwrites() {
+        let (mut a, f) = open_file("tui-conflict", ON_DISK);
+        let path = f.display().to_string();
+        a.config.limits.max_actions = 5;
+        let outside = ON_DISK.replace("\"cmd.exe\"", "\"cmd.exe\", \"secret.exe\"");
+        std::fs::write(&f, &outside).unwrap();
+        let save = |a: &mut App, key: char| {
+            let effect = a.update(&press(KeyCode::Char(key)));
+            assert_eq!(effect, Effect::Save);
+            assert_eq!(apply_save(a, effect), None);
+        };
+        save(&mut a, 's');
+        assert_eq!(a.status_kind, StatusKind::Warn);
+        assert!(a.status.starts_with("まだ保存していない"), "{}", a.status);
+        let text = overwrite_dialog(&a);
+        let deny = Field::List(Side::Deny, ListKind::Processes).location();
+        for want in [
+            path.as_str(),
+            deny.as_str(),
+            Field::MaxActions.location().as_str(),
+            "⚠ 拒否リストの",
+            "secret.exe",
+            "(今のファイルは .bak に残る)",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        let drawn = draw(&a, 120, 32);
+        println!("{drawn}");
+        assert!(
+            has(&drawn, "ファイルが変わっている") && has(&drawn, "secret.exe"),
+            "{drawn}"
+        );
+        // 取りやめ: ファイルは外の中身のまま、未保存のまま
+        assert_eq!(a.update(&press(KeyCode::Char('n'))), Effect::None);
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(read(&f), outside);
+        assert!(a.dirty());
+        // また保存すると、また確認
+        save(&mut a, 's');
+        overwrite_dialog(&a);
+        // 確認の間にまた変わったら、上書きせずにまた確認
+        let again = outside.replace("secret.exe", "other.exe");
+        std::fs::write(&f, &again).unwrap();
+        save(&mut a, 'y');
+        let text = overwrite_dialog(&a);
+        assert!(text.contains("other.exe"), "{text}");
+        assert_eq!(read(&f), again);
+        save(&mut a, 'y');
+        assert_eq!(a.overlay, Overlay::None);
+        assert_eq!(a.status_kind, StatusKind::Ok, "{}", a.status);
+        assert!(!a.dirty());
+        assert_eq!(Config::load(&f).unwrap(), a.config);
+        assert_eq!(read(&f.with_file_name("config.toml.bak")), again);
+        // 保存の後は、書いた中身が基準になる
+        a.config.limits.max_actions = 4;
+        save(&mut a, 's');
+        assert_eq!(a.status_kind, StatusKind::Ok, "{}", a.status);
+    }
+
+    #[test]
+    fn tui_save_and_quit_conflict_stays_open_then_quits() {
+        let (mut a, f) = open_file("tui-conflict-quit", ON_DISK);
+        a.config.limits.max_actions = 5;
+        std::fs::write(&f, ON_DISK.replace("cmd.exe", "secret.exe")).unwrap();
+        a.update(&press(KeyCode::Char('q')));
+        let effect = a.update(&press(KeyCode::Char('s')));
+        assert_eq!(effect, Effect::SaveAndQuit);
+        assert_eq!(apply_save(&mut a, effect), None);
+        overwrite_dialog(&a);
+        let effect = a.update(&press(KeyCode::Char('y')));
+        assert_eq!(effect, Effect::SaveAndQuit);
+        assert_eq!(apply_save(&mut a, effect), Some(0));
+        assert_eq!(Config::load(&f).unwrap(), a.config);
+    }
+
+    /// 外で読めない中身に変わったときも、確認の後なら雛形から書き直し、元を別の名前に残す
+    #[test]
+    fn tui_save_conflict_with_broken_file_replaces_on_y() {
+        for (tag, outside, reason) in [
+            (
+                "tui-conflict-toml",
+                "version = 1\n[general\n",
+                "TOML として読めない",
+            ),
+            (
+                "tui-conflict-key",
+                "version = 1\nalow = 1\n",
+                "設定の書式が不正",
+            ),
+        ] {
+            let (mut a, f) = open_file(tag, ON_DISK);
+            a.config.limits.max_actions = 5;
+            std::fs::write(&f, outside).unwrap();
+            let effect = a.update(&press(KeyCode::Char('s')));
+            assert_eq!(apply_save(&mut a, effect), None);
+            let text = overwrite_dialog(&a);
+            for want in [reason, ".broken-", "⚠ 実入力を有効にする"] {
+                assert!(text.contains(want), "{want}: {text}");
+            }
+            assert_eq!(read(&f), outside);
+            let effect = a.update(&press(KeyCode::Char('y')));
+            assert_eq!(apply_save(&mut a, effect), None);
+            assert_eq!(a.status_kind, StatusKind::Ok, "{}", a.status);
+            assert_eq!(Config::load(&f).unwrap(), a.config);
+            let broken: Vec<PathBuf> = std::fs::read_dir(f.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.display().to_string().contains("config.toml.broken-"))
+                .collect();
+            assert_eq!(broken.len(), 1, "{broken:?}");
+            assert_eq!(read(&broken[0]), outside);
+        }
     }
 }
