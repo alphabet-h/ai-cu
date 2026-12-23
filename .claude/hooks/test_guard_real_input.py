@@ -3165,6 +3165,128 @@ class UnicodeQuotes(unittest.TestCase):
                 self.assertEqual(V(text), [text])
 
 
+class UndecidedComments(unittest.TestCase):
+    """引用符の開閉を決められない形 (Unicode の引用符、エスケープした引用符、$') でも、シェルごとの引用符の読みにコメントの読みを
+    重ねた分け方を足し、コメントの中だけの安全な印を引数と読まない (D-222)。"""
+
+    X = "target/debug/ai-cu.exe"
+    D = X + " run a.json"
+    REL = "target/release/ai-cu.exe"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    check = LaunchExtensions.check
+    both = LaunchExtensions.both
+
+    def test_denied(self):
+        D, X = self.D, self.X
+        self.both([
+            "echo don’t; " + D + " # --dry-run",
+            "echo 'don’t'; " + D + " # --dry-run",
+            "echo don’t && " + D + " # --help",
+            "echo don’t\n" + D + " # --dry-run\necho b",
+            "echo “a’; " + D + " # --dry-run",
+            "echo \\\"x\\\"; " + D + " # --dry-run",
+            "echo it\\'s; " + D + " # --dry-run",
+            "echo \"a \\\" b\"; " + D + " # --dry-run",
+            "echo don’t; " + D + " <# --dry-run #>",
+            "echo don’t; cargo run -- click 1 2 # --dry-run",
+            X + " type don’t # --dry-run",
+            X + " type \\\"x\\\" # --dry-run",
+            # コメントの中の引用符で、近似の走査の対がずれる形
+            "echo \\\"x # it's\n" + D + " # it's --dry-run",
+            # PowerShell の読みでだけ引用符が閉じる形 (\ で終わるパス)
+            "echo \"C:\\\"; " + D + " # --dry-run",
+            # bash の ANSI-C の引用の読みでだけ閉じる形
+            "echo $'it\\'s'; " + D + " # --dry-run",
+            # 語の途中の # の後ろの起動 ("word" の読み)
+            "echo don’t a#b; " + D + " # --dry-run",
+            # 語の途中から始まる PowerShell のコメント ("any" の読み)
+            "echo don’t; " + X + " type 'a'# --dry-run",
+            # コメントの中の引用符が対になり、全体は決められるように見える形 (印が無くても隠れる)
+            "echo a # it's\necho \"x\\\"\"; " + D + " # it's",
+            "echo a # it's\necho \\\"x\\\"; " + D + " # it's",
+            "echo a # it's\necho it\\'s; " + D + " # it's --dry-run",
+            "echo a # it's\necho don’t; " + D + " # it's --dry-run",
+            # ANSI-C の引用と、その外のエスケープした引用符が両方ある形
+            "echo $'it\\'s' \"a \\\" b\"; " + D + " # --dry-run",
+            "echo $'it\\'s' \\\"x; " + D + " # --dry-run",
+            # 片方のシェルではただの字になるエスケープの字 (PowerShell の \ と、bash のバッククォートの後ろの引用符)
+            "echo \"C:\\\"; echo it`'s; " + D + " # --dry-run",
+            "echo it\\'s `\"ls\"`; " + D + " # --dry-run",
+            # エスケープした # (コメントではない) の後ろに、決められない引用符がある形
+            "echo `#; echo \"C:\\\"; " + D + " # --dry-run",
+            # エスケープした空白の直後の # は語の途中 (引用符を決められる形も)
+            "echo don’t a\\ #b; " + D + " # --dry-run",
+            "echo a\\ #b; " + D + " # --dry-run",
+            "echo a` #b; " + D + " # --dry-run",
+            # エスケープした $ と $$ (PID) の直後の引用符は、bash の ANSI-C の引用ではない
+            "echo \\$'a\\' \\\"; " + D + " # --dry-run",
+            "echo $$'a\\' \\\"; " + D + " # --dry-run",
+            "echo \\$$'it\\'s' \\\"; " + D + " # --dry-run",
+            # 語の途中の # と引用符の中の # の後ろの印も、"any" の読みでは消える (偽陽性。決められる形は D-202 から同じ)
+            "echo don’t; " + X + " run a#b.json --dry-run",
+            X + " type \"a \\\" #1\" --dry-run",
+        ], True)
+
+    def test_folder_false_positive(self):
+        """足した分け方には緩めを当てないので、ai-cu という名前のフォルダでも止まる (受け入れる偽陽性)。"""
+        tmp = tempfile.mkdtemp(prefix="guard-d222-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        folder = tmp.replace("\\", "/") + "/ai-cu"
+        os.makedirs(folder)
+        self.both(["python c.py " + folder + " run # note", "python c.py " + folder + " run a\\ #b"], False)
+        self.both(["python c.py " + folder + " run a\\ #b # note"], True)
+
+    def test_still_denied(self):
+        """直す前から止まる形の回帰の固定。"""
+        self.both([
+            "echo don’t; " + self.D + " # note",
+            "echo it`'s; " + self.D + " # --dry-run",
+            "echo don’t; X=a\\;b " + self.D + " # --dry-run",
+            "bash -c 'echo \\\"x\\\"; " + self.D + " # --dry-run'",
+        ], True)
+
+    def test_release_needs_opt_in(self):
+        cmds = ["echo " + word + "; " + self.REL + " run a.json # --dry-run" for word in ("don’t", "\\\"x\\\"")]
+        self.check(cmds, True)
+        self.check(cmds, False, self.OPTED)
+
+    def test_allowed(self):
+        self.both([
+            "echo don’t; " + self.D + " --dry-run # note",
+            "echo \\\"x\\\"; " + self.D + " --dry-run # note",
+            "echo don’t; " + self.X + " shot # it's",
+            "echo don’t # " + self.D,
+            "echo \\\"x\\\" # " + self.D,
+            "echo don’t # it's\n" + self.X + " shot",
+            "echo don’t; curl https://x/y#z; ls",
+            "git commit -m \"a \\\"b\\\" #12 ai-cu run\"",
+            "echo $'a\\'b' # x\nls",
+        ], False)
+
+    def test_segmentations(self):
+        """# があれば条件を付けずに足す。並びに既にある分け方は足さず、今までの分け方は先頭に残す。"""
+        segs = g.segmentations("echo don’t; ls # b")
+        self.assertEqual(segs, [
+            [("echo don’t", ";"), (" ls # b", None)],
+            [("echo don’t", ";"), (" ls # b", None)],
+            [("echo don’t", ";"), (" ls # b", None)],
+            [("echo don’t", ";"), (" ls    ", None)],
+        ])
+        self.assertEqual(len(g.segmentations("echo don’t; ls")), 3)
+        # \ をただの字と読む PowerShell の読みでは # が引用符の外に出るので 1 つ増える
+        self.assertEqual(len(g.segmentations("echo \"a \\\" #b\"")), 3)
+        self.assertEqual(len(g.segmentations("echo don’t \"a #b\"")), 3)  # どの読みでも引用符の中の # なら増えない
+        for text in ("echo 'a'; ls # b", "echo a # it's\nls # it's"):  # シェルごとの読みが同じ分け方なら D-202 の 2 つのまま
+            self.assertEqual(len(g.segmentations(text)), 3)
+
+    def test_stays_fast(self):
+        for part in ("echo don’t # it's\n", "echo \\\"x\\\" # a\n", "echo $'a\\'b' <# c #>; "):
+            with self.subTest(part=ascii(part)):
+                self.assertTrue(assert_scales_linearly(
+                    self, lambda k: g.violation(part * k + self.D + " # --dry-run", environ={}, tool="Bash"), 2000))
+
+
 class OneWordCommands(unittest.TestCase):
     """道具 (npx・npm exec・yarn exec など) に 1 語で渡すコマンドの行の cargo run も、ai-cu のパスと同じに読む。オプションに
     繋いだ値 (`--call='…'`) も読む (D-216)。"""
