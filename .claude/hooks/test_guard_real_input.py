@@ -2891,6 +2891,174 @@ class LaunchExtensions(unittest.TestCase):
                 assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n)
 
 
+class NameEdges(unittest.TestCase):
+    """知っている名前の端の空白と点を落とした字と、PowerShell が空白と読む字を半角の空白に替えた字も読む (D-220)。
+    見えない字は chr() で書く。"""
+
+    X = "target/debug/ai-cu.exe"
+    D = X + " click 1 2"
+    REL = "target/release/ai-cu.exe"
+    CODE = " -e \"x('" + REL + "')\""
+    OPTED = {g.OPT_IN_ENV: "1"}
+    ZEN, NBSP = chr(0x3000), chr(0xA0)
+
+    check = LaunchExtensions.check
+    both = LaunchExtensions.both
+
+    def test_quoted_edge_denied(self):
+        X = self.X
+        self.both([
+            '"' + X + ' " click 1 2',
+            "'" + X + " ' click 1 2",
+            '& "' + X + '  " click 1 2',
+            '"' + X + '." click 1 2',
+            '"' + X + '. " click 1 2',
+            '"' + X + ' ." click 1 2',
+            '& "target/debug/ai-cu " click 1 2',
+            '"target/debug/ai-cu.cmd " click 1 2',
+            '& "' + X + self.NBSP + '" click 1 2',
+            'python c.py "' + X + ' " click 1 2',
+            'timeout 5 "' + X + ' " click 1 2',
+            # もう一方の引用符があるパス、両端の空白
+            '& "C:/o\'brien/' + X + ' " click 1 2',
+            '& " D:/w/' + X + ' " click 1 2',
+            # 引用符の対がずれる形。最後の 1 つは、どの引用符も開きと読む読みだけが読む
+            "echo it's\n\"" + X + " \" click 1 2\necho 'x'",
+            "echo it's\n\"C:/x y/" + X + " \" click 1 2\necho 'x'",
+            "echo it's\n& \" C:/x y/" + X + " \" click 1 2\necho 'x'",
+        ], True)
+
+    def test_dots_denied(self):
+        X = self.X
+        self.both([
+            "& " + X + ". click 1 2",
+            "& " + X + ".. click 1 2",
+            "Start-Process " + X + ". click",
+            "cargo.exe. run -- click 1 2",
+            'echo "x";cargo. "run" -- click 1 2',
+            'echo \\";cargo. "run" -- click 1 2',
+            'echo ";cargo. "run" -- click 1 2',  # 点だけを落とした字だけが読む (引用符の読みはどれも `cargo"run"` に繋ぐ)
+        ], True)
+
+    def test_wide_blank_denied(self):
+        for code in (0x0B, 0x0C, 0x85, 0xA0, 0x1680, 0x2003, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000):
+            self.both(["& " + self.X + chr(code) + "click 1 2"], True)
+        Z = self.ZEN
+        self.both([
+            "cargo" + Z + "run -- click 1 2",
+            "cargo" + Z + '"run" -- click 1 2',
+            'echo "x";cargo' + Z + '"run" -- click 1 2',
+            "$x='a';cargo" + Z + "'run' -- click 1 2",
+            'echo "x";' + self.X + Z + '"click" 1 2',
+        ], True)
+
+    def test_known_heads_denied(self):
+        D = self.D
+        self.both([
+            '"cargo " run -- click 1 2',
+            '& "cargo.exe " run -- click 1 2',
+            '"cargo.cmd. " run -- click 1 2',
+            "\"npx \" -c '" + D + "'",
+            "\"npx.cmd \" -c '" + D + "'",
+            "\"npx.cmd. \" -c '" + D + "'",
+            "\"bash \" -c '" + D + "'",
+            "\"C:/x y/bash.exe \" -c '" + D + "'",
+            '"python " c.py ' + D,
+            'echo "x"; sudo "cargo " run -- click 1 2',
+            'echo "x"; sudo "C:/x y/cargo.exe " run -- click 1 2',
+            # 語の頭の引用符だけを開きと読む読みだけが読む
+            "echo \"x\" # it's\nsudo \"cargo \" run -- click 1 2\necho 'x'",
+            "echo \"x\" # it's\nstart \"cargo \" run -- click 1 2\necho 'x'",
+        ], True)
+
+    def test_stricter_denied(self):
+        """端の字の無い名前なら opt-in でも止まる段は、端に字があっても同じに止まる。"""
+        R = self.REL
+        self.both([
+            '"node "' + self.CODE,
+            "\"python \" -c \"x('" + R + "')\"",
+            "xargs. " + R,
+            "xargs" + self.ZEN + R,
+            "Start-Process. " + R + " shot",
+            'echo "x" && xargs "C:/x y/npx.cmd "' + self.CODE + '; echo "y"',
+            # 頭から対にする読みだけが読む形
+            'echo "x" && xargs " C:/x y/npx.cmd "' + self.CODE + '; echo "y"',
+            # 語の頭の引用符だけを開きと読む読みだけが読む形
+            "echo \"x\" # it's\nxargs \"C:/x y/npx.cmd \"" + self.CODE,
+            "echo \\\"; xargs \"C:/o'b/npx.cmd \"" + self.CODE + '; echo "y"',
+        ], True)
+
+    def test_release_needs_opt_in(self):
+        cmds = ['"' + self.REL + ' " click 1 2', '"' + self.REL + '. " click 1 2']
+        self.check(cmds, True)
+        self.check(cmds, False, self.OPTED)
+
+    def test_marks(self):
+        """根でない所への移動と、サブエージェントの実入力のテストの印 (D-219) も、そろえた字で立つ。"""
+        moved = "cd" + self.ZEN + "C:/x; " + self.REL + " click 1 2"
+        self.assertTrue(g.violation(moved, environ=self.OPTED, tool="PowerShell"))
+        for cmd in ("cargo" + self.ZEN + "test -- --ignored", '"cargo " test -- --ignored',
+                    'python "scripts/verify.py " --ignored', "python scripts/verify.py. --ignored"):
+            for tool in ("Bash", "PowerShell"):
+                with self.subTest(tool=tool, cmd=cmd):
+                    self.assertTrue(g.violation(cmd, environ={}, tool=tool, subagent=True))
+                    self.assertFalse(g.violation(cmd, environ={}, tool=tool))
+
+    def test_allowed(self):
+        self.both([
+            '"' + self.X + ' " shot',
+            '"' + self.REL + ' " shot',
+            '"cargo " test',
+            "cargo" + self.ZEN + "test",
+            'grep "ai-cu " docs/a.md',
+            'rg "cargo " docs',
+            'git commit -m "docs: cargo run. "',
+            'echo "ai-cu. "',
+            "echo ai-cu. click",
+            "cd ai-cu. && ls",
+            "my-cargo. run -- click 1 2",
+            "cargo.x. run -- click 1 2",
+            'python "scripts/verify.py "',
+        ], False)
+
+    def test_variant_text(self):
+        V, Z = g._edge_variants, self.ZEN
+        for cmd in ('"cargo" run x', "my-cargo. run", '"my-cargo " run', "cargo.x. run", "cargo" + chr(0x1C) + "run", "a\tb\r\nc"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(V(cmd), [cmd])
+        self.assertEqual(V('"cargo " run'), ['"cargo " run', '"cargo" run'])
+        self.assertEqual(V('"cargo \\" x"'), ['"cargo \\" x"', '"cargo\\" x"'])
+        self.assertIn('echo "x";cargo "run"', V('echo "x";cargo' + Z + '"run"'))
+        self.assertIn('cargo. x;echo "x";cargo "run"', V('cargo. x;echo "x";cargo' + Z + '"run"'))
+
+    def test_scan_once(self):
+        """段の走査は、1 回の判定で同じ引数を 2 度読まない (足した字と入れ子の数だけ遅くなるのを防ぐ)。"""
+        calls = []
+        real = g._scan_text
+
+        def spy(*args):
+            calls.append(args)
+            return real(*args)
+        with mock.patch.object(g, "_scan_text", spy):
+            g.violation("bash -c 'echo \"x\"; \"cargo \" test # a'", environ={}, tool="Bash")
+        self.assertGreater(len({args[0] for args in calls}), 2)
+        self.assertEqual(len(calls), len(set(calls)))
+
+    def test_stays_fast(self):
+        for make in (
+            lambda k: "cargo" + "." * k + "x",
+            lambda k: '"cargo' + " " * k + "x",
+            lambda k: '"' + "cargo. " * k + '" x',
+            lambda k: '"cargo " x ' * k,
+            lambda k: ("echo" + self.ZEN + "a ") * k,
+            lambda k: '"python3' + ".1" * k + " x",
+            lambda k: "\"cargo 'npx " * k,
+            lambda k: '"' + "'cargo " * k,
+        ):
+            with self.subTest(text=ascii(make(2))):
+                assert_scales_linearly(self, lambda k: g._edge_variants(make(k)), 20000)
+
+
 class OneWordCommands(unittest.TestCase):
     """道具 (npx・npm exec・yarn exec など) に 1 語で渡すコマンドの行の cargo run も、ai-cu のパスと同じに読む。オプションに
     繋いだ値 (`--call='…'`) も読む (D-216)。"""

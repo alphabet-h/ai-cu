@@ -120,6 +120,8 @@ uv run・npx などの引数の 1 語がコマンドの行のとき (`npx -c 'ca
 PowerShell のメンバーの参照 (`$x.Exe`、`$x['exe']`) を字面で決まらない語から外すのは、式の位置 (段の頭で、前に launcher も `&` も
 無い。`Where-Object { $_.Name -eq 'move' }`) だけにする。`&`・`.`・launcher の後ろと引数の位置 (`& $x.Exe click`、
 `python c.py $x.Exe click`、`find . -exec $x.Exe click`、`pwsh -c $x.Exe click`) では、語の全体が変数の語と同じに読む (D-218)。
+知っている名前の端の空白と点 (`"target/debug/ai-cu.exe " click`、`cargo.exe. run`) を落とした字と、PowerShell が空白と読む字
+(全角空白、NBSP など) を半角の空白に替えた字も足して読む。Windows は名前の端の空白と点を落として起動することがある (D-220)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 release の場所は字面で比べる (入力の cwd と組み、区切り・`..`・大文字小文字・Git Bash の `/x/…` をそろえる)。cd の類は段の頭の語と
@@ -262,7 +264,7 @@ MODULE_OPT = {"python": "m", "py": "m"}
 # 読む (`perl -I/usr/share/perl5 x.pl …` の `e` を、D-209 の前と同じにコードの字と読んで止める)
 SPLIT_VALUES = {"perl": {"I", "M", "m"}, "ruby": {"E"}, "php": {"F"}}
 # 版つきなどの python の名前 (python3、python3.13、pythonw、python3.13t)。_runner_key が python に畳む (D-209)
-_PYTHON_NAME = r"pythonw?(?:\d+(?:\.\d+)*)?t?w?"  # EXT_NAME も同じ字から組む (D-215)
+_PYTHON_NAME = r"pythonw?(?:\d+(?:\.\d+)*)?t?w?"  # EXT_NAME と _EDGE_NAME も同じ字から組む (D-215、D-220)
 PYTHON_NAME = re.compile("^" + _PYTHON_NAME + "$")
 # awk の族と、そのプログラムがコマンドを走らせる印 (system、getline、コマンドへの管)。プログラムは位置の引数で
 # オプションで見分けられないので、語ごとに印があるときだけ本文の ai-cu の名前で止める (_awk_runs。D-209)
@@ -351,7 +353,7 @@ BARE_VAR = re.compile(r"^(?:\$\{?[A-Za-z_][\w:]*\}?|" + FOLDED_VAR + r")$")
 VAR_IN_WORD = re.compile(r"\$\{?[A-Za-z_]")
 NUMBER = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 SLASH_OPT = re.compile(r"^/[A-Za-z]{1,3}$")
-_AI_CU_NAME = r"ai[-_]cu(?:-[0-9a-f]{8,})?"  # EXT_NAME も同じ字から組む (D-215)
+_AI_CU_NAME = r"ai[-_]cu(?:-[0-9a-f]{8,})?"  # EXT_NAME と _EDGE_NAME も同じ字から組む (D-215、D-220)
 BIN_NAME = re.compile("^" + _AI_CU_NAME + "$")
 # 検証を通した release ビルドの起動 (D-051)。パスの区切りは / に揃えて小文字で比べる
 RELEASE_PATH = re.compile(r"(?:^|/)target/release/ai[-_]cu(?:\.exe)?$")
@@ -378,7 +380,7 @@ _BASH_CONT = (CONT_BASH, "", (None, '"'))
 _PWSH_CONT = (CONT_PWSH, " ", (None,))
 CONT_RULES = {"Bash": (_BASH_CONT,), "Monitor": (_BASH_CONT,), "PowerShell": (_PWSH_CONT,)}
 # 拡張子の無い名前に OS やシェルが補いうる拡張子。ai-cu という名前のフォルダの判定 (D-165。PATHEXT も足す) と、起動の名前の
-# 拡張子を外す読み (EXT_NAME。D-215) が使う。足すと名前の読みも広がる (`.js` を足すと `node.js` の字まで node に替わる)
+# 拡張子を外す読み (EXT_NAME。D-215)、名前の端を落とす読み (_EDGE_NAME。D-220) が使う。足すと名前の読みも広がる (`.js` を足すと `node.js` の字まで node に替わる)
 LAUNCH_EXTS = (".exe", ".com", ".bat", ".cmd", ".ps1")
 # .exe 以外の起動の拡張子が付いた、知っている名前 (`npx.cmd`、`cargo.bat`、`python3.13.bat`)。group 1 は ai-cu の名前、group 2 は
 # 頭の表の名前。拡張子を外した字を足して読む (_ext_variants。D-215)。名前は表から組むので、表に足した頭も読む (英字で始まらない
@@ -387,8 +389,9 @@ EXT_HEADS = sorted(
     n for n in {"cargo", "find", "pyw", *LAUNCHERS, *SHELLS, *TEXT_WRAPPERS, *RUN_WRAPPERS, *CODE_RUNNERS, *SCRIPT_RUNNERS, *LATE_HEADS}
     if n[0].isalpha()
 )
+_HEAD_NAMES = "|".join(map(re.escape, EXT_HEADS)) + "|" + _PYTHON_NAME  # 頭の表の名前。_EDGE_NAME も使う (D-220)
 EXT_NAME = re.compile(
-    r"(?<![\w.-])(?:(" + _AI_CU_NAME + r")|(" + "|".join(map(re.escape, EXT_HEADS)) + "|" + _PYTHON_NAME + r"))\.(?:"
+    r"(?<![\w.-])(?:(" + _AI_CU_NAME + r")|(" + _HEAD_NAMES + r"))\.(?:"
     + "|".join(re.escape(e[1:]) for e in LAUNCH_EXTS if e != ".exe")
     + r")(?![\w.-])", re.I)
 FD_DUP = re.compile(r"[0-9]?>&[0-9]")  # 2>&1 などの記述子の写し (段の繋ぎではない)
@@ -411,7 +414,7 @@ HEREDOC_D204 = re.compile(r"(?<!<)<<(?!<)(-?)[ \t]*(\\?)(['\"]?)([A-Za-z_][\w.-]
 # PowerShell のヒアストリングの開き (行の最後の @' か @")。終わりは行の頭の '@ か "@ (_herestring_variants。D-206)
 HERESTRING = re.compile(r"@(['\"])[ \t]*$")
 BLANKS = " \t\r\n"  # 語の切れ目 (shlex と同じ集合。D-197)
-WORD_HEAD = BLANKS + ";&|()<>`"  # この字の直後の # は bash の語の頭 (コメントの読みの "word"。D-202)
+WORD_HEAD = BLANKS + ";&|()<>`"  # この字の直後の # は bash の語の頭 (コメントの読みの "word"。D-202)。名前の後ろの切れ目 (EDGE_DOTS) と引用符の開きの前 (EDGE_HEAD) にも使う (D-220)
 WORD_END = BLANKS + ";&|()<>"  # 引用符の外でシェルの語を終える字 (_shell_word。WORD_HEAD と違い ` で終えない: 終わりの語の ` はただの字)
 COMMENT_MODES = ("word", "any")  # コメントの読みの 2 つ (_comment_start。D-202)
 # エスケープの読み (D-197)。エスケープの字の集合は ESCAPES の 1 か所 (ヒアドキュメントの終わりの語の _shell_word を除く。D-206)
@@ -421,6 +424,22 @@ ESC_IN_DQ = re.compile(_ESC + "([" + re.escape(ESCAPES) + "'\"])")  # 二重引�
 ESC_ANY = re.compile(_ESC + "(.)", re.S)  # 引用符の外は、どの字でも外れる
 ESC_QUOTE = re.compile(_ESC + "['\"]")  # エスケープした引用符 (_payload_texts。D-217)
 ESC_SEP = re.compile(_ESC + "(?:[" + re.escape(SEP_CHARS) + r"]|\$\()")  # エスケープした区切りの字と $( (D-200)
+# 名前の端の空白と点を落とす読み (_edge_variants。D-220)。落とす名前は、ai-cu の名前、頭の表の名前、verify.py
+# (_runs_ignored_tests が見る) に、起動の拡張子が付いてもよいもの。境目は EXT_NAME と同じ。端の字の後ろの、閉じの引用符の前の
+# エスケープ 1 字は許す (`cmd /c "\"<exe> \" click"`)
+_EDGE_NAME = (
+    r"(?<![\w.-])(?:" + _AI_CU_NAME + "|" + _HEAD_NAMES + r"|verify\.py)(?:\.(?:" + "|".join(re.escape(e[1:]) for e in LAUNCH_EXTS) + r"))?")
+_EDGE_CHARS = "[ .]+"
+_EDGE_CLOSE = _EDGE_CHARS + "(?=" + _ESC + r"?\1)"
+EDGE_DOTS = re.compile("(" + _EDGE_NAME + r")\.+(?=[" + re.escape(WORD_HEAD + "'\"") + "]|$)", re.I)  # 点だけの端は引用符の外でも
+# 引用符の中の端。どの引用符も開きと読む形と、語の頭にあって直後が空白でない引用符だけを開きと読む形
+EDGE_QUOTED = re.compile(r"(['\"])((?:(?!\1)[\s\S])*?" + _EDGE_NAME + ")" + _EDGE_CLOSE, re.I)
+EDGE_HEAD = re.compile("(?<![^" + re.escape(WORD_HEAD + "=") + r"])(['\"])(?!\s)((?:(?!\1)[\s\S])*?" + _EDGE_NAME + ")" + _EDGE_CLOSE, re.I)
+# 引用符を頭から対にして読む形。中身 (group 2) の終わりの端を EDGE_END で落とす
+QUOTED = re.compile(r"(['\"])((?:(?!\1)[\s\S])*)\1")
+EDGE_END = re.compile("(" + _EDGE_NAME + ")" + _EDGE_CHARS + "(" + _ESC + r"?)\Z", re.I)
+# hook の語の切れ目 (BLANKS) でない空白の仲間 (全角空白、NBSP など)。U+001C〜U+001F は PowerShell が空白と読まないので除く
+WIDE_BLANK = re.compile(r"[^\S" + re.escape(BLANKS) + r"\x1c-\x1f]")
 # PowerShell のバッククォートのエスケープ (`` ai`-cu ``)。バッククォートは区切りの字でもあるので、語が段の走査で切れる。
 # 後ろに空白以外の字が続けば、エスケープした区切りで切らない分け方 (D-200) も足す (D-201)
 ESC_TICK = re.compile(r"`[^\s]")
@@ -431,6 +450,7 @@ DOLLAR_QUOTE = re.compile(r"\$(?=['\"])")  # bash の $'…' と $"…" の $ (�
 TOOLS = ("Bash", "PowerShell", "Monitor")
 
 # 1 回の判定の間だけ覚える invocations の結果。語の読みがシェルの入れ子の深さごとに掛かるのを防ぐ (D-197)。
+# 段の走査 (_scan) の結果も覚える (鍵の頭は "scan"。D-220)。
 # 判定をまたいで覚えないのは、フォルダと manifest の判定がファイルシステムを読むため
 _MEMO = {}
 # 1 回の判定の間だけの置き場 (D-219)。violation が判定のたびに書き直す。cwd は相対のパスの場所、moved は根でない所への移動が
@@ -547,7 +567,8 @@ def _squeeze(p):
 
 def _runs_ignored_tests(toks, head, runner):
     """段の頭からの語 toks が、実入力のテスト (#[ignore]) を走らせるか (D-219): cargo test の --ignored、テストの実行ファイル
-    (deps/ の下) の --ignored、scripts/verify.py の --ignored (argparse が受ける省略も)。head は頭の basename、runner は実行器の名前。"""
+    (deps/ の下) の --ignored、scripts/verify.py の --ignored (argparse が受ける省略も)。head は頭の basename、runner は実行器の名前。
+    印を見るスクリプトの名前を足したら、_EDGE_NAME にも足す (端に空白や点のある名前を読むため。D-220)。"""
     words = [re.split("[<>]", _unquote(t), maxsplit=1)[0] for t in toks]  # `--ignored>a.log` は印とリダイレクト
     if head == "cargo":
         k = _cargo_sub_index(toks[1:]) + 1
@@ -690,6 +711,15 @@ def _quote_states(command, strict=True, escape=False, ansi=False, comments=False
 
 
 def _scan(command, strict=True, escape=False, keep_escaped=False, ansi=False, comments=False):
+    """_scan_text の結果を 1 回の判定の間だけ覚える (同じ中身を、足した字と入れ子の数だけ走査しないため。D-220)。
+    返す並びは覚えたものなので、使う側で書き換えない。"""
+    key = ("scan", command, strict, escape, keep_escaped, ansi, comments)
+    if key not in _MEMO:
+        _MEMO[key] = _scan_text(*key[1:])
+    return _MEMO[key]
+
+
+def _scan_text(command, strict, escape, keep_escaped, ansi, comments):
     """引用符の外で ; & | 改行 ( ) { } ` $( を境に分け、(段, その後ろの区切り) の並びを返す (最後の段の区切りは None)。
     "..." の中では ` と $( だけで分ける。区切りは 1 文字か `$(`。引用符の開閉を決められなければ (_quote_states) None。
     keep_escaped が真なら (escape も真として) 単引用符の外のエスケープの字を次の 1 字と一緒に段に入れ、区切りと読まない
@@ -1404,6 +1434,23 @@ def _ext_variants(command):
     return list(dict.fromkeys([command, bare]))
 
 
+def _edge_variants(command):
+    """読む文字列の並び: 元の字と、空白の仲間 (WIDE_BLANK) と知っている名前の端 (_EDGE_NAME) をそろえた字 (D-220)。
+    `"<exe> " click` は PowerShell の `&`・cmd・CreateProcess のどれでも起動し、`& <exe>. click` は PowerShell と CreateProcess で
+    起動する。PowerShell は全角空白や NBSP も語の切れ目と読む。_basename や _unquote で落とさない理由は _ext_variants と同じで、
+    どれも足す読み。1 本にまとめず段階ごとの字を並べるのは、後の段の取り違えが、前の段で見える起動を隠すため
+    (`echo "x";cargo<全角空白>"run"` は、前の閉じの引用符を開きと読むと `cargo"run"` に繋がる)。
+    引用符の開きは字面から決められないので 3 通りに読む: どれも開き (near)、語の頭のものだけ (head)、頭から対にする (pair)。
+    どれか 1 つだけが読める形がある (`echo it's<改行>& " C:/x y/<exe> " …`、`echo "x" # it's<改行>sudo "cargo " run …`、
+    `echo "x" && xargs " C:/x y/npx.cmd " -e …; echo "y"`)。"""
+    text = WIDE_BLANK.sub(" ", command)
+    dots = EDGE_DOTS.sub(r"\1", text)
+    near = EDGE_QUOTED.sub(r"\1\2", dots)
+    head = EDGE_HEAD.sub(r"\1\2", dots)
+    pair = QUOTED.sub(lambda m: m[1] + EDGE_END.sub(r"\1\2", m[2]) + m[1], dots)
+    return list(dict.fromkeys([command, text, dots, near, head, pair]))
+
+
 def _cr_variants(command):
     """読む文字列の並び: 元の字と、単独の CR (CR LF の CR を除く) があれば、それを改行に替えた字 (D-203)。
     PowerShell は単独の CR を改行と同じに読む (文の切れ目・行のコメントの終わり・バッククォートの後ろの行の継続)。
@@ -1711,7 +1758,8 @@ def invocations(command, depth=0, tool=None, open_tail=False):
     ヒアドキュメントの本文 (D-204 の読みでは終わりの語も) を空にした字と、引用しない本文から引用符を除いた字も読む
     (_heredoc_variants。D-204、D-206)。PowerShell のヒアストリングの本文を空にした字も読む (_herestring_variants。D-206)。
     `{}` を中立の語に替えた字も読む (_brace_variants。D-207)。知っている名前の .cmd・.bat などの拡張子を外した字も読む
-    (_ext_variants。D-215)。"""
+    (_ext_variants。D-215)。名前の端の空白と点、空白の仲間をそろえた字も読む (_edge_variants。D-220)。拡張子より先にそろえる
+    (`"npx.cmd. "` は、端を落としてから拡張子を外す)。"""
     if depth == 0:
         _MEMO.clear()
     key = (command, depth, tool, open_tail)
@@ -1719,7 +1767,8 @@ def invocations(command, depth=0, tool=None, open_tail=False):
         found = []
         texts = dict.fromkeys(
             t
-            for e in _ext_variants(command or "")
+            for n in _edge_variants(command or "")
+            for e in _ext_variants(n)
             for v in _cr_variants(e)
             for h in _heredoc_variants(v)
             for s in _herestring_variants(h)
