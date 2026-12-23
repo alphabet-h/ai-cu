@@ -126,6 +126,8 @@ PowerShell のメンバーの参照 (`$x.Exe`、`$x['exe']`) を字面で決ま�
 知っている名前の端の空白と点 (`"target/debug/ai-cu.exe " click`、`cargo.exe. run`) を落とした字と、PowerShell が空白と読む字
 (全角空白、NBSP など) を半角の空白に替えた字も足して読む。Windows は名前の端の空白と点を落として起動することがある (D-220)。
 PowerShell が引用符と読む Unicode の字 (‘ ’ “ ” など) を ASCII の引用符に替えた字も足して読む (`& “target/debug/ai-cu.exe” click`。D-221)。
+起動先が式で決まる PowerShell の呼び出し (`& (Join-Path target ai-cu.exe) run`) は、中身を読まずに止める。Bash の道具の
+`ls & (cd <ai-cu で終わるパス>; …)` は裏で走らせる & とサブシェルなので、PowerShell の名前があるか、& が文字列の頭か区切りの直後にあるときだけ止める (D-223)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 release の場所は字面で比べる (入力の cwd と組み、区切り・`..`・大文字小文字・Git Bash の `/x/…` をそろえる)。cd の類は段の頭の語と
@@ -375,6 +377,10 @@ OPT_IN_ENV = "AI_CU_MANUAL_CHECK"
 PATHLIKE = re.compile(r"[./\\:\d]")
 AI_CU_IN_TEXT = re.compile(r"(?:^|[\s\"'\\/(`{=])ai-cu(?:\.exe)?(?=[\s\"')`};,|&]|$)", re.I)
 DYNAMIC_CALL = re.compile(r"(?<!&)&(?!&)\s*\([^)]{0,300}ai-cu", re.I)
+# Bash の道具では、& が文字列の頭か区切りの直後にある形 (ほとんどが bash の文法に無い、PowerShell の書き方。`ls |& (…)` は偽陽性) と、
+# PowerShell の名前がどこかにあるコマンドだけに DYNAMIC_CALL を当てる (_dynamic_call。D-223)
+LEADING_CALL = re.compile(r"(?:\A|[;&|({\n])[^\S\n]*(?<!&)&(?!&)\s*\(")
+POWERSHELL_TEXT = re.compile(r"pwsh|powershell", re.I)
 # 行の継続 (D-193)。改行の直前に続くエスケープの字が奇数のときだけ継続で、最後の 1 字と改行を消す (group 1 は残す)
 CONT_BASH = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")  # bash の \ + 改行: 前後の字を繋ぐ
 CONT_PWSH = re.compile(r"(?<!`)((?:``)*)`\r?\n")  # PowerShell のバッククォート + 改行: 語の切れ目は残す
@@ -1832,6 +1838,18 @@ def invocations(command, depth=0, tool=None, open_tail=False):
     return list(_MEMO[key])
 
 
+def _dynamic_call(command, tool):
+    """起動先が式で決まる PowerShell の呼び出し (`& (Join-Path target ai-cu.exe) run`。DYNAMIC_CALL) と読む形があるか。
+    Bash と Monitor の `ls & (cd <ai-cu で終わるパス>; …)` は、前のコマンドを裏で走らせる & とサブシェルの ( で、呼び出しではない。
+    中身は段の読みで見るので (`; (` と同じ)、& の前にコマンドがあり、PowerShell に渡る中身がありえない (PowerShell の名前が、
+    語の形のどれにも無い) ときは当てない。引用符の中か外かは見ない: 走査が読み違える形が残る (D-223)。"""
+    if not DYNAMIC_CALL.search(command):
+        return False
+    if CONT_RULES.get(tool) != (_BASH_CONT,) or LEADING_CALL.search(command):
+        return True
+    return any(POWERSHELL_TEXT.search(f) for f in _word_forms(command))
+
+
 def _brace_variants(command):
     """`{}` があれば、それを中立の語 `_` に替えた字も足す (D-207)。bash では `{}` はただの語 (find の -exec の引数の置き場) だが、
     段の走査は `{` を開きとして切るので、`find . -exec echo {} \\; -exec <exe> click 1 2 \\;` の 2 つ目の -exec が find の
@@ -1852,7 +1870,7 @@ def _invocations_in(command, depth, tool, open_tail=False, mode=None):
     開きの判定はここ 1 か所 (D-194。畳んだ置き換えの後ろの引数は _folded_invocations が見る。D-198)。mode は語の読み (_tokens)。読み直しと cargo の判定も同じ読みで語を分ける (D-197)。
     段の直前の区切りが `&` か (called。PowerShell の呼び出しの演算子で、後ろの参照は起動先) を決めるのもここ 1 か所。`&&` の後ろも真になる (止める側。D-218)。"""
     found = []
-    if depth == 0 and DYNAMIC_CALL.search(command):
+    if depth == 0 and _dynamic_call(command, tool):
         found.append(("wrapped", []))
     # 段は 2>&1 などを取り除いてから分ける。_leading_segment_relaxable と同じ分け方で、段の番号をそろえる (D-192)。
     # 緩め (1 段の緩め (D-165) と先頭の段の python の緩め (D-192)) は、分け方ごとに、その分け方の段と繋ぎで決める (_relaxes)。
