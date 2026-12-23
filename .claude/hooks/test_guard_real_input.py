@@ -3059,6 +3059,112 @@ class NameEdges(unittest.TestCase):
                 assert_scales_linearly(self, lambda k: g._edge_variants(make(k)), 20000)
 
 
+class UnicodeQuotes(unittest.TestCase):
+    """PowerShell が引用符と読む Unicode の字を、同じ種類の ASCII の引用符に替えた字も読む (D-221)。"""
+
+    X = "target/debug/ai-cu.exe"
+    D = X + " click 1 2"
+    REL = "target/release/ai-cu.exe"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    check = LaunchExtensions.check
+    both = LaunchExtensions.both
+
+    def test_denied(self):
+        X = self.X
+        self.both([
+            "& “" + X + "” click 1 2",
+            "& ‘" + X + "’ click 1 2",
+            "& „" + X + "“ click 1 2",
+            "& ‚" + X + "‛ click 1 2",
+            "& '" + X + "’ click 1 2",
+            "& target/debug/“ai-cu.exe” click 1 2",
+            "“cargo” run -- click 1 2",
+            "cargo “run” -- click 1 2",
+            "& “cargo.cmd” run -- click 1 2",
+            "Start-Process “ai-cu.exe” click",
+            # 名前の端の空白を落とす読み (D-220) より先に替えて初めて読む形
+            "& “cargo ” run -- click 1 2",
+            "& “cargo.cmd ” run -- click 1 2",
+            "& “C:/x y/" + X + " ” click 1 2",
+            # 引数、前置き、包み
+            "python c.py “" + X + "” click 1 2",
+            "timeout 5 “" + X + "” click 1 2",
+            "pwsh -c '& “" + X + "” click 1 2'",
+            "npx --call=‘cargo run -- click 1 2’",
+            "node -e “x(‘" + X + "’)”",
+            # コメントの中の安全な印。元の字ではコメントの読み (D-202) が足されない
+            "echo “x”; " + X + " run a.json # --dry-run",
+            # 引用符の対がずれる形
+            "echo it’s\n& “" + X + "” click 1 2",
+            "$z = @“\nit's\n”@\n& “" + X + "” click 1 2",
+            "& “C:/o’b/" + X + "” click 1 2",
+        ], True)
+
+    def test_still_denied(self):
+        """元の字の読みだけで前から止まる形。最後の 2 つは、ASCII の引用符なら opt-in で通る (D-219、D-220) が、そろえない。"""
+        self.both([
+            "& “" + self.X + "\" click 1 2",
+            "& “" + self.X + " ” click 1 2",
+            "pwsh -c “" + self.D + "”",
+            "cd “C:/x”; " + self.REL + " click 1 2",
+            "& “" + self.REL + " ” click 1 2",
+            "cd “" + g.ROOT + "”; " + self.REL + " click 1 2",
+        ], True)
+
+    def test_release_needs_opt_in(self):
+        cmds = ["& “" + self.REL + "” click 1 2", "& ‘" + self.REL + "’ run a.json"]
+        self.check(cmds, True)
+        self.check(cmds, False, self.OPTED)
+
+    def test_marks(self):
+        """根でない所への移動と、サブエージェントの実入力のテストの印 (D-219) も、替えた字で立つ。"""
+        self.check([
+            "“cd” C:/x; " + self.REL + " click 1 2",
+            "“Set-Location” C:/x; " + self.REL + " click 1 2",
+            "cd “C:/x”; & “" + self.REL + "” click 1 2",
+        ], True, self.OPTED)
+        for cmd in ("“cargo” test -- --ignored", "cargo test -- “--ignored”", "python “scripts/verify.py” --ignored"):
+            for tool in ("Bash", "PowerShell"):
+                with self.subTest(tool=tool, cmd=cmd):
+                    self.assertTrue(g.violation(cmd, environ={}, tool=tool, subagent=True))
+                    self.assertFalse(g.violation(cmd, environ={}, tool=tool))
+
+    def test_stricter_denied(self):
+        """ASCII の引用符で書けば opt-in でも止まる形は、同じに止まる。根への cd の後ろの相対の release は、ASCII なら
+        opt-in で通るが、元の字の読みが移動の印を立てるので止まる。"""
+        here = "cd “" + g.ROOT + "”; & “" + self.REL + "” click 1 2"
+        self.check([here.replace("“", '"').replace("”", '"')], False, self.OPTED)
+        self.both([
+            "& target/release/“ai-cu.exe” click 1 2",
+            "node -e “x(‘" + self.REL + "’)”",
+            here,
+        ], True)
+
+    def test_allowed(self):
+        self.both([
+            "& “" + self.X + "” shot",
+            "& “" + self.REL + "” shot",
+            "& “" + self.X + "” click 1 2 --dry-run",
+            "“cargo” test",
+            "echo “ai-cu run”",
+            "echo don’t",
+            "grep “ai-cu click” docs/a.md",
+            "git commit -m \"docs: “cargo run” の説明\"",
+        ], False)
+
+    def test_variant_text(self):
+        V = g._quote_variants
+        for quote, codes in (("'", (0x2018, 0x2019, 0x201A, 0x201B)), ('"', (0x201C, 0x201D, 0x201E))):
+            for code in codes:
+                with self.subTest(code=hex(code)):
+                    self.assertEqual(V("a" + chr(code) + "b"), ["a" + chr(code) + "b", "a" + quote + "b"])
+        # PowerShell が引用符と読まない字と、ASCII の引用符だけの字は、元の字だけ
+        for text in ["a" + chr(code) + "b" for code in (0x201F, 0x2039, 0x300C, 0xAB, 0xFF02, 0xFF07)] + ["& \"a\" 'b'"]:
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(V(text), [text])
+
+
 class OneWordCommands(unittest.TestCase):
     """道具 (npx・npm exec・yarn exec など) に 1 語で渡すコマンドの行の cargo run も、ai-cu のパスと同じに読む。オプションに
     繋いだ値 (`--call='…'`) も読む (D-216)。"""
