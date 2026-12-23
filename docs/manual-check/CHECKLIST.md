@@ -1650,7 +1650,7 @@ target/release/ai-cu.exe wait-for notepad.exe --foreground --or-host --timeout-m
 TUI の手順 (5 と 13 の本体、14 の TUI の部分、32、35 の TUI の部分) は端末が要るので人が行う。それ以外は、AI のセッションから release の
 ai-cu.exe を呼んで確かめられる。開発セッション (このリポジトリ) からは、`/verify` の全手順を通した `target/release/ai-cu.exe` を
 パスで呼ぶときだけ hook が通す (D-051)。それも、人が Claude Code を起動したシェルに `AI_CU_MANUAL_CHECK=1` を付けた
-セッションに限る (PowerShell なら `$env:AI_CU_MANUAL_CHECK = "1"` の後に `claude`)。実機に触れる一連の手順の前に、人の GO を 1 回もらい、その間は人がマウスとキーボードから
+セッションに限る (PowerShell なら `$env:AI_CU_MANUAL_CHECK = "1"` の後に `claude`)。通るのはリポジトリの根の release だけなので、根から相対のパスか根の絶対パスを字面で書く。サブエージェントからは通らない (D-219)。実機に触れる一連の手順の前に、人の GO を 1 回もらい、その間は人がマウスとキーボードから
 手を離す。別のディレクトリで開いたセッション (hook 無し) に頼む形も使える (2026-10-08 に実施)。そのときの依頼文に書くこと:
 
 - 使うのは release の ai-cu.exe だけ。リポジトリを編集しない、cargo を走らせない

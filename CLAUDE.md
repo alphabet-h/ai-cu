@@ -38,7 +38,7 @@ git で管理しない調査結果やメモは .dev/ (gitignore 済み) に、�
 - 実バックエンドの最下層は、環境変数 `AI_CU_DEV_FORBID_REAL_INPUT` があるとき、`--dry-run` でもフィクスチャ専用の経路でもなければ拒否する (D-022)。この変数は、このリポジトリの `.claude/settings.json` ではもう設定しない (D-051。release ビルドで手動確認を AI が行うため)
 - **ユーザーの実際の設定ファイルを読み書きしない。** テストと動作確認は、設定ファイルのパスを必ず `target/` か作業領域の一時ディレクトリに向ける (D-010)
 - AI からの呼び出しでは TUI を起動しない。標準入力と標準出力の両方が端末のときだけ起動し、端末が無ければ usage を出して非 0 で終了する (D-023)。TUI をシェルから直接起動して確かめない
-- 実入力のサブコマンドをシェルから起動してよいのは、`/verify` の全手順を通した release ビルドを `target/release/ai-cu.exe` のパスで呼ぶときだけ。それも、利用者が Claude Code を起動したシェルに `AI_CU_MANUAL_CHECK=1` を付けたセッションに限る (hook が自分の環境変数で見る。settings.json には書かない)。`cargo run` とデバッグビルドからの実入力は `.claude/hooks/guard_real_input.py` が止める (D-013、D-024、D-051)。実機に触れる一連の確認 (docs/manual-check/CHECKLIST.md) の前に、利用者の GO を 1 回もらい、その間は利用者がマウスとキーボードから手を離す。先に実入力の検証を `cargo test` のモックとフィクスチャ限定の実機テストで済ませてから行う
+- 実入力のサブコマンドをシェルから起動してよいのは、`/verify` の全手順を通した release ビルドを `target/release/ai-cu.exe` のパスで呼ぶときだけ。それも、利用者が Claude Code を起動したシェルに `AI_CU_MANUAL_CHECK=1` を付けたセッションに限る (hook が自分の環境変数で見る。settings.json には書かない)。`cargo run` とデバッグビルドからの実入力は `.claude/hooks/guard_real_input.py` が止める (D-013、D-024、D-051)。打つのは主エージェントだけで、通るのはリポジトリの根の `target/release` のものだけ (根から相対か、根の絶対パスを字面で書く。D-219)。実機に触れる一連の確認 (docs/manual-check/CHECKLIST.md) の前に、利用者の GO を 1 回もらい、その間は利用者がマウスとキーボードから手を離す。先に実入力の検証を `cargo test` のモックとフィクスチャ限定の実機テストで済ませてから行う
 - 次はユーザーに確認してから行う: アプリやツールのインストール (`cargo install`、`rustup`、`winget` など)、プロジェクト外のファイル変更 (グローバル設定を含む)、ファイルの削除、サービスの契約や課金。依存クレートの取得は許可済み (D-004、D-005)
 - 確認が要る作業は後回しにして、他を先に進める。進められる作業が尽きたら、質問を 1 回だけまとめて明記して止まる。確認の画面が出る操作を途中で試して、全体を止めない
 - git はローカルコミットまで。履歴の書き換えと `reset --hard` は禁止 (D-007)。push と PR は利用者に頼まれたときだけ。GitHub の `main` は保護していて、PR と CI の通過が要る (D-123)。作業は `main` から切ったブランチで行い、頼まれたらそのブランチを push して `gh pr create` で PR にする。コミットメッセージは `target/commit-msg.txt` に書き、`git add` してから `git -C <絶対パス> commit -F target/commit-msg.txt` で渡す
@@ -61,7 +61,7 @@ git で管理しない調査結果やメモは .dev/ (gitignore 済み) に、�
 
 ## 実装方針 (暫定。変えるときは docs/decisions.md に追記)
 
-- 単一バイナリ `ai-cu`。サブコマンドは `shot` (画面取得)、`run` (操作列の実行)、`validate` (事前検証)、`schema` (JSON の書式出力)、`config` (設定の表示) などを軸にする。オプションはサブコマンドの後ろか `--config=PATH` の形で渡す (ガード hook が値付きオプションの前置を解釈できる範囲は D-024、D-164、D-194、D-197、D-198、D-200、D-201、D-202、D-203、D-204、D-206、D-207、D-208、D-209、D-214、D-215、D-216、D-217、D-218。値に `$( )` などの置き換えや引用符があるときは、サブコマンドの後ろに書く)
+- 単一バイナリ `ai-cu`。サブコマンドは `shot` (画面取得)、`run` (操作列の実行)、`validate` (事前検証)、`schema` (JSON の書式出力)、`config` (設定の表示) などを軸にする。オプションはサブコマンドの後ろか `--config=PATH` の形で渡す (ガード hook が値付きオプションの前置を解釈できる範囲は D-024、D-164、D-194、D-197、D-198、D-200、D-201、D-202、D-203、D-204、D-206、D-207、D-208、D-209、D-214、D-215、D-216、D-217、D-218、D-219。値に `$( )` などの置き換えや引用符があるときは、サブコマンドの後ろに書く)
 - クレートはライブラリとバイナリの構成にする。`cargo init --bin --name ai-cu` で作り、`publish = false`、unsafe の lint を deny にする。`cargo init` が `.gitignore` に足す重複行は消す (docs/design-notes.md)
 - 座標系は物理ピクセル (スクリーンショットと同じ)。起動直後に Per-Monitor V2 の DPI 認識を宣言する。テストの実行ファイルは `main` を通らないので、テスト側でも宣言する。この PC は DPI 非対応だと主画面が 3072x1728 に見える (CLAUDE.local.md)
 - Win32 は `windows-sys` を使い、`unsafe` は薄い境界モジュールに閉じ込める (FFI の例外は `scripts/verify_frame.py` の ctypes。D-111)。`unsafe` ブロックには SAFETY コメントを付ける
@@ -114,5 +114,5 @@ verify.py ごと外から止められた (メモリ不足などで、まとめ�
 ## このリポジトリの自動化
 
 - `.claude/settings.json`: cargo とローカルの git は許可、インストール系は確認、履歴を壊す操作は拒否。`/goal` はユーザーが auto モードにしてから始める前提 (D-021)
-- `.claude/hooks/guard_real_input.py`: `ai-cu` の実入力サブコマンドを、`cargo run` とデバッグビルドから起動することを止める。検証済みの `target/release/ai-cu.exe` からは、利用者が `AI_CU_MANUAL_CHECK=1` を付けて起動したセッションでだけ通す (D-051)。緩めるときは判断ログに残す。スクリプトの本体は呼び出しごとに読み直される
+- `.claude/hooks/guard_real_input.py`: `ai-cu` の実入力サブコマンドを、`cargo run` とデバッグビルドから起動することを止める。検証済みの `target/release/ai-cu.exe` からは、利用者が `AI_CU_MANUAL_CHECK=1` を付けて起動したセッションでだけ通す (D-051)。別の場所のコピーと、サブエージェントの実入力と `--ignored` のテストは止める (D-219)。緩めるときは判断ログに残す。スクリプトの本体は呼び出しごとに読み直される
 - 実行時の第 2 層だった `AI_CU_DEV_FORBID_REAL_INPUT` (D-022) は、`.claude/settings.json` の env から外した (D-051)。最下層の守りは、利用者の実際の設定ファイル (基本の層) とツールのガードになる
