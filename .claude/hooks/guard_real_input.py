@@ -36,6 +36,11 @@ uv run などの後ろに同じ種類の始まり (変数の語を除く) が 5 
 `AI_CU_MANUAL_CHECK=1 target/release/ai-cu.exe ...` では通らない。settings.json の env には書かない
 (書くと AI が自分で opt-in できてしまう。テストで固定している)。
 
+通すのは、このリポジトリの根の target/release のものだけで、主エージェントからだけ (D-219)。根からの相対のパスか、根の絶対の
+パスで書く。別の場所のコピー (`/tmp/x/target/release/ai-cu.exe`)、変数や置き換えで組んだパス (`"$(pwd)"/target/release/…`)、
+根でない所への cd があるコマンドの相対のパスは止める。サブエージェント (入力に agent_id がある) では opt-in が無いのと同じに扱い、
+実入力のテスト (`cargo test -- --ignored`、`verify.py --ignored`、テストの実行ファイルの --ignored) も止める。
+
 どこまで見るか
 --------------
 コマンド文字列に現れる直接の起動 (`out=$(ai-cu ...)`、`time ai-cu ...`、`cargo -q run -- ...`、
@@ -117,7 +122,10 @@ PowerShell のメンバーの参照 (`$x.Exe`、`$x['exe']`) を字面で決ま�
 `python c.py $x.Exe click`、`find . -exec $x.Exe click`、`pwsh -c $x.Exe click`) では、語の全体が変数の語と同じに読む (D-218)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
-スクリプトの中身や、コピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
+release の場所は字面で比べる (入力の cwd と組み、区切り・`..`・大文字小文字・Git Bash の `/x/…` をそろえる)。cd の類は段の頭の語と
+して見つけたものだけを移動と数え、行き先が字面で根なら数えない。移動の順番は見ない (起動の後ろの cd、サブシェルに閉じた cd も数える)。
+env -C や find -execdir の移動、`uv run scripts/verify.py --ignored`、Start-Process に渡した cargo は見ない (D-219)。
+スクリプトの中身や、名前を変えてコピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
 (Claude Code の設定) からの起動も見えない (debug ビルドの `ai-cu mcp` は実入力の道具をバイナリ側で断る。D-055)。偶発の誤爆を止めるためのシートベルトであって、意図的な回避を止める
 境界ではない。バイナリ側の実行時ガード (環境変数 AI_CU_DEV_FORBID_REAL_INPUT。D-022) は残っているが、
 このリポジトリの settings.json では設定しない (D-051)。
@@ -135,6 +143,7 @@ src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を�
 
 import base64
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -346,6 +355,15 @@ _AI_CU_NAME = r"ai[-_]cu(?:-[0-9a-f]{8,})?"  # EXT_NAME も同じ字から組む
 BIN_NAME = re.compile("^" + _AI_CU_NAME + "$")
 # 検証を通した release ビルドの起動 (D-051)。パスの区切りは / に揃えて小文字で比べる
 RELEASE_PATH = re.compile(r"(?:^|/)target/release/ai[-_]cu(?:\.exe)?$")
+# リポジトリの根 (このファイルの 2 つ上)。実入力を通す release はこの下の target/release のものだけ (_release_kind。D-219)
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 作業ディレクトリを移す頭の語 (`cd..`・`cd\`・`cd>/dev/null` は後ろに字が続く) と、行き先に数えないオプションとリダイレクトの語 (_moves_away。D-219)
+CHDIR_HEAD = re.compile(r"^(?:cd|chdir|pushd|popd|sl|set-location|push-location|pop-location)(?=$|[./\\~<>])", re.I)
+CHDIR_OPTS = ("--", "-literalpath", "-path")
+REDIRECT_WORD = re.compile(r"^(?:\d*|&|\*)>{1,2}(.*)$")  # group 1 は繋いだ先 (`>/dev/null`)。空なら次の語が先
+# 実入力のテストを走らせる印と、テストの実行ファイルのパス (_runs_ignored_tests。D-219)
+IGNORED_FLAGS = ("--ignored", "--include-ignored")
+TEST_BINARY = re.compile(r"(?:^|/)deps/[^/]+$")
 # release ビルドからの実入力を通す、セッション単位の opt-in。利用者が Claude Code を起動するシェルで設定する
 OPT_IN_ENV = "AI_CU_MANUAL_CHECK"
 PATHLIKE = re.compile(r"[./\\:\d]")
@@ -415,35 +433,136 @@ TOOLS = ("Bash", "PowerShell", "Monitor")
 # 1 回の判定の間だけ覚える invocations の結果。語の読みがシェルの入れ子の深さごとに掛かるのを防ぐ (D-197)。
 # 判定をまたいで覚えないのは、フォルダと manifest の判定がファイルシステムを読むため
 _MEMO = {}
+# 1 回の判定の間だけの置き場 (D-219)。violation が判定のたびに書き直す。cwd は相対のパスの場所、moved は根でない所への移動が
+# あった印、ignored は実入力のテストの起動があった印 (どちらも _segment_head が立てる)。印を起動の並びに足さないのは、起動の数を
+# 見る所 (開きの読み直し、xargs) の判定を変えないため
+_PLACE = {"cwd": ROOT, "moved": False, "ignored": False}
 
-REASON = (
-    "ai-cu real-input subcommand is denied here (it moves the real mouse/keyboard). "
-    "Real input is allowed only through the verified release build, invoked by its path "
-    "target/release/ai-cu.exe after the full /verify sequence, with the user's GO, and only in a "
-    "session the user started with the environment variable %s set (D-051); "
-    "`cargo run` and target/debug builds are denied. Otherwise use `cargo test` (mock backend), "
-    "the fixture-only `cargo test -- --ignored`, or add --dry-run. Read-only subcommands allowed "
-    "for any build: %s (config: %s only). When arguments come from $( ), backticks, ( ) or { }, "
+# 止まった読み取りや --dry-run の書き直し方。REASON と REASON_SUBAGENT が使う (% で埋める文に繋ぐので、% の字を入れない)
+_HOW_TO_WRITE = (
+    "When arguments come from $( ), backticks, ( ) or { }, "
     "write the subcommand literally before them (and before any quoted value), do not quote the ai-cu "
     "path or an env assignment in front of it (if you must, take the substitution into a variable in an "
-    "earlier statement), and use $( ) instead of backticks; inside bash -c / powershell -Command, "
+    "earlier statement, but never build the ai-cu path itself from a variable or a substitution), and use $( ) "
+    "instead of backticks; inside bash -c / powershell -Command, "
     "single-quote the payload; put --dry-run/--help before any value that ends with a backslash or "
     "backtick (D-194, D-197). "
     "--dry-run/--help count only before the first `--`. After xargs, write the subcommand literally and do not use "
     "-I; after find -exec, do not use {}. "
     "start (Start-Process) and inline code (node -e, python -c, ...) that mention ai-cu are denied even "
     "with --dry-run: invoke the ai-cu path directly instead (D-207). "
-    "See D-006, D-013 and D-051 in docs/decisions.md."
+)
+
+# サブエージェントに返す理由。opt-in や --ignored を勧めない (D-219)
+REASON_SUBAGENT = (
+    "Subagents must not send real input: ai-cu real-input subcommands and the ignored tests (`cargo test -- --ignored`, "
+    "`verify.py --ignored`) are denied here, whatever the session settings. Leave them to the main agent and report what needs "
+    "to be run. Allowed: `cargo test` (mock backend), --dry-run, and the read-only subcommands: %s (config: %s only). "
+    + _HOW_TO_WRITE
+    + "See D-219 in docs/decisions.md."
+) % (", ".join(sorted(READ_ONLY)), ", ".join(sorted(CONFIG_READ)))
+
+REASON = (
+    "ai-cu real-input subcommand is denied here (it moves the real mouse/keyboard). "
+    "Real input is allowed only through the verified release build, invoked by its path "
+    "target/release/ai-cu.exe after the full /verify sequence, with the user's GO, and only in a "
+    "session the user started with the environment variable %s set (D-051); "
+    "the path must be the one in this repository's root: relative from the root, or its literal absolute path (use the absolute "
+    "path when the command contains cd, or when the working directory is not the root) (D-219); "
+    "`cargo run` and target/debug builds are denied. Otherwise use `cargo test` (mock backend), "
+    "the fixture-only `cargo test -- --ignored`, or add --dry-run. Read-only subcommands allowed "
+    "for any build: %s (config: %s only). "
+    + _HOW_TO_WRITE
+    + "See D-006, D-013, D-051 and D-219 in docs/decisions.md."
 ) % (OPT_IN_ENV, ", ".join(sorted(READ_ONLY)), ", ".join(sorted(CONFIG_READ)))
 
 
 def _is_release_path(tok):
-    """`target/release/ai-cu(.exe)` へのパス (相対でも絶対でも) か。外した語の読みで外して初めて release の
-    パスになった語 (印 BARE) は偽 (D-201)。"""
+    """`target/release/ai-cu(.exe)` へのパス (相対でも絶対でも) の字面か。外した語の読みで外して初めて release の
+    パスになった語 (印 BARE) は偽 (D-201)。場所は見ない (起動の種類を決めるのは _release_kind。D-219)。"""
     if BARE in tok:
         return False
     p = _unquote(tok).replace("\\", "/").lower()
     return RELEASE_PATH.search(p) is not None
+
+
+def _release_kind(tok, tool):
+    """ai-cu の名前の語 tok の起動の種類 (D-219)。根の target/release のものだけを release と見て、絶対のパスなら 'release'、
+    相対のパスを cwd と組んで根のものなら 'relative' (移動の印があれば実入力を通さない。violation)。ほかの場所と、場所が字面で
+    決まらない語 (_place_unknown) は 'direct'。字面で比べるだけで、リンクやファイルの中身は見ない。"""
+    if not _is_release_path(tok) or _place_unknown(_unquote(tok)):
+        return "direct"
+    p = _absolute_local(tok, tool)
+    kind = "release" if p else "relative"
+    if p is None:
+        p = _unquote(tok)
+        if DRIVE_ABS.match(p) or p[:1] in "/\\":  # UNC、`/tmp/…`、Bash の引用符の無い `D:\…` (\ が消えて起動できない)
+            return "direct"
+    folder = ntpath.dirname(ntpath.join(_PLACE["cwd"], p))
+    return kind if _same_dir(folder, ntpath.join(ROOT, "target", "release")) else "direct"
+
+
+def _place_unknown(word):
+    """パスにシェルが展開する字があるか。パスを組む前に見る (normpath は `$X/..` を消して、根に畳んでしまう。D-219)。"""
+    return word[:1] == "~" or any(c in word for c in "$%*?`" + MARKS)
+
+
+def _same_dir(a, b):
+    """2 つのパスが字面で同じフォルダか (区切り、`..`、大文字小文字をそろえて比べる)。"""
+    return ntpath.normcase(ntpath.normpath(a)) == ntpath.normcase(ntpath.normpath(b))
+
+
+def _moves_away(toks, tool):
+    """段の頭からの語 toks が、根でない所への移動 (cd の類) か (D-219)。行き先の語が 1 つで字面で根なら偽。段の頭だけで見るので、
+    値の中の cd (`type "cd foo"`) は数えない。移動の順番は見ない (起動の後ろの cd と、サブシェルに閉じた cd も数える。止める側)。"""
+    head = _unquote(toks[0])
+    m = CHDIR_HEAD.match(head)
+    if m is None:
+        return False
+    if m.end() < len(head):  # cd..、cd\、cd>/dev/null
+        return True
+    dest, k = [], 1
+    while k < len(toks):
+        w = _unquote(toks[k])
+        if w.startswith("#"):  # コメント
+            break
+        r = REDIRECT_WORD.match(w)
+        if r:
+            k += 0 if r[1] else 1
+        elif w.lower() not in CHDIR_OPTS:
+            dest.append(toks[k])
+        k += 1
+    if len(dest) != 1 or _place_unknown(_unquote(dest[0])):
+        return True
+    p = _absolute_local(dest[0], tool)
+    if p is None:  # エスケープを外した読みは PowerShell の `\` を落とす (`cd D:srcrepo`)。元の字が別の場所の絶対のパスなら、元の読みが止める
+        return _squeeze(_unquote(dest[0])) != _squeeze(ROOT)
+    return not _same_dir(p, ROOT)
+
+
+def _squeeze(p):
+    """区切りをすべて除いた小文字の字 (_moves_away の、`\\` が落ちた語との比べ)。"""
+    return p.replace("\\", "").replace("/", "").lower()
+
+
+def _runs_ignored_tests(toks, head, runner):
+    """段の頭からの語 toks が、実入力のテスト (#[ignore]) を走らせるか (D-219): cargo test の --ignored、テストの実行ファイル
+    (deps/ の下) の --ignored、scripts/verify.py の --ignored (argparse が受ける省略も)。head は頭の basename、runner は実行器の名前。"""
+    words = [re.split("[<>]", _unquote(t), maxsplit=1)[0] for t in toks]  # `--ignored>a.log` は印とリダイレクト
+    if head == "cargo":
+        k = _cargo_sub_index(toks[1:]) + 1
+        return k < len(words) and words[k] in ("test", "t") and _asks_ignored(words[k + 1:])
+    if TEST_BINARY.search(words[0].replace("\\", "/")):
+        return _asks_ignored(words[1:])
+    if head == "verify.py" or runner in SCRIPT_RUNNERS:
+        at = next((k for k, t in enumerate(toks) if _basename(t) == "verify.py"), None)
+        return at is not None and any(len(w) > 2 and "--ignored".startswith(w) for w in words[at + 1:])
+    return False
+
+
+def _asks_ignored(words):
+    """テストの引数が #[ignore] のテストを走らせるか (--list は名前を出すだけ)。"""
+    return any(w in IGNORED_FLAGS for w in words) and "--list" not in words
 
 
 def manual_check_enabled(environ=None):
@@ -1583,8 +1702,9 @@ def _folded_invocations(text, depth, tool, open_tail):
 
 
 def invocations(command, depth=0, tool=None, open_tail=False):
-    """command 中の ai-cu 起動を (kind, args) で列挙する。kind: 'direct' | 'release' | 'wrapped'。
-    'release' は検証済みの release ビルドのパスからの起動 (D-051)。tool は Bash / PowerShell などの道具の名前
+    """command 中の ai-cu 起動を (kind, args) で列挙する。kind: 'direct' | 'release' | 'relative' | 'wrapped'。
+    'release' は根の release ビルドの絶対のパスからの起動 (D-051)、'relative' は cwd と組んで根のものになる相対のパスからの起動
+    (移動の印が無いときだけ release と同じに扱う。D-219)。tool は Bash / PowerShell などの道具の名前
     (シェルの中は、そのシェルの道具で読み直す。D-193)。open_tail は、シェルの中身の最後の段の後ろが開きだった印 (D-194)。
     行の継続の読みごとに、語の読み (_token_readings) ごとに読み、見つかった起動をすべて足す (D-197)。
     置き換えを畳んだ読み (_folded_invocations) も足す (D-198)。単独の CR を改行に替えた字も読む (_cr_variants。D-203)。
@@ -1861,8 +1981,12 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
     expr (頭が PowerShell の式の位置か) はその分岐だけが使う。cargo や python の引数の位置の語では参照を外さない (D-218)。"""
     found = []
     runner = _runner_key(head)  # python の名前の族を畳んだ名前 (D-209)
+    if _runs_ignored_tests(toks[i:], head, runner):
+        _PLACE["ignored"] = True
+    if _moves_away(toks[i:], tool):
+        _PLACE["moved"] = True
     if BIN_NAME.match(head):
-        found.append(("release" if _is_release_path(toks[i]) else "direct", rest))
+        found.append((_release_kind(toks[i], tool), rest))
     elif _undetermined_word(toks[i], expr):  # `& $exe run ...` / `$AI run ...` / `A$B run ...`: 起動先が分からない (D-208)
         found.extend(_unknown_head_invocations(toks, i, idx, relax, relax_first, tool, True, expr))
     elif head == "cargo":
@@ -2267,7 +2391,7 @@ def _script_runner_invocations(rest, relax=False, tool=None, expr=False):
         if BIN_NAME.match(_basename(tok)):
             if relax and _is_directory_not_binary(tok, tool):
                 continue
-            kind = "release" if _is_release_path(tok) else "direct"
+            kind = _release_kind(tok, tool)
             return found + [(kind, rest[idx + 1:])]
         # 語の途中の変数も (`python c.py A$B click`。D-208)。PowerShell の参照は、段の全体が式のとき (expr) だけ外す (D-218)
         if BARE_VAR.match(raw) or _embedded_var(tok, expr):
@@ -2276,17 +2400,22 @@ def _script_runner_invocations(rest, relax=False, tool=None, expr=False):
     return found
 
 
-def violation(command, environ=None, tool=None):
-    """deny すべき起動があれば True。release ビルドの実入力は、opt-in したセッションでだけ通す。
+def violation(command, environ=None, tool=None, cwd=None, subagent=False):
+    """deny すべき起動があれば True。release ビルドの実入力は、opt-in したセッションでだけ通す。cwd は作業ディレクトリ (無ければ
+    根とみなす)。subagent なら opt-in を無いものとし、実入力のテストの起動も止める (D-219)。
     読みが内部で使う印の字 (MARKS と BARE) をコマンドに直に含むなら止める: 読みが印を消したり、印を置き換えの跡と
     読んだりして、字面の語が別の語に読める (D-201。差分のレビューで分かった)。"""
     if any(ch in command for ch in MARKS + BARE):
         return True
-    opted_in = manual_check_enabled(environ)
-    for kind, args in invocations(command, tool=tool):
+    opted_in = manual_check_enabled(environ) and not subagent
+    _PLACE.update(cwd=cwd if cwd and isinstance(cwd, str) else ROOT, moved=False, ignored=False)
+    found = invocations(command, tool=tool)  # 先に全部読む (印は読みの途中で立つ)
+    if subagent and _PLACE["ignored"]:
+        return True
+    for kind, args in found:
         if kind == "wrapped":
             return True
-        if kind == "release" and opted_in:
+        if opted_in and (kind == "release" or (kind == "relative" and not _PLACE["moved"])):
             if not release_args_ok(args):
                 return True
         elif not args_are_safe(args):
@@ -2300,13 +2429,15 @@ def decide(event, environ=None):
     if event.get("tool_name") not in TOOLS:
         return None
     command = (event.get("tool_input") or {}).get("command") or ""
-    if not violation(command, environ, event.get("tool_name")):
+    # サブエージェントの中の呼び出しにだけ agent_id が載る。agent_type は --agent で始めた主エージェントにも載るので見ない (D-219)
+    subagent = bool(event.get("agent_id"))
+    if not violation(command, environ, event.get("tool_name"), event.get("cwd"), subagent):
         return None
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": REASON,
+            "permissionDecisionReason": REASON_SUBAGENT if subagent else REASON,
         }
     }
 

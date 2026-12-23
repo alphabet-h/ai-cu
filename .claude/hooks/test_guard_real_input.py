@@ -1103,6 +1103,9 @@ class FoldedSubstitutions(unittest.TestCase):
             # 厳しくなる側: 区切りの無い置き換えを前置したパスは、release と読めない
             ("Bash", "$(x)" + r + " run a.json"),
             ("Bash", p + r + ' --config "$(pwd)/t.toml" run a.json'),
+            # 変数や置き換えで組んだ release のパスは、場所が字面で決まらない (D-219)
+            ("Bash", '"$(pwd)/' + r + '" run a.json'),
+            ("Bash", "${ROOT}/" + r + " run a.json"),
         ]
 
     def allowed(self):
@@ -1152,8 +1155,6 @@ class FoldedSubstitutions(unittest.TestCase):
         r = self.R
         return [
             ("Bash", self.P + r + " run a.json"),
-            ("Bash", '"$(pwd)/' + r + '" run a.json'),
-            ("Bash", "${ROOT}/" + r + " run a.json"),
             ("Bash", r + ' --config "${CFG}" run a.json'),
             ("Bash", "python docs/manual-check/mcp_client.py " + r + ' --config "${CFG}" mcp -- x'),
         ]
@@ -1327,8 +1328,8 @@ class EscapedSeparators(unittest.TestCase):
         self.check(self.allowed(), {}, False)
 
     def test_opt_in(self):
-        ps = [("PowerShell", "cd D:\\x\\; " + self.R + " run a.json")]
-        self.check(ps + [("Bash", "X=a\\;b " + self.R + " run a.json")], self.OPT, False)
+        ps = [("PowerShell", "ls D:\\x\\; " + self.R + " run a.json")]
+        self.check(ps +[("Bash", "X=a\\;b " + self.R + " run a.json")], self.OPT, False)
         self.check(ps, {}, True)
 
     def test_segmentations(self):
@@ -1535,9 +1536,6 @@ class WordForms(unittest.TestCase):
             ("PowerShell", "target\\release\\ai-cu.exe run a.json"),
             ("Bash", r + ' run "a b.json"'),
             ("Bash", "'" + r + "' run a.json"),
-            ("Bash", '"$(pwd)"/' + r + " click 1 2"),
-            ("Bash", "'D:/my dir'/" + r + " click 1 2"),
-            ("Bash", 'python docs/manual-check/mcp_client.py "$(pwd)"/' + r + " mcp"),
         ]
 
     def check(self, cases, environ, denied):
@@ -1555,6 +1553,12 @@ class WordForms(unittest.TestCase):
     def test_denied_stricter(self):
         # 厳しくなる側: 外して初めて release のパスになる起動は、検証済みのパスと読まない。opt-in があっても止まる
         self.check([("Bash", 'target/release/"ai-cu.exe" click 1 2')], self.OPT, True)
+        # 外す前から release のパスでも、置き換えを前に置いたものと別の場所のものは通さない (D-219)
+        self.check([
+            ("Bash", '"$(pwd)"/' + self.R + " click 1 2"),
+            ("Bash", "'D:/my dir'/" + self.R + " click 1 2"),
+            ("Bash", 'python docs/manual-check/mcp_client.py "$(pwd)"/' + self.R + " mcp"),
+        ], self.OPT, True)
 
     def test_allowed(self):
         self.check(self.allowed(), {}, False)
@@ -3070,9 +3074,10 @@ class PayloadQuotes(unittest.TestCase):
         ], True)
 
     def test_release_needs_opt_in(self):
-        cmds = ["bash -c '\"C:/x y/" + self.REL + "\" click 1 2'"]
+        cmds = ["bash -c '\"" + ROOT.replace("\\", "/") + "/" + self.REL + "\" click 1 2'"]
         self.check(cmds, True)
         self.check(cmds, False, self.OPTED)
+        self.both(["bash -c '\"C:/x y/" + self.REL + "\" click 1 2'"], True)  # 別の場所の release は opt-in でも止まる (D-219)
 
     def test_still_denied(self):
         self.both([
@@ -3447,11 +3452,12 @@ class ReleaseOptIn(unittest.TestCase):
     """検証済みの release ビルドのパスからの実入力は、利用者が opt-in したセッションでだけ通す (D-051)。"""
 
     OPTED = {g.OPT_IN_ENV: "1"}
+    TOP, WIN = ROOT.replace("\\", "/"), ROOT.replace("/", "\\")
     CASES = [
         "target/release/ai-cu.exe run a.json",
         "target/release/ai-cu run a.json",
-        "C:/src/ai-cu/target/release/ai-cu.exe run docs/manual-check/sample.json",
-        r'& "C:\src\ai-cu\target\release\ai-cu.exe" run a.json',
+        TOP + "/target/release/ai-cu.exe run docs/manual-check/sample.json",
+        '& "' + WIN + r'\target\release\ai-cu.exe" run a.json',
         r"& .\target\release\ai-cu.exe run a.json; $LASTEXITCODE",
         "Start-Sleep -Seconds 4; target/release/ai-cu.exe run a.json; echo exit=$?",
         "target/release/ai-cu.exe --config=target/t.toml run a.json",
@@ -3461,11 +3467,17 @@ class ReleaseOptIn(unittest.TestCase):
         r"printf '一行目\n二行目' | target/release/ai-cu.exe clipboard -",
         # MCP サーバー (D-055) と、python の客を通した release の起動 (手順 19)
         "target/release/ai-cu.exe mcp",
-        "C:/src/ai-cu/target/release/ai-cu.exe mcp",
+        TOP + "/target/release/ai-cu.exe mcp",
         "python docs/manual-check/mcp_client.py target/release/ai-cu.exe mcp -- docs/manual-check/mcp-requests.jsonl --timeout 30",
-        r"python C:\src\ai-cu\docs\manual-check\mcp_client.py C:\src\ai-cu\target\release\ai-cu.exe mcp -- C:\src\ai-cu\docs\manual-check\mcp-requests-input.jsonl",
         "python -I docs/manual-check/mcp_client.py target/release/ai-cu.exe --config=target/t.toml mcp -- x.jsonl",
     ]
+    # 引用符の無い `\` の絶対のパス。PowerShell では根の release で、Bash では `\` が消えて起動できない字なので止まる (D-219)
+    UNQUOTED = "python " + WIN + r"\docs\manual-check\mcp_client.py " + WIN + r"\target\release\ai-cu.exe mcp -- x.jsonl"
+
+    def test_unquoted_backslash_path(self):
+        self.assertFalse(g.violation(self.UNQUOTED, environ=self.OPTED, tool="PowerShell"))
+        self.assertTrue(g.violation(self.UNQUOTED, environ={}, tool="PowerShell"))
+        self.assertTrue(g.violation(self.UNQUOTED, environ=self.OPTED, tool="Bash"))
 
     def test_allowed_when_opted_in(self):
         for cmd in self.CASES:
@@ -3500,6 +3512,181 @@ class ReleaseOptIn(unittest.TestCase):
         ):
             with self.subTest(cmd=cmd):
                 self.assertTrue(g.violation(cmd, environ=self.OPTED), cmd)
+
+
+class ReleaseLocation(unittest.TestCase):
+    """実入力を通す release は、リポジトリの根の target/release のものだけ (D-219)。"""
+
+    OPT = {g.OPT_IN_ENV: "1"}
+    TOP = ROOT.replace("\\", "/")
+    WIN = TOP.replace("/", "\\")
+    MSYS = "/" + TOP[0].lower() + TOP[2:]
+    REL = "target/release/ai-cu.exe"
+    B, P = "Bash", "PowerShell"
+
+    def denied(self):
+        B, P, TOP, WIN, REL, act = self.B, self.P, self.TOP, self.WIN, self.REL, self.REL + " click 1 2"
+        here = [
+            # 別の場所のコピー
+            (B, "/tmp/x/" + act), (B, "C:/x/" + act), (P, '& "C:\\x\\target\\release\\ai-cu.exe" click 1 2'), (B, "x/" + act),
+            (B, "../elsewhere/" + act), (B, "~/" + act), (B, "/" + act), (B, "//server/share/" + act), (P, self.MSYS + "/" + act),
+            (B, "python c.py /tmp/x/" + REL + " mcp"), (B, "'D:/my dir'/" + act), (B, "'" + TOP + "'/" + act),
+            # 場所が字面で決まらない
+            (B, '"$(pwd)"/' + act), (B, "$X/" + act), (B, "D=" + TOP + '; "$D/' + REL + '" click 1 2'), (B, "$X/../" + act),
+            (B, '"$(dirname x)/../' + REL + '" click 1 2'), (B, "~/../" + act), (P, "& $x\\..\\target\\release\\ai-cu.exe click 1 2"),
+            # 区切りの混ざったパスと、Bash の引用符の無い `\` (消えて別の名前になる)
+            (P, ".\\target/release/ai-cu.exe click 1 2"), (B, ".\\target/release/ai-cu.exe click 1 2"), (B, "target\\release/ai-cu.exe click 1 2"),
+            (B, WIN + "\\target\\release\\ai-cu.exe click 1 2"), (P, '& "' + WIN + "/" + REL + '" click 1 2'),
+            (P, "cmd /c '" + WIN + "\\target\\release\\ai-cu.exe click 1 2'"),
+            # 閉じる引用符の前の空白 (語の返し方を変えると、起動が見えなくなって通る)
+            (B, '"C:\\x/' + REL + ' " click 1 2'), (P, '& "' + WIN + "/" + REL + ' " click 1 2'),
+            # 根でない所への移動がある相対のパス
+            (B, "cd /tmp/x && " + act), (B, "cd>/dev/null /tmp/x; " + act), (B, "cd docs && " + act), (B, "cd .. && " + act), (P, "cd..; " + act), (P, "cd \\; " + act), (B, "cd && " + act),
+            (B, "cd $D && " + act), (B, "cd " + TOP + " && cd /tmp && " + act), (B, "bash -c 'cd /tmp/x; " + act + "'"), (B, "pushd /tmp; " + act),
+            (P, "Set-Location C:\\x; " + act), (B, "\\cd /tmp/x && " + act), (B, 'cd "' + TOP + '"/docs && ' + act), (B, "cd " + TOP + '"/docs" && ' + act),
+            (B, 'cd "' + TOP + '"$X && ' + act), (B, "cd " + TOP + "`echo /docs` && " + act), (B, "cd " + TOP + "/$(echo docs) && " + act),
+            (B, "cd " + TOP + "/$X/.. && " + act),
+            # 順番とサブシェルは見ない。ヒアドキュメントの本文の cd も数える (絶対のパスで書けば通る)
+            (B, "(cd docs && ls); " + act), (B, act + "; cd /tmp"), (B, "cat <<EOF\ncd /tmp\nEOF\n" + act),
+        ]
+        return [(t, ROOT, c) for t, c in here] + [
+            (B, "C:/x", act), (B, TOP + "/docs", "./" + act), (B, "C:/x", "cd " + TOP + " && " + act), (B, "C:/x", "cd " + TOP + " & " + act),
+            (B, "C:/x", "cd " + TOP + " && true & " + act), (B, "C:/x", act + "; cd " + TOP),
+        ]
+
+    def allowed(self):
+        B, P, TOP, WIN, REL, act = self.B, self.P, self.TOP, self.WIN, self.REL, self.REL + " click 1 2"
+        here = [
+            (B, act), (B, "./" + act), (P, "& .\\target\\release\\ai-cu.exe click 1 2"), (B, TOP + "/x/../" + act),
+            (B, "cd " + TOP + " && " + act), (B, 'cd "' + TOP + '" && ' + act), (B, "cd '" + WIN + "' && " + act), (B, "cd '" + TOP + "/' ; " + act),
+            (B, "cd " + self.MSYS + " && s=$(date +%s); " + act), (B, "cd -- " + TOP + " && " + act), (B, "cd " + TOP + " >/dev/null && " + act),
+            (B, "cd " + TOP + " > /dev/null 2>&1; " + act), (B, "cd " + TOP + " # x y\n" + act),
+            (P, "cd " + WIN + "; " + act), (P, 'Set-Location -LiteralPath "' + WIN + '"; ' + act),
+            (P, 'powershell -Command "cd ' + WIN + '; .\\target\\release\\ai-cu.exe click 1 2"'),
+            # 移動ではない cd の字
+            (B, REL + ' type "cd foo"'), (B, 'printf "cd x" | ' + REL + " clipboard -"), (B, act + " # cd x"), (B, "cd " + TOP + " && " + REL + ' type "cd foo"'),
+            # 絶対のパスは移動に左右されない
+            (B, "cd /tmp && " + TOP + "/" + act), (B, TOP + "/" + act + "; cd /tmp"),
+        ]
+        return [(t, ROOT, c) for t, c in here] + [
+            (B, None, act), (B, WIN.lower(), act), (B, TOP.upper(), act), (B, TOP + "/docs", "../" + act), (B, "C:/x", TOP + "/" + act),
+            (B, "C:/x", self.MSYS + "/" + act), (P, "C:/x", '& "' + WIN + '\\target\\release\\ai-cu.exe" click 1 2'),
+            (B, "C:/x", "python " + TOP + "/docs/manual-check/mcp_client.py " + TOP + "/" + REL + " mcp -- x.jsonl"),
+        ]
+
+    def check(self, cases, environ, want):
+        for tool, cwd, cmd in cases:
+            with self.subTest(tool=tool, cwd=cwd, cmd=cmd):
+                self.assertEqual(g.violation(cmd, environ=environ, tool=tool, cwd=cwd), want, cmd)
+
+    def test_other_place_denied(self):
+        self.check(self.denied(), self.OPT, True)
+        self.check(self.denied(), {}, True)
+
+    def test_root_allowed(self):
+        self.check(self.allowed(), self.OPT, False)
+        self.check(self.allowed(), {}, True)
+
+    def test_reads_stay_allowed(self):
+        for args in ("shot", "validate a.json", "run a.json --dry-run"):
+            cases = [(self.B, "C:/x", p + self.REL + " " + args) for p in ("", "/tmp/x/", '"$(pwd)"/', "cd /tmp && ")]
+            self.check(cases, self.OPT, False)
+            self.check(cases, {}, False)
+
+    def test_event_cwd(self):
+        cmd = self.REL + " click 1 2"
+        self.assertIsNone(g.decide(event(cmd), environ=self.OPT))
+        self.assertIsNone(g.decide({**event(cmd), "cwd": self.WIN}, environ=self.OPT))
+        self.assertIsNotNone(g.decide({**event(cmd), "cwd": "C:\\x"}, environ=self.OPT))
+        self.assertIsNotNone(g.decide({**event("ai-cu click 1 2"), "cwd": 5}, environ=self.OPT))  # 例外は止めない側に倒れる
+
+    def test_stays_fast(self):
+        act = self.REL + " click 1 2"
+        for make, n in (
+            (lambda k: ("cd " + self.TOP + "; ") * k + act, 2000),
+            (lambda k: "cd " * k + "; " + act, 20000),
+            (lambda k: ("/tmp/x/" + self.REL + " ") * k, 3000),
+        ):
+            with self.subTest(head=make(1)[-40:]):
+                assert_scales_linearly(self, lambda k: g.violation(make(k), environ=self.OPT, tool="Bash"), n)
+
+
+class Subagent(unittest.TestCase):
+    """サブエージェント (入力に agent_id がある) の実入力と、実入力のテストを止める (D-219)。"""
+
+    OPT = {g.OPT_IN_ENV: "1"}
+    REL = "target/release/ai-cu.exe"
+    TOP = ROOT.replace("\\", "/")
+    B, P = "Bash", "PowerShell"
+
+    def ignored(self):
+        B, P = self.B, self.P
+        return [
+            (B, "cargo test -- --ignored"), (P, "cargo test -- --ignored"), (B, "cargo test --test fixture_real -- --ignored --test-threads=1 > a.log 2>&1"),
+            (B, "cargo test -- --ignored>a.log 2>&1"), (P, "cargo test -- --ignored>>a.log"), (B, "python scripts/verify.py --ignored>a.log 2>&1"),
+            (B, "cargo t -- --include-ignored"), (B, "cargo +stable --locked test -- '--ignored'"), (B, "timeout 600 cargo test -- --ignored"),
+            (B, "bash -c 'cargo test -- --ignored'"), (B, "X=1 cargo.exe test -- --ignored"), (B, "cargo build && cargo test -- --ignored"),
+            (B, 'cargo test -- --ignored "$(cat f)"'), (B, "python scripts/verify.py --ignored"), (B, "python scripts/verify.py --ignored --continue > a.log 2>&1"),
+            (B, "python -B " + self.TOP + "/scripts/verify.py --timeout 5 --ign"), (P, "scripts\\verify.py --ignored"),
+            (B, "target/debug/deps/fixture_real-0a1b.exe --ignored"), (P, "& .\\target\\debug\\deps\\fixture_real-0a1b.exe --include-ignored"),
+        ]
+
+    def allowed(self):
+        B = self.B
+        return [
+            (B, "cargo test"), (B, "cargo test ignored"), (B, "cargo test -- --ignored --list"), (B, "cargo test; grep -- --ignored a.md"),
+            (B, "cargo clippy --all-targets"), (B, "python scripts/verify.py"), (B, "python scripts/verify.py --jobs 2"),
+            (B, "python scripts/test_verify.py --ignored"), (B, "grep -rn -- --ignored scripts/verify.py"), (B, "echo cargo test -- --ignored"),
+            (B, "git log --grep='cargo test -- --ignored'"), (B, "target/debug/deps/fixture_real-0a1b.exe"),
+            (B, self.REL + " shot"), (B, self.REL + " validate a.json"), (B, self.REL + " run a.json --dry-run"),
+        ]
+
+    def decide(self, tool, cmd, environ, **extra):
+        return g.decide({**event(cmd, tool), "cwd": ROOT, **extra}, environ=environ)
+
+    def test_real_input_denied(self):
+        for cmd in (self.REL + " click 1 2", self.TOP + "/" + self.REL + " run a.json", "python docs/manual-check/mcp_client.py " + self.REL + " mcp"):
+            for env in ({}, self.OPT):
+                with self.subTest(cmd=cmd, env=env):
+                    self.assertIsNotNone(self.decide(self.B, cmd, env, agent_id="a1"))
+
+    def test_ignored_denied(self):
+        for tool, cmd in self.ignored():
+            for env in ({}, self.OPT):
+                with self.subTest(cmd=cmd, env=env):
+                    self.assertIsNotNone(self.decide(tool, cmd, env, agent_id="a1"))
+
+    def test_allowed(self):
+        for tool, cmd in self.allowed():
+            for env in ({}, self.OPT):
+                with self.subTest(cmd=cmd, env=env):
+                    self.assertIsNone(self.decide(tool, cmd, env, agent_id="a1"))
+
+    def test_main_agent_unchanged(self):
+        # agent_type は --agent で始めた主エージェントにも載るので、見分けに使わない
+        for extra in ({}, {"agent_id": ""}, {"agent_id": None}, {"agent_type": "reviewer"}):
+            for tool, cmd in self.ignored() + [(self.B, self.REL + " click 1 2")]:
+                with self.subTest(cmd=cmd, extra=extra):
+                    self.assertIsNone(self.decide(tool, cmd, self.OPT, **extra))
+
+    def test_reason(self):
+        def reason(environ, **extra):
+            out = self.decide(self.B, self.REL + " config set a b", environ, **extra)
+            return out["hookSpecificOutput"]["permissionDecisionReason"]
+
+        for env in ({}, self.OPT):
+            self.assertEqual(reason(env), g.REASON)
+            self.assertEqual(reason(env, agent_id="a1"), g.REASON_SUBAGENT)
+        self.assertNotIn(g.OPT_IN_ENV, g.REASON_SUBAGENT)  # サブエージェントに opt-in を勧めない
+        for text in (g.REASON, g.REASON_SUBAGENT):
+            text.encode("ascii")
+            self.assertIn("write the subcommand literally", text)
+
+    def test_state_does_not_leak(self):
+        self.assertIsNotNone(self.decide(self.B, "cargo test -- --ignored", {}, agent_id="a1"))
+        self.assertIsNone(self.decide(self.B, "cargo test", {}, agent_id="a1"))
+        self.assertIsNotNone(self.decide(self.B, "cd /tmp; " + self.REL + " click 1 2", self.OPT))
+        self.assertIsNone(self.decide(self.B, self.REL + " click 1 2", self.OPT))
 
 
 class ScalingCheck(unittest.TestCase):
@@ -3588,6 +3775,16 @@ class Process(unittest.TestCase):
         self.assertIn(b"deny", p.stdout)
         p = self.run_guard(raw, env={**base, g.OPT_IN_ENV: "1"})
         self.assertEqual((p.returncode, p.stdout), (0, b""))
+
+    def test_subagent_is_seen_in_stdin(self):
+        # opt-in のある環境で、同じ release の実入力が、agent_id があるときだけ止まる (D-219)
+        env = {**os.environ, g.OPT_IN_ENV: "1"}
+        ev = {**event("target/release/ai-cu.exe run a.json"), "cwd": ROOT}
+        p = self.run_guard(json.dumps(ev).encode("utf-8"), env=env)
+        self.assertEqual((p.returncode, p.stdout), (0, b""))
+        p = self.run_guard(json.dumps({**ev, "agent_id": "a1"}).encode("utf-8"), env=env)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn(b"Subagents must not", p.stdout)
 
     def test_deny_json_and_exit_zero(self):
         raw = json.dumps(event("ai-cu run a.json")).encode("utf-8")
