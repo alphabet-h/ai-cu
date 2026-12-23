@@ -122,6 +122,7 @@ PowerShell のメンバーの参照 (`$x.Exe`、`$x['exe']`) を字面で決ま�
 `python c.py $x.Exe click`、`find . -exec $x.Exe click`、`pwsh -c $x.Exe click`) では、語の全体が変数の語と同じに読む (D-218)。
 知っている名前の端の空白と点 (`"target/debug/ai-cu.exe " click`、`cargo.exe. run`) を落とした字と、PowerShell が空白と読む字
 (全角空白、NBSP など) を半角の空白に替えた字も足して読む。Windows は名前の端の空白と点を落として起動することがある (D-220)。
+PowerShell が引用符と読む Unicode の字 (‘ ’ “ ” など) を ASCII の引用符に替えた字も足して読む (`& “target/debug/ai-cu.exe” click`。D-221)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 release の場所は字面で比べる (入力の cwd と組み、区切り・`..`・大文字小文字・Git Bash の `/x/…` をそろえる)。cd の類は段の頭の語と
@@ -398,7 +399,10 @@ FD_DUP = re.compile(r"[0-9]?>&[0-9]")  # 2>&1 などの記述子の写し (段�
 REDIRECT_TARGET = re.compile(r">>?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
 ESCAPES = "\\`"  # bash の \ と PowerShell のバッククォート。引用符の走査で道具を問わず見る (D-193)。語の走査でも見る (D-197)。置き換えの走査だけは道具ごとの 1 字を見る (D-198)。
 # ヒアドキュメントの終わりの語 (_shell_word) も別で、bash の \ だけを見る (D-206)
-UNICODE_QUOTES = "‘’‚‛“”„"  # PowerShell は引用符として読む (D-193)
+# PowerShell が引用符として読む Unicode の字 (D-193)。単と二重は字ごとに決まっていて、ASCII の同じ種類の引用符とも対になる (D-221)
+UNICODE_SINGLE, UNICODE_DOUBLE = "‘’‚‛", "“”„"
+UNICODE_QUOTES = UNICODE_SINGLE + UNICODE_DOUBLE
+ASCII_QUOTES = str.maketrans(dict.fromkeys(UNICODE_SINGLE, "'") | dict.fromkeys(UNICODE_DOUBLE, '"'))
 # 引数を外から足しうる区切り (D-194): 置き換え (バッククォート、$( ))、PowerShell のかっこの式とスクリプトブロック、
 # bash の波かっこの展開と ${VAR}。走査はバッククォートの開きと閉じを分けない
 OPENERS = ("`", "$(", "(", "{")
@@ -858,7 +862,8 @@ def _tokens(segment, mode=None):
     で分けた語の、語の途中の引用符と $'・$" の $ ("bare_esc" はエスケープの字も、"bare_tick" はバッククォートだけも) を外した
     語を返す。外す前は release のパスでなかったのに字が変わった語には印 BARE を付ける (_is_release_path が偽を返す)。
     引用符が閉じていなければ、その引用符を含む語より前は保ち、そこから後ろは空白で分ける。
-    Unicode の引用符は見ない: それを含む文字列は段の走査が決められない側に倒し、全部の分け方で読む (D-193)。"""
+    Unicode の引用符は見ない: それを含む文字列は段の走査が決められない側に倒し、全部の分け方で読む (D-193)。語の端や途中の
+    Unicode の引用符は、ASCII の引用符に替えた字の読み (_quote_variants) が外す (D-221)。"""
     if mode is None:
         try:
             return shlex.split(segment, posix=False)
@@ -1434,6 +1439,15 @@ def _ext_variants(command):
     return list(dict.fromkeys([command, bare]))
 
 
+def _quote_variants(command):
+    """読む文字列の並び: 元の字と、PowerShell が引用符と読む Unicode の字があれば、同じ種類の ASCII の引用符に替えた字 (D-221)。
+    語を読む側 (_tokens・_unquote・_basename) は ASCII の引用符しか外さないので、`& “<exe>” click` の名前を見失っていた。
+    対応は字ごとに決まっていて、`“…"` のように ASCII と混ぜても対になる (PowerShell 5.1 で起動して確かめた)。推測は要らない。
+    名前の端の読み (_edge_variants) は ASCII の引用符の内側の端だけを見るので、それより先に替える (`& “cargo ” run`)。
+    道具を問わず足す (Bash の中の `pwsh -c '& “<exe>” click'` も読む)。元の字の読みも残すので、どれも足す読み。"""
+    return list(dict.fromkeys([command, command.translate(ASCII_QUOTES)]))
+
+
 def _edge_variants(command):
     """読む文字列の並び: 元の字と、空白の仲間 (WIDE_BLANK) と知っている名前の端 (_EDGE_NAME) をそろえた字 (D-220)。
     `"<exe> " click` は PowerShell の `&`・cmd・CreateProcess のどれでも起動し、`& <exe>. click` は PowerShell と CreateProcess で
@@ -1759,7 +1773,8 @@ def invocations(command, depth=0, tool=None, open_tail=False):
     (_heredoc_variants。D-204、D-206)。PowerShell のヒアストリングの本文を空にした字も読む (_herestring_variants。D-206)。
     `{}` を中立の語に替えた字も読む (_brace_variants。D-207)。知っている名前の .cmd・.bat などの拡張子を外した字も読む
     (_ext_variants。D-215)。名前の端の空白と点、空白の仲間をそろえた字も読む (_edge_variants。D-220)。拡張子より先にそろえる
-    (`"npx.cmd. "` は、端を落としてから拡張子を外す)。"""
+    (`"npx.cmd. "` は、端を落としてから拡張子を外す)。Unicode の引用符を ASCII の引用符に替えた字も読む (_quote_variants。
+    D-221)。ほかのどの読みよりも先に替える。"""
     if depth == 0:
         _MEMO.clear()
     key = (command, depth, tool, open_tail)
@@ -1767,7 +1782,8 @@ def invocations(command, depth=0, tool=None, open_tail=False):
         found = []
         texts = dict.fromkeys(
             t
-            for n in _edge_variants(command or "")
+            for q in _quote_variants(command or "")
+            for n in _edge_variants(q)
             for e in _ext_variants(n)
             for v in _cr_variants(e)
             for h in _heredoc_variants(v)
