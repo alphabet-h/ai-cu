@@ -3287,6 +3287,89 @@ class UndecidedComments(unittest.TestCase):
                     self, lambda k: g.violation(part * k + self.D + " # --dry-run", environ={}, tool="Bash"), 2000))
 
 
+class BackgroundSubshells(unittest.TestCase):
+    """bash の「裏で走らせる & + サブシェル」の `& (` を、PowerShell の動的な呼び出しと読まない (D-223)。
+    `& (Join-Path target ai-cu.exe) run` の形、PowerShell の名前があるコマンド、中身が実入力の起動の形は止まるまま。"""
+
+    PY = "(cd D:/x/ai-cu; python -B c.py)"
+    CALL = "& (Join-Path target ai-cu.exe) run a.json"
+    D = "target/debug/ai-cu.exe click 1 2"
+
+    def denied(self, cmd, tool):
+        return g.violation(cmd, environ={}, tool=tool)
+
+    def test_allowed_in_bash(self):
+        for cmd in (
+            "ls & " + self.PY + " & wait",
+            "ls &\n" + self.PY,
+            self.PY + " & " + self.PY + " & wait",
+            "{ ls; } & " + self.PY,
+            "ls 2>&1 & " + self.PY,
+            "ls && (cd D:/x) & " + self.PY + '; echo "exit=$?"',
+            "ls & (ls C:/x/projects/D--ai-cu) & wait",
+            "ls & (cargo test -p ai-cu)",
+            "ls & (target/debug/ai-cu.exe shot)",
+            'echo "$(pwd)" & ' + self.PY,
+            "echo it\\'s & " + self.PY + " # it's",
+            "bash -c 'ls & " + self.PY + " & wait'",
+            "cat > a.sh <<'EOF'\nls & " + self.PY + "\nEOF",
+        ):
+            for tool in ("Bash", "Monitor"):
+                with self.subTest(cmd=cmd, tool=tool):
+                    self.assertFalse(self.denied(cmd, tool), cmd)
+
+    def test_other_tools_still_denied(self):
+        for tool in ("PowerShell", None):
+            with self.subTest(tool=tool):
+                self.assertTrue(self.denied("ls & " + self.PY, tool))
+                self.assertTrue(self.denied(self.CALL, tool))
+
+    def test_call_without_command_before_still_denied(self):
+        # & の前にコマンドが無い形は bash の文法に無く、PowerShell の書き方。ls |& (…) は止める側に残した偽陽性
+        for cmd in (self.CALL, "  " + self.CALL, "cd x; " + self.CALL, "cd x\n" + self.CALL, "cd x; &\n(Join-Path target ai-cu.exe) run a.json",
+                    "ls && " + self.CALL, "ls | " + self.CALL, "ls & " + self.CALL, "{ " + self.CALL + " }", "(" + self.CALL + ")",
+                    "echo $(" + self.CALL + ")", "ls |& " + self.PY):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.denied(cmd, "Bash"), cmd)
+
+    def test_powershell_payload_still_denied(self):
+        for cmd in (
+            "pwsh -c 'ls " + self.CALL + "'",
+            'powershell.exe -Command "ls ' + self.CALL + '"',
+            "ls & (cd /x; PWSH -c 'ls " + self.CALL + "')",
+            "\"pw\"sh -c 'ls " + self.CALL + "'",
+            "p\\wsh -c 'ls " + self.CALL + "'",
+            "P=pwsh; $P -c 'ls " + self.CALL + "'",
+            "pwsh -c - <<'EOF'\nls " + self.CALL + "\nEOF",
+            "echo 'ls " + self.CALL + "' | pwsh -c -",
+            # 引用符の走査が、中と外を読み違える形
+            'echo "$(case a in a) pwsh -c "ls ' + self.CALL + '";; esac)"',
+            "echo a # it's\necho \\ #'x' ; pwsh -c 'ls " + self.CALL + "' # it's",
+            # 偽陽性: 名前があるだけ
+            "grep pwsh x & " + self.PY,
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.denied(cmd, "Bash"), cmd)
+
+    def test_launch_in_subshell_still_denied(self):
+        for body in (self.D, "cd D:/x/ai-cu; " + self.D, "cargo run -- click 1 2; ls ai-cu", "ls ai-cu; $X click 1 2",
+                     "python c.py D:/x/ai-cu click 1 2", "bash -c '" + self.D + "'", "$(which ai-cu) click 1 2"):
+            for sep in (" & ", " &\n", "; "):
+                with self.subTest(body=body, sep=sep):
+                    self.assertTrue(self.denied("ls" + sep + "(" + body + ") & wait", "Bash"))
+
+    def test_same_as_semicolon(self):
+        # `; (` で書けば今までも通る形 (パイプでシェルに渡す) は、`& (` でも通る。中に ai-cu の字があると止まっていたのは偶然
+        for sep in (" & ", "; "):
+            with self.subTest(sep=sep):
+                self.assertFalse(self.denied("ls" + sep + "(echo '" + self.D + "' | bash)", "Bash"))
+
+    def test_stays_fast(self):
+        for unit in ("ls & (cd ai-cu; ls) ", "\n", " ", "& "):
+            with self.subTest(unit=unit):
+                assert_scales_linearly(self, lambda k: g._dynamic_call("ls & (ls ai-cu)" + unit * k + "x", "Bash"), 20000)
+
+
 class OneWordCommands(unittest.TestCase):
     """道具 (npx・npm exec・yarn exec など) に 1 語で渡すコマンドの行の cargo run も、ai-cu のパスと同じに読む。オプションに
     繋いだ値 (`--call='…'`) も読む (D-216)。"""
