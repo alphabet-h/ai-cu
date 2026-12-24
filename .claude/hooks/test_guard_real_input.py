@@ -3370,6 +3370,109 @@ class BackgroundSubshells(unittest.TestCase):
                 assert_scales_linearly(self, lambda k: g._dynamic_call("ls & (ls ai-cu)" + unit * k + "x", "Bash"), 20000)
 
 
+class ShellQuotesSeparators(unittest.TestCase):
+    """シェルごとの引用符の読みを、コメントの有無によらず足し、エスケープした区切りで切らない読みとも重ねる (D-224)。"""
+
+    X = "target/debug/ai-cu.exe"
+    D = X + " run a.json"
+    REL = "target/release/ai-cu.exe"
+    OPTED = {g.OPT_IN_ENV: "1"}
+    ANSI = "echo $'it\\'s'; "
+
+    check = LaunchExtensions.check
+    both = LaunchExtensions.both
+
+    def test_escaped_separator_denied(self):
+        self.both([
+            self.ANSI + "X=a\\;b " + self.D,
+            self.ANSI + "X=a\\&b " + self.D,
+            self.ANSI + "X=a\\(b " + self.D,
+            self.ANSI + 'X="a\\`b" ' + self.D,
+            self.ANSI + self.X + " --config a\\|shot click 1 2",
+            self.ANSI + "X=a\\;b cargo run -- click 1 2",
+            "X=$'it\\'s'\\;b " + self.D,
+            "echo $'it\\'s' \\\"; X=a\\;b " + self.D,
+        ], True)
+
+    def test_escaped_separator_with_comment_denied(self):
+        self.both([
+            self.ANSI + "X=a\\;b " + self.D + " # --dry-run",
+            self.ANSI + "X=a\\;b " + self.D + " # it's",
+            self.ANSI + "echo a#b; X=a\\;b " + self.D + " # --dry-run",
+            "echo $'it\\'s' \\; " + self.D + " # --dry-run",  # 区切りで切る、コメントだけを重ねた読み (D-222) が見つける
+        ], True)
+
+    def test_quoted_separator_denied(self):
+        """エスケープした区切りもコメントも無く、引用した値の中の区切りで切れる形。"""
+        self.both([
+            "echo \\\" $'it\\'s'; " + self.X + ' --config "a;b" click 1 2',
+            'echo "C:\\" `"; ' + self.X + ' --config "a;b" click 1 2',
+        ], True)
+
+    def test_powershell_split_name_denied(self):
+        """\\ がただの字で、バッククォートだけがエスケープの読みでだけ、起動が 1 つの段に残る形。"""
+        self.both([
+            'echo "C:\\"; target\\debug\\ai`-cu.exe run a.json',
+            'echo "C:\\" `"; target/debug/ai`-cu.exe run a.json',
+            'echo "C:\\"; target\\debug\\ai`-cu.exe run a.json # --dry-run',
+            'echo "C:\\"; target\\debug\\ai`-cu.exe run \'a\'# --dry-run',  # 直前の字を問わないコメントの読み ("any")
+        ], True)
+
+    def test_release_needs_opt_in(self):
+        cmds = [
+            self.ANSI + "X=a\\;b " + self.REL + " run a.json",
+            self.ANSI + "X=a\\&b " + self.REL + " run a.json",
+            self.ANSI + "X=a\\(b " + self.REL + " run a.json",
+            self.ANSI + 'X="a\\`b" ' + self.REL + " run a.json",
+            self.ANSI + "X=a\\;b " + self.REL + " run a.json # --dry-run",
+            'echo "C:\\" `"; ' + self.REL + ' --config "a;b" click 1 2',
+            self.ANSI + self.REL + " --config a\\|shot click 1 2",
+            "X=$'it\\'s'\\;b " + self.REL + " run a.json",
+            "echo \\\" $'it\\'s'; " + self.REL + ' --config "a;b" click 1 2',
+        ]
+        self.check(cmds, True)
+        self.check(cmds, False, self.OPTED)
+
+    def test_split_release_name_denied_with_opt_in(self):
+        """エスケープを外して初めて release のパスになる名前は、release と読まない (D-201)。"""
+        self.assertTrue(g.violation('echo "C:\\"; target/release/ai`-cu.exe run a.json', environ=self.OPTED, tool="PowerShell"))
+
+    def test_allowed(self):
+        self.both([
+            self.ANSI + "X=a\\;b " + self.D + " --dry-run",
+            self.ANSI + "X=a\\;b " + self.X + " shot",
+            self.ANSI + "echo a\\;b",
+            "find . -name $'it\\'s' -exec ls {} \\;",
+            self.ANSI + "grep -n \"ai-cu click\" a.md \\; ls",
+        ], False)
+
+    def test_document_search_false_positive(self):
+        """Bash のコマンドにも PowerShell の読みを重ねるので、引用符の中に xargs と置き換えを書いた文書の検索が止まる (受け入れる偽陽性)。"""
+        self.check(['grep "\\`a\\`" $P; grep "\\`echo click | xargs \\"\\$(which ai-cu)\\"\\`" $P'], True)
+        self.check(["grep '`a`' $P; grep '`echo click | xargs \"$(which ai-cu)\"`' $P"], False)  # 単引用符で書けば通る
+
+    def test_skips_only_the_given_escape(self):
+        """keep_escaped は、状態の側 (_quote_states) が読み飛ばす字と同じ字だけを読み飛ばす。"""
+        ps, sh = g.SHELL_QUOTES
+        self.assertEqual(g._scan("a\\;b", keep_escaped=True, **ps), [("a\\", ";"), ("b", None)])
+        self.assertEqual(g._scan("a`;b", keep_escaped=True, **ps), [("a`;b", None)])
+        self.assertEqual(g._scan("a\\;b", keep_escaped=True, **sh), [("a\\;b", None)])
+        self.assertEqual(g._scan("a`;b", keep_escaped=True, **sh), [("a", "`"), ("", ";"), ("b", None)])
+        self.assertEqual(g._scan("a`;b\\;c", keep_escaped=True), [("a`;b\\;c", None)])  # 今までの読みは両方を見る
+
+    def test_no_duplicate_readings(self):
+        for cmd in ("ls; ls", "echo a\\;b", "echo a\\;b # c"):
+            with self.subTest(cmd=cmd):
+                segs = [s for s, kw in g._readings(cmd) if kw is None]
+                self.assertEqual(segs, [])
+
+    def test_stays_fast(self):
+        def run(n):
+            return g.violation("echo $'it\\'s' a\\;b `x # c\n" * n + "ls", environ={}, tool="Bash")
+
+        self.assertFalse(assert_scales_linearly(self, run, 200))
+
+
 class OneWordCommands(unittest.TestCase):
     """道具 (npx・npm exec・yarn exec など) に 1 語で渡すコマンドの行の cargo run も、ai-cu のパスと同じに読む。オプションに
     繋いだ値 (`--call='…'`) も読む (D-216)。"""
