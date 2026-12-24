@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::normalize_process;
 use crate::geometry::{Point, Rect};
 use crate::keys::{KeyCombo, Modifier};
 
@@ -25,6 +26,32 @@ pub struct Script {
     /// 操作に入った後の失敗で 1 枚撮る (D-158)。省略すると撮らない。撮る窓は呼ぶ側が決める
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_error: Option<OnError>,
+    /// 入力の届く先をこのアプリの窓に限る (D-226)。省略すると、許可された窓ならどれにも送る (今までどおり)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<InputTarget>,
+}
+
+/// 操作列の最上位の `target` (D-226)。入力 (マウスは点の下、キーは前面、修飾キーつきのクリックは両方) の届く先が
+/// この窓でなければ、送らずに 7 (`target_mismatch`)。題名は受けない (一致の成否が題名を漏らす。D-152)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputTarget {
+    /// 実行ファイル名 (例 `notepad.exe`。大文字小文字と `.exe` の有無は問わない)
+    pub process: String,
+    /// `windows` の hwnd。その窓と、その窓に属する窓 (ダイアログ、メニューなど) だけに限る
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwnd: Option<u64>,
+}
+
+impl InputTarget {
+    /// 形の誤りの文 (無ければ None)。頭の `target: ` は検証 (`validate`) が付ける。process は、比べるときと同じ
+    /// 正規化の後に空かで見る (`.exe` だけやフォルダで終わるパスは、どの窓にも合わない)
+    pub fn shape_issue(&self) -> Option<String> {
+        if normalize_process(&self.process).is_empty() {
+            return Some("process が空 (実行ファイル名を書く。例 notepad.exe)".into());
+        }
+        (self.hwnd == Some(0)).then(|| HWND_ZERO_ISSUE.to_string())
+    }
 }
 
 /// 操作列の最上位の `on_error` (D-158)。今は撮影 1 枚だけ
@@ -652,21 +679,28 @@ impl ActionKind {
     /// 本物のマウスかキーボードを動かすか (`focus` は前面を変え、`close` はウィンドウを閉じ、`resize` は窓の大きさを
     /// 変え、`minimize` は窓を最小化し、`restore` は最小化を戻し、`clipboard` はクリップボードを書き換えるが、入力は
     /// 送らない。`wait_for` は読むだけ。`wait_stable` と `wait_change` は撮るだけ)。
+    /// 種類を足したときに黙って真にも偽にもならないよう、網羅の match で書く (D-226)
     pub fn is_input(self) -> bool {
-        !matches!(
-            self,
+        match self {
+            ActionKind::Click
+            | ActionKind::DoubleClick
+            | ActionKind::Drag
+            | ActionKind::Move
+            | ActionKind::Scroll
+            | ActionKind::Type
+            | ActionKind::Key => true,
             ActionKind::Wait
-                | ActionKind::Screenshot
-                | ActionKind::Focus
-                | ActionKind::Close
-                | ActionKind::Resize
-                | ActionKind::Minimize
-                | ActionKind::Restore
-                | ActionKind::Clipboard
-                | ActionKind::WaitFor
-                | ActionKind::WaitStable
-                | ActionKind::WaitChange
-        )
+            | ActionKind::Screenshot
+            | ActionKind::Focus
+            | ActionKind::Close
+            | ActionKind::Resize
+            | ActionKind::Minimize
+            | ActionKind::Restore
+            | ActionKind::Clipboard
+            | ActionKind::WaitFor
+            | ActionKind::WaitStable
+            | ActionKind::WaitChange => false,
+        }
     }
 }
 
@@ -1259,6 +1293,48 @@ mod tests {
             "{action:?}"
         );
         assert_eq!(shape_issue(&action), None);
+    }
+
+    /// target (D-226) は process だけでも hwnd つきでも読んで書き戻すと同じになり、無い操作列の出力にはキーが出ない。
+    /// 題名と未知の欄、process の無い形は書式の誤り
+    #[test]
+    fn script_target_parses_and_is_omitted_when_absent() {
+        let with = |target: &str| {
+            format!(r#"{{"version":1,"actions":[{{"type":"wait","ms":1}}],"target":{target}}}"#)
+        };
+        for (target, hwnd) in [
+            (r#"{"process":"notepad.exe"}"#, None),
+            (r#"{"process":"notepad.exe","hwnd":32}"#, Some(32)),
+        ] {
+            let json = with(target);
+            let s = Script::from_json(&json).unwrap();
+            assert_eq!(
+                s.target,
+                Some(InputTarget {
+                    process: "notepad.exe".into(),
+                    hwnd,
+                })
+            );
+            let input: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_value(&s).unwrap(), input);
+        }
+        let plain =
+            Script::from_json(r#"{"version":1,"actions":[{"type":"wait","ms":1}]}"#).unwrap();
+        assert_eq!(plain.target, None);
+        let out = serde_json::to_value(&plain).unwrap();
+        assert!(out.get("target").is_none(), "{out}");
+        for target in [
+            r#"{"process":"notepad.exe","title":"a"}"#,
+            r#"{"process":"notepad.exe","foo":1}"#,
+            r#"{"hwnd":32}"#,
+            r#"{}"#,
+            r#""notepad.exe""#,
+        ] {
+            assert!(
+                matches!(Script::from_json(&with(target)), Err(ScriptError::Parse(_))),
+                "{target}"
+            );
+        }
     }
 
     /// on_error の未知の項目と、screenshot 以外の名前は書式の誤り (終了コード 3 の側)

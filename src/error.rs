@@ -219,6 +219,8 @@ pub mod reason {
     pub const LEAD_INPUT: &str = "lead_input";
     /// 7: 1 つの操作のキーの束の途中で、前面が別のプロセスの窓に変わった。それより前の束は送ってある (D-100)
     pub const TARGET_CHANGED: &str = "target_changed";
+    /// 7: 入力の届く先の窓が、操作列の `target` で指定したアプリの窓と違う (許可はされている)。その束は送っていない (D-226)
+    pub const TARGET_MISMATCH: &str = "target_mismatch";
     /// 7: マウスの点がどのモニターの上にも無い (モニターの隙間。D-151)
     pub const OFF_MONITOR: &str = "off_monitor";
     /// 7 と 6: 点がカーソルの動く範囲 (ClipCursor) の外。7 は送る前、6 は送った後に寄せられた (D-151)

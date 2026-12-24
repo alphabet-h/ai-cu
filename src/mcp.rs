@@ -2597,6 +2597,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                     version: SCRIPT_VERSION,
                     actions: a.actions,
                     on_error: a.on_error,
+                    target: None,
                 };
                 with_policy(paths, |policy| run_script(&s, a.dry_run, policy, ctx))
             }

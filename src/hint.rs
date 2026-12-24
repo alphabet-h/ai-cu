@@ -93,9 +93,15 @@ pub enum Hint {
     /// key_down で押したままの間 (操作の切れ目でも途中でも) に、前面が押した束の前面と別のプロセスに変わった
     /// (7。`reason: target_changed`。D-189)。「残りだけを送る」と言わず、key_down から送り直すよう案内する
     TargetChangedHeld,
+    /// 入力の届く先が、操作列の `target` で指定したアプリの窓と違う (7。`reason: target_mismatch`。D-226)。
+    /// 窓は許可されているので、許可の無い窓だと言う `MouseGuard` / `KeyboardGuard` の文は使わない
+    TargetMismatch,
     /// ドラッグの途中 (実行器が押したままのボタンを持つ) のマウスの束がガードに断られた (7。D-132)。
     /// 途中まで送ってあり、窓を動かす drag は窓がカーソルの後から動くので、組み直し方を hint が持つ
     DragGuardMidway,
+    /// ドラッグの途中の点の下が、許可された窓だが `target` のアプリの窓でない (7。`reason: target_mismatch`。D-226)。
+    /// `DragGuardMidway` の「許可された窓が無かった」は事実と違うので使わない
+    DragTargetMidway,
     /// pixel: 読む点に、設定で拒否されたウィンドウが見えている (7。D-146)。shot 向けの region / window を示さない
     PixelSensitive,
     /// pixel: 人が操作中 (10。D-146)
@@ -168,7 +174,7 @@ pub enum Hint {
 }
 
 impl Hint {
-    pub const ALL: [Hint; 63] = [
+    pub const ALL: [Hint; 65] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -232,6 +238,8 @@ impl Hint {
         Hint::RestoreNotResponding,
         Hint::RestoreFrontElsewhere,
         Hint::TargetChangedHeld,
+        Hint::TargetMismatch,
+        Hint::DragTargetMidway,
     ];
 }
 
@@ -358,6 +366,10 @@ const MCP_PIXEL_USER_ACTIVE_HINT: &str = "何も読んでいない。人がマ�
 pub const DRAG_GUARD_MIDWAY_HINT: &str = "途中まで送った。ドラッグの途中の点の下に許可された窓が無かった (または点がモニターの隙間かカーソルの動く範囲の外だった。error.reason。範囲の外なら範囲は error.detail.clip) ので、残りの点を送らず、押したボタンを離して止めた (断った点は error.detail.point)。窓を動かす drag (タイトルバーを掴むなど) なら、窓が途中まで動いていることがあるので `ai-cu windows` で rect を読み直す。窓はカーソルの後から動くので、1 歩を、掴んだ点から進む向きの窓の端までの距離の半分以下にする (`--steps` を増やし、`--duration-ms` も 1 歩 50 ms ほどに。操作列なら `steps` と `duration_ms`)。同じ始点と終点で送り直さず、読み直した rect から新しい始点で作る。窓の外へ運ぶ drag なら、途中の点と終点の下が許可された窓になる経路にするか、人間に頼む (設定は書き換えない)。組み直しは各点が同じガードを通すもので、ガードの回避ではない。組み直しは 1 回だけで、また断られたら繰り返さず人間に頼む";
 /// ドラッグの途中でガードに断られた (MCP。D-132)
 const MCP_DRAG_GUARD_MIDWAY_HINT: &str = "途中まで送った。ドラッグの途中の点の下に許可された窓が無かった (または点がモニターの隙間かカーソルの動く範囲の外だった。error.reason。範囲の外なら範囲は error.detail.clip) ので、残りの点を送らず、押したボタンを離して止めた (断った点は error.detail.point)。窓を動かす drag (タイトルバーを掴むなど) なら、窓が途中まで動いていることがあるので windows の道具で rect を読み直す。窓はカーソルの後から動くので、1 歩を、掴んだ点から進む向きの窓の端までの距離の半分以下にする (steps を増やし、duration_ms も 1 歩 50 ms ほどに)。同じ始点と終点で送り直さず、読み直した rect から新しい始点で作る。窓の外へ運ぶ drag なら、途中の点と終点の下が許可された窓になる経路にするか、人間に頼む (設定は書き換えない)。組み直しは各点が同じガードを通すもので、ガードの回避ではない。組み直しは 1 回だけで、また断られたら繰り返さず人間に頼む";
+/// ドラッグの途中の点の下が target のアプリの窓でない (CLI。D-226)
+pub const DRAG_TARGET_MIDWAY_HINT: &str = "途中まで送った。ドラッグの途中の点の下が、target で指定したアプリの窓ではなかった (今の窓は error.detail.window、断った点は error.detail.point) ので、残りの点を送らず、押したボタンを離して止めた。窓を動かす drag (タイトルバーを掴むなど) なら、窓が途中まで動いていることがあるので `ai-cu windows` で rect を読み直す。窓はカーソルの後から動くので、1 歩を、掴んだ点から進む向きの窓の端までの距離の半分以下にする (`--steps` を増やし、`--duration-ms` も 1 歩 50 ms ほどに。操作列なら `steps` と `duration_ms`)。同じ始点と終点で送り直さず、読み直した rect から新しい始点で作る。それ以外の drag なら、途中の点と終点の下がどれも target の窓になる経路にする。通すために target を外したり書き換えたりしない (別のアプリへ運ぶのが目的なら人間に確かめる)。組み直しは 1 回だけで、また断られたら繰り返さず人間に頼む";
+/// ドラッグの途中の点の下が target のアプリの窓でない (MCP。D-226)
+const MCP_DRAG_TARGET_MIDWAY_HINT: &str = "途中まで送った。ドラッグの途中の点の下が、target で指定したアプリの窓ではなかった (今の窓は error.detail.window、断った点は error.detail.point) ので、残りの点を送らず、押したボタンを離して止めた。窓を動かす drag (タイトルバーを掴むなど) なら、窓が途中まで動いていることがあるので windows の道具 で rect を読み直す。窓はカーソルの後から動くので、1 歩を、掴んだ点から進む向きの窓の端までの距離の半分以下にする (steps を増やし、duration_ms も 1 歩 50 ms ほどに)。同じ始点と終点で送り直さず、読み直した rect から新しい始点で作る。それ以外の drag なら、途中の点と終点の下がどれも target の窓になる経路にする。通すために target を外したり書き換えたりしない (別のアプリへ運ぶのが目的なら人間に確かめる)。組み直しは 1 回だけで、また断られたら繰り返さず人間に頼む";
 
 /// 操作の途中で前面が別のプロセスに変わった (CLI。D-100)
 pub const TARGET_CHANGED_HINT: &str = "途中まで送った。入力の途中で前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、最初の窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、`ai-cu focus` で対象を前面にしてから残りだけを送る。操作ごと送り直すと二重に入る";
@@ -370,6 +382,10 @@ pub const TARGET_CHANGED_HELD_HINT: &str = "途中まで送った。キーを押
 /// key_down で押したままの間に前面が別のプロセスに変わった (MCP。D-189)
 const MCP_TARGET_CHANGED_HELD_HINT: &str = "途中まで送った。キーを押したままの間 (key_down から key_up まで) に前面が別のアプリの窓に変わったので、残りを送らずに止め、押したキーは後始末で離した (変わった後の窓は error.detail.window、押した窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、focus の道具で対象を前面にしてから、先頭の一文のとおり残りの操作の先頭に key_down を足して送る (run なら focus、key_down、残りの順)。操作ごと送り直すと二重に入る";
 
+/// 入力の届く先が target と違う (7、`target_mismatch`。CLI。D-226)
+pub const TARGET_MISMATCH_HINT: &str = "入力の届く先が target で指定したアプリの窓と違うので、この入力は送っていない。error.detail.window が今の届く先。キーなら `ai-cu focus` で対象を前面にしてから送る。マウスなら `ai-cu windows` で対象が前面かを確かめ、要れば focus し、点を `ai-cu find` の center か対象の rect の中から取り直す。通すために target を外したり書き換えたりしない";
+/// 入力の届く先が target と違う (7、`target_mismatch`。MCP。D-226)
+const MCP_TARGET_MISMATCH_HINT: &str = "入力の届く先が target で指定したアプリの窓と違うので、この入力は送っていない。error.detail.window が今の届く先。キーなら focus の道具で対象を前面にしてから送る (run なら先頭に focus)。マウスなら windows の道具で対象が前面かを確かめ、要れば focus し、点を find の center か対象の rect の中から取り直す。通すために target を外したり書き換えたりしない";
 /// key_down で押したままの間に止まった (理由を問わない) ときの、hint の頭の一文の後半 (D-189)。
 /// 前半の離したキーの名前は `held_keys_released_note` が組む
 pub const HELD_KEYS_RELEASED_NOTE: &str = "続けるなら、残りの操作の先頭に key_down を足して送る (実行済みの操作は送り直さない。残りだけでは key_up が対にならない)。";
@@ -510,8 +526,12 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::TargetChanged => TARGET_CHANGED_HINT,
         Hint::TargetChangedHeld if mcp => MCP_TARGET_CHANGED_HELD_HINT,
         Hint::TargetChangedHeld => TARGET_CHANGED_HELD_HINT,
+        Hint::TargetMismatch if mcp => MCP_TARGET_MISMATCH_HINT,
+        Hint::TargetMismatch => TARGET_MISMATCH_HINT,
         Hint::DragGuardMidway if mcp => MCP_DRAG_GUARD_MIDWAY_HINT,
         Hint::DragGuardMidway => DRAG_GUARD_MIDWAY_HINT,
+        Hint::DragTargetMidway if mcp => MCP_DRAG_TARGET_MIDWAY_HINT,
+        Hint::DragTargetMidway => DRAG_TARGET_MIDWAY_HINT,
         Hint::PixelSensitive if mcp => MCP_PIXEL_SENSITIVE_HINT,
         Hint::PixelSensitive => PIXEL_SENSITIVE_HINT,
         Hint::PixelUserActive if mcp => MCP_PIXEL_USER_ACTIVE_HINT,
@@ -976,6 +996,8 @@ mod tests {
                 Hint::RestoreNotResponding => 60,
                 Hint::RestoreFrontElsewhere => 61,
                 Hint::TargetChangedHeld => 62,
+                Hint::TargetMismatch => 63,
+                Hint::DragTargetMidway => 64,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1019,7 +1041,9 @@ mod tests {
             Hint::LeadUserActive,
             Hint::TargetChanged,
             Hint::TargetChangedHeld,
+            Hint::TargetMismatch,
             Hint::DragGuardMidway,
+            Hint::DragTargetMidway,
             Hint::PixelUserActive,
             Hint::ResizeNotFound,
             Hint::ResizeGoneAfterRequest,
@@ -1439,7 +1463,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 63);
+        assert_eq!(Hint::ALL.len(), 65);
     }
 
     /// close、resize、minimize、restore の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、
@@ -1560,6 +1584,31 @@ mod tests {
         let mcp = hint(Hint::DragGuardMidway, Surface::Mcp);
         assert!(mcp.contains("steps"), "{mcp}");
         assert!(mcp.contains("duration_ms"), "{mcp}");
+    }
+
+    /// target と違う窓で断られたドラッグの途中 (D-226): 窓は許可済みなので「許可」の話をせず、
+    /// target の窓の上を通す経路と、target を外さないことを書く
+    #[test]
+    fn drag_target_midway_hint_speaks_of_target_not_permission() {
+        for (s, steps) in [(Surface::Cli, "`--steps`"), (Surface::Mcp, "(steps を")] {
+            let h = hint(Hint::DragTargetMidway, s);
+            assert!(h.starts_with("途中まで送った"), "{h}");
+            assert!(!h.contains("許可"), "{h}");
+            for word in [
+                "error.detail.window",
+                "error.detail.point",
+                "離し",
+                "rect を読み直す",
+                "半分以下",
+                steps,
+                "送り直さず",
+                "どれも target の窓になる経路",
+                "target を外したり書き換えたりしない",
+                "1 回だけ",
+            ] {
+                assert!(h.contains(word), "{word}: {h}");
+            }
+        }
     }
 
     /// モニターの隙間と ClipCursor の範囲の外 (D-151): CLI と MCP で同じ文。隙間は何も送っていないと言い、
