@@ -468,8 +468,9 @@ DOLLAR_QUOTE = re.compile(r"\$(?=['\"])")  # bash の $'…' と $"…" の $ (�
 TOOLS = ("Bash", "PowerShell", "Monitor")
 
 # 1 回の判定の間だけ覚える invocations の結果。語の読みがシェルの入れ子の深さごとに掛かるのを防ぐ (D-197)。
-# 段の走査 (_scan) の結果も覚える (鍵の頭は "scan"。D-220)。
-# 判定をまたいで覚えないのは、フォルダと manifest の判定がファイルシステムを読むため
+# 段の走査 (_scan) の結果も覚える (鍵の頭は "scan"。D-220)。段の読み (_segment_invocations) と確かな部分 (_settled) も覚える
+# (足した字・分け方・語の読みの組が違っても、段の字はほとんど同じになる。D-225)。覚えた並びは、使う側で書き換えない。
+# 判定をまたいで覚えないのは、フォルダと manifest の判定がファイルシステムを読むためと、段の読みが _PLACE の cwd を読み、印を立てるため
 _MEMO = {}
 # 1 回の判定の間だけの置き場 (D-219)。violation が判定のたびに書き直す。cwd は相対のパスの場所、moved は根でない所への移動が
 # あった印、ignored は実入力のテストの起動があった印 (どちらも _segment_head が立てる)。印を起動の並びに足さないのは、起動の数を
@@ -1301,6 +1302,14 @@ def _is_quote_char(c):
 
 
 def _settled(segment):
+    """_settled_text の結果を 1 回の判定の間だけ覚える (D-225)。"""
+    key = ("settled", segment)
+    if key not in _MEMO:
+        _MEMO[key] = _settled_text(segment)
+    return _MEMO[key]
+
+
+def _settled_text(segment):
     """後ろが開き (OPENERS) の段の「確かな部分」(D-194)。引用符の字があれば、最初の引用符の字を含む語の頭から後ろを
     捨てる (引用した値の中の字や、開きが引用符の中にある語は、空白で区切られた語として読めない)。無ければ、空白で
     終わっていないとき最後の語を捨てる (開きに繋がった断片)。引用符の開閉は数えない
@@ -1944,9 +1953,20 @@ def _reading_heads(toks):
 
 
 def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, mode=None, called=False):
+    """_segment_invocations_text の結果を 1 回の判定の間だけ覚える (D-225)。鍵は渡す引数の全部。段の番号は、先頭か後ろかだけに
+    そろえて渡す (番号を使うのは先頭の段の緩め _runner_relax だけ。鍵だけをそろえると、番号の使い方が増えたときに黙って誤る)。
+    読みの途中で立てる _PLACE の印は、1 回の判定の間は戻らないので、覚えた結果を使うときにはもう立っている。"""
+    idx = min(idx, 1)
+    key = ("segment", seg, idx, relax, relax_first, depth, tool, open_tail, mode, called)
+    if key not in _MEMO:
+        _MEMO[key] = _segment_invocations_text(*key[1:])
+    return _MEMO[key]
+
+
+def _segment_invocations_text(seg, idx, relax, relax_first, depth, tool, open_tail, mode, called):
     """1 つの段の ai-cu 起動の並びと、段の頭の語 (basename。無ければ None) を返す。読みごとの頭 (_reading_heads) で
     段を読み (_segment_reading)、起動の並びを繋ぐ所 (D-208)。返す頭は今の読みの頭で、足す読みの頭が cargo なら cargo
-    (呼び出し側の cargo の開きの検査 _cargo_sub_missing を走らせる)。idx は段の番号 (先頭の段の緩めの判定。D-192)。
+    (呼び出し側の cargo の開きの検査 _cargo_sub_missing を走らせる)。idx は先頭の段なら 0、後ろの段なら 1 (先頭の段の緩めの判定。D-192、D-225)。
     open_tail は、頭がシェルのとき再帰に渡す印。mode は語の読み (_tokens)。called は段の直前の区切りが `&` か (_segment_reading に渡す。D-218)。"""
     found, head = [], None
     toks = _tokens(seg, mode)
