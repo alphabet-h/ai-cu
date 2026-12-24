@@ -2689,6 +2689,31 @@ mod tests {
         assert!(!s.contains("`windows` の `foreground` で確かめて"), "{s}");
     }
 
+    /// 手引きの要点版は、入力に `--target` (MCP と操作列は `target`) を付けることと 7 の `target_mismatch` を書き、
+    /// 全文の操作列の節は最上位の `target` の書き方を 1 行に書く (D-226)
+    #[test]
+    fn guide_mentions_input_target() {
+        let s = guide_summary();
+        let points = s
+            .split_once("\n## 要点\n")
+            .and_then(|(_, rest)| rest.split_once("\n## "))
+            .expect("要点の節がある")
+            .0;
+        assert!(points.contains("`--target notepad.exe`"), "{points}");
+        assert!(points.contains("`target`"), "{points}");
+        assert!(
+            s.lines()
+                .any(|l| l.starts_with("| 7 |") && l.contains("`target_mismatch`")),
+            "{s}"
+        );
+        assert!(
+            GUIDE
+                .lines()
+                .any(|l| l.starts_with("- 最上位に `\"target\"") && l.contains("`target_mismatch`")),
+            "{GUIDE}"
+        );
+    }
+
     /// 手引きの全文の操作列の節は、key の `repeat` と `interval_ms`、止まったときの `keys_sent`、操作と操作の
     /// 間合いを保証しないことを 1 行に書く。要点版は上限 (21000 バイト) のほぼ上限なので、その行は要点版に入れない (D-168)
     #[test]

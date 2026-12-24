@@ -72,6 +72,32 @@ IME のキーの別名: `hankaku` と `zenkaku` は `kanji`、`henkan` は `conv
 `run` の成功時の出力は `{"ok": true, "executed": <実行した操作の数>, "screenshots": [{"action_index", "path", "x", "y", "width", "height", "scale", "window"?, "settled"?, "settle_ms"?}], "focused": [{"action_index", "hwnd", "process", "title", "helper"}], "closed"?: [{"action_index", "hwnd", "process", "title", "gone", "hidden"}], "waited"?: [{"action_index", "elapsed_ms", "checks", "window"?, "element"?, "note"?, "rect"?, "changed_ratio"?, "trace"?, "trace_dropped"?, "matches"?, "matches_truncated"?, "front"?}], "resized"?: [{"action_index", "hwnd", "process", "title", "area", "logical", "dpi", "requested": {"width", "height"}, "frame": {"x", "y", "w", "h"}, "client": {"x", "y", "w", "h"}, "exact"}], "minimized"?: [{"action_index", "hwnd", "process", "title", "changed", "reached", "maximized"}], "restored"?: [{"action_index", "hwnd", "process", "title", "changed", "reached", "maximized"}], "clipboard"?: [{"action_index", "chars", "lines", "history_excluded"}], "elapsed_ms": ...}` (`clipboard` は `clipboard` があったときだけ出る。`chars` は CRLF にそろえた後の文字数、`lines` は行数、`history_excluded` は履歴と同期から外す印を付けたか (置けたときは常に true)。置いた文そのものは出さない。D-157。`resized` は `resize` があったときだけ出る。`frame` (DWM の枠) と `client` (中身を画面座標に直したもの) は読み直しの最後の読みで、物理ピクセル。`requested` は物理の狙い (`logical` なら換算した後)、`dpi` は窓が載っている画面の有効 DPI (読めなければ null)。`exact` が false なら狙いに届いていないので、`frame` と `client` を実際の大きさとして読む。D-150。`minimized` は `minimize` があったときだけ出る。`changed` は要求を送ったか (false ならもう最小化だったので何も送っていない)、`reached` は最後の読みで最小化か (false ならアプリが拒んだか 1 秒で届かなかった)、`maximized` は最後の読みの最大化 (`IsZoomed`)。D-182。`restored` は `restore` があったときだけ出て、形は `minimized` と同じ (`changed` が false ならもう最小化でなかったので何も送っていない、`reached` は最後の読みで最小化でないか、`maximized` は最大化に戻ったか。D-182)。`closed` は `close` があったときだけ出る。`gone` は見える窓から消えたか (破棄とは限らない)、`hidden` は窓が破棄されず隠れただけか (トレイに入るアプリ。プロセスは動いている。false でもプロセスが終わったとは限らない。D-096)。`gone` が false なら保存の確認などが出ていることが多い。`screenshots[].settled` と `settle_ms` は `screenshot` に `settle` があったときだけ出る (落ち着いたかと待った時間。D-081。`settle_ms` は最初の撮影の前の隠れの猶予 (D-082) を含めず、途中の猶予の分だけ `timeout_ms` を超えうる)。`waited` は `wait_for`、`wait_stable`、`wait_change` があったときだけ出る。画面の待ち (`wait_stable`、`wait_change`) の項目には、最後に撮った矩形の `rect` (`x`、`y`、`w`、`h`。次の `shot` や `click` の範囲に使える)、`window` で待ったときの `window`、`wait_change` で満たしたときの基準との差の `changed_ratio` が入り、`element` と `note` は出ない (`elapsed_ms` は最初の撮影の前の隠れの猶予を含めない。D-082)。`wait_for` の項目では `rect` と `changed_ratio` は出ず (`trace` は `trace` を付けた `wait_for` だけに出て、`trace_dropped` は捨てた件があったときだけ。件の形と記録の規則は上の表の `wait_for`。D-169)、`window` (`hwnd`、`process`、`title`) と `element` (`find` と同じ形で `center` つき、`text` は無し。`element.focused` は要素がキーボードのフォーカスを持つか (最上位の `focused` (focus で前面にしたウィンドウ) とは別)。要素の条件なら状態 (`toggle` など) も乗る。D-089。要素の条件なら、中心が祖先 (窓まで) か画面の矩形の外のとき `clipped: true` も乗る (真のときだけ。`text` の条件では出ない。D-176)) は無ければキーごと省く (`absent` でウィンドウ自身が消えたときと、`observe` の最後の確かめで窓が無かったときは `window` が無く、`element` は「ある」で満たされた要素か文字列の条件のときだけ)。`matches` (条件に合う要素の数) は、要素の条件 (`text` 無し) が「ある」で満たされたときだけ出て、数が確かでない回は省く。`matches_truncated` は上限を超えた真のときだけ出る (読み方は上の表の `wait_for`。画面の待ちでは出ない。D-195)。`front` は `or_host` を付けた `wait_for` が満たされたときだけ出て、`"target"` (対象の窓が前面) か `"host"` (起動した側の窓が前面で、対象は前面でない) (D-199)。`note` は `absent` が最初の確認で満たされたとき (`timeout_ms` 0 は除く)、`or_host` が `host` で満たされたとき、`observe` で `trace` の語に合う名前が 1 度も出なかったときだけ出る注意。`absent` のときは、最初の確認で既に無かったことと次に確かめる道具 (windows / find / text) を書く。UI Automation に要素を出さないアプリでの空振りに気づくためのもの (D-070)。`host` のときは、対象の窓は前面でないことと focus の次の手を書く (D-199)。`observe` のときは、語に合う要素がどの回の読みにも出なかったことと、`find` で今の名前を確かめることを書く (D-211)。`focused` は `focus` で前面にしたウィンドウ。`focused[].title`、`closed[].title`、`resized[].title`、`minimized[].title`、`restored[].title` は、撮影の許可 (`general.capture_enabled` と、`allow.actions` / `deny.actions` の `screenshot`) が無いと null (キーは残る)。そのとき `focus`、`resize`、`minimize`、`restore` の `title` の指定と `close` は 4 (D-152)。`helper` は常駐の `ai-cu mcp` が補助プロセスで前面にしたときだけ true (D-057)、`screenshots[].window` は `window` で指定して撮ったウィンドウ)。最上位の `elapsed_ms` は予告の間 (操作の前に枠を出して待つ間。D-093) を含めず、予告の後から数える。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)。
 `--dry-run` の出力は `{"ok": ..., "dry_run": true, "issues": [...], "plan": [{"index", "steps": [...]}], "batches": ..., "screen": {"x", "y", "w", "h"} | null}` で、各操作がどの `SendInput` のバッチと待ちに展開されるかを示す。`clipboard` の手順 (`"step": "clipboard"`) は置く文を出さず、`chars` と `lines` だけを出す (D-157)。
 
+## 入力の届く先を限る (`target`)
+
+最上位に `target` (省略可) を書くと、操作列の入力の届く先をそのアプリの窓に限る。違う窓に届くなら、その入力を送らずに 7 (`foreground_guard`、`reason` は `target_mismatch`) で断る。書かなければ、許可された窓ならどれにも送る。`focus` の書き忘れや、人の操作で前面が変わったときに、許可済みの別のアプリに入力が入るのを防ぐ (D-226)。
+
+```json
+{
+  "version": 1,
+  "target": { "process": "notepad.exe" },
+  "actions": [
+    { "type": "focus", "process": "notepad.exe" },
+    { "type": "type", "text": "こんにちは" }
+  ]
+}
+```
+
+- `process` (必須) は実行ファイル名 (大文字小文字と `.exe` の有無は問わない)。`hwnd` (省略可) は `windows` の hwnd で、同じアプリの窓が複数あるときに書く。`title` は受けない (未知のフィールドで 3)
+- 届く先の見方: マウスは点の下の窓、キーと文字は前面の窓、修飾キーつき (`modifiers`) の `click` / `double_click` は両方。入力の束ごとに、許可の判定が通った後に見る (許可の外の窓は今までどおりの理由で断る)。プロセス名を読めない窓は合わない
+- `hwnd` を書くと、その窓と、その窓に属する窓だけを通す。属する窓は、所有の根がその窓のもの (ダイアログ) と、同じスレッドが出した、題名が無いかツールウィンドウの透けない窓 (メニュー、ツールチップ)。`process` も合うこと
+- 途中で外れたら、残りを送らずに断る (`partial` が真)。`drag` は途中の点も見て、外れれば押したボタンを離して断るので、別のアプリへ落とすドラッグには `target` を書かない。押したままのキーとボタンを離す後始末には掛けない
+- `error.detail` は、届く先の `window` と指定の `target`、マウスなら点の `point`
+- 入力でない操作 (`focus`、`close`、`clipboard`、`screenshot`、待ちなど) には掛からない (自分の `process` で名指す)。入力の操作が無い操作列に書くと 3
+- 検証は操作に入る前に済ませる。`process` が空、`hwnd` が 0 なら 3、`process` が許可の外なら 4。その誤りの `action_index` は null で、文の頭が `target: `。`--dry-run` と `validate` の出力の形は変わらない
+- 指定は操作列に 1 つ。複数のアプリをまたぐなら、アプリごとに `run` を分ける
+- 一手ずつは、CLI なら `--target PROCESS` (`--target-hwnd N` も)、MCP なら入力の道具の引数 `target`
+- 限界: 判定と送出の間に前面や点の下の窓が変わる隙は残る。同じアプリの中のどの要素に届くかは見ない
+
 ## 失敗したとき撮る 1 枚 (`on_error`)
 
 最上位に `on_error` (省略可) を書くと、操作に入った後の失敗 (失敗の出力の最上位に `executed` が付く失敗) で 1 枚撮り、失敗の出力の最上位の `error_shot` に入れる (D-158)。
