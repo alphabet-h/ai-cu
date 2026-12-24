@@ -34,9 +34,9 @@ use crate::script::{
     Action, ActionKind, Button, CLIPBOARD_MAX_CHARS, ClickModifier, DEFAULT_DRAG_MS,
     DEFAULT_DRAG_STEPS, DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE,
     DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter,
-    ErrorShot, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS,
-    MAX_STABLE_MS, MIN_STABLE_MS, OnError, Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION,
-    Script, Settle, WindowTarget,
+    ErrorShot, InputTarget, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT,
+    MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MIN_STABLE_MS, OnError, Pos, RESIZE_MAX, Region, ResizeArea,
+    SCRIPT_VERSION, Script, Settle, WindowTarget,
 };
 use crate::validate::{Validation, validate};
 
@@ -290,6 +290,8 @@ pub enum Command {
         #[arg(long, value_name = "MS")]
         hold_ms: Option<u64>,
         #[command(flatten)]
+        target: TargetOpts,
+        #[command(flatten)]
         step: StepOpts,
     },
     /// 一手ずつ: ダブルクリック
@@ -306,6 +308,8 @@ pub enum Command {
         /// 押したままクリックする修飾キー: ctrl, alt, shift (カンマ区切り)
         #[arg(long, value_name = "MODS", value_delimiter = ',', value_parser = parse_click_modifier)]
         modifiers: Vec<ClickModifier>,
+        #[command(flatten)]
+        target: TargetOpts,
         #[command(flatten)]
         step: StepOpts,
     },
@@ -333,6 +337,8 @@ pub enum Command {
         #[arg(long, value_name = "MS")]
         duration_ms: Option<u64>,
         #[command(flatten)]
+        target: TargetOpts,
+        #[command(flatten)]
         step: StepOpts,
     },
     /// 一手ずつ: マウスを動かす
@@ -343,6 +349,8 @@ pub enum Command {
         /// Y 座標 (物理ピクセル。負でもよい)
         #[arg(allow_negative_numbers = true)]
         y: i32,
+        #[command(flatten)]
+        target: TargetOpts,
         #[command(flatten)]
         step: StepOpts,
     },
@@ -358,6 +366,8 @@ pub enum Command {
         #[arg(long)]
         horizontal: bool,
         #[command(flatten)]
+        target: TargetOpts,
+        #[command(flatten)]
         step: StepOpts,
     },
     /// 一手ずつ: 文字を入れる (`-` で標準入力から読む。改行は Enter)
@@ -367,6 +377,8 @@ pub enum Command {
         /// 文字と文字の間の待ち (ミリ秒。既定 20)
         #[arg(long, value_name = "MS")]
         interval_ms: Option<u64>,
+        #[command(flatten)]
+        target: TargetOpts,
         #[command(flatten)]
         step: StepOpts,
     },
@@ -380,6 +392,8 @@ pub enum Command {
         /// 回と回の間の待ち (ミリ秒。既定 50、1000 まで)
         #[arg(long, value_name = "MS")]
         interval_ms: Option<u64>,
+        #[command(flatten)]
+        target: TargetOpts,
         #[command(flatten)]
         step: StepOpts,
     },
@@ -558,11 +572,36 @@ pub struct StepOpts {
     pub dry_run: bool,
 }
 
+/// 一手ずつの入力の操作 (click、type、key など) に共通の、届く先の指定 (D-226)。入力でない操作は持たない
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct TargetOpts {
+    /// 入力の届く先をこのアプリの窓に限る (実行ファイル名。例 notepad.exe)。違う窓に届くなら何も送らずに 7 (reason target_mismatch)
+    #[arg(long, value_name = "PROCESS")]
+    pub target: Option<String>,
+    /// 届く先をさらにこの hwnd (windows が返した数、1 以上) の窓と、その窓に属する窓 (ダイアログ、メニュー) に限る。--target と組む
+    #[arg(long, value_name = "N", value_parser = hwnd_parser(), requires = "target")]
+    pub target_hwnd: Option<u64>,
+}
+
+impl TargetOpts {
+    /// 操作列の最上位の `target` (無ければ None)
+    fn input_target(&self) -> Option<InputTarget> {
+        self.target.clone().map(|process| InputTarget {
+            process,
+            hwnd: self.target_hwnd,
+        })
+    }
+}
+
 /// focus / close / resize / minimize / restore / wait-for に `--window` を付けて clap の誤りになったときの hint (D-086)。
 /// 対象は位置引数で、`--window` は撮る画像の対象 (`StepOpts`) であることを伝える
 pub const STEP_WINDOW_HINT: &str = "focus / close / resize / minimize / restore / wait-for は対象のプロセスを位置引数で取る (例 `ai-cu close notepad.exe --title メモ`)。対象の窓の hwnd は --hwnd。--window と --window-title と --window-hwnd は操作の後に撮る画像の対象で、--shot と組む (find / tree / text の --window とは役目が違う)";
 
-/// `--hwnd` と `--window-hwnd` の値の解析 (D-180)。`windows` の hwnd と同じ 10 進の整数で、0 は窓のハンドルに
+/// click / type / key などの入力の操作に、`--shot` なしで `--window` を付けて clap の誤りになったときの hint (D-226)。
+/// `--window` は撮る画像の対象で、届く先を限るのは `--target` であることを伝える
+pub const INPUT_WINDOW_HINT: &str = "入力の操作 (click / double-click / drag / move / scroll / type / key) の --window と --window-title と --window-hwnd は操作の後に撮る画像の対象で、--shot と組む。入力の届く先を 1 つのアプリに限るのは --target (例 `ai-cu type abc --target notepad.exe`。窓まで絞るなら --target-hwnd も)。違う窓に届くなら何も送らずに終了コード 7";
+
+/// `--hwnd` と `--window-hwnd` と `--target-hwnd` の値の解析 (D-180)。`windows` の hwnd と同じ 10 進の整数で、0 は窓のハンドルに
 /// ならないので usage (2) で断る。CLI の hwnd の引数はすべてこれを通す
 fn hwnd_parser() -> clap::builder::RangedU64ValueParser<u64> {
     clap::value_parser!(u64).range(1..)
@@ -574,11 +613,25 @@ const STEP_WINDOW_TARGETS: [&str; 6] = [
     "focus", "close", "resize", "minimize", "restore", "wait-for",
 ];
 
+/// 届く先を `--target` で限れる入力のサブコマンド (D-226)。
+/// clap の定義との一致はテスト (`input_window_hint_targets_match_clap_definition`) で断言する
+const INPUT_WINDOW_TARGETS: [&str; 7] = [
+    "click",
+    "double-click",
+    "drag",
+    "move",
+    "scroll",
+    "type",
+    "key",
+];
+
 /// clap の解析の誤りを、終了コード 2 の usage の `AppError` にする (D-086)。
 ///
 /// `args` は先頭にプログラム名を含む生の引数。誤りの種類が `MissingRequiredArgument` で、
 /// サブコマンドが focus / close / resize / minimize / restore / wait-for で、引数に `--window` か `--window-title` か
 /// `--window-hwnd` (`=` つきを含む。D-180) があるときだけ、対象は位置引数だと伝える hint を付ける。
+/// サブコマンドが入力の操作 (click、type など) で、同じ引数があって `--shot` が無ければ、届く先を限るのは
+/// `--target` だと伝える hint を付ける (D-226)。
 /// clap の `Error` はどのサブコマンドで起きたかを返さないので、生の引数を見る。
 /// サブコマンドの名前は、先頭を除いて `-` で始まらない最初の引数 (値を取る大域のオプション
 /// `--config PATH` の値は飛ばす)
@@ -613,6 +666,10 @@ pub fn usage_error(
         }
     }
     let is_target = subcommand.is_some_and(|s| STEP_WINDOW_TARGETS.contains(&s));
+    let is_input = subcommand.is_some_and(|s| INPUT_WINDOW_TARGETS.contains(&s));
+    let has_shot = args
+        .iter()
+        .any(|a| a == "--shot" || a.starts_with("--shot="));
     let has_window = args.iter().any(|a| {
         a == "--window"
             || a == "--window-title"
@@ -623,6 +680,8 @@ pub fn usage_error(
     });
     if is_target && has_window {
         err.with_hint(STEP_WINDOW_HINT)
+    } else if is_input && has_window && !has_shot {
+        err.with_hint(INPUT_WINDOW_HINT)
     } else {
         err
     }
@@ -734,6 +793,20 @@ pub fn step_opts(cmd: &Command) -> Option<&StepOpts> {
         | Command::Restore { step, .. }
         | Command::Clipboard { step, .. }
         | Command::WaitFor { step, .. } => Some(step),
+        _ => None,
+    }
+}
+
+/// 一手ずつの入力の操作なら、その届く先の指定 (D-226)。
+fn target_opts(cmd: &Command) -> Option<&TargetOpts> {
+    match cmd {
+        Command::Click { target, .. }
+        | Command::DoubleClick { target, .. }
+        | Command::Drag { target, .. }
+        | Command::Move { target, .. }
+        | Command::Scroll { target, .. }
+        | Command::Type { target, .. }
+        | Command::Key { target, .. } => Some(target),
         _ => None,
     }
 }
@@ -958,7 +1031,9 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
         }),
         None => None,
     };
-    Ok(step_with_shot(action, shot))
+    let mut script = step_with_shot(action, shot);
+    script.target = target_opts(cmd).and_then(TargetOpts::input_target);
+    Ok(script)
 }
 
 /// 一手ずつの操作の後に撮る指定 (`--shot` と MCP の `shot` オブジェクト。D-052、D-055)。
@@ -1017,7 +1092,8 @@ impl SettleOpt {
 
 /// 1 操作 (と、撮るなら待ちと撮影) の操作列。CLI の一手ずつのサブコマンドと MCP の道具が同じ形を使う。
 /// `on_error` が真なら、同じ撮影を操作列の `on_error` にも入れる (D-158)。`settle_ms` が auto なら既定の
-/// settle を付け、数の待ちは入れない (失敗の後に固定で待たない)
+/// settle を付け、数の待ちは入れない (失敗の後に固定で待たない)。届く先の `target` (D-226) は、入力の操作の
+/// 呼び手が後から入れる
 pub fn step_with_shot(action: Action, shot: Option<ShotSpec>) -> Script {
     let mut actions = vec![action];
     let mut on_error = None;
@@ -2391,7 +2467,8 @@ pub fn schema() -> Value {
         "top_level": {
             "version": SCRIPT_VERSION,
             "actions": "操作の配列 (順に実行)",
-            "on_error": { "screenshot": "省略可。screenshot の操作と同じ項目 (path、region、window、scale、max_edge、settle。type は書かない) と同じ規則 (撮影の許可、全画面の禁止、保存先)。誤りは操作の前に issues に出る (action_index は null、文の頭に on_error.screenshot: )", "備考": "操作に入った後の失敗で、同じ守り (停止の判定、ロック、窓の解決と隠れ、deny の窓) を通して 1 枚撮り、失敗の出力の最上位の error_shot に入れる (撮れたら ok: true と screenshots[] の 1 要素と同じ項目 (action_index は失敗した操作)、撮れなければ ok: false と code、exit_code、message)。screenshots と executed には数えない。停止 (6)、人が操作中 (10)、ロック (14)、操作の前の失敗、失敗した操作が同じ対象の screenshot のときは撮らない (error_shot が無い)。一手ずつは --shot-on-error" }
+            "on_error": { "screenshot": "省略可。screenshot の操作と同じ項目 (path、region、window、scale、max_edge、settle。type は書かない) と同じ規則 (撮影の許可、全画面の禁止、保存先)。誤りは操作の前に issues に出る (action_index は null、文の頭に on_error.screenshot: )", "備考": "操作に入った後の失敗で、同じ守り (停止の判定、ロック、窓の解決と隠れ、deny の窓) を通して 1 枚撮り、失敗の出力の最上位の error_shot に入れる (撮れたら ok: true と screenshots[] の 1 要素と同じ項目 (action_index は失敗した操作)、撮れなければ ok: false と code、exit_code、message)。screenshots と executed には数えない。停止 (6)、人が操作中 (10)、ロック (14)、操作の前の失敗、失敗した操作が同じ対象の screenshot のときは撮らない (error_shot が無い)。一手ずつは --shot-on-error" },
+            "target": { "process": "省略可の target の中では必須。実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)。許可の外なら 4", "hwnd": "省略可。windows の hwnd (1 以上)。その窓と、その窓に属する窓 (ダイアログ、メニューなど) だけに限る。process も合うこと", "備考": "省略可。入力の届く先をこのアプリの窓に限る。マウスは点の下の窓、キーと文字は前面の窓、修飾キーつきのクリックは両方を、送る前に見る。違えばその入力を送らずに 7 (foreground_guard、reason は target_mismatch、error.detail に window と target。マウスなら point も)。入力でない操作 (focus、close、screenshot、待ちなど) には掛からず、入力の操作が無い操作列に書くと 3。省略すると、許可された窓ならどれにも送る。一手ずつは --target と --target-hwnd" }
         },
         "coordinates": "物理ピクセルのスクリーン座標 (仮想デスクトップ。スクリーンショットと同じ)",
         "unknown_fields": "拒否する",
@@ -3043,9 +3120,21 @@ mod tests {
     /// 取り違えではない usage の誤りは、既定の hint のまま (D-086)
     #[test]
     fn usage_error_keeps_default_hint_otherwise() {
-        let cases: [&[&str]; 4] = [
-            // 座標の操作
-            &["click", "1", "2", "--window", "notepad.exe"],
+        let cases: [&[&str]; 5] = [
+            // 座標の操作で --window なし
+            &["click", "1"],
+            // 入力の操作で --shot があり、欠けているのは --target
+            &[
+                "click",
+                "1",
+                "2",
+                "--shot",
+                "a.png",
+                "--window",
+                "notepad.exe",
+                "--target-hwnd",
+                "5",
+            ],
             // --window なし
             &["close", "notepad.exe"],
             // サブコマンドが別
@@ -3069,6 +3158,147 @@ mod tests {
             assert_eq!(err.kind, ErrorKind::Usage, "{args:?}");
             assert_eq!(err.hint, None, "{args:?}");
             assert_eq!(err.hint(), ErrorKind::Usage.hint(), "{args:?}");
+        }
+    }
+
+    /// 入力の操作に --shot なしで --window を付けた usage の誤りは、届く先を限るのは --target だと伝える (D-226)
+    #[test]
+    fn usage_error_hints_target_for_input_window() {
+        let cases: [&[&str]; 9] = [
+            &["click", "1", "2", "--window", "notepad.exe"],
+            &["double-click", "1", "2", "--window=notepad.exe"],
+            &["drag", "1", "2", "3", "4", "--window", "notepad.exe"],
+            &["move", "1", "2", "--window", "notepad.exe"],
+            &["scroll", "1", "--window", "notepad.exe"],
+            &["type", "a", "--window-title", "x"],
+            &["key", "enter", "--window-hwnd=5"],
+            &["--config", "cfg.toml", "key", "enter", "--window", "a.exe"],
+            // --shot-on-error は --shot ではない
+            &["click", "1", "2", "--window", "a.exe", "--shot-on-error"],
+        ];
+        for args in cases {
+            let v = usage_error_for(args).to_json();
+            assert_eq!(v["error"]["code"], "usage", "{args:?}");
+            assert_eq!(v["error"]["hint"], INPUT_WINDOW_HINT, "{args:?}");
+        }
+        assert!(INPUT_WINDOW_HINT.contains("--target ") && INPUT_WINDOW_HINT.contains("--shot"));
+        // --shot= の形も --shot と数える
+        let e = usage_error_for(&[
+            "click",
+            "1",
+            "2",
+            "--shot=a.png",
+            "--window=a.exe",
+            "--target-hwnd=5",
+        ]);
+        assert_eq!(e.hint, None);
+    }
+
+    /// 入力の操作の名前の一覧は、clap の定義 (`--target` を持つサブコマンド) の写し (D-226)
+    #[test]
+    fn input_window_hint_targets_match_clap_definition() {
+        let cmd = Cli::command();
+        let mut targets: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|c| c.get_arguments().any(|a| a.get_id() == "target"))
+            .map(|c| {
+                assert!(
+                    c.get_arguments().any(|a| a.get_id() == "window"),
+                    "{} に --window が無い",
+                    c.get_name()
+                );
+                assert_eq!(
+                    c.get_all_aliases().count(),
+                    0,
+                    "{} に別名が足された。INPUT_WINDOW_TARGETS にも足す",
+                    c.get_name()
+                );
+                c.get_name()
+            })
+            .collect();
+        targets.sort_unstable();
+        let mut expected = INPUT_WINDOW_TARGETS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(targets, expected);
+    }
+
+    /// 一手ずつの入力の操作の --target / --target-hwnd は、操作列の最上位の target に写る (D-226)
+    #[test]
+    fn cli_target_flags_map_to_script_target() {
+        let cases: [&[&str]; 7] = [
+            &["click", "1", "2"],
+            &["double-click", "1", "2"],
+            &["drag", "1", "2", "3", "4"],
+            &["move", "1", "2"],
+            &["scroll", "1"],
+            &["type", "a"],
+            &["key", "enter"],
+        ];
+        assert_eq!(
+            cases.map(|c| c[0]),
+            INPUT_WINDOW_TARGETS,
+            "入力の操作を全部撃つ"
+        );
+        let script = |base: &[&str], extra: &[&str]| {
+            let args = [base, extra].concat();
+            step_script(&parse(&args).command.unwrap(), &mut "".as_bytes()).unwrap()
+        };
+        let want = |hwnd| {
+            Some(InputTarget {
+                process: "notepad.exe".into(),
+                hwnd,
+            })
+        };
+        for base in cases {
+            let plain = script(base, &[]);
+            assert_eq!(plain.target, None, "{base:?}");
+            assert!(plain.actions[0].kind().is_input(), "{base:?}");
+            let s = script(base, &["--target", "notepad.exe"]);
+            assert_eq!(s.target, want(None), "{base:?}");
+            assert_eq!(s.actions, plain.actions, "{base:?}");
+            let s = script(base, &["--target", "notepad.exe", "--target-hwnd", "5"]);
+            assert_eq!(s.target, want(Some(5)), "{base:?}");
+            // 撮る対象とは別の指定
+            let shot = [
+                "--shot",
+                "a.png",
+                "--window",
+                "other.exe",
+                "--window-hwnd",
+                "7",
+            ];
+            let with = script(base, &[&shot[..], &["--target", "notepad.exe"]].concat());
+            assert_eq!(with.target, want(None), "{base:?}");
+            assert_eq!(with.actions, script(base, &shot).actions, "{base:?}");
+            match with.actions.last().unwrap() {
+                Action::Screenshot {
+                    window: Some(w), ..
+                } => {
+                    assert_eq!((w.process.as_str(), w.hwnd), ("other.exe", Some(7)));
+                }
+                other => panic!("{other:?}"),
+            }
+            for bad in [
+                &["--target-hwnd", "5"][..],
+                &["--target", "notepad.exe", "--target-hwnd", "0"][..],
+            ] {
+                let args = [base, bad].concat();
+                assert_eq!(usage_error_for(&args).kind.exit_code(), 2, "{args:?}");
+            }
+        }
+        // 入力でない操作は --target を持たない
+        for args in [
+            &["focus", "notepad.exe", "--target", "notepad.exe"][..],
+            &["clipboard", "a", "--target", "notepad.exe"][..],
+        ] {
+            let e = Cli::try_parse_from(std::iter::once("ai-cu").chain(args.iter().copied()))
+                .unwrap_err();
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{args:?}"
+            );
+            assert_eq!(usage_error_for(args).kind.exit_code(), 2, "{args:?}");
         }
     }
 
@@ -7611,18 +7841,26 @@ mod tests {
         assert!(images.written.is_empty(), "撮っていない");
     }
 
-    /// schema の top_level に on_error がある (D-158)
+    /// schema の top_level に on_error (D-158) と target (D-226) がある
     #[test]
-    fn schema_top_level_lists_on_error() {
+    fn schema_top_level_lists_on_error_and_target() {
         let s = schema();
         let top = s["top_level"].as_object().unwrap();
         assert_eq!(
             top.keys().map(String::as_str).collect::<Vec<_>>(),
-            vec!["actions", "on_error", "version"]
+            vec!["actions", "on_error", "target", "version"]
         );
         let oe = &top["on_error"];
         assert!(oe["screenshot"].as_str().unwrap().contains("path"), "{oe}");
         assert!(oe["備考"].as_str().unwrap().contains("error_shot"), "{oe}");
+        let target = &top["target"];
+        assert!(target["process"].is_string(), "{target}");
+        assert!(target["hwnd"].is_string(), "{target}");
+        let note = target["備考"].as_str().unwrap();
+        assert!(
+            note.contains(crate::error::reason::TARGET_MISMATCH),
+            "{note}"
+        );
     }
 
     /// dry-run は on_error の撮影の拒否を issues に出し (action_index は無し、文の頭は ON_ERROR_PREFIX)、
