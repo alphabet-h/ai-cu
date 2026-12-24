@@ -1051,6 +1051,7 @@ fn script(actions: Vec<Action>) -> Script {
         version: 1,
         actions,
         on_error: None,
+        target: None,
     }
 }
 

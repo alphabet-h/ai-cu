@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 
+use crate::config::normalize_process;
 use crate::device::{
     BackendError, ClipboardSet, Clock, CoverTraits, Desktop, HelperOutcome, Image, Indicator,
     InputDesktop, InputEvent, InputLock, InputSink, ShowCmd, StackWindow, TopWindow, WindowInfo,
@@ -22,7 +23,9 @@ use crate::plan::{
     WAIT_SCREEN_POLL_MS,
 };
 use crate::policy::Policy;
-use crate::script::{Button, ElementFilter, RESIZE_MAX, ResizeArea, Script, Settle, WindowTarget};
+use crate::script::{
+    Button, ElementFilter, InputTarget, RESIZE_MAX, ResizeArea, Script, Settle, WindowTarget,
+};
 use crate::validate::validate;
 
 /// フォアグラウンドガードの次の手 (マウス): 何も送っていない
@@ -93,8 +96,7 @@ fn occluding_window(
         for x in axis(x0, x1) {
             let p = Point::new(x as i32, y as i32);
             if let Some(w) = desktop.window_at(p)?
-                && w.hwnd != target.hwnd
-                && desktop.owner_root(w.hwnd) != target.hwnd
+                && !same_or_owned(desktop, w.hwnd, target.hwnd)
                 && !same_app_popup(desktop, &w, target)
             {
                 return Ok(Some((w, p)));
@@ -133,24 +135,45 @@ fn occlusion_sample(rect: &Rect, region: Option<&Rect>) -> Option<Rect> {
 /// ウィンドウでない主窓、透ける窓 (下の別の窓が写りうる) は数える。スレッドか性質が読めなければ数える (断る向き)。
 /// 設定 (deny) は見ない: deny の窓は、この後に必ず通る機密の判定 (D-077) が断る
 fn same_app_popup(desktop: &dyn Desktop, w: &WindowInfo, target: &WindowInfo) -> bool {
-    if w.pid != target.pid {
-        return false;
-    }
+    w.pid == target.pid && same_thread_popup(desktop, w.hwnd, target.hwnd)
+}
+
+/// 窓 `w_hwnd` が、窓 `target_hwnd` と同じスレッドが作った、題名が無いかツールウィンドウの透けない窓 (メニュー、
+/// ツールチップ) か。スレッドか性質が読めなければ偽 (断る向き)。撮影の隠れ (`same_app_popup`。D-142) と
+/// 入力の届く先 (`target_admits`。D-226) が共有する
+fn same_thread_popup(desktop: &dyn Desktop, w_hwnd: usize, target_hwnd: usize) -> bool {
     let same_thread = match (
-        desktop.window_thread(w.hwnd),
-        desktop.window_thread(target.hwnd),
+        desktop.window_thread(w_hwnd),
+        desktop.window_thread(target_hwnd),
     ) {
         (Some(a), Some(b)) => a == b,
         _ => false,
     };
     same_thread
         && matches!(
-            desktop.cover_traits(w.hwnd),
+            desktop.cover_traits(w_hwnd),
             Some(CoverTraits {
                 plain_top: false,
                 see_through: false
             })
         )
+}
+
+/// 窓 `w_hwnd` が、窓 `target_hwnd` 自身か、所有の根がその窓 (ダイアログなど) か。撮影の隠れ (D-053 の追記) と
+/// 入力の届く先 (D-226) が共有する
+fn same_or_owned(desktop: &dyn Desktop, w_hwnd: usize, target_hwnd: usize) -> bool {
+    w_hwnd == target_hwnd || desktop.owner_root(w_hwnd) == target_hwnd
+}
+
+/// 入力の届く先の窓 `w` が、操作列の `target` に合うか (D-226)。実行ファイル名が合い (読めない窓 (空) は合わない)、
+/// hwnd の指定があれば、その窓か、その窓に属する窓 (所有の根がその窓、または同じスレッドのメニューの類) であること
+fn target_admits(desktop: &dyn Desktop, t: &InputTarget, w: &WindowInfo) -> bool {
+    normalize_process(&w.process) == normalize_process(&t.process)
+        && t.hwnd.is_none_or(|h| {
+            usize::try_from(h).is_ok_and(|h| {
+                same_or_owned(desktop, w.hwnd, h) || same_thread_popup(desktop, w.hwnd, h)
+            })
+        })
 }
 
 /// 待ちの途中で停止要因を確かめる間隔
@@ -1226,10 +1249,16 @@ fn target_changed(now: &WindowInfo, pinned_pid: u32, held: bool, surface: Surfac
 }
 
 /// ボタンを押したままのマウスの束がガードの 7 で断られたら、次の手をドラッグの途中の文に置き換える (D-132)。
-/// 個々の hint の次の手 (focus して rect の中の点を使う、など) は途中の drag に合わない。判定と `reason`、`detail` は変えない
+/// 個々の hint の次の手 (focus して rect の中の点を使う、など) は途中の drag に合わない。判定と `reason`、`detail` は変えない。
+/// `target` と違う窓 (`target_mismatch`) は許可済みなので、許可の話をしない target 用の途中の文にする (D-226)
 fn mid_drag_hint(e: AppError, mid_drag: bool, target: &Target, surface: Surface) -> AppError {
     if mid_drag && matches!(target, Target::Mouse { .. }) && e.kind == ErrorKind::ForegroundGuard {
-        e.with_hint(hint(Hint::DragGuardMidway, surface))
+        let kind = if e.reason == Some(reason::TARGET_MISMATCH) {
+            Hint::DragTargetMidway
+        } else {
+            Hint::DragGuardMidway
+        };
+        e.with_hint(hint(kind, surface))
     } else {
         e
     }
@@ -1244,8 +1273,8 @@ fn mid_drag_hint(e: AppError, mid_drag: bool, target: &Target, surface: Surface)
 /// `error.detail` に `point` があり `window.hwnd` が数で読める、前面 `fg` がこの実行の focus の窓
 /// (`focused` のどれかの hwnd。既に前面だった focus も含む)、断られた窓が前面と違う。
 /// 「点の下の窓の 7 か」は `error.detail` の形 (point があり window.hwnd が数) で読む。これは `Executor::guard` の
-/// 点の下の窓の判定 (`check_window`) の枝だけが出す形で、他の枝 (画面の外・モニターの隙間・ClipCursor の外・
-/// 点の下に窓が無い) は window が null、設定の点 (`check_point`) は 4 で detail が無く、修飾キーつきのクリックの
+/// 点の下の窓の判定 (`check_window` と、その後の `check_target`。D-226) の枝だけが出す形で、
+/// 他の枝 (画面の外・モニターの隙間・ClipCursor の外・点の下に窓が無い) は window が null、設定の点 (`check_point`) は 4 で detail が無く、修飾キーつきのクリックの
 /// 前面のガードは point が無い。この形を判定の約束にする (D-175。ガードの全部の枝の出力をテストで固定する)
 fn focus_transient(
     e: &AppError,
@@ -1882,6 +1911,8 @@ struct Cleanup {
 
 struct Ctx<'h> {
     screen: Rect,
+    /// 入力の届く先の指定 (操作列の `target`。D-226)。None なら見ない
+    target: Option<&'h InputTarget>,
     start_ms: u64,
     self_elevated: bool,
     /// 届く先がこのハンドルのウィンドウなら送らない (ai-cu 自身の端末。D-045)
@@ -2174,6 +2205,7 @@ impl Executor<'_> {
                     let r = self.execute_checked(
                         screen,
                         &v,
+                        script.target.as_ref(),
                         opts,
                         true,
                         waited,
@@ -2188,7 +2220,16 @@ impl Executor<'_> {
                 Err(e) => Err(e),
             }
         } else {
-            self.execute_checked(screen, &v, opts, false, false, &mut state, &mut cleanup)
+            self.execute_checked(
+                screen,
+                &v,
+                script.target.as_ref(),
+                opts,
+                false,
+                false,
+                &mut state,
+                &mut cleanup,
+            )
         };
         // 止められた実行の後は枠を残さない。枠を出していない実行 (読み取りの wait_for、画面を変えない run、錠の待ちの 6) でも、
         // 前の呼び出しが残した自分の枠を消す (次の入力が予告と人の入力の判定を省かないように。D-093、D-107、D-113)。
@@ -2237,8 +2278,8 @@ impl Executor<'_> {
     }
 
     /// `execute_on` の本体 (検証の後、錠を取った後): 操作の前の判定、枠と予告の間、操作の実行、押したままを離す、
-    /// 枠を解く。`changes_screen` は画面を変える操作を含むか (`execute_on` が検証の直後に決める)、`waited` は錠を
-    /// 待ったか (待った実行は予告の間を縮めない。D-113)。枠を出して自分で解いたら `cleanup.frame_released` を、
+    /// 枠を解く。`target` は操作列の届く先の指定 (D-226)、`changes_screen` は画面を変える操作を含むか
+    /// (`execute_on` が検証の直後に決める)、`waited` は錠を待ったか (待った実行は予告の間を縮めない。D-113)。枠を出して自分で解いたら `cleanup.frame_released` を、
     /// 操作に入った後に止められて終わったら (on_error の 1 枚の撮影の停止を含む。D-158) `cleanup.stopped_after` を真にする。
     /// `state` は `execute_on` が持ち越しを取り込んで渡し、終わりに書き戻す (どの出口でも通すため。D-186)
     #[allow(clippy::too_many_arguments)]
@@ -2246,6 +2287,7 @@ impl Executor<'_> {
         &mut self,
         screen: Rect,
         v: &crate::validate::Validation,
+        target: Option<&InputTarget>,
         opts: &ExecOptions<'_>,
         changes_screen: bool,
         waited: bool,
@@ -2340,6 +2382,7 @@ impl Executor<'_> {
         // 時間の上限 (`limits.max_duration_ms`) と結果の `elapsed_ms` は予告の間の後から数える (D-093)
         let mut ctx = Ctx {
             screen,
+            target,
             start_ms: self.clock.now_ms(),
             self_elevated: self.desktop.self_elevated(),
             self_hwnd: self_window.map(|w| w.hwnd),
@@ -3164,7 +3207,8 @@ impl Executor<'_> {
     /// フォアグラウンドガード (D-020、D-033)。送る直前に、届く先のウィンドウを取り直して確かめる。
     /// キーの束なら、確かめた前面の窓を返す (パスワード欄の判定の detail と、前面が変わったかの比較に使う。D-090)。
     /// マウスは `None`。マウスの点ごとの順は、仮想画面の外 → モニターの隙間 (`off_monitor`) → カーソルの動く範囲
-    /// (ClipCursor) の外 (`cursor_clipped`) → 設定の点 → 点の下の窓 (D-151)
+    /// (ClipCursor) の外 (`cursor_clipped`) → 設定の点 → 点の下の窓 (D-151)。窓の判定は、マウスもキーも、
+    /// 許可の判定 (`check_window`) → 操作列の `target` との一致 (`check_target`。D-226) の順
     fn guard(&self, target: &Target, ctx: &Ctx<'_>) -> Result<Option<WindowInfo>, AppError> {
         match target {
             Target::Mouse { points } => {
@@ -3232,6 +3276,7 @@ impl Executor<'_> {
                         })?;
                     // 断ったウィンドウの detail に、届く先を決めた点を足す
                     self.check_window(&w, ctx, "座標の下", Hint::MouseGuard)
+                        .and_then(|()| self.check_target(&w, ctx, "座標の下"))
                         .map_err(|mut e| {
                             if let Some(d) = e.detail.as_deref_mut() {
                                 d["point"] = point;
@@ -3249,7 +3294,8 @@ impl Executor<'_> {
                         AppError::new(ErrorKind::ForegroundGuard, "前面のウィンドウが無い")
                             .with_detail(serde_json::json!({ "window": null }))
                     })?;
-                self.check_window(&w, ctx, "前面", Hint::KeyboardGuard)?;
+                self.check_window(&w, ctx, "前面", Hint::KeyboardGuard)
+                    .and_then(|()| self.check_target(&w, ctx, "前面"))?;
                 return Ok(Some(w));
             }
         }
@@ -4705,6 +4751,31 @@ impl Executor<'_> {
     ) -> Result<(), AppError> {
         self.judge_window(w, ctx, place, situation)
             .map_err(|e| e.with_detail(serde_json::json!({ "window": window_detail(w) })))
+    }
+
+    /// 届く先の窓が操作列の `target` に合うか (D-226)。許可の判定 (`check_window`) の後に呼ぶ。target が無ければ通す。
+    /// 合わなければ 7 (`target_mismatch`)。`detail` は `check_window` と同じ形に target を足す (題名は入れない。D-065)
+    fn check_target(&self, w: &WindowInfo, ctx: &Ctx<'_>, place: &str) -> Result<(), AppError> {
+        let Some(t) = ctx.target else {
+            return Ok(());
+        };
+        if target_admits(self.desktop, t, w) {
+            return Ok(());
+        }
+        Err(AppError::new(
+            ErrorKind::ForegroundGuard,
+            format!(
+                "{place}のウィンドウ (process={:?}, class={:?}, pid={}) が target (process={:?}{}) と違うので送らない",
+                w.process,
+                w.class,
+                w.pid,
+                t.process,
+                hwnd_shown(t.hwnd)
+            ),
+        )
+        .with_reason(reason::TARGET_MISMATCH)
+        .with_hint(hint(Hint::TargetMismatch, ctx.surface))
+        .with_detail(serde_json::json!({ "window": window_detail(w), "target": t })))
     }
 
     /// 窓の判定 (自由関数の `judge_window`) に、この実行の `Ctx` から作った材料を渡す
@@ -10245,57 +10316,67 @@ mod tests {
         assert_eq!(w.now_ms - base, 2 * STOP_POLL_MS);
     }
 
-    /// 本物のガード (`batch_guard`) の断りの枝の出力を `focus_transient` に通し、点の下の窓の判定 (`check_window`) の
-    /// 枝でだけ真になることを確かめる (判定の約束の形を固定する。D-175)。前面は focus の窓 (メモ帳) という条件
+    /// 本物のガード (`batch_guard`) の断りの枝の出力を `focus_transient` に通し、点の下の窓の判定 (`check_window` と
+    /// `check_target`。D-226) の枝でだけ真になることを確かめる (判定の約束の形を固定する。D-175)。
+    /// 前面は focus の窓 (メモ帳) という条件
     #[test]
     fn focus_transient_matches_only_point_window_branch_of_real_guard() {
         let np = top(0x20, "Notepad.exe", "a.txt - メモ帳").info;
         let focused = [FocusInfo::new(0, &np, None, false)];
+        let guard_err_to = |w: World,
+                            p: &Policy,
+                            host_pids: &[u32],
+                            at: Point,
+                            events: &[InputEvent],
+                            input_target: Option<&InputTarget>| {
+            let world = w.shared();
+            let mut sink = MockSink(world.clone());
+            let desktop = MockDesktop(world.clone());
+            let mut clock = MockClock(world.clone());
+            let mut images = MemoryImages::default();
+            let mut stops = StopSet::new();
+            let mut indicator = MockIndicator(world.clone());
+            let mut input_lock = MockInputLock(world.clone());
+            let ex = Executor {
+                policy: p,
+                sink: &mut sink,
+                desktop: &desktop,
+                clock: &mut clock,
+                stops: &mut stops,
+                images: &mut images,
+                indicator: &mut indicator,
+                input_lock: &mut input_lock,
+                carry: None,
+            };
+            let ctx = Ctx {
+                screen: world.borrow().screen,
+                target: input_target,
+                start_ms: 0,
+                self_elevated: false,
+                self_hwnd: None,
+                host_pids,
+                surface: Surface::Cli,
+                executed: 0,
+                partial: false,
+                batches_sent: 0,
+                hold_click: false,
+                shots: Vec::new(),
+                focused: focused.to_vec(),
+                closed: Vec::new(),
+                waited: Vec::new(),
+                resized: Vec::new(),
+                minimized: Vec::new(),
+                restored: Vec::new(),
+                clipboard: Vec::new(),
+                trace_chars_left: MAX_TRACE_CHARS,
+                trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
+            };
+            let target = Target::Mouse { points: vec![at] };
+            ex.batch_guard(&target, events, false, &ctx).unwrap_err()
+        };
         let guard_err =
             |w: World, p: &Policy, host_pids: &[u32], at: Point, events: &[InputEvent]| {
-                let world = w.shared();
-                let mut sink = MockSink(world.clone());
-                let desktop = MockDesktop(world.clone());
-                let mut clock = MockClock(world.clone());
-                let mut images = MemoryImages::default();
-                let mut stops = StopSet::new();
-                let mut indicator = MockIndicator(world.clone());
-                let mut input_lock = MockInputLock(world.clone());
-                let ex = Executor {
-                    policy: p,
-                    sink: &mut sink,
-                    desktop: &desktop,
-                    clock: &mut clock,
-                    stops: &mut stops,
-                    images: &mut images,
-                    indicator: &mut indicator,
-                    input_lock: &mut input_lock,
-                    carry: None,
-                };
-                let ctx = Ctx {
-                    screen: world.borrow().screen,
-                    start_ms: 0,
-                    self_elevated: false,
-                    self_hwnd: None,
-                    host_pids,
-                    surface: Surface::Cli,
-                    executed: 0,
-                    partial: false,
-                    batches_sent: 0,
-                    hold_click: false,
-                    shots: Vec::new(),
-                    focused: focused.to_vec(),
-                    closed: Vec::new(),
-                    waited: Vec::new(),
-                    resized: Vec::new(),
-                    minimized: Vec::new(),
-                    restored: Vec::new(),
-                    clipboard: Vec::new(),
-                    trace_chars_left: MAX_TRACE_CHARS,
-                    trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
-                };
-                let target = Target::Mouse { points: vec![at] };
-                ex.batch_guard(&target, events, false, &ctx).unwrap_err()
+                guard_err_to(w, p, host_pids, at, events, None)
             };
         let base = || {
             let mut w = World::new();
@@ -10375,6 +10456,26 @@ mod tests {
             guard_err(w, &p, &[], at, &ctrl_click),
             false,
         ));
+        // target (D-226) の枝: 点の下の窓が許可済みの別のアプリなら真、修飾キーの前面のガードなら偽
+        let all_allowed = policy(ENABLED);
+        let to_notepad = InputTarget {
+            process: "notepad.exe".into(),
+            hwnd: None,
+        };
+        let mut w = base();
+        w.windows_at = vec![(NOTEPAD_RECT, chrome())];
+        cases.push((
+            "target と違う点の下の窓",
+            guard_err_to(w, &all_allowed, &[], at, &click, Some(&to_notepad)),
+            true,
+        ));
+        let mut w = base();
+        w.foreground = Some(chrome());
+        cases.push((
+            "target と違う前面 (修飾キー)",
+            guard_err_to(w, &all_allowed, &[], at, &ctrl_click, Some(&to_notepad)),
+            false,
+        ));
         for (why, e, want) in &cases {
             assert_eq!(
                 focus_transient(e, Some(&np), &focused, false),
@@ -10428,6 +10529,14 @@ mod tests {
             "{:?}",
             cases[7].1.detail
         );
+        for i in [8, 9] {
+            assert_eq!(
+                cases[i].1.reason,
+                Some(reason::TARGET_MISMATCH),
+                "{}",
+                cases[i].1
+            );
+        }
     }
 
     /// 純粋な関数の表: 条件が 1 つでも欠ければ偽、全部そろって真
@@ -13044,6 +13153,21 @@ mod tests {
         }
     }
 
+    /// 途中の `target_mismatch` だけが target 用の途中の文になる (D-226)
+    #[test]
+    fn mid_drag_hint_uses_target_text_for_target_mismatch() {
+        let mouse = Target::Mouse { points: vec![] };
+        for surface in [Surface::Cli, Surface::Mcp] {
+            let e = AppError::new(ErrorKind::ForegroundGuard, "target と違う")
+                .with_reason(reason::TARGET_MISMATCH);
+            let e = mid_drag_hint(e, true, &mouse, surface);
+            assert_eq!(
+                e.hint.as_deref(),
+                Some(hint(Hint::DragTargetMidway, surface))
+            );
+        }
+    }
+
     #[test]
     fn mid_drag_hint_leaves_keyboard_and_policy_denied_alone() {
         let mouse = Target::Mouse { points: vec![] };
@@ -13498,6 +13622,7 @@ mod tests {
         };
         let ctx = Ctx {
             screen: world.borrow().screen,
+            target: None,
             start_ms: 0,
             self_elevated: false,
             self_hwnd: None,
@@ -16520,6 +16645,7 @@ mod tests {
         };
         let mut ctx = Ctx {
             screen: world.borrow().screen,
+            target: None,
             start_ms: 0,
             self_elevated: false,
             self_hwnd: None,
@@ -20208,6 +20334,7 @@ mod tests {
             .execute_checked(
                 screen,
                 &v,
+                None,
                 &opts(None, &[], Surface::Cli),
                 true,
                 false,
@@ -20631,5 +20758,286 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert!(json.get("error_shot").is_none(), "{json}");
         assert!(images.written.is_empty());
+    }
+
+    // ---- 入力の届く先を 1 つのアプリに限る指定 (target。D-226) ----
+
+    /// 操作列に target を足した形。`target` は最上位の target の JSON
+    fn script_to(target: &str, actions: &str) -> Script {
+        Script::from_json(&format!(
+            "{{\"version\":1,\"actions\":[{actions}],\"target\":{target}}}"
+        ))
+        .unwrap()
+    }
+
+    const TO_NOTEPAD: &str = r#"{"process":"notepad.exe"}"#;
+
+    /// 前面も点の下も同じ窓 `at` の世界
+    fn everywhere(at: &WindowInfo) -> Rc<RefCell<World>> {
+        let mut w = World::new();
+        w.foreground = Some(at.clone());
+        w.default_window = Some(at.clone());
+        w.shared()
+    }
+
+    /// 許可済みの別のアプリ (と、名前の読めない窓) に届く入力は、キーもマウスも送らずに 7 (target_mismatch)。
+    /// target を外すか、合う target (大文字、`.exe` なし) なら同じ世界で送る。許可の判定が先に断らないよう、
+    /// processes の allow と deny が無い方針で撃つ
+    #[test]
+    fn target_mismatch_sends_nothing_for_keys_and_mouse() {
+        let p = policy(ENABLED);
+        let unnamed = other("", 0x12, 3);
+        for (json, point) in [
+            (r#"{"type":"type","text":"a"}"#, None),
+            (r#"{"type":"key","keys":"a"}"#, None),
+            (r#"{"type":"click","x":10,"y":20}"#, Some((10, 20))),
+            (r#"{"type":"double_click","x":10,"y":20}"#, Some((10, 20))),
+            (r#"{"type":"move","x":10,"y":20}"#, Some((10, 20))),
+            (
+                r#"{"type":"scroll","x":10,"y":20,"clicks":-1}"#,
+                Some((10, 20)),
+            ),
+        ] {
+            for at in [&chrome(), &unnamed] {
+                let world = everywhere(at);
+                let (r, _) = exec(
+                    &world,
+                    &p,
+                    &mut StopSet::new(),
+                    &script_to(TO_NOTEPAD, json),
+                );
+                let e = r.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{json}: {e}");
+                assert_eq!(e.reason, Some(reason::TARGET_MISMATCH), "{json}: {e}");
+                assert_eq!(e.action_index, Some(0), "{json}");
+                assert_eq!(
+                    e.hint.as_deref(),
+                    Some(hint(Hint::TargetMismatch, Surface::Cli)),
+                    "{json}"
+                );
+                let d = detail(&e);
+                assert_eq!(d["window"]["process"], at.process.as_str(), "{json}: {d}");
+                assert_eq!(
+                    d["target"],
+                    serde_json::json!({ "process": "notepad.exe" }),
+                    "{json}: {d}"
+                );
+                assert_eq!(
+                    d.get("point").cloned(),
+                    point.map(|(x, y)| serde_json::json!({ "x": x, "y": y })),
+                    "{json}: {d}"
+                );
+                assert_no_title(&e);
+                assert_eq!(progress(&e)["partial"], false, "{json}");
+                assert!(world.borrow().sent.is_empty(), "{json}");
+                // target が無ければ今までどおり送る
+                let world = everywhere(at);
+                let (r, _) = exec(&world, &p, &mut StopSet::new(), &script(json));
+                r.unwrap();
+                assert!(!world.borrow().sent.is_empty(), "{json}");
+            }
+            let world = everywhere(&chrome());
+            let (r, _) = exec(
+                &world,
+                &p,
+                &mut StopSet::new(),
+                &script_to(r#"{"process":"CHROME"}"#, json),
+            );
+            r.unwrap();
+            assert!(!world.borrow().sent.is_empty(), "{json}");
+        }
+    }
+
+    /// type の途中で前面が許可済みの別のアプリに変われば、残りを送らずに 7 (target_mismatch)、partial は真。
+    /// 同じ名前の別プロセスへの移りは target に合うので、今までどおり target_changed (D-100)
+    #[test]
+    fn target_mismatch_midway_through_type_reports_partial() {
+        for (next, want) in [
+            (
+                other("notepad.exe", 0x3000, 77),
+                (reason::TARGET_MISMATCH, Hint::TargetMismatch),
+            ),
+            (
+                other("target.exe", 0x3000, 77),
+                (reason::TARGET_CHANGED, Hint::TargetChanged),
+            ),
+        ] {
+            let world = World::new().shared();
+            world.borrow_mut().foreground_after_sends.push((0, next));
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script_to(
+                    r#"{"process":"target.exe"}"#,
+                    r#"{"type":"type","text":"abc","interval_ms":0}"#,
+                ),
+            );
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+            assert_eq!(e.reason, Some(want.0), "{e}");
+            let h = e.hint.as_deref().unwrap();
+            assert!(h.contains("partial=true"), "{h}");
+            assert!(h.ends_with(hint(want.1, Surface::Cli)), "{h}");
+            assert_eq!(detail(&e)["window"]["pid"], 77);
+            assert_eq!(progress(&e)["partial"], true);
+            assert_eq!(world.borrow().sent.len(), 1, "残りは送らない");
+        }
+    }
+
+    /// hwnd の指定は、その窓、所有されたダイアログ、同じスレッドのメニューを通し、同じアプリの別の主窓、別スレッドの
+    /// 題名なしの窓、透ける窓、process の違う窓を断る。キー (前面) でもマウス (点の下) でも同じ
+    #[test]
+    fn target_hwnd_admits_window_its_dialogs_and_popups_only() {
+        let np = |hwnd: usize| {
+            let mut w = window("Notepad.exe", "Notepad");
+            w.hwnd = hwnd;
+            w
+        };
+        let mut chrome_same_hwnd = chrome();
+        chrome_same_hwnd.hwnd = 0x20;
+        for (why, at, admitted) in [
+            ("その窓", np(0x20), true),
+            ("所有されたダイアログ", np(0x21), true),
+            ("同じスレッドのメニュー", np(0x22), true),
+            ("同じスレッドの別の主窓", np(0x23), false),
+            ("別スレッドの題名なしの窓", np(0x24), false),
+            ("同じスレッドの透ける窓", np(0x25), false),
+            ("process が違う", chrome_same_hwnd, false),
+        ] {
+            for json in [
+                r#"{"type":"key","keys":"a"}"#,
+                r#"{"type":"click","x":10,"y":10}"#,
+            ] {
+                let world = everywhere(&at);
+                {
+                    let mut w = world.borrow_mut();
+                    w.owners = vec![(0x21, 0x20)];
+                    // ダイアログは別スレッドにし、所有の根の枝だけで通ることを見る
+                    w.threads = vec![
+                        (0x20, 7),
+                        (0x21, 8),
+                        (0x22, 7),
+                        (0x23, 7),
+                        (0x24, 8),
+                        (0x25, 7),
+                    ];
+                    w.cover_traits = vec![
+                        (0x20, traits(true, false)),
+                        (0x21, traits(true, false)),
+                        (0x22, traits(false, false)),
+                        (0x23, traits(true, false)),
+                        (0x24, traits(false, false)),
+                        (0x25, traits(false, true)),
+                    ];
+                }
+                let (r, _) = exec(
+                    &world,
+                    &policy(ENABLED),
+                    &mut StopSet::new(),
+                    &script_to(r#"{"process":"notepad.exe","hwnd":32}"#, json),
+                );
+                if admitted {
+                    r.unwrap_or_else(|e| panic!("{why} {json}: {e}"));
+                    assert!(!world.borrow().sent.is_empty(), "{why} {json}");
+                } else {
+                    let e = r.err().unwrap_or_else(|| panic!("{why} {json}: 送った"));
+                    assert_eq!(e.reason, Some(reason::TARGET_MISMATCH), "{why}: {e}");
+                    assert!(e.message.contains("hwnd=0x20"), "{}", e.message);
+                    assert_eq!(detail(&e)["target"]["hwnd"], 32, "{why}");
+                    assert!(world.borrow().sent.is_empty(), "{why} {json}");
+                }
+            }
+        }
+    }
+
+    /// focus の直後、点の下に許可済みの前の前面が 200 ms 残る: target があれば待って解き直し、1 回だけ送る。
+    /// 無ければ待たずに前の前面へ送る (D-175 の限界。今の動きを固定する)
+    #[test]
+    fn target_mismatch_after_focus_waits_out_transient() {
+        let base = after_focus_ms(focus_cover_world());
+        let p = policy(&format!(
+            "{ENABLED}[allow]\nprocesses=[\"notepad\", \"chrome\"]\n"
+        ));
+        for (s, targeted) in [
+            (script_to(TO_NOTEPAD, FOCUS_CLICK), true),
+            (script(FOCUS_CLICK), false),
+        ] {
+            let mut w = focus_cover_world();
+            w.windows_at_until_ms = Some(base + 200);
+            let world = w.shared();
+            let (r, _) = exec(&world, &p, &mut StopSet::new(), &s);
+            assert_eq!(r.unwrap().executed, 2);
+            let w = world.borrow();
+            assert_eq!(w.sent.len(), 1, "{:?}", w.sent);
+            assert!(is_click(&w.sent[0]), "{:?}", w.sent);
+            let waited = w.sent_at_ms[0] - base;
+            if targeted {
+                assert!((200..OCCLUDED_GRACE_MS).contains(&waited), "{waited}");
+            } else {
+                assert_eq!(waited, 0, "target が無ければ待たない");
+            }
+        }
+    }
+
+    /// 修飾キーつきのクリックは、点の下が target に合っても、前面が別のアプリなら送らずに 7 (point は無い)。
+    /// 前面が合って点の下が違うときも 7 (point つき)
+    #[test]
+    fn modified_click_checks_target_on_foreground_too() {
+        let np = other("notepad.exe", 0x20, 9);
+        for (foreground, under, has_point) in [(chrome(), np.clone(), false), (np, chrome(), true)]
+        {
+            let mut w = World::new();
+            w.foreground = Some(foreground);
+            w.default_window = Some(under);
+            let world = w.shared();
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script_to(
+                    TO_NOTEPAD,
+                    r#"{"type":"click","x":10,"y":10,"modifiers":["ctrl"]}"#,
+                ),
+            );
+            let e = r.unwrap_err();
+            assert_eq!(e.reason, Some(reason::TARGET_MISMATCH), "{e}");
+            assert_eq!(e.message.contains("修飾キー"), !has_point, "{e}");
+            assert_eq!(detail(&e)["window"]["process"], "chrome.exe");
+            assert_eq!(detail(&e).get("point").is_some(), has_point, "{e}");
+            assert!(world.borrow().sent.is_empty(), "{:?}", world.borrow().sent);
+        }
+    }
+
+    /// ドラッグの途中の点が許可済みの別のアプリなら 7 (target_mismatch)。ボタンを離し、次の手は途中の文の target 版 (D-132、D-226)
+    #[test]
+    fn drag_target_mismatch_midway_releases_button() {
+        let world = drag_world(chrome());
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script_to(r#"{"process":"target.exe"}"#, DRAG_4),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.reason, Some(reason::TARGET_MISMATCH));
+        let h = e.hint.as_deref().unwrap();
+        assert!(
+            h.ends_with(hint(Hint::DragTargetMidway, Surface::Cli)),
+            "{h}"
+        );
+        assert_eq!(detail(&e)["point"]["x"], 105);
+        assert_eq!(progress(&e)["partial"], true);
+        let w = world.borrow();
+        assert!(
+            !w.sent
+                .iter()
+                .any(|b| b.contains(&InputEvent::MoveTo { x: 105, y: 10 })),
+            "{:?}",
+            w.sent
+        );
+        assert!(w.sent.iter().any(|b| is_button(b, true)), "{:?}", w.sent);
+        assert!(is_button(w.sent.last().unwrap(), false), "{:?}", w.sent);
     }
 }

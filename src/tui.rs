@@ -2920,6 +2920,17 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
     if let Some(on_error) = &r.script.on_error {
         lines.insert(2, format!("失敗のとき撮る → {}", on_error.screenshot.path));
     }
+    // 入力の届く先の指定 (D-226)。process は操作列の字なので、操作の要約と同じく制御文字を替える
+    if let Some(t) = &r.script.target {
+        lines.insert(
+            2,
+            format!(
+                "入力の届く先: {}{} だけ (違えば送らずに 7)",
+                crate::text::escape_line_breaks(&t.process),
+                crate::run::hwnd_shown(t.hwnd)
+            ),
+        );
+    }
     let mut stop = format!(
         "停止: マウスを {} px 以上動かす / 最大 {} ms",
         r.mouse_threshold_px, r.max_duration_ms
@@ -7730,6 +7741,54 @@ mod tests {
         let plain = report(r#"{"type":"click","x":10,"y":10}"#, ENABLED);
         let lines = confirm_lines(&plain).join("\n");
         assert!(!lines.contains("失敗のとき撮る"), "{lines}");
+    }
+
+    /// target (D-226): 確認の画面に届く先の行を出す (hwnd があれば添え、process の制御文字は替える)。無ければ出さない
+    #[test]
+    fn tui_confirm_shows_input_target() {
+        let cfg = Config::parse(&format!("version = 1\n{ENABLED}")).unwrap();
+        let policy = crate::policy::Policy::new(vec![
+            config::Layer::from_config(&cfg, "C:\\cfg\\config.toml").unwrap(),
+        ]);
+        let build = |target: &str| {
+            let script = crate::script::Script::from_json(&format!(
+                r#"{{"version":1,"actions":[{{"type":"click","x":10,"y":10}}],"target":{target}}}"#
+            ))
+            .unwrap();
+            PreflightReport::build(
+                Path::new("C:\\scripts\\steps.json"),
+                script,
+                &policy,
+                Some(Rect::new(0, 0, 3840, 2160)),
+                vec![],
+            )
+        };
+        for (target, want) in [
+            (
+                r#"{"process":"notepad.exe"}"#,
+                "入力の届く先: notepad.exe だけ (違えば送らずに 7)",
+            ),
+            (
+                r#"{"process":"notepad.exe","hwnd":32}"#,
+                "入力の届く先: notepad.exe, hwnd=0x20 だけ (違えば送らずに 7)",
+            ),
+            (
+                r#"{"process":"a\u001b[2J.exe"}"#,
+                "入力の届く先: a\\u{1b}[2J.exe だけ (違えば送らずに 7)",
+            ),
+        ] {
+            let r = build(target);
+            assert!(r.runnable(), "{:?}", r.validation.issues);
+            let lines = confirm_lines(&r);
+            assert!(lines.iter().any(|l| l == want), "{want}: {lines:?}");
+        }
+        let mut a = app();
+        a.on_preflight(Ok(build(r#"{"process":"notepad.exe"}"#)));
+        let text = draw(&a, 140, 40);
+        assert!(has(&text, "入力の届く先: notepad.exe だけ"), "{text}");
+        let plain = report(r#"{"type":"click","x":10,"y":10}"#, ENABLED);
+        let lines = confirm_lines(&plain).join("\n");
+        assert!(!lines.contains("入力の届く先"), "{lines}");
     }
 
     /// 失敗の結果の画面: error_shot が ok: true なら撮った path、ok: false なら code と message、無ければ出さない (D-158)

@@ -40,7 +40,7 @@ use ai_cu::image::{PngFileWriter, decode_png, frame_diff, hex_color, thumb};
 use ai_cu::policy::Policy;
 use ai_cu::run::{self, ExecOptions, Executor, RunReport};
 use ai_cu::runner::{DeviceFactory, RealDevices};
-use ai_cu::script::{Button, Script};
+use ai_cu::script::{Button, InputTarget, Script};
 use ai_cu::win32::fixture_window::{
     FIXTURE_BUTTON_ID, FIXTURE_BUTTON_TEXT, FIXTURE_CAPTION_HEIGHT, FIXTURE_CLIP_BOX_ID,
     FIXTURE_CLIP_HIDDEN_ID, FIXTURE_CLIP_HIDDEN_TEXT, FIXTURE_CLIP_VISIBLE_ID,
@@ -380,6 +380,29 @@ impl Fixture {
     ) -> Result<RunReport, AppError> {
         let script = Script::from_json(&format!("{{\"version\":1,\"actions\":[{actions}]}}"))
             .expect("操作列");
+        self.execute_script(scope, policy, &script)
+    }
+
+    /// `execute_with` と同じ流れで、操作列の最上位に入力の届く先 `target` を付けて実行する (D-226)
+    fn execute_target(
+        &self,
+        policy: &Policy,
+        target: InputTarget,
+        actions: &str,
+    ) -> Result<RunReport, AppError> {
+        let mut script = Script::from_json(&format!("{{\"version\":1,\"actions\":[{actions}]}}"))
+            .expect("操作列");
+        script.target = Some(target);
+        self.execute_script(self.scope(), policy, &script)
+    }
+
+    /// 読んだ操作列を、矩形 `scope` に限った実バックエンドと方針 `policy` で実行する
+    fn execute_script(
+        &self,
+        scope: FixtureScope,
+        policy: &Policy,
+        script: &Script,
+    ) -> Result<RunReport, AppError> {
         let mut sink = RealSink::for_fixture(scope);
         let desktop = Win32Desktop::for_fixture(scope);
         let mut clock = SystemClock::new();
@@ -398,7 +421,7 @@ impl Fixture {
             input_lock: &mut NoInputLock,
             carry: None,
         }
-        .execute(&script)
+        .execute(script)
     }
 
     /// `execute_with` と同じ装置で、実行器に枠 `indicator` を渡し、予告の間を入れて実行する (D-093 の予告の間を
@@ -1226,6 +1249,86 @@ fn fixture_real_focus_brings_second_fixture_to_front_before_keys() {
         "FIXTURE focus: B foreground={} after focus, key reached B",
         b.is_foreground()
     );
+}
+
+/// 入力の届く先の指定 (D-226): 前面と点の下が B のとき、別のアプリの名前の target と、同じプロセスの別の窓 A の hwnd の
+/// target では、文字もクリックも 7 (`target_mismatch`) で断られて A にも B にも何も届かず、B の hwnd の target では B に届く。
+/// 別の名前も方針で許可する (許可の外なら検証の 4 で止まり、ガードに届かない)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_target_blocks_other_window_and_reaches_target() {
+    const OTHER: &str = "ai-cu-other-app.exe";
+    let a = Fixture::open("target-a");
+    let b = Fixture::open_at("target-b", 700);
+    b.activate();
+    a.win.clear_events();
+    let exe = std::env::current_exe().unwrap();
+    let exe_name = exe.file_name().unwrap().to_string_lossy().into_owned();
+    let policy = fixture_policy(b.client, |c| c.allow.processes.push(OTHER.into()));
+    let p = b.at(100, 80);
+    let type_a = r#"{"type":"type","text":"a"}"#.to_string();
+    let click = format!(r#"{{"type":"click","x":{},"y":{}}}"#, p.x, p.y);
+    let target = |process: &str, hwnd: Option<usize>| InputTarget {
+        process: process.into(),
+        hwnd: hwnd.map(|h| h as u64),
+    };
+
+    // (1) 別のアプリの名前 (2) 同じプロセスの別の窓 A の hwnd
+    for (why, t) in [
+        ("別のアプリ", target(OTHER, None)),
+        ("別の窓", target(&exe_name, Some(a.win.hwnd()))),
+    ] {
+        for (actions, mouse) in [(&type_a, false), (&click, true)] {
+            assert!(b.is_foreground(), "B が前面: {why}");
+            let e = b
+                .execute_target(&policy, t.clone(), actions)
+                .expect_err("target に合わない窓には送らない");
+            assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{why} {actions}: {e}");
+            assert_eq!(
+                e.reason,
+                Some(reason::TARGET_MISMATCH),
+                "{why} {actions}: {e}"
+            );
+            let d = e.detail.as_deref().expect("detail");
+            assert_eq!(
+                d["window"]["hwnd"].as_u64(),
+                Some(b.win.hwnd() as u64),
+                "{d}"
+            );
+            assert_eq!(d.get("point").is_some(), mouse, "{d}");
+        }
+    }
+    // 遅れて届く入力も見落とさないよう、少し待ってから見る
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(a.win.events(), vec![], "A には何も届かない");
+    assert_eq!(b.win.events(), vec![], "B には何も届かない");
+
+    // (3) B の hwnd なら届く
+    let r = b
+        .execute_target(
+            &policy,
+            target(&exe_name, Some(b.win.hwnd())),
+            &format!("{type_a},{click}"),
+        )
+        .expect("target に合う窓への入力");
+    assert_eq!(r.executed, 2);
+    let ev = b.events_until(|e| e.iter().any(|x| matches!(x, FixtureEvent::ButtonUp { .. })));
+    assert!(
+        ev.contains(&FixtureEvent::Char {
+            unit: u16::from(b'a')
+        }),
+        "文字が B に届く: {ev:?}"
+    );
+    assert!(
+        ev.contains(&FixtureEvent::ButtonDown {
+            button: Button::Left,
+            x: 100,
+            y: 80
+        }),
+        "クリックが B に届く: {ev:?}"
+    );
+    assert_eq!(a.win.events(), vec![], "A には何も届かない");
+    println!("FIXTURE target blocked=4 reached=2");
 }
 
 /// [focus, click] を繰り返す回数 (D-177。報告の確かめ方の案の 20 回に合わせた)

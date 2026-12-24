@@ -215,6 +215,7 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
         });
         issues.insert(at, issue);
     }
+    check_target(script, policy, &mut issues);
     // 失敗のとき撮る 1 枚 (D-158): 同じ 1 操作の検査に screenshot として通す。誤りは操作列全体の誤り
     // (action_index なし) にし、文の頭に ON_ERROR_PREFIX を付ける。次の操作は無いので settle_before_next は呼ばない
     let mut on_error = None;
@@ -246,6 +247,33 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
         plans,
         key_repeats,
         on_error,
+    }
+}
+
+/// target の誤りの文の頭 (D-226)
+pub const TARGET_PREFIX: &str = "target: ";
+
+/// 入力の届く先の指定 (`target`。D-226) の検査。形 → 設定 (許可の外のアプリなら、ガードで必ず断られるので先に 4) →
+/// 入力の操作があるか (効かない守りを効くと思わせない。空の操作列も)。どれも操作列全体の誤り (action_index なし) で、
+/// 文の頭に `TARGET_PREFIX` を付ける
+fn check_target(script: &Script, policy: &Policy, issues: &mut Vec<Issue>) {
+    let Some(t) = &script.target else {
+        return;
+    };
+    if let Some(m) = t.shape_issue() {
+        issues.push(Issue::shape(None, format!("{TARGET_PREFIX}{m}")));
+    } else if let Err(d) = policy.check_process(&t.process) {
+        let mut issue = Issue::denied(None, d);
+        issue.message = format!("{TARGET_PREFIX}{}", issue.message);
+        issues.push(issue);
+    }
+    if !script.actions.iter().any(|a| a.kind().is_input()) {
+        issues.push(Issue::shape(
+            None,
+            format!(
+                "{TARGET_PREFIX}入力の届く先の確かめなのに、入力の操作 (click、type、key など) が無い"
+            ),
+        ));
     }
 }
 
@@ -1560,6 +1588,70 @@ mod tests {
             assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
             assert!(v.issues[0].message.contains(".png"), "{:?}", v.issues);
             assert_eq!(v.issues[0].hint.as_deref(), Some(SAVE_PATH_HINT));
+        }
+    }
+
+    /// target (D-226) の検査: 形の誤りと、入力の操作の無い操作列 (空を含む) は 3、許可の外のアプリは 4 (rule つき)。
+    /// どれも操作列全体の誤り (action_index なし) で、文の頭が TARGET_PREFIX。正しい target は通る
+    #[test]
+    fn validate_target_rejects_bad_shape_denied_process_and_no_input() {
+        let check = |target: &str, actions: &str, p: &Policy| {
+            let s = Script::from_json(&format!(
+                "{{\"version\":1,\"actions\":[{actions}],\"target\":{target}}}"
+            ))
+            .unwrap();
+            validate(&s, p, None)
+        };
+        let only = |v: &Validation, why: &str| -> Issue {
+            assert_eq!(v.issues.len(), 1, "{why}: {:?}", v.issues);
+            let issue = v.issues[0].clone();
+            assert_eq!(issue.action_index, None, "{why}");
+            assert!(
+                issue.message.starts_with(TARGET_PREFIX),
+                "{why}: {}",
+                issue.message
+            );
+            issue
+        };
+        const CLICK: &str = r#"{"type":"click","x":1,"y":1}"#;
+        const FOCUS: &str = r#"{"type":"focus","process":"notepad.exe"}"#;
+        // 許可の一覧がある設定で撃つ (空の process を許可の判定に回すと、4 が混ざって落ちる)
+        let p = policy(&format!("{ENABLED}[allow]\nprocesses = [\"notepad\"]\n"));
+        for (target, part) in [
+            (r#"{"process":"  "}"#, "process が空"),
+            (r#"{"process":".exe"}"#, "process が空"),
+            (r#"{"process":"C:\\dir\\"}"#, "process が空"),
+            (r#"{"process":"notepad.exe","hwnd":0}"#, "hwnd は 1 以上"),
+        ] {
+            let v = check(target, CLICK, &p);
+            assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript), "{target}");
+            let issue = only(&v, target);
+            assert!(issue.message.contains(part), "{target}: {}", issue.message);
+        }
+        let denied = policy(&format!("{ENABLED}[deny]\nprocesses = [\"chrome\"]\n"));
+        for (p, rule) in [(&p, "allow.processes"), (&denied, "deny.processes")] {
+            let v = check(r#"{"process":"chrome.exe"}"#, CLICK, p);
+            assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied), "{rule}");
+            let issue = only(&v, rule);
+            assert_eq!(issue.rule, Some(rule));
+            assert!(issue.fix.is_some(), "{issue:?}");
+        }
+        for actions in [FOCUS, ""] {
+            let v = check(r#"{"process":"notepad.exe"}"#, actions, &p);
+            assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript), "{actions}");
+            let issue = only(&v, actions);
+            assert!(
+                issue.message.contains("入力の操作"),
+                "{actions}: {}",
+                issue.message
+            );
+        }
+        for target in [
+            r#"{"process":"NOTEPAD"}"#,
+            r#"{"process":"notepad.exe","hwnd":32}"#,
+        ] {
+            let v = check(target, &format!("{FOCUS},{CLICK}"), &p);
+            assert!(v.ok(), "{target}: {:?}", v.issues);
         }
     }
 

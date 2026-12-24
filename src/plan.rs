@@ -753,6 +753,54 @@ mod tests {
     use super::*;
     use crate::script::{DEFAULT_KEY_INTERVAL_MS, Pos};
 
+    /// 入力の操作かの判定 (`ActionKind::is_input`。target の検証が使う。D-226) が、計画に入力の束があるかと
+    /// すべての種類で一致する
+    #[test]
+    fn action_kind_is_input_matches_planned_batches() {
+        use crate::script::{ActionKind, Script};
+        let s = Script::from_json(
+            r#"{"version":1,"actions":[
+            {"type":"click","x":1,"y":2},
+            {"type":"double_click","x":1,"y":2},
+            {"type":"drag","from":{"x":1,"y":2},"to":{"x":30,"y":2}},
+            {"type":"move","x":1,"y":2},
+            {"type":"scroll","clicks":-2},
+            {"type":"type","text":"a"},
+            {"type":"key","keys":"a"},
+            {"type":"key_down","keys":"enter"},
+            {"type":"key_up","keys":"enter"},
+            {"type":"wait","ms":1},
+            {"type":"screenshot","path":"a.png","region":{"x":0,"y":0,"w":2,"h":2}},
+            {"type":"focus","process":"a"},
+            {"type":"close","process":"a","title":"t"},
+            {"type":"wait_for","process":"a"},
+            {"type":"wait_stable","region":{"x":0,"y":0,"w":2,"h":2}},
+            {"type":"wait_change","region":{"x":0,"y":0,"w":2,"h":2}},
+            {"type":"resize","process":"a","width":800,"height":600},
+            {"type":"clipboard","text":"a"},
+            {"type":"minimize","process":"a"},
+            {"type":"restore","process":"a"}]}"#,
+        )
+        .unwrap();
+        for a in &s.actions {
+            let has_batch = plan(a)
+                .unwrap()
+                .iter()
+                .any(|s| matches!(s, Step::Batch { .. }));
+            assert_eq!(a.kind().is_input(), has_batch, "{}", a.type_name());
+        }
+        for k in ActionKind::ALL {
+            assert!(
+                s.actions.iter().any(|a| a.kind() == k),
+                "例が無い: {}",
+                k.name()
+            );
+        }
+        for name in ["key_down", "key_up"] {
+            assert!(s.actions.iter().any(|a| a.type_name() == name), "{name}");
+        }
+    }
+
     #[test]
     fn plan_click_is_single_atomic_batch() {
         let steps = plan(&Action::Click {

@@ -9,7 +9,7 @@ ai-cu は、Windows のデスクトップを操作する CLI。あなた (AI) �
 
 - 撮るのは対象のウィンドウだけ (`--window`)。全画面は撮らない
 - 押す位置は、まず `find` の `center` を使う (何があるか分からなければ先に `tree`)。撮って測るなら「座標」の節を読む
-- キーや文字の前に `focus` で対象を前面にする。`focus` が 11 なら繰り返さず、人間に前面に出してもらう
+- キーや文字の前に `focus` で対象を前面にする。`focus` が 11 なら繰り返さず、人間に前面に出してもらう。入力には `--target notepad.exe` (MCP と操作列は `target`) を付ける。別のアプリの窓に届くなら送らずに 7
 - 操作の後は `--shot` (MCP では `shot` の引数) で撮って確かめる。`ok: true` は、アプリが処理を終えたことまでは保証しない
 - 失敗したら `hint` を読む。拒否と停止 (4、6、7、10、11、14) を、繰り返しや他の手段で突破しない。設定ファイルを書き換えない
 
@@ -155,6 +155,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 - 1 回の操作列は短く保つ (数個から十数個)。長い手順は区切りごとに撮って確かめる
 - `screenshot`、`wait_stable`、`wait_change` の `region` は必ず書く (省略すると全画面になる)。`path` は絶対パスで書く (相対パスは ai-cu を起動した作業ディレクトリが基準)
 - `wait_stable` / `wait_change` は撮るたびに `screenshot` と同じ判定を通す (待つ間に deny の窓が現れたら 7)。動き続ける部分 (動画、スピナー、点滅) は `region` から外すか `threshold` を上げる。狭い `region` の `wait_change` はキャレットの点滅でも満たしうる
+- 最上位に `"target": {"process": "notepad.exe"}` (窓まで絞るなら `hwnd` も) を書くと、違う窓に届く入力は送らずに 7 (`target_mismatch`)。別のアプリも操作するなら run を分ける
 - 最上位に `"on_error": {"screenshot": {...}}` (`screenshot` と同じ項目) を書くと、操作に入った後の失敗で 1 枚撮り、失敗の結果の最上位の `error_shot` に入れる (撮れなければ `ok: false` と理由)。停止 (6)、人が操作中 (10)、ロック (14) と操作の前の失敗では撮らない。一手ずつは `shot` に `on_error: true` (CLI は `--shot-on-error`)
 - 失敗の結果の `mcp:inline` の画像 (`run` の途中までの撮影、`on_error`、一手ずつの `shot.on_error`) はクライアントに届かないことがある (Claude Code は失敗の結果の画像を捨てる)。撮り直せない画面は `path` (一手ずつなら `shot.path`) に保存先を書くか、失敗しうる操作の前で run を分ける
 - JSON はファイルに書いて `ai-cu run <file>` で渡すのが確実 (シェルによっては複数行を標準入力に渡しにくい)
@@ -232,7 +233,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 | 4 | policy_denied | 設定で拒否。回避せず、何を許可してほしいかを人間に伝える (`error.fix` があればそのまま。設定は書き換えない)。組み込みの拒否なら別の手段を使い、保存先の規則なら path を直す、待ちの上限なら `hint` に従う |
 | 5 | config | 設定ファイルが壊れている。人間に直してもらう |
 | 6 | stopped | 人間がマウスを動かした、または停止の目印などで止まった。勝手に再実行せず、人間に確かめる |
-| 7 | foreground_guard | `reason` が `target_changed` (`type` か repeat の `key` の途中で前面が別のアプリに変わった。残りだけを送り、全文を打ち直さない) か `partial` が true なら途中まで行った (入力か前面化を一部起こした。drag か `hold_ms` の click の途中で断られたら押したボタンは離してあり、drag なら `detail.point` が断った点)。`partial` が false なら失敗した操作の入力は送っていない。届く先の窓が許可されていないか、前面にない。`windows` で確かめる。`partial` が true なら打ち直さず `hint` に従う。`executed` が 0 で `partial` も false なら操作列の先頭に `focus` を置いて再試行する。許可の外れなら、`error.fix` があればそのまま人間に伝える (設定は書き換えない)。`reason` が `host_unknown` (MCP で、ai-cu を起動した側を特定できない) なら `focus` や再試行で変わらない。撮影の 7 (拒否されたウィンドウが見えている) も含め `hint` に従う |
+| 7 | foreground_guard | `reason` が `target_changed` (`type` か repeat の `key` の途中で前面が別のアプリに変わった。残りだけを送り、全文を打ち直さない) か `partial` が true なら途中まで行った (入力か前面化を一部起こした。drag か `hold_ms` の click の途中で断られたら押したボタンは離してあり、drag なら `detail.point` が断った点)。`partial` が false なら失敗した操作の入力は送っていない。届く先の窓が許可されていないか、`target` と違う (`target_mismatch`) か、前面にない。`windows` で確かめる。`partial` が true なら打ち直さず `hint` に従う。`executed` が 0 で `partial` も false なら操作列の先頭に `focus` を置いて再試行する。許可の外れなら 4 と同じ。`reason` が `host_unknown` (MCP で、ai-cu を起動した側を特定できない) なら `focus` や再試行で変わらない。撮影の 7 も含め `hint` に従う |
 | 8 | os_error | OS の呼び出しの失敗。少し待って 1 回だけ再試行し、だめなら人間に伝える |
 | 9 | forbidden_dev_env | ai-cu の開発用の環境で実行している。使う側では出ない。人間に伝える |
 | 10 | user_active | 何もしていない (`shot` は撮らず、`pixel` は色を読まず、`focus` は前面にしていない、`close` と `resize` は前面の対象に触れていない、`clipboard` は前面によらず置いていない)。人がマウスやキーボードを使っている最中 (自分の `run` の直後も)。数秒待って 1 回だけ再試行し、だめなら人間に確かめる。`reason` が `keys_held` なら、押されたままのキーやボタンを人間に確かめる |
@@ -240,8 +241,8 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 | 12 | window_not_found | 対象のウィンドウ (`--window`、`screenshot` の `window`、`find`、`tree`、`text`) が見つからない / 最小化 / 画面の外 / 窓の外の region。撮影も読み取りもしていない (`--shot` と操作列の `screenshot` では `executed` を見る)。`windows` で実行ファイル名と題名を確かめる。起動直後なら `wait_for` で待つ。最小化なら `restore` で戻す。`close` の 12 は、何も閉じていない (もう閉じている場合を含む) |
 | 13 | element_not_found | 何もしていない。`text` の条件で文字列を持つ要素が無い。`find` で要素の名前と種類を確かめる (name は部分一致) |
 | 14 | desktop_unavailable | 画面のロック (`reason` が `locked`)、スクリーンセーバー、UAC などの別の画面。待っても再試行しても直らない。人間に解除を頼み、解除されたと聞いてから状態を見直して続ける。撮影を付けない `close`、`resize`、`clipboard`、`wait_for` だけの操作列はロック中も使える |
-| 15 | wait_timeout | `wait_for` (`wait_stable`、`wait_change`) の条件が時間内に満たされなかった。何も送っていない (それより前の操作は済んでいる。`executed` を見る)。同じ条件で繰り返し待たない。`windows`、`find`、`text`、`shot` で今の状態を見て、条件が実際の表示と合っているかと、画面が進まない原因 (ダイアログ、人の操作、アプリの停止) を確かめてから次を決める。画面の待ちなら `hint` に従う |
-| 16 | input_busy | 何も送っていない。別の ai-cu (別の AI か、人が動かしている ai-cu) が画面を変える操作の最中か、人が TUI を開いていて、30 秒待っても終わらなかった。数十秒待ってから 1 回だけやり直す。続けて断られるなら、人間に別の AI の動きを確かめてもらう |
+| 15 | wait_timeout | `wait_for` (`wait_stable`、`wait_change`) の条件が時間内に満たされなかった。何も送っていない (それより前の操作は済んでいる。`executed` を見る)。同じ条件で繰り返し待たない。`windows`、`find`、`text`、`shot` で今の状態を見て、条件が実際の表示と合っているかと、画面が進まない原因を確かめてから次を決める。画面の待ちなら `hint` に従う |
+| 16 | input_busy | 何も送っていない。別の ai-cu が画面を変える操作の最中か、人が TUI を開いていて、30 秒待っても終わらなかった。数十秒待ってから 1 回だけやり直す。続けて断られるなら、人間に別の AI の動きを確かめてもらう |
 
 どこまで実行したか: 操作に入った後の失敗 (`run` と一手ずつの操作) には、最上位に成功と同じ `executed` (済んだ操作の数。`action_index` と等しい)、`screenshots`、`focused` などと、失敗した操作が入力や前面化を一部でも起こしたかの `partial` が付く。`executed` が無い失敗は、操作に入る前 (検証など) で、何も送っていない。`executed` が 1 以上か `partial` が true なら、`hint` の頭に実行済みの一文が付く。操作ごと打ち直さず (クリックが二重になる)、`windows` や `shot` で状態を見直してから残りを送る。
 
