@@ -4420,5 +4420,55 @@ class Wiring(unittest.TestCase):
         self.assertIn(b"deny", p.stdout)
 
 
+class SegmentMemo(unittest.TestCase):
+    """段の読みの結果を 1 回の判定の間だけ覚える (D-225)。覚えても判定は変わらない: 読みに渡す引数の違いと、判定ごとの
+    作業ディレクトリ・サブエージェントの違いを混ぜない。"""
+
+    REL = "target/release/ai-cu.exe click 1 2"
+    OPTED = {g.OPT_IN_ENV: "1"}
+
+    def test_same_segment_is_read_once(self):
+        for name in ("_segment_invocations_text", "_settled_text"):
+            calls, real = [], getattr(g, name)
+
+            def spy(*args):
+                calls.append(args)
+                return real(*args)
+            # 開きの前の起動は、確かな部分 (_settled) も読む。引用符の種類を混ぜて、段の分け方と語の読みを増やす
+            cmd = "bash -c 'echo \"x\"; target/debug/ai-cu.exe shot $(date)'; " * 3
+            with self.subTest(name=name), mock.patch.object(g, name, spy):
+                g.violation(cmd, environ={}, tool="Bash")
+                self.assertTrue(calls)
+                self.assertEqual(len(calls), len(set(calls)))
+                if name == "_segment_invocations_text":  # 段の番号は、先頭か後ろかだけにそろえて渡す
+                    self.assertEqual({args[1] for args in calls}, {0, 1})
+
+    def test_position_of_the_segment_is_kept_apart(self):
+        # フォルダの緩めは先頭の段だけに当てる (D-192)。同じ字の後ろの段に、先頭の段の結果を使い回さない
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "ai-cu").replace("\\", "/")
+            os.mkdir(folder)
+            seg = "python c.py '" + folder + "' run"
+            self.assertFalse(g.violation(seg + "; echo x", environ={}, tool="PowerShell"))
+            self.assertTrue(g.violation(seg + ";" + seg, environ={}, tool="PowerShell"))
+
+    def test_call_operator_is_kept_apart(self):
+        # PowerShell の参照は、& の後ろでだけ起動先と読む (D-218)。同じ字の前の段は式。どちらも先頭の段にしない (鍵の番号で分かれる)
+        seg = "$x.Exe click 1 2"
+        self.assertFalse(g.violation("echo x;" + seg, environ={}, tool="PowerShell"))
+        self.assertTrue(g.violation("echo x;" + seg + ";&" + seg, environ={}, tool="PowerShell"))
+
+    def test_results_do_not_outlive_one_judgement(self):
+        # 相対の release は作業ディレクトリで種類が変わり、移動と実入力のテストの印は判定ごとに立て直す (D-219)
+        def judge(cmd, cwd=g.ROOT, subagent=False):
+            return g.violation(cmd, environ=self.OPTED, tool="Bash", cwd=cwd, subagent=subagent)
+        elsewhere = os.path.join(g.ROOT, "docs")
+        self.assertEqual([judge(self.REL), judge(self.REL, elsewhere), judge(self.REL)], [False, True, False])
+        moved = "cd docs; " + self.REL
+        self.assertEqual([judge(moved), judge(self.REL), judge(moved)], [True, False, True])
+        ignored = "cargo test -- --ignored"
+        self.assertEqual([judge(ignored, subagent=True), judge(ignored), judge(ignored, subagent=True)], [True, False, True])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
