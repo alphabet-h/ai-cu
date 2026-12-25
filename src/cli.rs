@@ -2988,8 +2988,8 @@ mod tests {
     }
 
     /// 要点版の `focus` の最小化の行は、focus が復元しない理由と次の手 (`restore` で戻してから `focus` し直す。
-    /// `front_elsewhere` なら人間に戻してもらい `windows` で確かめる) を書き、人のマウスの移動で止まる `wait_for` を
-    /// 勧めない (D-134、D-182。最小化を人に戻してもらうのを既定の次の手にしない)。12 の行も最小化には `restore` を言う
+    /// `front_elsewhere` なら人間に戻してもらい `windows` で確かめる) を書き、枠が見えている間は人のマウスの移動で
+    /// 止まる `wait_for` を勧めない (D-134、D-182、D-233。最小化を人に戻してもらうのを既定の次の手にしない)。12 の行も最小化には `restore` を言う
     #[test]
     fn guide_says_minimized_is_restored_with_restore_then_focus() {
         let s = guide_summary();

@@ -7681,6 +7681,64 @@ mod tests {
         assert!(w.shows.is_empty());
     }
 
+    /// 枠が見えていなければ、読み取りの wait_for は同じ人の移動で止まらず、時間切れの 15 で返る。枠は消さない (D-233)
+    #[test]
+    fn mcp_wait_for_without_overlay_ignores_user_mouse() {
+        let floor = floor_file(&unique_temp_dir("mcp-wait-no-overlay"), ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let world = f.world.clone();
+        {
+            let mut w = world.borrow_mut();
+            w.indicator_shown_for = None;
+            w.cursor_moves_after_reads = vec![(2, crate::geometry::Point::new(1500, 900))];
+        }
+        let mut s = f.server(paths(&floor));
+        let r = reply(
+            &mut s,
+            &call(
+                1,
+                "wait_for",
+                json!({ "process": "notepad.exe", "title": "zzz-ai-cu-none", "timeout_ms": 300 }),
+            ),
+        );
+        assert_eq!(exit_code(&r), 15, "{r}");
+        let w = world.borrow();
+        assert_eq!(w.indicator_reads, 1, "人の移動を見ている");
+        assert!(w.releases.is_empty(), "{:?}", w.releases);
+        assert!(w.shows.is_empty());
+    }
+
+    /// 待ちだけの `run` も、枠が見えていなければ人の移動で止まらず、次の実入力の待ち (cooldown) を立てない (D-233)。
+    /// 枠が見えていれば同じ呼び出しが 6 で、cooldown が立つ
+    #[test]
+    fn mcp_wait_only_run_without_overlay_sets_no_cooldown() {
+        for (shown_for, code, cooldown) in [(None, None, false), (Some(1000), Some(6), true)] {
+            let floor = floor_file(&unique_temp_dir("mcp-wait-only-cooldown"), ENABLED);
+            let mut f = Fixture::new(MapEnv::default());
+            let world = f.world.clone();
+            {
+                let mut w = world.borrow_mut();
+                w.indicator_shown_for = shown_for;
+                w.cursor_moves_after_reads = vec![(2, crate::geometry::Point::new(1500, 900))];
+            }
+            let mut s = f.server(paths(&floor));
+            let r = reply(
+                &mut s,
+                &call(
+                    1,
+                    "run",
+                    json!({ "actions": [{ "type": "wait", "ms": 300 }] }),
+                ),
+            );
+            match code {
+                None => assert_eq!(r["result"]["isError"], false, "{r}"),
+                Some(c) => assert_eq!(exit_code(&r), c, "{r}"),
+            }
+            assert_eq!(world.borrow().indicator_reads, 1, "人の移動を見ている");
+            assert_eq!(status_of(&mut s, 2)["cooldown"], cooldown);
+        }
+    }
+
     /// 実行の後に届いた取り消し (実行器は拾っていない) でも、MCP が枠を消す (D-107)。
     /// 開始前の取り消しは `handle_line` が拾い、枠に触れない (`call` を呼ばない) ので、ここでは `call` を直に呼ぶ
     #[test]
