@@ -10,7 +10,8 @@ use crate::config::{EnvLookup, ProcessEnv, dev_forbid_active};
 use crate::device::{
     BackendError, ClipboardSet, CoverTraits, Desktop, FrameState, HeldInputs, HelperOutcome,
     HiddenWindow, Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink, ShowCmd,
-    StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPresence,
+    StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPlacement,
+    WindowPresence,
 };
 use crate::geometry::{Point, Rect};
 use crate::win32;
@@ -232,7 +233,7 @@ impl Win32Desktop {
         }
     }
 
-    /// 窓の一覧と持ち主 (`top_windows`、`window_owners`、`hidden_windows` (D-099)) の共通の門。題名やプロセス名は画面上の情報に近いので、
+    /// 窓の一覧と持ち主 (`top_windows`、`window_owners`、`hidden_windows` (D-099)、`window_placement` (D-229)) の共通の門。題名やプロセス名は画面上の情報に近いので、
     /// 撮影と同じく開発シェルでは出さず、フィクスチャ専用の装置では範囲を絞って出さない (D-074)。
     /// `what` は断るときの文に入れる対象の名前 (例 `ウィンドウの一覧`)。
     fn listing_allowed(&self, what: &str) -> Result<(), BackendError> {
@@ -417,6 +418,12 @@ impl Desktop for Win32Desktop {
     fn window_geometry(&self, hwnd: usize) -> Result<Option<WindowGeometry>, BackendError> {
         focus_allowed(self.fixture_hwnd, &ProcessEnv)?;
         win32::window::geometry(hwnd).map_err(BackendError::Os)
+    }
+
+    fn window_placement(&self, hwnd: usize) -> Result<Option<WindowPlacement>, BackendError> {
+        // 一覧の各行に足す読みなので、一覧 (top_windows) と同じ門を通す (D-229)
+        self.listing_allowed("ウィンドウの配置")?;
+        Ok(win32::window::placement(hwnd))
     }
 
     fn set_window_size(
@@ -1698,6 +1705,20 @@ mod tests {
         let desktop = Win32Desktop::for_fixture(scope());
         assert!(matches!(
             desktop.hidden_windows(),
+            Err(BackendError::OutOfScope(_))
+        ));
+        assert!(matches!(
+            desktop.top_windows(),
+            Err(BackendError::OutOfScope(_))
+        ));
+    }
+
+    /// 窓の配置の読み (D-229) も、一覧 (top_windows) と同じく、フィクスチャ専用の装置では出さない (Win32 を呼ぶ前に断る)
+    #[test]
+    fn window_placement_refused_by_fixture_desktop_like_top_windows() {
+        let desktop = Win32Desktop::for_fixture(scope());
+        assert!(matches!(
+            desktop.window_placement(scope().hwnd),
             Err(BackendError::OutOfScope(_))
         ));
         assert!(matches!(

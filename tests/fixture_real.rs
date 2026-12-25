@@ -2122,6 +2122,58 @@ fn fixture_real_restore_from_maximized() {
     drop(a);
 }
 
+/// 窓の配置の読み (`window::placement`。D-229): 普通、最大化、最大化から最小化、普通から最小化の 4 つの状態で、
+/// `maximized` と `restores_maximized` の組と、`normal_rect` が初めの `GetWindowRect` のままであることを見る。
+/// 矩形の換算が分かれるので、ツールウィンドウのフィクスチャと OS のタイトルバーのあるフィクスチャの両方で見る。
+/// 閉じたフィクスチャの配置は None。最大化したフィクスチャは主画面を覆うので、見終わるごとに閉じる。入力は送らない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_window_placement_reports_maximized_and_normal_rect() {
+    let check = |f: &Fixture, step: &str, want: (bool, bool), outer: Rect| {
+        let p = window::placement(f.win.hwnd()).expect("配置を読める");
+        println!(
+            "FIXTURE placement {step} maximized={} restores_maximized={} normal_rect={:?} outer={outer}",
+            p.maximized, p.restores_maximized, p.normal_rect
+        );
+        assert_eq!((p.maximized, p.restores_maximized), want, "{step}");
+        assert_eq!(p.normal_rect, Some(outer), "{step}");
+    };
+    let outer_of = |f: &Fixture| {
+        window::geometry(f.win.hwnd())
+            .expect("窓の読み")
+            .expect("窓がある")
+            .outer
+    };
+    type Open = fn(&'static str) -> Fixture;
+    let kinds: [(&'static str, &'static str, Open); 2] = [
+        ("placement-tool-max", "placement-tool-min", Fixture::open),
+        (
+            "placement-bar-max",
+            "placement-bar-min",
+            Fixture::open_with_title_bar,
+        ),
+    ];
+    for (max_name, min_name, open) in kinds {
+        let f = open(max_name);
+        let hwnd = f.win.hwnd();
+        let outer = outer_of(&f);
+        check(&f, &format!("{max_name} normal"), (false, false), outer);
+        assert!(f.win.maximize(), "前提: 最大化された (IsZoomed)");
+        check(&f, &format!("{max_name} maximized"), (true, false), outer);
+        minimize_fixture(&f, max_name);
+        check(&f, &format!("{max_name} minimized"), (false, true), outer);
+        drop(f);
+        let closed = window::placement(hwnd);
+        println!("FIXTURE placement {max_name} closed={closed:?}");
+        assert_eq!(closed, None, "閉じた窓の配置は読めない");
+
+        let f = open(min_name);
+        let outer = outer_of(&f);
+        minimize_fixture(&f, min_name);
+        check(&f, &format!("{min_name} minimized"), (false, false), outer);
+    }
+}
+
 /// 前面がフィクスチャのプロセス以外 (テストを走らせる端末など) のとき、`restore` は送らずに 7 `front_elsewhere` で断る
 /// (D-182)。A を最小化して B を閉じ、前面がこのプロセスの窓でなくなった状態で restore する。前面がこのプロセスの
 /// 窓のまま (前面を作れない環境) なら、その旨を println して通す
@@ -2264,7 +2316,7 @@ fn fixture_real_window_list_reports_fixture_rect() {
 }
 
 /// 自プロセスの汲まないスレッドの窓 (D-105): フィクスチャの窓のスレッドを `stall` で 2 秒眠らせた間も、`describe`、
-/// `top_level_windows_detailed`、`top_level_windows` がそれぞれ 1 秒未満で戻り、`describe` がフィクスチャの題名を
+/// `top_level_windows_detailed`、`top_level_windows`、`stack_windows`、`placement` がそれぞれ 1 秒未満で戻り、`describe` がフィクスチャの題名を
 /// 読めることを確かめる (題名の読みが WM_GETTEXT / WM_GETTEXTLENGTH を送ると、眠りの終わりまで待たされる)。
 /// 読みごとに `stall` をかけ直す (1 回の眠りでまとめて測ると、対照で最初の読みが眠りを吸い、後の読みを撃てない)。
 /// 読み取りだけで、入力も撮影もしない (`stall` は自分の窓に自分のメッセージを置くだけ)
@@ -2309,17 +2361,22 @@ fn fixture_real_window_reads_do_not_wait_on_stalled_own_window() {
     let stacked_d = measure("stack_windows", &mut || {
         stacked = window::stack_windows().len()
     });
+    // `windows` の各行の配置の読み (D-229)
+    let mut placed = None;
+    let placement_d = measure("placement", &mut || placed = window::placement(hwnd));
+    assert!(placed.is_some(), "眠っている窓の配置を読める");
     let me = described.expect("フィクスチャの詳細");
     assert_eq!(
         me.info.title, expected_title,
         "自プロセスの窓の題名を読める"
     );
     println!(
-        "FIXTURE stalled reads describe_ms={} detailed_ms={} listed_ms={} stack_ms={} title=ok (detailed={detailed} listed={listed} stack={stacked})",
+        "FIXTURE stalled reads describe_ms={} detailed_ms={} listed_ms={} stack_ms={} placement_ms={} title=ok (detailed={detailed} listed={listed} stack={stacked})",
         describe_d.as_millis(),
         detailed_d.as_millis(),
         listed_d.as_millis(),
-        stacked_d.as_millis()
+        stacked_d.as_millis(),
+        placement_d.as_millis()
     );
 }
 
