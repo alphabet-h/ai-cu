@@ -4188,6 +4188,6 @@
   - 枠を出せない環境 (枠のスレッドの起動の失敗など) でも、待ちだけの実行はマウスで止まらない
   - 止めなかった動きは結果に出ない。枠と予告が有効なら、次の画面を変える呼び出しは予告の間で静かになるのを待つ (D-184)。`indicator.enabled = false`、`lead_ms = 0`、`quiet_ms = 0` ではこの待ちが無く、今まで待ちの 6 で立っていた MCP の cooldown も立たないので、人が動かしている最中でも次の操作が始まりうる
   - 待ってから撮る実行 (`screenshot`、`on_error`) は、枠が無くても今までどおりマウスで止まる。止まりたくないときは、待ちと撮影を別の呼び出しに分ける
-- テスト: `wait_only_run_without_frame_ignores_user_mouse`、`wait_only_run_with_frame_stops_on_user_mouse`、`wait_only_run_reads_frame_when_mouse_moves`、`wait_only_run_from_tui_stops_without_frame`、`screen_changing_run_without_frame_still_stops_on_user_mouse`、`wait_only_run_without_frame_honors_stop_request_and_deadline`、`capturing_run_without_frame_still_stops_on_user_mouse` (src/run.rs)、`mcp_wait_for_without_overlay_ignores_user_mouse`、`mcp_wait_only_run_without_overlay_sets_no_cooldown` (src/mcp.rs)
+- テスト: `wait_only_run_without_frame_ignores_user_mouse`、`wait_only_run_with_frame_stops_on_user_mouse`、`wait_only_run_reads_frame_when_mouse_moves`、`wait_only_run_from_tui_stops_without_frame`、`screen_changing_run_without_frame_still_stops_on_user_mouse`、`wait_only_run_without_frame_honors_stop_request_and_deadline`、`capturing_run_without_frame_still_stops_on_user_mouse` (src/run.rs)、`mcp_wait_for_without_overlay_ignores_user_mouse`、`mcp_wait_only_run_without_overlay_sets_no_cooldown` (src/mcp.rs)。実の枠と実のカーソルでは、実機テスト `fixture_real_wait_only_run_stops_on_mouse_only_with_frame` (tests/fixture_real.rs)
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (2026-12-26。D-032、D-068、D-093、D-134、D-167、D-211 に追記した)
