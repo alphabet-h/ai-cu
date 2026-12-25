@@ -4043,3 +4043,42 @@
 - 追記 (2026-12-25、実装 1): `find` の判定、読み直し、文を入れた (src/elements.rs の `FindYield`、`find_note_head`、src/cli.rs の `read_with_reread`)。`tree` の分と文書は続きで足す
 - 追記 (2026-12-25、実装 2): `tree` の判定、読み直し、文を入れた (src/elements.rs の `TreeYield`、`UiTree::tree_yield`、`tree_note_head`)。OS のタイトルバーのある窓で判定の前提を確かめる実機のテスト (`fixture_real_uia_tree_frame_only_for_title_bar_window`) と、そのためのフィクスチャ (`FixtureWindow::open_with_title_bar`) を足した。手引きと参照文書は続きで足す
 - 追記 (2026-12-25、実装 3): 手引き (全文だけ。要点版には足さない)、docs/reference/cli.md、docs/design-notes.md に書いた。実装 2 の実機のテストを主エージェントが走らせて通り、OS のタイトルバーだけの窓の木が枠だけ、子つきの窓の木が普通と判定されることを確かめた (出力は docs/design-notes.md のフィクスチャの UIA の項)。GPUI のアプリでの再現は測っていないまま
+
+### D-229 `windows` の各窓に、最大化か (`maximized`)、戻すと最大化になるか (`restores_maximized`)、元に戻したときの矩形 (`normal_rect`) を出す
+- 日付: 2026-12-26
+- 場面: 窓の大きさや配置の記憶を確かめる作業で、最大化・最小化・スナップした窓の「元に戻したときの矩形」が ai-cu で読めず、`GetWindowPlacement` を外で読んで補った。最大化かどうかも、`rect` が作業領域と同じかで推し量るしかなく、同じ大きさの普通の窓と見分けられない
+- 本人 (利用者) が決めたこと:
+  - `windows` の各窓に「最大化かどうか」と「元に戻したときの矩形」を足す (外に見える表面の追加の了承を兼ねる)
+  - `maximized` は「いま最大化されている」だけ (`minimize` の結果の `maximized` と同じ意味)。「最小化中の窓を戻すと最大化になるか」は 3 つ目の項目 `restores_maximized` で出す
+- 選択肢: A `GetWindowPlacement` を 1 回読む / B `IsZoomed` と `GetWindowPlacement` を別に読む / C 別のサブコマンドにする
+- 判断: A (◎)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - 名前は `maximized` (真偽)、`restores_maximized` (真偽)、`normal_rect` (`{x, y, w, h}`)。配置が読めなければ 3 つとも null。`maximized` は `minimize` / `restore` の結果と同じ名前で同じ意味、`normal_rect` は `rect` と同じ形 (名前で読み違えた報告)
+  - `restores_maximized` は、最小化でない窓では偽 (null にしない)。null は「読めなかった」だけに使う (最大化中の窓の偽を「戻しても最大化にならない」と読み違えた報告)
+  - `maximized` は `showCmd` が `SW_SHOWMAXIMIZED`、`restores_maximized` は `showCmd` が `SW_SHOWMINIMIZED` で `flags` に `WPF_RESTORETOMAXIMIZED`。それ以外の `showCmd` では `flags` を見ない。最大化を解いた普通の窓にも旗が残る (下の表) (実機のテストが落ちたとき)
+  - `normal_rect` は作業領域の座標から画面座標に直して返す。足すのは、元に戻したときの矩形のあるモニター (`rcNormalPosition` を `MonitorFromRect`、`MONITOR_DEFAULTTONEAREST` に渡して選ぶ) の `rcWork` の左上と `rcMonitor` の左上の差。窓のいまの位置 (`MonitorFromWindow`) で選ぶと、最大化の窓が元の矩形と別のモニターにあるときに、違う差を足す。ツールウィンドウは元から画面座標なので足さない (タスクバーが上か左の画面、複数の画面で合わない報告)
+  - モニターの情報が読めなければ `normal_rect` だけ null にする。ずれた値を画面座標と偽ると、誤ったクリックに使われうる (覆る条件なし)
+  - `normal_rect` は `GetWindowRect` の基準 (見えない縁を含む) のまま返し、`rect` (DWM の枠) に合わせて削らない。最大化や最小化の間、元の縁の幅は読めず、推し量って削ると嘘になる (縁の幅の読み違えの報告)
+  - 1 つの窓の配置が読めなくても、一覧は成功のまま (その窓の 3 項目が null)。列挙の後に閉じた窓で一覧ごと失敗させない (覆る条件なし)
+  - 許可された窓だけ読む。`hidden_windows` の行と最上位の `foreground` には足さない。了承の範囲は `windows[]` の各窓 (隠れた窓でも要る報告。本人に聞く)
+  - `TopWindow` は変えず、trait `Desktop` に読むだけの `window_placement` を足す。`TopWindow` は多くの所で組み立てられ、`find_window` も返すので、一覧だけに要る読みを混ぜない (覆る条件なし)
+- 根拠: A は状態と矩形が 1 回の読みでそろい、最小化の窓の戻り先も分かる。B は 2 回の読みの間に状態が変わりうるうえ、最小化の窓の戻り先には結局 `flags` が要る。C は往復が増え、窓の名指しがもう 1 つ要る。測ったのは次の表 (via: 自前の tkinter の窓を別プロセスで出し、`GetWindowPlacement` を読む使い捨てのスクリプト。主画面 1 枚、倍率 1.25、タスクバーは下)
+
+  | 状態 | `showCmd` | `flags` | `rcNormalPosition` |
+  |---|---|---|---|
+  | 普通 | 1 | 0 | `GetWindowRect` と一致 |
+  | 普通 → 最小化 | 2 | 0 | 元のまま |
+  | 最大化 | 3 | 2 | 元のまま |
+  | 最大化 → 最小化 | 2 | 2 | 元のまま |
+  | 最大化 → 最小化 → 最大化 → 普通 | 1 | 2 (残る) | 元のまま |
+  | その後に最小化 | 2 | 0 | 元のまま |
+
+  最大化の窓では `IsZoomed` も真、最小化の窓では偽だった。DPI 非対応の窓でも、Per-Monitor V2 の読み手には物理ピクセルで返り、`GetWindowRect` と一致した。Microsoft Learn の GetWindowPlacement の Remarks は `flags` を「always zero」と書くが、測ると 0 ではなかった。WINDOWPLACEMENT の頁の「`WPF_RESTORETOMAXIMIZED` は `SW_SHOWMINIMIZED` のときだけ有効」とは合う
+- 限界:
+  - タスクバーが上か左にある画面と、複数の画面では測っていない (測った画面では換算のずれが 0)
+  - モニターは作業領域の座標のままの矩形で選ぶので、モニターの境目に掛かる窓では、ずれの分だけ選び違えうる。どのモニターの作業領域を基準にするかは Microsoft Learn に書かれておらず、元の矩形の側とみたのは推定
+  - スナップした窓は `maximized` が偽で、`normal_rect` がスナップの前の矩形になる見込み (Microsoft Learn の WINDOW_ACTION の記述からの推定。測っていない)
+  - 応答しない窓で待たされないことは、実機のテスト (`fixture_real_window_reads_do_not_wait_on_stalled_own_window`) で測る
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用 (2026-12-26)
+- 追記 (2026-12-26、実装): 配置の読みと 3 項目 (src/win32/window.rs の `placement`、`placement_from`、src/cli.rs の `windows_cmd`) に続けて、道具 `windows` の説明、`--help`、手引き (要点版にも入る行)、README、docs/reference/、docs/design-notes.md に書いた
+- 追記 (2026-12-26、unsafe のレビュー): 換算に使うモニターを、窓のいまの位置から、元に戻したときの矩形で選ぶ形に変えた (上の細部と限界は変えた後の形)

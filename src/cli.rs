@@ -167,7 +167,7 @@ pub enum Command {
         )]
         points: Vec<String>,
     },
-    /// 許可されたアプリのウィンドウの一覧 (位置、前面か、クリックで前面にできる点)。読み取りだけ
+    /// 許可されたアプリのウィンドウの一覧 (位置、最大化か、元に戻したときの矩形、前面か、クリックで前面にできる点)。読み取りだけ
     Windows {
         /// 許可済みのプロセスの隠れた窓 (hidden_windows) も返す。読むだけ
         #[arg(long)]
@@ -1798,6 +1798,7 @@ pub(crate) fn windows_cmd(
     let hidden_allowed = hidden_allowed_processes(policy, &owners, &all, &ctx.host_pids);
     let mut hidden = 0usize;
     let mut out = Vec::new();
+    let rect_json = |r: Rect| json!({ "x": r.x, "y": r.y, "w": r.w, "h": r.h });
     for w in &all {
         if !window_allowed(policy, &w.info, &ctx.host_pids) {
             hidden += 1;
@@ -1807,13 +1808,18 @@ pub(crate) fn windows_cmd(
         let point = title
             .map(|p| (p, "title"))
             .or(content.map(|p| (p, "content")));
+        // 列挙の後に閉じた窓などで配置が読めなくても、一覧は失敗させず 3 項目を null にする (D-229)
+        let placement = desktop.window_placement(w.info.hwnd).ok().flatten();
         out.push(json!({
             "hwnd": w.info.hwnd,
             "process": w.info.process,
             "class": w.info.class,
             "title": w.info.title,
-            "rect": w.rect.map(|r| json!({ "x": r.x, "y": r.y, "w": r.w, "h": r.h })),
+            "rect": w.rect.map(rect_json),
             "minimized": w.minimized,
+            "maximized": placement.map(|p| p.maximized),
+            "restores_maximized": placement.map(|p| p.restores_maximized),
+            "normal_rect": placement.and_then(|p| p.normal_rect).map(rect_json),
             "foreground": foreground.as_ref().is_some_and(|f| f.hwnd == w.info.hwnd),
             "click_point": point.map(|(p, kind)| json!({ "x": p.x, "y": p.y, "area": kind })),
             "content_point": content.map(|p| json!({ "x": p.x, "y": p.y })),
@@ -2640,6 +2646,20 @@ mod tests {
             "{section}"
         );
         assert!(!guide_summary().contains("CabinetWClass"));
+    }
+
+    /// 手引きの `windows[]` の行は、各窓の配置の 3 項目を書く。要点版にも入る (D-229)
+    #[test]
+    fn guide_mentions_window_placement() {
+        for text in [GUIDE.to_string(), guide_summary()] {
+            let line = text
+                .lines()
+                .find(|l| l.trim_start().starts_with("- `windows[]`"))
+                .expect("windows[] の行がある");
+            for word in ["`maximized`", "`restores_maximized`", "`normal_rect`"] {
+                assert!(line.contains(word), "{word}: {line}");
+            }
+        }
     }
 
     /// 要点版は上限 21000 バイトに収め、前書き・断り書き・一覧の節を含み、一覧に無い節を含まず、
@@ -4885,6 +4905,101 @@ mod tests {
         match go_with_hosts(&["windows"], &env, &mut MockDevices(w.shared()), host_pids) {
             Outcome::Json { code: 0, value, .. } => value,
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// 窓の配置 (D-229): 最大化、最大化から最小化、普通、配置の読めない窓。許可の外の窓の配置は読まない。
+    /// 読みが失敗しても一覧は成功のままで、3 項目が null になる
+    #[test]
+    fn windows_cli_reports_window_placement() {
+        use crate::device::WindowPlacement;
+        let world = || {
+            let mut w = World::new();
+            let mut minimized = top(12, "notepad.exe", Rect::new(0, 0, 1, 1));
+            minimized.rect = None;
+            minimized.minimized = true;
+            w.top = vec![
+                top(20, "chrome.exe", Rect::new(0, 0, 500, 400)),
+                top(11, "notepad.exe", Rect::new(0, 0, 1920, 1040)),
+                minimized,
+                top(13, "notepad.exe", Rect::new(37, 40, 586, 393)),
+                top(14, "notepad.exe", Rect::new(50, 60, 700, 500)),
+            ];
+            let placed = |maximized, restores_maximized, r| WindowPlacement {
+                maximized,
+                restores_maximized,
+                normal_rect: Some(r),
+            };
+            w.placements = [
+                (20, placed(true, false, Rect::new(1, 2, 3, 4))),
+                (11, placed(true, false, Rect::new(300, 200, 618, 447))),
+                (12, placed(false, true, Rect::new(-1900, 140, 600, 400))),
+                (13, placed(false, false, Rect::new(30, 40, 600, 400))),
+            ]
+            .into();
+            w.shared()
+        };
+        let run = |shared: std::rc::Rc<std::cell::RefCell<World>>| -> Vec<Value> {
+            let dir = unique_temp_dir("cli-windows-placement");
+            let floor = floor_file(
+                &dir,
+                &format!("{ENABLED}[allow]\nprocesses=[\"notepad\"]\n"),
+            );
+            let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+            match go_with_hosts(&["windows"], &env, &mut MockDevices(shared), vec![]) {
+                Outcome::Json { code: 0, value, .. } => {
+                    value["windows"].as_array().unwrap().clone()
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        // 項目が無いときも null に読めるので、鍵があることも見る
+        let column = |list: &[Value], key: &str| -> Vec<Value> {
+            list.iter()
+                .map(|row| {
+                    row.get(key)
+                        .unwrap_or_else(|| panic!("{key} が無い: {row}"))
+                })
+                .cloned()
+                .collect()
+        };
+        let shared = world();
+        let list = run(shared.clone());
+        assert_eq!(
+            column(&list, "hwnd"),
+            [json!(11), json!(12), json!(13), json!(14)]
+        );
+        assert_eq!(
+            column(&list, "maximized"),
+            [json!(true), json!(false), json!(false), Value::Null]
+        );
+        assert_eq!(
+            column(&list, "restores_maximized"),
+            [json!(false), json!(true), json!(false), Value::Null]
+        );
+        assert_eq!(
+            column(&list, "normal_rect"),
+            [
+                json!({ "x": 300, "y": 200, "w": 618, "h": 447 }),
+                json!({ "x": -1900, "y": 140, "w": 600, "h": 400 }),
+                json!({ "x": 30, "y": 40, "w": 600, "h": 400 }),
+                Value::Null
+            ]
+        );
+        assert_eq!(list[1]["minimized"], true);
+        assert!(list[1]["rect"].is_null());
+        assert_eq!(
+            shared.borrow().placement_reads,
+            [11, 12, 13, 14],
+            "許可の窓だけを 1 回ずつ読む"
+        );
+        // 読みが失敗しても一覧は成功
+        let shared = world();
+        shared.borrow_mut().placement_broken = true;
+        let list = run(shared);
+        assert_eq!(list.len(), 4);
+        for key in ["maximized", "restores_maximized", "normal_rect"] {
+            assert_eq!(column(&list, key), vec![Value::Null; 4], "{key}");
         }
     }
 

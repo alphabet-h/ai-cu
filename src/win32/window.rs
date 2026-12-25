@@ -11,7 +11,8 @@ use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetWindowRgnBox, MONITOR_DEFAULTTONEAREST, MapWindowPoints, MonitorFromWindow,
+    GetMonitorInfoW, GetWindowRgnBox, MONITOR_DEFAULTTONEAREST, MONITORINFO, MapWindowPoints,
+    MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -25,18 +26,19 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
     GetClientRect, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowDisplayAffinity,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, HTCAPTION, InternalGetWindowText,
-    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, LWA_COLORKEY,
-    PostMessageW, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
-    WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_NCHITTEST, WS_CAPTION, WS_EX_LAYERED, WS_EX_LAYOUTRTL,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HTCAPTION,
+    InternalGetWindowText, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    LWA_ALPHA, LWA_COLORKEY, PostMessageW, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowPos, ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WM_CLOSE, WM_NCHITTEST,
+    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 
 use crate::device::{
     CoverTraits, HiddenWindow, ShowCmd, StackWindow, TopWindow, WindowGeometry, WindowInfo,
-    WindowOwner, WindowPresence,
+    WindowOwner, WindowPlacement, WindowPresence,
 };
 use crate::geometry::{Point, Rect};
 
@@ -920,6 +922,81 @@ fn monitor_dpi(h: HWND) -> Option<u32> {
     (hr >= 0 && dx > 0).then_some(dx)
 }
 
+/// `GetWindowPlacement` の値から配置の読みを作る (D-229。純関数)。
+/// `flags` は `SW_SHOWMINIMIZED` のときだけ見る (Microsoft Learn の WINDOWPLACEMENT。最大化を解いた普通の窓にも
+/// `WPF_RESTORETOMAXIMIZED` が残ることを測った)。`normal` (`rcNormalPosition`) は、ツールウィンドウ (`tool`) なら
+/// 画面座標、それ以外のトップレベルの窓なら作業領域の座標なので、`work_offset` (モニターの左上から作業領域の左上への
+/// ずれ) を足して画面座標に直す。ずれが読めない、矩形が壊れている、足し算が溢れるなら `normal_rect` だけ None
+pub fn placement_from(
+    show_cmd: u32,
+    flags: u32,
+    normal: &RECT,
+    tool: bool,
+    work_offset: Option<(i32, i32)>,
+) -> WindowPlacement {
+    let minimized = show_cmd == SW_SHOWMINIMIZED as u32;
+    let offset = if tool { Some((0, 0)) } else { work_offset };
+    let normal_rect = rect_of(normal).zip(offset).and_then(|(r, (dx, dy))| {
+        Some(Rect::new(
+            r.x.checked_add(dx)?,
+            r.y.checked_add(dy)?,
+            r.w,
+            r.h,
+        ))
+    });
+    WindowPlacement {
+        maximized: show_cmd == SW_SHOWMAXIMIZED as u32,
+        restores_maximized: minimized && flags & WPF_RESTORETOMAXIMIZED != 0,
+        normal_rect,
+    }
+}
+
+/// 窓の配置の読み (D-229)。`GetWindowPlacement` の 1 回の読みから、最大化か、戻すと最大化になるか、元に戻したときの
+/// 矩形を `placement_from` で作る。窓が無いか読めなければ None。読み取りだけで、メッセージを送らない (応答しない窓で
+/// 待たされないことは `fixture_real_window_reads_do_not_wait_on_stalled_own_window` で測る)。
+pub fn placement(hwnd: usize) -> Option<WindowPlacement> {
+    let h = hwnd as HWND;
+    let mut wp = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: wp は length を正しく入れた書き込み可能なローカルの構造体。無効なハンドルなら 0 が返り、そのときは
+    // wp を使わない。
+    if unsafe { GetWindowPlacement(h, &mut wp) } == 0 {
+        return None;
+    }
+    Some(placement_from(
+        wp.showCmd,
+        wp.flags,
+        &wp.rcNormalPosition,
+        ex_style(h) & WS_EX_TOOLWINDOW != 0,
+        work_offset(&wp.rcNormalPosition),
+    ))
+}
+
+/// `normal` (元に戻したときの矩形) のあるモニターの左上から、作業領域 (タスクバーなどを除いた所) の左上へのずれ (D-229)。
+/// 読めなければ None。窓のいまの位置 (`MonitorFromWindow`) では選ばない: 最大化の窓は、元の矩形と別のモニターに
+/// ありうる。`normal` は作業領域の座標のままなので、モニターの境目に掛かる窓では、ずれの分だけ選び違えうる。
+fn work_offset(normal: &RECT) -> Option<(i32, i32)> {
+    // SAFETY: 読み取り可能な RECT への参照と旗を渡すだけ。MONITOR_DEFAULTTONEAREST でも null は下で見る。
+    let m = unsafe { MonitorFromRect(normal, MONITOR_DEFAULTTONEAREST) };
+    if m.is_null() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: m は上で得た null でないモニターのハンドル、mi は cbSize を正しく入れた書き込み可能な構造体。
+    if unsafe { GetMonitorInfoW(m, &mut mi) } == 0 {
+        return None;
+    }
+    Some((
+        mi.rcWork.left - mi.rcMonitor.left,
+        mi.rcWork.top - mi.rcMonitor.top,
+    ))
+}
+
 /// 窓の外側の大きさを `w` x `h` にする要求を 1 回置く (D-150)。左上、Z 順、前面は変えない
 /// (`SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER`)。`SWP_ASYNCWINDOWPOS` は、呼んだスレッドと窓の
 /// スレッドの入力の列が別なら、要求を窓のスレッドに置くだけで戻る (Microsoft Learn の SetWindowPos の uFlags) ので、
@@ -1061,6 +1138,67 @@ mod tests {
                 .unwrap_or(Err(5))
         });
         (name, calls)
+    }
+
+    /// 配置の読みの判定と換算 (D-229)。状態は `show_cmd` で決め、`flags` は最小化のときだけ見る (最大化を解いた窓に
+    /// 残る旗で真にしない)。矩形は、ツールウィンドウならそのまま、それ以外は作業領域のずれを足す
+    #[test]
+    fn placement_from_reads_state_and_converts_workspace_coordinates() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        const NORMAL: u32 = SW_SHOWNORMAL as u32;
+        const MAX: u32 = SW_SHOWMAXIMIZED as u32;
+        const MIN: u32 = SW_SHOWMINIMIZED as u32;
+        const TO_MAX: u32 = WPF_RESTORETOMAXIMIZED;
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let plain = rect(300, 200, 918, 647);
+        // (show_cmd, flags) → (maximized, restores_maximized)
+        for (cmd, flags, want) in [
+            (NORMAL, 0, (false, false)),
+            (NORMAL, TO_MAX, (false, false)),
+            (MAX, TO_MAX, (true, false)),
+            (MAX, 0, (true, false)),
+            (MIN, 0, (false, false)),
+            (MIN, TO_MAX, (false, true)),
+        ] {
+            let p = placement_from(cmd, flags, &plain, false, Some((0, 0)));
+            assert_eq!(
+                (p.maximized, p.restores_maximized),
+                want,
+                "show_cmd={cmd} flags={flags}"
+            );
+        }
+        let normal =
+            |r: RECT, tool, offset| placement_from(NORMAL, 0, &r, tool, offset).normal_rect;
+        let as_is = Some(Rect::new(300, 200, 618, 447));
+        assert_eq!(normal(plain, false, Some((0, 0))), as_is);
+        assert_eq!(
+            normal(plain, false, Some((60, 48))),
+            Some(Rect::new(360, 248, 618, 447))
+        );
+        // ツールウィンドウは画面座標なので足さない (ずれが読めなくてもよい)
+        assert_eq!(normal(plain, true, Some((60, 48))), as_is);
+        assert_eq!(normal(plain, true, None), as_is);
+        // ずれが読めなければ、ずれた値を返さない
+        assert_eq!(normal(plain, false, None), None);
+        // 左上が負の画面
+        assert_eq!(
+            normal(rect(-1900, 100, -1300, 500), false, Some((0, 40))),
+            Some(Rect::new(-1900, 140, 600, 400))
+        );
+        // 壊れた矩形でも状態は返す
+        let broken = placement_from(MAX, 0, &rect(500, 0, 400, 100), false, Some((0, 0)));
+        assert_eq!(broken.normal_rect, None);
+        assert!(broken.maximized);
+        // 足し算の溢れ (panic しない)
+        assert_eq!(
+            normal(rect(i32::MAX - 10, 0, i32::MAX, 10), false, Some((60, 0))),
+            None
+        );
     }
 
     /// 1024 で読めればそれだけ。失敗なら誤りの値を問わず 32768 で 1 回読み直し、WIN32 が駄目なら NATIVE。

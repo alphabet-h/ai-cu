@@ -10,7 +10,8 @@ use crate::config::EnvLookup;
 use crate::device::{
     BackendError, ClipboardSet, Clock, CoverTraits, Desktop, FrameState, HeldInputs, HelperOutcome,
     HiddenWindow, Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink, ShowCmd,
-    StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPresence,
+    StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPlacement,
+    WindowPresence,
 };
 use crate::geometry::{Point, Rect};
 use crate::run::ImageWriter;
@@ -282,6 +283,12 @@ pub struct World {
     pub resize_gone: bool,
     /// `window_geometry` が、窓はあるのに読めない (`Err(BackendError::Os)`、8) を返す (D-150)
     pub geometry_broken: bool,
+    /// 窓の配置の読み (`window_placement` が返す。D-229)。無い hwnd は `Ok(None)` (窓が無いか読めない)。既定は空
+    pub placements: HashMap<usize, WindowPlacement>,
+    /// `window_placement` に渡された hwnd (呼ばれた順。失敗した読みも積む。D-229)
+    pub placement_reads: Vec<usize>,
+    /// 真なら `window_placement` が `Err(BackendError::Os(..))` を返す (D-229)。既定は偽
+    pub placement_broken: bool,
     /// `show_window` に渡された (hwnd, 種類) (呼ばれた順。D-182)
     pub show_calls: Vec<(usize, ShowCmd)>,
     /// `show_window` が要求を置けなかった (false。窓が閉じられた) と返す (D-182)
@@ -484,6 +491,9 @@ impl World {
             resize_ignored: false,
             resize_gone: false,
             geometry_broken: false,
+            placements: HashMap::new(),
+            placement_reads: Vec::new(),
+            placement_broken: false,
             show_calls: Vec::new(),
             show_fails: false,
             show_ignored: false,
@@ -912,6 +922,15 @@ impl Desktop for MockDesktop {
             return Err(BackendError::Os("模擬: 窓の大きさを読めない".to_string()));
         }
         Ok(w.geometry.get(&hwnd).copied())
+    }
+
+    fn window_placement(&self, hwnd: usize) -> Result<Option<WindowPlacement>, BackendError> {
+        let mut w = self.0.borrow_mut();
+        w.placement_reads.push(hwnd);
+        if w.placement_broken {
+            return Err(BackendError::Os("模擬: 窓の配置を読めない".to_string()));
+        }
+        Ok(w.placements.get(&hwnd).copied())
     }
 
     /// 呼びを記録し、`geometry` の外側を新しい大きさ (`resize_clamp` を当てた後) にする。枠と中身は、外側との差

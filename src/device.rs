@@ -156,6 +156,18 @@ pub struct WindowGeometry {
     pub hung: bool,
 }
 
+/// 窓の配置の読み (`Desktop::window_placement`。`windows` の各行が使う。D-229)。`GetWindowPlacement` の 1 回の読みから作る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlacement {
+    /// いま最大化されているか。`WindowGeometry::maximized` (`IsZoomed`) と同じ意味で、最小化の窓では偽
+    pub maximized: bool,
+    /// 最小化の窓を元に戻すと最大化になるか。真になりうるのは最小化の窓だけ (最大化中の窓も普通の窓も偽)
+    pub restores_maximized: bool,
+    /// 元に戻したときの矩形。`GetWindowRect` の基準 (見えない縁を含む) の画面座標で、`TopWindow::rect` (DWM の枠) とは
+    /// 縁の分だけ違う。画面座標に直せなければ None (ずれた値を返さない)
+    pub normal_rect: Option<Rect>,
+}
+
 /// 窓の表示の状態を変える要求の種類 (`Desktop::show_window`。`minimize` と `restore` が使う。D-182)。
 /// 実装置では順に `SW_MINIMIZE`、`SW_SHOWMINNOACTIVE`、`SW_SHOWNOACTIVATE` を `ShowWindowAsync` に渡す
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +409,9 @@ pub trait Desktop {
     /// 窓の大きさの読み (外側、DWM の枠、中身、最大化、画面の DPI。D-150)。窓が無ければ `Ok(None)` (呼ぶ側は 12)。
     /// 窓はあるのに読めない (API の失敗や壊れた矩形) なら `Err(BackendError::Os)` (8。「窓が無い」と混ぜない)。読み取りだけ
     fn window_geometry(&self, hwnd: usize) -> Result<Option<WindowGeometry>, BackendError>;
+    /// 窓の配置の読み (最大化か、戻すと最大化になるか、元に戻したときの矩形。D-229)。窓が無いか読めなければ
+    /// `Ok(None)`。読み取りだけ
+    fn window_placement(&self, hwnd: usize) -> Result<Option<WindowPlacement>, BackendError>;
     /// 窓の外側 (`GetWindowRect` の基準) の大きさを `outer_w` x `outer_h` にする要求を 1 回置く (D-150)。左上は動かさない。
     /// 戻り値は要求を置けたか (届いたかは `window_geometry` で読み直す)。窓が無い (無効なハンドル) なら `Ok(false)`
     /// (呼ぶ側は 12)、それ以外の OS の失敗は `Err(BackendError::Os)` (8)。入力は送らず、前面も Z 順も変えない
