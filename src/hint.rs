@@ -288,10 +288,11 @@ const MCP_RESTORE_DISABLED_HINT: &str = "窓は戻していない。対象のウ
 pub const RESTORE_USER_ACTIVE_HINT: &str = "窓は戻していない。人がマウスやキーボードを使っている最中なので、画面に窓を出さないよう戻さなかった (restore は対象が前面に無くても人の操作中は断る)。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず restore だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
 /// restore: 人が操作中 (10。MCP。D-182、D-186)
 const MCP_RESTORE_USER_ACTIVE_HINT: &str = "窓は戻していない。人がマウスやキーボードを使っている最中なので、画面に窓を出さないよう戻さなかった (restore は対象が前面に無くても人の操作中は断る)。この MCP の ai-cu の入力 (前の呼び出しを含む) の後に人の入力が無ければ断らない (別のプロセスの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に人の入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず restore だけを別の呼び出しで再試行する。人の入力の後 capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
-/// restore: 前面が起動した側でも対象と同じプロセスでもない (7、`reason: front_elsewhere`。CLI。D-182)
-pub const RESTORE_FRONT_ELSEWHERE_HINT: &str = "窓は戻していない。前面が ai-cu を起動した側 (端末) でも対象と同じアプリでもない (人が別のアプリを使っているか、前面が無い) ので、人の作業中に窓を出さないよう戻さなかった。error.detail.window が今の前面、foreground_is_host が前面が起動した側か。人間に窓を戻してもらう (タスクバーのボタンのクリックでよい) か、端末か同じアプリが前面のときに 1 回だけやり直す。人間が戻したら `ai-cu windows` で minimized が false になったかを確かめてから focus する。前面を移そうとして click、Alt+Tab、他のツールを使わない";
-/// restore: 前面が起動した側でも対象と同じプロセスでもない (MCP。D-182)
-const MCP_RESTORE_FRONT_ELSEWHERE_HINT: &str = "窓は戻していない。前面がこの道具を起動した側 (あなたの端末) でも対象と同じアプリでもない (人が別のアプリを使っているか、前面が無い) ので、人の作業中に窓を出さないよう戻さなかった。error.detail.window が今の前面、foreground_is_host が前面が起動した側か。人間に窓を戻してもらう (タスクバーのボタンのクリックでよい) か、端末か同じアプリが前面のときに 1 回だけやり直す。人間が戻したら windows の道具で minimized が false になったかを確かめてから focus する。前面を移そうとして click、Alt+Tab、他のツールを使わない";
+/// restore: 前面が起動した側でも対象と同じプロセスでもない (7、`reason: front_elsewhere`。CLI。D-182)。
+/// 自分の minimize で前面が移っただけなら断らないので、最小化してから戻す手順は 1 つの操作列に入れる (D-230)
+pub const RESTORE_FRONT_ELSEWHERE_HINT: &str = "窓は戻していない。前面が ai-cu を起動した側 (端末) でも対象と同じアプリでもない (人が別のアプリを使っているか、前面が無い) ので、人の作業中に窓を出さないよう戻さなかった。自分の minimize で前面が移っただけなら断らない (前面だった窓を同じ操作列で最小化し、その後に人の入力が無く、前面が移った先のままのとき)。最小化してから戻す手順なら、minimize と restore を 1 つの操作列に入れる (CLI の別々の呼び出しは覚えない)。error.detail.window が今の前面、foreground_is_host が前面が起動した側か。人間に窓を戻してもらう (タスクバーのボタンのクリックでよい) か、端末か同じアプリが前面のときに 1 回だけやり直す。人間が戻したら `ai-cu windows` で minimized が false になったかを確かめてから focus する。前面を移そうとして click、Alt+Tab、他のツールを使わない";
+/// restore: 前面が起動した側でも対象と同じプロセスでもない (MCP。D-182)。前の呼び出しの minimize も数える (D-230)
+const MCP_RESTORE_FRONT_ELSEWHERE_HINT: &str = "窓は戻していない。前面がこの道具を起動した側 (あなたの端末) でも対象と同じアプリでもない (人が別のアプリを使っているか、前面が無い) ので、人の作業中に窓を出さないよう戻さなかった。自分の minimize で前面が移っただけなら断らない (前面だった窓を前の呼び出しか同じ操作列で最小化し、その後に人の入力が無く、前面が移った先のままのとき)。最小化した後でも、その後に人の入力があったか前面が替わっていれば断る。error.detail.window が今の前面、foreground_is_host が前面が起動した側か。人間に窓を戻してもらう (タスクバーのボタンのクリックでよい) か、端末か同じアプリが前面のときに 1 回だけやり直す。人間が戻したら windows の道具で minimized が false になったかを確かめてから focus する。前面を移そうとして click、Alt+Tab、他のツールを使わない";
 /// 撮影の window と一緒の region が、画面で切り詰めた窓の矩形に収まらない (12、`reason: region_outside_window`。
 /// D-178)。道具やサブコマンドの名前の書き方を含まない文なので、CLI と MCP で同じ
 pub const REGION_OUTSIDE_WINDOW_HINT: &str = "何も撮っていない。region は画面の座標で、対象の窓の中に収まる必要がある (窓が動いたか大きさが変わった)。今の窓の矩形 (error.detail.window.rect) の中に region を作り直す (要素の位置は find で取り直す)";
@@ -1373,6 +1374,7 @@ mod tests {
 
     /// restore の文 (D-182): 要求を置く前の文はどれも戻していないと言う。前面が別のアプリの 7 は人の作業中に窓を
     /// 出さない理由と、人間に頼むか端末か同じアプリが前面のときにやり直す次の手を書き、戻った後の focus に導く。
+    /// 自分の minimize で前面が移っただけなら断らないことも書き、CLI は 1 つの操作列に、MCP は前の呼び出しに触れる (D-230)。
     /// 人が操作中の 10 は前面のことを言わない。要求の後に消えた 12 は打ち直さないことを書く
     #[test]
     fn restore_hints_say_nothing_changed_and_next_steps() {
@@ -1397,6 +1399,13 @@ mod tests {
                 "minimized",
                 "focus",
             ] {
+                assert!(front.contains(word), "{word}: {front}");
+            }
+            let own = match s {
+                Surface::Cli => "1 つの操作列",
+                Surface::Mcp => "前の呼び出し",
+            };
+            for word in ["前面が移っただけなら断らない", own] {
                 assert!(front.contains(word), "{word}: {front}");
             }
             let active = hint(Hint::RestoreUserActive, s);

@@ -2211,6 +2211,80 @@ fn fixture_real_restore_refuses_when_front_is_other_app() {
     assert!(minimized, "A は最小化のまま");
 }
 
+/// 前面が他のプロセスの窓か (このプロセスの窓でも、前面なしでもない)
+fn front_is_other_process() -> bool {
+    window::foreground().is_some_and(|w| w.pid != 0 && w.pid != std::process::id())
+}
+
+/// 自分の `minimize` で前面が移っただけなら、続く `restore` は断らない (D-230)。フィクスチャ 1 枚を前面にし、
+/// `[minimize, restore]` を 1 回の実行で打つと成功して、窓は最小化でなく、前面はフィクスチャでない。前面にし直して
+/// 別々の実行 (持ち越しなし。CLI の別々の呼び出しと同じ) で打つと 7 `front_elsewhere`。最小化の後も前面がこの
+/// プロセスの窓か無い (前面を作れない環境) なら、その旨を println して通す。入力は送らない (前面化のクリックを除く)。
+/// 前面のアプリの名前は出さない (誤りの文には入るので、終了コードと理由だけを出す)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_restore_after_own_minimize() {
+    const NAME: &str = "own-minimize";
+    let skipped = |step: &str| {
+        println!(
+            "FIXTURE own-minimize {step} skipped: 前面が他のプロセスの窓に移らない (前面を作れない環境)"
+        );
+    };
+    let shown = |e: &AppError| format!("exit={} reason={:?}", e.kind.exit_code(), e.reason);
+    let a = Fixture::open(NAME);
+    a.activate();
+    let r = a.execute(&format!(
+        "{},{}",
+        minimize_action(NAME),
+        restore_action(NAME)
+    ));
+    let other = front_is_other_process();
+    let r = match r {
+        Ok(r) => r,
+        Err(_) if !other => return skipped("same-run"),
+        Err(e) => panic!("自分の minimize の後の restore が断られた: {}", shown(&e)),
+    };
+    assert_eq!(r.executed, 2);
+    assert_eq!(r.minimized.len(), 1, "{:?}", r.minimized);
+    assert_eq!(r.restored.len(), 1, "{:?}", r.restored);
+    let info = &r.restored[0];
+    assert_eq!(info.hwnd, a.win.hwnd());
+    let minimized = fixture_minimized(&a);
+    let fg_a = a.is_foreground();
+    println!(
+        "FIXTURE own-minimize same-run changed={} reached={} minimized={minimized} fg_a={fg_a} fg_other={other}",
+        info.changed, info.reached
+    );
+    assert!(info.changed && info.reached, "{info:?}");
+    assert!(!minimized, "窓は最小化でない (IsIconic が偽)");
+    assert!(!fg_a, "前面はフィクスチャでない (restore は前面を変えない)");
+
+    // 別々の実行では覚えていないので、今までどおり断る
+    a.activate();
+    minimize_fixture(&a, NAME);
+    // 前面の移りは非同期でありうるので、少し待つ
+    let start = Instant::now();
+    while !front_is_other_process() && start.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !front_is_other_process() {
+        return skipped("separate-runs");
+    }
+    let r = a.execute(&restore_action(NAME));
+    let minimized = fixture_minimized(&a);
+    let Err(e) = r else {
+        panic!("持ち越しなしの別の実行の restore が通った (minimized={minimized})");
+    };
+    println!(
+        "FIXTURE own-minimize separate-runs {} minimized={minimized}",
+        shown(&e)
+    );
+    assert_eq!(e.kind.exit_code(), 7, "{}", shown(&e));
+    assert_eq!(e.reason, Some(reason::FRONT_ELSEWHERE), "{}", shown(&e));
+    assert!(minimized, "窓は最小化のまま");
+    // 最小化の窓は、ここでの drop で窓ごと壊れる (後ろのテストに残らない)
+}
+
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_screenshot_of_fixture_region_only() {

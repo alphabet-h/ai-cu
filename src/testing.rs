@@ -297,6 +297,12 @@ pub struct World {
     pub show_ignored: bool,
     /// 要求を置いた (true) ときに、その hwnd の `geometry` と top window を消す (要求の後に窓が消えた模擬。D-182)
     pub show_gone: bool,
+    /// Some なら、`ShowCmd::Minimize` が効いたときに `foreground` をこれにする (OS が次の窓を前面にする模擬。D-230)。
+    /// 既定は None (前面は変えない)
+    pub front_after_minimize: Option<WindowInfo>,
+    /// Some なら、`ShowCmd::Minimize` が効いたときに `foreground_err` へ移す (最小化の後の前面の読みの失敗の模擬。
+    /// D-230)。既定は None
+    pub foreground_err_after_minimize: Option<BackendError>,
     /// 最大化のまま最小化された hwnd (D-182)。`ShowNoActivate` で戻すと `maximized` を真に戻す (実機の振る舞いは
     /// 実機テストで測る)
     pub was_maximized: std::collections::HashSet<usize>,
@@ -498,6 +504,8 @@ impl World {
             show_fails: false,
             show_ignored: false,
             show_gone: false,
+            front_after_minimize: None,
+            foreground_err_after_minimize: None,
             was_maximized: std::collections::HashSet::new(),
             minimized_rects: HashMap::new(),
             clipboard_sets: Vec::new(),
@@ -974,8 +982,8 @@ impl Desktop for MockDesktop {
     /// 呼びを記録し、`geometry` と top window の `minimized` と `rect` を変える (D-182。top window の `rect` は
     /// 最小化で None にして `minimized_rects` に覚え、戻すときに戻す)。`Minimize` と `MinimizeNoActivate` は
     /// 最小化 (`maximized` は偽にし、元が最大化なら `was_maximized` に覚える)、`ShowNoActivate` は最小化を解く (覚えて
-    /// いれば `maximized` を真に戻し、実機と同じく前面もその窓にする)。それ以外では前面は変えない (`Minimize` で前面が
-    /// 移る模擬は、テストが `foreground` を置く)
+    /// いれば `maximized` を真に戻し、実機と同じく前面もその窓にする)。`Minimize` は `front_after_minimize` があれば前面を
+    /// それにし、`foreground_err_after_minimize` があれば以後の前面の読みを失敗させる (D-230)。それ以外では前面は変えない
     fn show_window(&self, hwnd: usize, cmd: ShowCmd) -> Result<bool, BackendError> {
         let mut w = self.0.borrow_mut();
         w.show_calls.push((hwnd, cmd));
@@ -1013,6 +1021,14 @@ impl Desktop for MockDesktop {
                 }
             } else if let Some(r) = w.minimized_rects.remove(&hwnd) {
                 t.rect = Some(r);
+            }
+        }
+        if cmd == ShowCmd::Minimize {
+            if let Some(front) = &w.front_after_minimize {
+                w.foreground = Some(front.clone());
+            }
+            if let Some(e) = w.foreground_err_after_minimize.take() {
+                w.foreground_err = Some(e);
             }
         }
         // 最大化のまま最小化された窓は、SW_SHOWNOACTIVATE でも最大化に戻り前面にもなる (フィクスチャで測った。D-182)

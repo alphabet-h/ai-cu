@@ -743,8 +743,8 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "description": "画面が変わるまで待つ (待ち始めの画像との差が threshold を超えれば満たす)", "properties": { "type": t("wait_change"), "region": schema_region(), "window": schema_capture_window(), "threshold": schema_threshold("待ち始めの画像 (基準) との差 (変わった点の割合) の下限 (既定 0.001)。狭い region ではキャレットの点滅でも超えうる"), "timeout_ms": schema_screen_timeout(1, DEFAULT_WAIT_FOR_TIMEOUT_MS) }, "required": ["type"] },
             { "type": "object", "additionalProperties": false, "description": "窓の大きさを変える (左上は動かさない。前面は変えず入力も送らない。最小化・最大化の窓は断る)。結果の resized[] に実際の frame と client、exact (狙いに届いたか)", "properties": { "type": t("resize"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd(), "width": schema_resize_size("幅"), "height": schema_resize_size("高さ"), "logical": schema_resize_logical(), "area": schema_resize_area() }, "required": ["type", "process", "width", "height"] },
             { "type": "object", "additionalProperties": false, "description": "クリップボードに文字を置く (CF_UNICODETEXT。改行は CRLF にそろえる。Win+V の履歴とクラウドの同期から外す。元の中身は戻さない。入力は送らない)。貼るのは key の ctrl+v。入力の前に置く ([clipboard, click 欄, key ctrl+v])。人が操作中なら user_active (ai-cu 自身の入力の直後も含む)。結果の clipboard[] に chars と lines (置いた文は出さない)。秘密を置かない", "properties": { "type": t("clipboard"), "text": schema_clipboard_text() }, "required": ["type", "text"] },
-            { "type": "object", "additionalProperties": false, "description": "窓を最小化する (入力は送らない)。対象 (か対象が開いたダイアログ) が前面なら前面は次の窓に移り、前面でなければ前面は変えない。もう最小化なら何も送らず成功 (changed: false)。結果の minimized[] に changed、reached (最小化に届いたか)、maximized", "properties": { "type": t("minimize"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
-            { "type": "object", "additionalProperties": false, "description": "最小化の窓を前面を変えずに戻す (入力は送らない。前面にするのは続く focus。最大化のまま最小化された窓は最大化に戻り前面にもなる)。合う窓のうち最小化の窓を先に選ぶ。前面があなたの端末か対象と同じアプリでなければ foreground_guard (reason front_elsewhere。人間に頼む)。人が操作中なら前面によらず user_active。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。結果の restored[] に changed、reached (最小化でなくなったか)、maximized", "properties": { "type": t("restore"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
+            { "type": "object", "additionalProperties": false, "description": "窓を最小化する (入力は送らない)。対象 (か対象が開いたダイアログ) が前面なら前面は次の窓に移り、前面でなければ前面は変えない。前面だった窓なら、続く restore は、その後に人の入力が無く前面が替わらなければ通る。もう最小化なら何も送らず成功 (changed: false)。結果の minimized[] に changed、reached (最小化に届いたか)、maximized", "properties": { "type": t("minimize"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
+            { "type": "object", "additionalProperties": false, "description": "最小化の窓を前面を変えずに戻す (入力は送らない。前面にするのは続く focus。最大化のまま最小化された窓は最大化に戻り前面にもなる)。合う窓のうち最小化の窓を先に選ぶ。前面があなたの端末か対象と同じアプリでなければ foreground_guard (reason front_elsewhere。人間に頼む。自分の minimize で前面が移っただけなら断らない)。人が操作中なら前面によらず user_active。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。結果の restored[] に changed、reached (最小化でなくなったか)、maximized", "properties": { "type": t("restore"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
         ]
     })
 }
@@ -991,7 +991,7 @@ pub fn tools() -> Vec<Value> {
             "minimize",
             "ウィンドウを最小化する",
             &format!(
-                "許可されたアプリのウィンドウを最小化する (D-182)。入力は送らない。対象 (か対象が開いたダイアログ) が前面なら、人の最小化のボタンと同じく前面は次の窓に移る (続けて入力するなら先に focus)。前面でなければ前面は変えないので、あなたの端末が前面のままでよい。もう最小化なら何も送らず成功 (changed: false)。最大化の窓も最小化できる。title を省くとそのプロセスの最前の窓 (結果の hwnd と title で取り違えを確かめる。撮影の許可が無ければ title は null なので hwnd で確かめる)。結果の minimized[] に changed、reached (最小化に届いたか。false ならアプリが拒んだので windows の minimized で確かめる。失敗ではない)、maximized。応答しない窓は foreground_guard (reason not_responding。送らない)、ダイアログを開いていれば target_disabled。見つからなければ window_not_found。対象が前面で人が操作中なら user_active。{STEP_NOTE}。{LEAD_NOTE}"
+                "許可されたアプリのウィンドウを最小化する (D-182)。入力は送らない。対象 (か対象が開いたダイアログ) が前面なら、人の最小化のボタンと同じく前面は次の窓に移る (続けて入力するなら先に focus)。前面でなければ前面は変えないので、あなたの端末が前面のままでよい。前面だった窓なら、続く restore は、その後に人の入力が無く前面が替わらなければ通る。もう最小化なら何も送らず成功 (changed: false)。最大化の窓も最小化できる。title を省くとそのプロセスの最前の窓 (結果の hwnd と title で取り違えを確かめる。撮影の許可が無ければ title は null なので hwnd で確かめる)。結果の minimized[] に changed、reached (最小化に届いたか。false ならアプリが拒んだので windows の minimized で確かめる。失敗ではない)、maximized。応答しない窓は foreground_guard (reason not_responding。送らない)、ダイアログを開いていれば target_disabled。見つからなければ window_not_found。対象が前面で人が操作中なら user_active。{STEP_NOTE}。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() })), "required": ["process"] }),
             input_tool(true),
@@ -1000,7 +1000,7 @@ pub fn tools() -> Vec<Value> {
             "restore",
             "最小化のウィンドウを戻す",
             &format!(
-                "許可されたアプリの最小化のウィンドウを、前面を変えずに戻す (D-182。SW_SHOWNOACTIVATE)。入力は送らない。前面にするのは続く focus (最大化のまま最小化された窓は最大化に戻り、OS が前面にもする。maximized が true)。合う窓のうち最小化の窓を先に選ぶ。前面があなたの端末か対象と同じアプリのときだけ戻す。そうでなければ foreground_guard (reason front_elsewhere。人が別のアプリを使っている。error.detail に前面の window と foreground_is_host。人間に戻してもらうか、端末か同じアプリが前面のときに 1 回だけやり直す)。人が操作中なら前面によらず user_active。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。title を省くとそのプロセスの最前の窓 (結果の hwnd と title で取り違えを確かめる。撮影の許可が無ければ title は null なので hwnd で確かめる)。結果の restored[] に changed、reached (最小化でなくなったか。false ならアプリが拒んだので windows の minimized で確かめる。失敗ではない)、maximized (最大化で戻ったか)。応答しない窓は foreground_guard (reason not_responding。送らない)、ダイアログを開いていれば target_disabled。見つからなければ window_not_found。画面がロック中なら desktop_unavailable。{STEP_NOTE}。{LEAD_NOTE}"
+                "許可されたアプリの最小化のウィンドウを、前面を変えずに戻す (D-182。SW_SHOWNOACTIVATE)。入力は送らない。前面にするのは続く focus (最大化のまま最小化された窓は最大化に戻り、OS が前面にもする。maximized が true)。合う窓のうち最小化の窓を先に選ぶ。前面があなたの端末か対象と同じアプリのときだけ戻す。そうでなければ foreground_guard (reason front_elsewhere。人が別のアプリを使っている。error.detail に前面の window と foreground_is_host。人間に戻してもらうか、端末か同じアプリが前面のときに 1 回だけやり直す)。ただし自分の minimize で前面が移っただけなら断らない (前面だった窓を前の呼び出しか同じ操作列で最小化し、その後に人の入力が無く、前面が移った先のままのとき)。人が操作中なら前面によらず user_active。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。title を省くとそのプロセスの最前の窓 (結果の hwnd と title で取り違えを確かめる。撮影の許可が無ければ title は null なので hwnd で確かめる)。結果の restored[] に changed、reached (最小化でなくなったか。false ならアプリが拒んだので windows の minimized で確かめる。失敗ではない)、maximized (最大化で戻ったか)。応答しない窓は foreground_guard (reason not_responding。送らない)、ダイアログを開いていれば target_disabled。見つからなければ window_not_found。画面がロック中なら desktop_unavailable。{STEP_NOTE}。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() })), "required": ["process"] }),
             input_tool(true),
@@ -1799,7 +1799,8 @@ pub struct Server<'a> {
     /// 直前の実行を人か停止の仕組みが止めた。人が離れる (無操作) まで実入力の道具を断る
     cooldown: bool,
     /// 呼び出しをまたいで持ち越す自分の入力の記録と時計の基準 (D-186)。close・resize・minimize・restore の
-    /// 無操作の判定 (D-172) で、前の呼び出しの自分の入力を人の操作に数えないため
+    /// 無操作の判定 (D-172) で、前の呼び出しの自分の入力を人の操作に数えないため。自分の minimize で前面が移った
+    /// 記録 (D-230) も持ち、restore の前面の条件で使う
     input_session: InputSession,
 }
 
@@ -8920,6 +8921,65 @@ mod tests {
         );
         assert!(w.focus_calls.is_empty() && w.sent.is_empty());
         assert_eq!(w.foreground.as_ref().unwrap().hwnd, host.hwnd);
+    }
+
+    /// 道具 minimize と restore を別々に呼んでも (D-230)、自分の minimize で前面が別のアプリに移っただけなら戻す
+    /// (記録がセッションの持ち越しで次の呼び出しに渡る)。前面がさらに別の窓に替わっていれば 7 の front_elsewhere
+    #[test]
+    fn mcp_restore_after_own_minimize_passes() {
+        let dir = unique_temp_dir("mcp-own-minimize");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let world = f.world.clone();
+        let host = window("Zed.exe", "Zed::Window");
+        let app = |process: &str, hwnd: usize, pid: u32| {
+            let mut w = window(process, "App");
+            w.hwnd = hwnd;
+            w.pid = pid;
+            w
+        };
+        let target = app("notepad.exe", 0x20, 7);
+        {
+            let mut w = world.borrow_mut();
+            w.foreground = Some(target.clone());
+            w.front_after_minimize = Some(app("explorer.exe", 0x30, 9));
+            w.top = vec![crate::device::TopWindow {
+                info: target.clone(),
+                rect: Some(Rect::new(107, 100, 986, 693)),
+                minimized: false,
+            }];
+            w.geometry.insert(
+                0x20,
+                crate::device::WindowGeometry {
+                    outer: Rect::new(100, 100, 1000, 700),
+                    frame: Rect::new(107, 100, 986, 693),
+                    client: Rect::new(108, 131, 984, 661),
+                    maximized: false,
+                    dpi: Some(120),
+                    minimized: false,
+                    hung: false,
+                },
+            );
+        }
+        let mut s = f.server(paths(&floor));
+        s.host_pids = vec![host.pid];
+        let args = json!({ "process": "notepad.exe" });
+        let v = text_json(&reply(&mut s, &call(1, "minimize", args.clone())));
+        assert_eq!(v["minimized"][0]["reached"], true, "{v}");
+        assert_eq!(world.borrow().foreground.as_ref().unwrap().hwnd, 0x30);
+        let v = text_json(&reply(&mut s, &call(2, "restore", args.clone())));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["restored"][0]["reached"], true, "{v}");
+        // もう一度最小化してから、前面が別の窓に替わると断る
+        world.borrow_mut().foreground = Some(target);
+        let v = text_json(&reply(&mut s, &call(3, "minimize", args.clone())));
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(s.input_session.carry().own_minimize.is_some());
+        world.borrow_mut().foreground = Some(app("chrome.exe", 0x31, 11));
+        let v = text_json(&reply(&mut s, &call(4, "restore", args)));
+        assert_eq!(v["error"]["exit_code"], 7, "{v}");
+        assert_eq!(v["error"]["reason"], "front_elsewhere", "{v}");
+        assert_eq!(world.borrow().show_calls.len(), 3, "断った分は送らない");
     }
 
     /// clipboard の道具 (D-157): 端末 (ホスト) が前面のままでも置き、結果の clipboard に数だけが出る (文は出さない)。

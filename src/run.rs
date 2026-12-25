@@ -179,6 +179,10 @@ fn target_admits(desktop: &dyn Desktop, t: &InputTarget, w: &WindowInfo) -> bool
 /// 待ちの途中で停止要因を確かめる間隔
 pub const STOP_POLL_MS: u64 = 50;
 
+/// 前面の窓を最小化した後、OS が次の窓を前面にするのを読み直して待つ上限 (D-230)。最小化に届くのを待った分と
+/// 合わせて `SHOW_SETTLE_MS` までなので、時間の予算は増えない
+const FRONT_MOVE_WAIT_MS: u64 = 500;
+
 /// 人のマウスの動きを見たときの扱い (`Executor::check_user_mouse`。D-184)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MouseMove {
@@ -1337,21 +1341,49 @@ fn human_input_after_own(idle_ms: u64, min_idle_ms: u64, since_own_ms: Option<u6
         && !since_own_ms.is_some_and(|since| own_input_is_last(idle_ms, since))
 }
 
-/// 実行をまたいで持ち越す、自分の入力の束の記録 (D-186)。MCP の常駐の間だけ持ち (`runner::InputSession`)、
-/// CLI と TUI は持たない (`Executor::carry` が None)。時刻は実行器の `Clock` の基準のミリ秒で、持ち越す実行どうしは
-/// 同じ基準の時計を使う (MCP はセッションの開始時刻から数える)
+/// 起点 `quiet_since_ms` の後に入力があったか (D-230)。`idle` は無操作の読みで、読めなければ真 (安全側)。
+/// `capture.min_idle_ms` は見ない (それより古い人の入力も数える)。余裕は `own_input_is_last` と同じ
+fn input_since(idle: &Result<u64, BackendError>, now_ms: u64, quiet_since_ms: u64) -> bool {
+    !idle
+        .as_ref()
+        .is_ok_and(|&idle| own_input_is_last(idle, now_ms.saturating_sub(quiet_since_ms)))
+}
+
+/// 自分の minimize で前面が移った記録 (D-230)。続く restore の前面の条件で、人が触っていないことを確かめる材料。
+/// 覚えるのは最後の 1 件だけ
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnMinimize {
+    /// 最小化した窓
+    pub hwnd: usize,
+    pub pid: u32,
+    /// 前面が移った先の窓
+    pub front_hwnd: usize,
+    pub front_pid: u32,
+    /// この時刻の後の入力を人の入力とみなす起点。はじめは最小化の要求を置く直前で、自分の入力の束を送り終える
+    /// たびに進める
+    pub quiet_since_ms: u64,
+}
+
+/// 実行をまたいで持ち越す、自分の入力の束の記録 (D-186) と、自分の minimize で前面が移った記録 (D-230)。
+/// MCP の常駐の間だけ持ち (`runner::InputSession`)、CLI と TUI は持たない (`Executor::carry` が None)。
+/// 時刻は実行器の `Clock` の基準のミリ秒で、持ち越す実行どうしは同じ基準の時計を使う (MCP はセッションの開始時刻から
+/// 数える)
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct OwnInputCarry {
     /// 最後に自分の入力の束を送り終えた時刻
     pub end_ms: Option<u64>,
-    /// その時刻を記録した実行で人の入力を見たか (人か停止の仕組みに止められた実行も含む)。真なら次の実行は取り込まない
+    /// その時刻を記録した実行で人の入力を見たか (人か停止の仕組みに止められた実行も含む)。真なら次の実行は
+    /// `end_ms` を取り込まない
     pub human_input_seen: bool,
+    /// 自分の minimize で前面が移った記録 (D-230)。`human_input_seen` によらず取り込む (入力の有無は使うときに見る)
+    pub own_minimize: Option<OwnMinimize>,
 }
 
 /// 実行の終わり (成功も失敗も) に持ち越しを書き戻す (D-186)。`stopped` は人か停止の仕組みに止められた実行
 /// (`execute_on` の判定)。止められた実行は、送ったかによらず人の入力を見たとして書く (送っていれば時刻も今の
-/// 実行の値にする)。止められず束を送った実行は、時刻と人の入力を見たかを書く。どちらでもなければ変えない
-/// (入力の無い実行が持ち越しを消さない)
+/// 実行の値にする)。止められず束を送った実行は、時刻と人の入力を見たかを書く。どちらでもなければこの 2 つは変えない
+/// (入力の無い実行が持ち越しを消さない)。自分の minimize の記録 (D-230) は、送ったかによらず毎回今の値を書き、
+/// 止められた実行なら消す
 fn write_back_carry(carry: &mut OwnInputCarry, state: &State, stopped: bool) {
     if state.sent_own_batch {
         carry.end_ms = state.own_input_end_ms;
@@ -1359,6 +1391,7 @@ fn write_back_carry(carry: &mut OwnInputCarry, state: &State, stopped: bool) {
     } else if stopped {
         carry.human_input_seen = true;
     }
+    carry.own_minimize = if stopped { None } else { state.own_minimize };
 }
 
 pub fn backend_error(e: BackendError) -> AppError {
@@ -1601,6 +1634,9 @@ struct State {
     /// この実行で入力の束を送ったか (D-186)。持ち越しの書き戻しと、最初の束の前の読みの判定に使う (時刻の比較では
     /// 同じミリ秒に送ったときに見落とすので、真偽で持つ)。後始末の束では立てない
     sent_own_batch: bool,
+    /// 自分の minimize で前面が移った記録 (D-230)。MCP では前の呼び出しの記録も (実行の始めに `OwnInputCarry` から
+    /// 取り込む)。その窓を戻したとき、起点の後に人の入力を見たときに消す
+    own_minimize: Option<OwnMinimize>,
     /// `key_down` で押したままのキーがある間の、キーの束の届く先の pid (D-189)。押下を送ったキーの束のガードで
     /// 得た前面の pid で、押したままが無くなれば None。操作の中の固定 (D-100) の初期値にして、押している間は
     /// 操作をまたいで固定を延ばす。マウスの束 (押して保つ修飾クリック。D-181) では入れない
@@ -1880,7 +1916,8 @@ pub struct Executor<'a> {
     pub indicator: &'a mut dyn Indicator,
     /// プロセスをまたいだ入力の排他 (D-113)。錠の装置を持たない経路は `NoInputLock`
     pub input_lock: &'a mut dyn InputLock,
-    /// 実行をまたいで持ち越す自分の入力の記録 (D-186)。MCP の常駐だけが Some を渡す。CLI と TUI は None
+    /// 実行をまたいで持ち越す自分の入力の記録 (D-186) と自分の minimize で前面が移った記録 (D-230)。
+    /// MCP の常駐だけが Some を渡す。CLI と TUI は None
     /// (同じ実行の中だけで見る。D-172)。実行の始めに取り込み、終わりに書き戻す (`execute_on`)
     pub carry: Option<&'a mut OwnInputCarry>,
 }
@@ -2193,11 +2230,13 @@ impl Executor<'_> {
         // 実行の状態は、持ち越しの取り込みと書き戻しをどの出口でも通すようにここで持つ (D-186)
         let mut state = State::default();
         // 持ち越し (前の呼び出しの自分の入力の時刻) は、その実行が人の入力を見ていないときだけ取り込む。
-        // 見ていれば取り込まず、D-172 のとおり最初の束の前に `user_active` で見る (D-186)
-        if let Some(carry) = self.carry.as_deref()
-            && !carry.human_input_seen
-        {
-            state.own_input_end_ms = carry.end_ms;
+        // 見ていれば取り込まず、D-172 のとおり最初の束の前に `user_active` で見る (D-186)。
+        // 自分の minimize の記録は人の入力を見たかによらず取り込む (起点の後の入力の有無は使うときに見る。D-230)
+        if let Some(carry) = self.carry.as_deref() {
+            state.own_minimize = carry.own_minimize;
+            if !carry.human_input_seen {
+                state.own_input_end_ms = carry.end_ms;
+            }
         }
         let result = if changes_screen {
             match self.acquire_input_lock(opts.surface) {
@@ -2654,8 +2693,13 @@ impl Executor<'_> {
                             return Err(backend_error(e).at(i));
                         }
                         // 送り終えた時刻 (close と resize の無操作の判定で、自分の入力の後を見分ける。D-172)。
-                        // 送ったことは真偽でも持つ (持ち越しの書き戻し。D-186)
-                        state.own_input_end_ms = Some(self.clock.now_ms());
+                        // 送ったことは真偽でも持つ (持ち越しの書き戻し。D-186)。自分の minimize の記録の起点も
+                        // 進める (自分の束を人の入力に数えない。D-230)
+                        let sent_ms = self.clock.now_ms();
+                        state.own_input_end_ms = Some(sent_ms);
+                        if let Some(own) = &mut state.own_minimize {
+                            own.quiet_since_ms = sent_ms;
+                        }
                         state.sent_own_batch = true;
                         ctx.partial = true;
                         ctx.batches_sent += 1;
@@ -3020,17 +3064,28 @@ impl Executor<'_> {
     /// 後に続く自分の束が人の入力を上書きするので、束ごとに読む。実行の最初の束の前は `capture.min_idle_ms` の内の
     /// 入力 (`user_active`。MCP で前の呼び出しの自分の入力の時刻を取り込んだなら、その後の入力に限る:
     /// `human_input_after_own`。D-186)、2 つ目以降は前の束を送り終えた後の入力 (`own_input_is_last` が偽) を
-    /// 人の入力とみなす。読みの失敗 (Err) でも立てる (安全側。入力の経路は止めない)。既に立っていれば読まない
+    /// 人の入力とみなす。読みの失敗 (Err) でも立てる (安全側。入力の経路は止めない)。
+    /// 自分の minimize の記録 (D-230) があれば、既に立っていても同じ読みで見て、起点の後に入力があったか読めなければ
+    /// 記録を消す。既に立っていて記録も無ければ読まない
     fn note_human_input_before_batch(&self, state: &mut State) {
-        if state.human_input_seen {
+        if state.human_input_seen && state.own_minimize.is_none() {
             return;
         }
         // 無操作を先に読み、時計を後に読む (読みの間の分は経過を長く見る側 = 人の入力とみなす側に倒れる)
-        state.human_input_seen = match self.desktop.idle_ms() {
+        let idle = self.desktop.idle_ms();
+        let now = self.clock.now_ms();
+        if state
+            .own_minimize
+            .is_some_and(|own| input_since(&idle, now, own.quiet_since_ms))
+        {
+            state.own_minimize = None;
+        }
+        if state.human_input_seen {
+            return;
+        }
+        state.human_input_seen = match idle {
             Ok(idle) => {
-                let since_own = state
-                    .own_input_end_ms
-                    .map(|end| self.clock.now_ms().saturating_sub(end));
+                let since_own = state.own_input_end_ms.map(|end| now.saturating_sub(end));
                 if state.sent_own_batch {
                     // 同じ実行の前の束の後に入力があったか (min_idle によらない。D-172)
                     !since_own.is_some_and(|since| own_input_is_last(idle, since))
@@ -3962,10 +4017,12 @@ impl Executor<'_> {
 
     /// 許可されたウィンドウを最小化する (D-182)。入力は送らない。resize と同じ順で探して判定し (名指しの候補、
     /// `check_window`)、状態を読む。もう最小化なら何も送らず成功 (`changed: false`)。最大化の窓も最小化する。
-    /// 応答しない窓は 7 (`not_responding`)、無効な窓は 7 (`target_disabled`)。前面を 1 回だけ読み、対象 (か対象が
+    /// 応答しない窓は 7 (`not_responding`)、無効な窓は 7 (`target_disabled`)。送る前に前面を 1 回だけ読み、対象 (か対象が
     /// 開いたダイアログ) が前面なら、人が操作中は 10 で断り、送るのは `SW_MINIMIZE` (人の最小化のボタンと同じく次の窓が
     /// 前面になる)。前面でなければ無操作の判定は掛けず、`SW_SHOWMINNOACTIVE` (前面を動かさない)。要求を置いた後は
-    /// `SHOW_SETTLE_MS` まで `STOP_POLL_MS` ごとに読み直し、最小化に届けば抜ける。届かなくても成功のまま `reached: false`
+    /// `SHOW_SETTLE_MS` まで `STOP_POLL_MS` ごとに読み直し、最小化に届けば抜ける。届かなくても成功のまま `reached: false`。
+    /// 前面の窓を最小化したときは、前面が移った先を読んで覚える (続く restore の前面の条件で使う。D-230)。読めないか
+    /// 決まらなければ覚えず、成功のまま
     fn minimize(
         &mut self,
         i: usize,
@@ -4042,7 +4099,7 @@ impl Executor<'_> {
             Hint::MinimizeDisabled,
             surface,
         )?;
-        // 前面は 1 回だけ読み、無操作の判定と送る種類の両方に使う
+        // 送る前の前面は 1 回だけ読み、無操作の判定、送る種類、移った先を覚えるかに使う
         let in_front = self
             .desktop
             .foreground_window()
@@ -4065,6 +4122,8 @@ impl Executor<'_> {
         } else {
             ShowCmd::MinimizeNoActivate
         };
+        // この後の入力を人の入力とみなす起点 (D-230)。要求を置く前に読む (待つ間の入力も数える)
+        let quiet_since_ms = self.clock.now_ms();
         if !self
             .desktop
             .show_window(w.info.hwnd, cmd)
@@ -4076,6 +4135,10 @@ impl Executor<'_> {
         }
         // 要求を置いた (この後の待ちで止まっても、最小化の要求は届いている。D-065)
         ctx.partial = true;
+        // 前面が移るので、前の記録の「移った先」はもう当てはまらない (D-230)
+        if in_front {
+            state.own_minimize = None;
+        }
         let mut waited = 0;
         let last = loop {
             let Some(now) = self
@@ -4099,13 +4162,82 @@ impl Executor<'_> {
         };
         ctx.minimized
             .push(info(true, last.minimized, last.maximized));
+        if in_front
+            && last.minimized
+            && let Some(front) = self.front_after_minimize(&w.info, waited, state, ctx)?
+        {
+            state.own_minimize = Some(OwnMinimize {
+                hwnd: w.info.hwnd,
+                pid: w.info.pid,
+                front_hwnd: front.hwnd,
+                front_pid: front.pid,
+                quiet_since_ms,
+            });
+        }
         Ok(())
+    }
+
+    /// 前面だった `target` を最小化した後、前面が移った先を読む (D-230)。前面の移りは非同期なので、対象 (か対象が
+    /// 開いたダイアログ) でない同じ窓 (hwnd と pid) が続けて 2 回読めるまで `STOP_POLL_MS` ごとに読み直す。待つのは
+    /// `FRONT_MOVE_WAIT_MS` まで、かつ最小化に届くのを待った `waited` と合わせて `SHOW_SETTLE_MS` まで。決まらないか
+    /// 前面が読めなければ None (minimize は成功のまま)。Err は停止だけ
+    fn front_after_minimize(
+        &mut self,
+        target: &WindowInfo,
+        waited: u64,
+        state: &mut State,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<Option<WindowInfo>, AppError> {
+        let mut slept = 0;
+        let mut prev: Option<WindowInfo> = None;
+        loop {
+            let Ok(fg) = self.desktop.foreground_window() else {
+                return Ok(None);
+            };
+            // pid の読めない窓 (0) は対象かどうかも見分けられないので、移った先に数えない
+            let fg = fg.filter(|f| f.pid != 0 && !self.front_is(f, target));
+            if let (Some(p), Some(f)) = (&prev, &fg)
+                && (p.hwnd, p.pid) == (f.hwnd, f.pid)
+            {
+                return Ok(fg);
+            }
+            if slept >= FRONT_MOVE_WAIT_MS || waited + slept >= SHOW_SETTLE_MS {
+                return Ok(None);
+            }
+            prev = fg;
+            self.clock.sleep_ms(STOP_POLL_MS);
+            slept += STOP_POLL_MS;
+            self.check_stop(state, ctx)?;
+        }
+    }
+
+    /// 前面が今の `fg` にあるのは自分の minimize のためだけか (D-230)。記録の窓が `target` と同じ、`fg` が移った先と
+    /// 同じ (どちらも hwnd と pid)、起点の後に入力が無い、のすべてなら真。無操作が読めなければ偽
+    fn front_moved_by_own_minimize(
+        &self,
+        target: &WindowInfo,
+        fg: Option<&WindowInfo>,
+        state: &State,
+    ) -> bool {
+        let (Some(own), Some(fg)) = (state.own_minimize, fg) else {
+            return false;
+        };
+        if (own.hwnd, own.pid) != (target.hwnd, target.pid)
+            || (own.front_hwnd, own.front_pid) != (fg.hwnd, fg.pid)
+        {
+            return false;
+        }
+        // 無操作を先に読み、時計を後に読む (`note_human_input_before_batch` と同じ)
+        let idle = self.desktop.idle_ms();
+        !input_since(&idle, self.clock.now_ms(), own.quiet_since_ms)
     }
 
     /// 最小化された許可のウィンドウを、前面を変えずに戻す (`SW_SHOWNOACTIVATE`。D-182)。入力は送らない。minimize と
     /// 同じ順で探して判定する (名指しの候補は最小化の窓を先に選ぶ)。最小化でなければ何も送らず成功 (`changed: false`。
     /// 最大化は解かない)。前面が ai-cu を起動した側 (`host_pids`) か対象と同じプロセスの窓でなければ (前面が無いときも)
-    /// 7 (`front_elsewhere`)。応答しない窓は 7 (`not_responding`)、無効な窓は 7 (`target_disabled`)、人が操作中なら
+    /// 7 (`front_elsewhere`)。ただし、前面だったこの窓を自分が minimize して前面が移っただけ (その後に人の入力が無く、
+    /// 前面も移った先のまま) なら断らない (`front_moved_by_own_minimize`。D-230)。
+    /// 応答しない窓は 7 (`not_responding`)、無効な窓は 7 (`target_disabled`)、人が操作中なら
     /// 前面によらず 10。要求を置いた後は `SHOW_SETTLE_MS` まで `STOP_POLL_MS` ごとに読み直し、最小化でなくなれば抜ける。
     /// 届かなくても成功のまま `reached: false`
     fn restore(
@@ -4168,12 +4300,13 @@ impl Executor<'_> {
             return Ok(());
         }
         // 人が別のアプリを使っている間は窓を出さない。前面が起動した側 (端末) か、対象と同じプロセスの窓のときだけ
-        // 戻す (どちらも前面ロックの境界を越えない。D-050、D-182)。前面が無いときも断る
+        // 戻す (どちらも前面ロックの境界を越えない。D-050、D-182)。前面が無いときも断る。自分の minimize で前面が
+        // 移っただけなら、人が選んだ前面ではないので戻す (D-230)
         let fg = self.desktop.foreground_window().map_err(backend_error)?;
         let front_ok = fg
             .as_ref()
             .is_some_and(|f| front_is_host(f, host_pids) || (f.pid != 0 && f.pid == w.info.pid));
-        if !front_ok {
+        if !front_ok && !self.front_moved_by_own_minimize(&w.info, fg.as_ref(), state) {
             let is_host = fg.as_ref().is_some_and(|f| front_is_host(f, host_pids));
             let now = fg
                 .as_ref()
@@ -4230,6 +4363,13 @@ impl Executor<'_> {
         }
         // 要求を置いた (この後の待ちで止まっても、戻す要求は届いている。D-065)
         ctx.partial = true;
+        // 戻した窓の記録は使い終わり (どの条件で通ったかによらない。D-230)
+        if state
+            .own_minimize
+            .is_some_and(|own| (own.hwnd, own.pid) == (w.info.hwnd, w.info.pid))
+        {
+            state.own_minimize = None;
+        }
         let mut waited = 0;
         let last = loop {
             let Some(now) = self
@@ -4258,7 +4398,7 @@ impl Executor<'_> {
 
     /// 前面の窓 `fg` が対象 `target` か、対象に所有された窓 (対象が開いたダイアログ) か (D-062、D-167)。
     /// pid が 0 でなく対象と同じで、hwnd が同じか、所有者の根が対象。close / resize の無操作の判定、
-    /// minimize の無操作の判定と送る種類 (SW_MINIMIZE か SW_SHOWMINNOACTIVE か) の選択、
+    /// minimize の無操作の判定と送る種類 (SW_MINIMIZE か SW_SHOWMINNOACTIVE か) の選択と移った先の読み、
     /// wait_for の前面の段が共有する (focus の `reached` は副作用があるので寄せない)
     fn front_is(&self, fg: &WindowInfo, target: &WindowInfo) -> bool {
         fg.pid != 0
@@ -6618,6 +6758,18 @@ mod tests {
         carry: Option<&mut OwnInputCarry>,
         stops: &mut StopSet,
     ) -> Result<RunReport, AppError> {
+        exec_carry_hosts(world, policy, actions, carry, stops, &[])
+    }
+
+    /// D-230: `exec_carry_stops` に起動した側の pid `host_pids` を渡す形
+    fn exec_carry_hosts(
+        world: &Rc<RefCell<World>>,
+        policy: &Policy,
+        actions: &str,
+        carry: Option<&mut OwnInputCarry>,
+        stops: &mut StopSet,
+        host_pids: &[u32],
+    ) -> Result<RunReport, AppError> {
         let mut sink = MockSink(world.clone());
         let desktop = MockDesktop(world.clone());
         let mut clock = MockClock(world.clone());
@@ -6633,7 +6785,7 @@ mod tests {
             input_lock: &mut MockInputLock(world.clone()),
             carry,
         }
-        .execute_with(&script(actions), None, &[])
+        .execute_with(&script(actions), None, host_pids)
     }
 
     const TYPE_AB: &str = r#"{"type":"type","text":"ab"}"#;
@@ -7867,12 +8019,14 @@ mod tests {
     }
 
     /// 対象が前面なら、人が操作中は 10 で何も送らない。無操作が足りれば SW_MINIMIZE (人の最小化のボタンと同じ)。
-    /// 前面は 1 回だけ読む (もう最小化で読まずに終わる実行との差が 1)
+    /// 送る前の前面は 1 回だけ読む (もう最小化で読まずに終わる実行との差。最小化に届かない窓では移った先を読まないので
+    /// 差が 1、届けば移った先の 2 回が加わる。D-230)
     #[test]
     fn minimize_front_target_requires_idle_and_uses_minimize() {
         let front_world = |idle_ms: u64| {
             let mut w = minimize_world();
             w.foreground = Some(w.top[0].info.clone());
+            w.front_after_minimize = Some(chrome());
             w.idle_ms = idle_ms;
             w.shared()
         };
@@ -7903,6 +8057,17 @@ mod tests {
         assert!(r.unwrap().minimized[0].reached);
         let reads = world.borrow().foreground_calls;
         assert_eq!(world.borrow().show_calls, vec![(0x20, ShowCmd::Minimize)]);
+        // 届かない窓では、送る前の読みだけになる
+        let world = front_world(60_000);
+        world.borrow_mut().show_ignored = true;
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &minimize_json(""),
+        );
+        assert!(!r.unwrap().minimized[0].reached);
+        let reads_before_send = world.borrow().foreground_calls;
         // もう最小化の窓では前面を読まずに終わる。その差が minimize の前面の読みの回数
         let world = front_world(60_000);
         world
@@ -7918,11 +8083,9 @@ mod tests {
             &minimize_json(""),
         );
         assert!(!r.unwrap().minimized[0].changed);
-        assert_eq!(
-            reads,
-            world.borrow().foreground_calls + 1,
-            "前面は 1 回だけ読む"
-        );
+        let base = world.borrow().foreground_calls;
+        assert_eq!(reads_before_send, base + 1, "送る前の前面は 1 回だけ読む");
+        assert_eq!(reads, base + 1 + 2, "移った先は続けて 2 回同じなら終わる");
     }
 
     /// D-172: minimize も resize と同じ。前面の対象へ type した直後は最小化する
@@ -7974,11 +8137,12 @@ mod tests {
         assert!(world.borrow().show_calls.is_empty());
     }
 
-    /// 対象が前面: 呼びは (hwnd, Minimize) の 1 つ。入力は送らず、届けば待たない。結果に changed と reached
+    /// 対象が前面: 呼びは (hwnd, Minimize) の 1 つ。入力は送らず、届いて前面が移れば待たない。結果に changed と reached
     #[test]
     fn minimize_minimizes_allowed_window_without_input() {
         let mut w = minimize_world();
         w.foreground = Some(w.top[0].info.clone());
+        w.front_after_minimize = Some(chrome());
         let world = w.shared();
         let (r, _) = exec(
             &world,
@@ -8006,7 +8170,10 @@ mod tests {
         assert_eq!(w.show_calls, vec![(0x20, ShowCmd::Minimize)]);
         assert!(w.sent.is_empty(), "入力を送らない: {:?}", w.sent);
         assert!(w.focus_calls.is_empty());
-        assert!(w.now_ms < SHOW_SETTLE_MS, "届けば待たない: {}", w.now_ms);
+        assert_eq!(
+            w.now_ms, STOP_POLL_MS,
+            "待つのは移った先を読み直す 1 回だけ"
+        );
         drop(w);
         // minimize の無い操作列の出力には minimized を出さない
         let (r, _) = exec(
@@ -8747,6 +8914,294 @@ mod tests {
         assert_eq!(w.shows.len(), 1, "枠を出す");
         assert_eq!(w.releases, vec![0]);
         assert!(w.sent.is_empty());
+    }
+
+    // --- 自分の minimize で前面が移った後の restore (D-230) ---
+
+    const MIN_A: &str = r#"{"type":"minimize","process":"notepad.exe"}"#;
+    const REST_A: &str = r#"{"type":"restore","process":"notepad.exe"}"#;
+    const WAIT_500: &str = r#"{"type":"wait","ms":500}"#;
+
+    /// 前面のメモ帳 (0x20) を最小化すると、OS が chrome (端末でも同じアプリでもない) を前面にする world。
+    /// 最後の人の入力は時計の 0 で、いまは 10 秒。SendInput も最後の入力に数える
+    fn own_minimize_world() -> World {
+        let mut w = minimize_world();
+        w.foreground = Some(w.top[0].info.clone());
+        w.front_after_minimize = Some(chrome());
+        w.now_ms = 10_000;
+        w.last_input_at_ms = Some(0);
+        w.input_resets_idle = true;
+        w
+    }
+
+    /// 起動した側を端末 (pid 1) にして、持ち越し `carry` を渡して実行する
+    fn own_minimize_exec(
+        world: &Rc<RefCell<World>>,
+        p: &Policy,
+        actions: &[&str],
+        carry: Option<&mut OwnInputCarry>,
+    ) -> Result<RunReport, AppError> {
+        exec_carry_hosts(
+            world,
+            p,
+            &actions.join(","),
+            carry,
+            &mut StopSet::new(),
+            &[TERMINAL_PID],
+        )
+    }
+
+    /// メモ帳を最小化し、記録の入った持ち越しを返す
+    fn carry_after_own_minimize(world: &Rc<RefCell<World>>, p: &Policy) -> OwnInputCarry {
+        let mut carry = OwnInputCarry::default();
+        own_minimize_exec(world, p, &[MIN_A], Some(&mut carry)).unwrap();
+        let own = carry.own_minimize.expect("記録がある");
+        assert_eq!((own.hwnd, own.front_hwnd), (0x20, 0x11), "{own:?}");
+        carry
+    }
+
+    /// 7 (front_elsewhere) で断り、戻す要求を置いていない
+    fn assert_front_elsewhere(world: &Rc<RefCell<World>>, r: Result<RunReport, AppError>) {
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.reason, Some(reason::FRONT_ELSEWHERE), "{e}");
+        let w = world.borrow();
+        assert!(
+            w.show_calls
+                .iter()
+                .all(|(_, cmd)| *cmd != ShowCmd::ShowNoActivate),
+            "{:?}",
+            w.show_calls
+        );
+    }
+
+    /// 同じ操作列の minimize で前面が別のアプリに移っただけなら、続く restore は戻す。前面は移った先のまま
+    #[test]
+    fn restore_after_own_minimize_in_same_run_restores() {
+        let world = own_minimize_world().shared();
+        let report = own_minimize_exec(&world, &policy(ENABLED), &[MIN_A, REST_A], None).unwrap();
+        assert!(report.minimized[0].reached && report.restored[0].reached);
+        let w = world.borrow();
+        assert_eq!(
+            w.show_calls,
+            vec![(0x20, ShowCmd::Minimize), (0x20, ShowCmd::ShowNoActivate)]
+        );
+        assert_eq!(w.foreground.as_ref().unwrap().hwnd, 0x11, "前面は移った先");
+        assert!(w.sent.is_empty() && w.focus_calls.is_empty());
+    }
+
+    /// 前の実行 (MCP の前の呼び出し) の minimize の後、人の入力が無ければ時間が空いても戻し、記録は使い終わって消える
+    #[test]
+    fn restore_after_own_minimize_in_next_run_restores_with_carry() {
+        let world = own_minimize_world().shared();
+        let mut carry = carry_after_own_minimize(&world, &policy(ENABLED));
+        world.borrow_mut().now_ms += 60_000;
+        let r = own_minimize_exec(&world, &policy(ENABLED), &[REST_A], Some(&mut carry));
+        assert!(r.unwrap().restored[0].reached);
+        assert_eq!(world.borrow().foreground.as_ref().unwrap().hwnd, 0x11);
+        assert_eq!(carry.own_minimize, None, "{carry:?}");
+    }
+
+    /// 持ち越しの無い実行器 (CLI と TUI) は、別々の実行の minimize を覚えない
+    #[test]
+    fn restore_after_own_minimize_without_carry_is_refused() {
+        let world = own_minimize_world().shared();
+        own_minimize_exec(&world, &policy(ENABLED), &[MIN_A], None).unwrap();
+        let r = own_minimize_exec(&world, &policy(ENABLED), &[REST_A], None);
+        assert_front_elsewhere(&world, r);
+    }
+
+    /// minimize の後に人の入力があれば、無操作の下限より古くても断る。無操作を見ない設定 (0) でも同じ
+    #[test]
+    fn restore_after_own_minimize_then_human_input_is_refused() {
+        for extra in ["", "[capture]\nmin_idle_ms = 0\n"] {
+            let p = policy(&format!("{ENABLED}{extra}"));
+            let world = own_minimize_world().shared();
+            let mut carry = carry_after_own_minimize(&world, &p);
+            {
+                let mut w = world.borrow_mut();
+                let t = w.now_ms + 1000;
+                w.inputs_at_ms.push(t);
+                w.now_ms = t + 10_000;
+            }
+            let r = own_minimize_exec(&world, &p, &[REST_A], Some(&mut carry));
+            assert_front_elsewhere(&world, r);
+        }
+    }
+
+    /// 間に自分の入力 (移った先への type) を挟んでも、人の入力に数えずに戻す
+    #[test]
+    fn restore_after_own_minimize_and_own_input_restores() {
+        let world = own_minimize_world().shared();
+        let r = own_minimize_exec(
+            &world,
+            &policy(ENABLED),
+            &[MIN_A, WAIT_500, TYPE_AB, REST_A],
+            None,
+        );
+        assert!(r.unwrap().restored[0].reached);
+        assert!(!world.borrow().sent.is_empty());
+    }
+
+    /// minimize の後の人の入力は、後に続く自分の束に上書きされても見落とさない
+    #[test]
+    fn restore_after_own_minimize_human_input_before_own_input_is_refused() {
+        let world = own_minimize_world().shared();
+        let mut carry = carry_after_own_minimize(&world, &policy(ENABLED));
+        {
+            let mut w = world.borrow_mut();
+            let t = w.now_ms + 1000;
+            w.inputs_at_ms.push(t);
+            w.now_ms = t + 10_000;
+        }
+        let r = own_minimize_exec(
+            &world,
+            &policy(ENABLED),
+            &[TYPE_AB, REST_A],
+            Some(&mut carry),
+        );
+        assert_eq!(r.as_ref().unwrap_err().action_index, Some(1));
+        assert_front_elsewhere(&world, r);
+        assert!(!world.borrow().sent.is_empty(), "入力は止めない");
+        assert_eq!(carry.own_minimize, None);
+    }
+
+    /// 最大化の窓も同じ条件で戻す。最大化に戻り、前面にもなる (本人が決めた)
+    #[test]
+    fn restore_after_own_minimize_of_maximized_window_restores() {
+        let mut w = own_minimize_world();
+        w.geometry.get_mut(&0x20).unwrap().maximized = true;
+        let world = w.shared();
+        let report = own_minimize_exec(&world, &policy(ENABLED), &[MIN_A, REST_A], None).unwrap();
+        let r = &report.restored[0];
+        assert!(r.reached && r.maximized, "{r:?}");
+        assert_eq!(world.borrow().foreground.as_ref().unwrap().hwnd, 0x20);
+    }
+
+    /// 前面が移った先から替わっていれば断る (同じアプリの別の窓、hwnd が同じで別のプロセス)
+    #[test]
+    fn restore_after_own_minimize_and_front_changed_is_refused() {
+        for front in [other("chrome.exe", 0x12, 2), other("x.exe", 0x11, 3)] {
+            let world = own_minimize_world().shared();
+            let mut carry = carry_after_own_minimize(&world, &policy(ENABLED));
+            world.borrow_mut().foreground = Some(front);
+            let r = own_minimize_exec(&world, &policy(ENABLED), &[REST_A], Some(&mut carry));
+            assert_front_elsewhere(&world, r);
+        }
+    }
+
+    /// 自分が最小化したのとは別の最小化の窓は戻さない
+    #[test]
+    fn restore_of_another_window_after_own_minimize_is_refused() {
+        let mut w = own_minimize_world();
+        let mut paint = top(0x30, "mspaint.exe", "絵");
+        paint.info.pid = 9;
+        paint.minimized = true;
+        paint.rect = None;
+        w.top.push(paint);
+        let mut g = geometry(Rect::new(200, 200, 800, 600), Some(96));
+        g.minimized = true;
+        w.geometry.insert(0x30, g);
+        let world = w.shared();
+        let r = own_minimize_exec(
+            &world,
+            &policy(ENABLED),
+            &[MIN_A, r#"{"type":"restore","process":"mspaint.exe"}"#],
+            None,
+        );
+        assert_front_elsewhere(&world, r);
+    }
+
+    /// 前面でない窓の最小化は前面を移さないので、記録を作らない。前面は人が選んだ別のアプリなので断る
+    #[test]
+    fn restore_after_background_minimize_is_refused() {
+        let mut w = own_minimize_world();
+        w.foreground = Some(chrome());
+        let world = w.shared();
+        let r = own_minimize_exec(&world, &policy(ENABLED), &[MIN_A, REST_A], None);
+        assert_front_elsewhere(&world, r);
+        assert_eq!(
+            world.borrow().show_calls,
+            vec![(0x20, ShowCmd::MinimizeNoActivate)]
+        );
+    }
+
+    /// 無操作が読めなければ、人の入力が無いと確かめられないので断る
+    #[test]
+    fn restore_after_own_minimize_idle_unreadable_is_refused() {
+        let world = own_minimize_world().shared();
+        let mut carry = carry_after_own_minimize(&world, &policy(ENABLED));
+        world.borrow_mut().idle_ms_err = Some(BackendError::Os("GetLastInputInfo".into()));
+        let r = own_minimize_exec(&world, &policy(ENABLED), &[REST_A], Some(&mut carry));
+        assert_front_elsewhere(&world, r);
+    }
+
+    /// 最小化の後の前面が読めなくても minimize は成功で、記録は作らない
+    #[test]
+    fn minimize_front_read_failure_keeps_success() {
+        let mut w = own_minimize_world();
+        w.foreground_err_after_minimize = Some(BackendError::Os("GetForegroundWindow".into()));
+        let world = w.shared();
+        let mut carry = OwnInputCarry::default();
+        let r = own_minimize_exec(&world, &policy(ENABLED), &[MIN_A], Some(&mut carry));
+        assert!(r.unwrap().minimized[0].reached);
+        assert!(world.borrow().foreground_err.is_some(), "読みは失敗する");
+        assert_eq!(carry.own_minimize, None);
+    }
+
+    /// 前面が対象のまま動かなければ、`FRONT_MOVE_WAIT_MS` まで待ち、記録なしで成功する
+    #[test]
+    fn minimize_waits_for_front_to_settle_within_budget() {
+        let mut w = own_minimize_world();
+        w.front_after_minimize = None;
+        let start = w.now_ms;
+        let world = w.shared();
+        let mut carry = OwnInputCarry::default();
+        let r = own_minimize_exec(&world, &policy(ENABLED), &[MIN_A], Some(&mut carry));
+        assert!(r.unwrap().minimized[0].reached);
+        assert_eq!(carry.own_minimize, None);
+        let waited = world.borrow().now_ms - start;
+        assert!(
+            (FRONT_MOVE_WAIT_MS..SHOW_SETTLE_MS).contains(&waited),
+            "{waited}"
+        );
+    }
+
+    /// 前面の移りの途中の窓は覚えず、続けて 2 回同じに読めた窓を移った先にする
+    #[test]
+    fn minimize_remembers_front_only_after_two_same_reads() {
+        // 移った先の 2 回の読みが、実行の最後の前面の読み
+        let world = own_minimize_world().shared();
+        carry_after_own_minimize(&world, &policy(ENABLED));
+        let reads = world.borrow().foreground_calls;
+        let mut w = own_minimize_world();
+        w.foreground_after_reads = Some((reads - 1, Some(other("x.exe", 0x13, 3))));
+        let world = w.shared();
+        let mut carry = OwnInputCarry::default();
+        own_minimize_exec(&world, &policy(ENABLED), &[MIN_A], Some(&mut carry)).unwrap();
+        let own = carry.own_minimize.unwrap();
+        assert_eq!((own.front_hwnd, own.front_pid), (0x13, 3));
+        assert_eq!(world.borrow().foreground_calls, reads + 1);
+    }
+
+    /// 人か停止の仕組みに止められた実行の後は、前の実行の記録を残さない
+    #[test]
+    fn own_minimize_dropped_after_stopped_run() {
+        let world = own_minimize_world().shared();
+        let mut carry = carry_after_own_minimize(&world, &policy(ENABLED));
+        assert!(carry.own_minimize.is_some());
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterPolls(1)));
+        let e = exec_carry_stops(
+            &world,
+            &policy(ENABLED),
+            WAIT_500,
+            Some(&mut carry),
+            &mut stops,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(carry.own_minimize, None);
     }
 
     fn exec_on(
