@@ -566,7 +566,7 @@ python <repo>\docs\manual-check\mcp_client.py <repo>\target\release\ai-cu.exe mc
 python <repo>\docs\manual-check\mcp_client.py <repo>\target\release\ai-cu.exe mcp -- <repo>\docs\manual-check\mcp-requests-input.jsonl --timeout 30
 ```
 - [ ] id 2 (`focus` + shot): `focused` にメモ帳、`screenshots` に 1 枚。id 4 (`type`): `executed` 3、id 5 (`text`): 本文に「MCP から」
-- [ ] id 6 (`run` の 8 秒の `wait`): 待ちの間に人がマウスを大きく動かす → `exit_code` 6 (`stopped`)。直後の id 7 (`key`): 人がまだ動いていれば 10 (cooldown)、3 秒静止していれば 0
+- [ ] id 6 (`run` の 8 秒の `wait` の後に `key`): 待ちの間に人がマウスを大きく動かす → `exit_code` 6 (`stopped`)。直後の id 7 (`key`): 人がまだ動いていれば 10 (cooldown)、3 秒静止していれば 0
 - [ ] `server exit=0`。メモ帳の「MCP から」は ctrl+z か手で消す
 
 debug ビルド (`target/debug/ai-cu.exe mcp`) では、実入力の道具が `exit_code` 9 (`debug ビルド`) になり、読み取りと dry_run は通る。
@@ -1418,7 +1418,7 @@ target/release/ai-cu.exe wait-for notepad.exe --foreground --timeout-ms 3000
 
 記録する値: 使った release の版 (`target/release/ai-cu.exe --version`)、各コマンドの終了コードと出力の JSON、(a) で人がマウスを動かしてからクリックするまでのおおよその長さ。「実施の記録」の節のとおり、手元に日付つきで書く。
 
-結果が違ったときは、D-167 の実装を疑う: (a) で 6 なら foreground の待ちが人のマウスを見ている (`sleep_unwatched` を通っていない)、(a) で 15 の `unmet` が `foreground` のままなら前面の判定 (`front_is`) を疑う (クリックの後に `windows` の `foreground` がメモ帳かを確かめる)、(b) で 0 なら前面の読みが対象を前面と見誤っている。
+結果が違ったときは、D-167 の実装を疑う: (a) で 6 なら foreground の待ちが人のマウスを見ている (`sleep_unwatched` を通っていない)、(a) で 15 の `unmet` が `foreground` のままなら前面の判定 (`front_is`) を疑う (クリックの後に `windows` の `foreground` がメモ帳かを確かめる)、(b) で 0 なら前面の読みが対象を前面と見誤っている。なお、枠が出ていなければ D-233 (待ちだけの実行) でも人のマウスで止まらないので、(a) の「6 にならなかった」だけでは D-167 の経路を通ったことは分からない (経路はモックのテストが見る)。
 
 ## 41. key の repeat (D-168)
 
@@ -1465,7 +1465,7 @@ target/release/ai-cu.exe run target/manual-check/s41-b.json > target/manual-chec
 基本の層は手順 0 の設定 (allow に notepad) のまま。基本の層の `allow.actions` を書いているなら `wait_for`、`screenshot` (wait_for の撮影の許可。D-153)、`focus`、`type` が並んでいることを `target/release/ai-cu.exe config show` で確かめる (無ければ 4 になる。AI は設定を書き換えず、そのまま記録して止まる)。`AI_CU_MANUAL_CHECK=1` のセッションで、release のパスを文字どおり書き、GO を 1 回もらってから行う。撮影はしない。
 シェルから一手ずつの `type` を打つと前面が端末のままで 7 になるので、先頭に `focus` を置いた操作列のファイルを `run` で送る (手順 41 と同じ形)。
 
-準備: 人が空の新しいメモ帳の窓を 1 つ開き (状態バーを表示にしておく)、端末を前面に戻して手を離す。前に出すのは AI の操作列の `focus` で、人は GO の後もマウスとキーボードに触れない (人のマウスで wait-for が 6 に止まる)。AI は `target/release/ai-cu.exe windows` で、メモ帳の窓が 1 つだけであることを確かめ、`target/release/ai-cu.exe find --window notepad.exe --name 列` で状態バーの行と列の要素の名前 (例「行 1,\n 列 1」(改行を含む。版や表示の言語で書き方が違う)) を控える。状態バーの名前が UIA に出なければ、その旨を記録して、名前の変わる別の要素に替える。操作列は AI が書く:
+準備: 人が空の新しいメモ帳の窓を 1 つ開き (状態バーを表示にしておく)、端末を前面に戻して手を離す。前に出すのは AI の操作列の `focus` で、人は GO の後もマウスとキーボードに触れない (枠が出ている間は、人のマウスで wait-for が 6 に止まる)。AI は `target/release/ai-cu.exe windows` で、メモ帳の窓が 1 つだけであることを確かめ、`target/release/ai-cu.exe find --window notepad.exe --name 列` で状態バーの行と列の要素の名前 (例「行 1,\n 列 1」(改行を含む。版や表示の言語で書き方が違う)) を控える。状態バーの名前が UIA に出なければ、その旨を記録して、名前の変わる別の要素に替える。操作列は AI が書く:
 - `target/manual-check/s42-a.json` は `{"version": 1, "actions": [{"type": "focus", "process": "notepad.exe", "title": "メモ帳"}, {"type": "type", "text": "abc", "interval_ms": 600}]}` (記録の周期より長い間隔にして、途中の列を拾えるようにする)
 
 (a) 打つ間の列の移り変わり: AI は先に `validate` を打つ。次に GO の後、Bash ツールの `run_in_background` で wait-for を起動し (手順 20 と同じく、コマンド文字列そのものに release の起動を直接書く。`--name` は準備で控えた名前のうち、3 文字打った後の列の部分だけ (部分一致。例「列 4」。名前の全体は改行を含み、書き方が版で違うので全体は渡さない))、続けて `run` を打つ。
@@ -1675,7 +1675,7 @@ target/release/ai-cu.exe wait-for notepad.exe --foreground --or-host --timeout-m
 
 記録する値: 使った release の版 (`target/release/ai-cu.exe --version`)、各コマンドの終了コードと出力の JSON、(a)(b) の前に `windows` で見た最上位の `foreground` の `process`。「実施の記録」の節のとおり、手元に日付つきで書く。
 
-結果が違ったときは、D-199 の実装を疑う: (d) で 15 なら上のとおり端末が起動した側に数えられない環境 (または起動した側を特定できなかった) として記録して止まる (実装の誤りではない)。(a) で 15 なら、前面の窓の pid と `host_pids` の照合 (`front_is_host`) を疑う ((d) が通っていれば、人が戻した窓が (d) の端末と同じかを確かめる)。(b) で `front` が `host` なら、対象を先に見る順を疑う。(c) で 0 なら、無関係なアプリが起動した側に数えられている (`windows` の最上位の `foreground` の `process` を記録する)。(a) か (b) で 6 なら、待ちが人のマウスを見ている (D-167 の `sleep_unwatched` を通っていない)。
+結果が違ったときは、D-199 の実装を疑う: (d) で 15 なら上のとおり端末が起動した側に数えられない環境 (または起動した側を特定できなかった) として記録して止まる (実装の誤りではない)。(a) で 15 なら、前面の窓の pid と `host_pids` の照合 (`front_is_host`) を疑う ((d) が通っていれば、人が戻した窓が (d) の端末と同じかを確かめる)。(b) で `front` が `host` なら、対象を先に見る順を疑う。(c) で 0 なら、無関係なアプリが起動した側に数えられている (`windows` の最上位の `foreground` の `process` を記録する)。(a) か (b) で 6 なら、待ちが人のマウスを見ている (D-167 の `sleep_unwatched` を通っていない)。なお、枠が出ていなければ D-233 (待ちだけの実行) でも人のマウスで止まらないので、「6 にならなかった」だけでは D-167 の経路を通ったことは分からない (経路はモックのテストが見る)。
 
 ## 46. 入力の届く先の指定 (target、D-226)
 

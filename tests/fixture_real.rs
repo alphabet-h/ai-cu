@@ -10,7 +10,8 @@
 //!   フィクスチャが SC_KEYMENU を出すかを測る対照のテストだけ)。Win+、Alt+F4、Ctrl+Alt+ 系は送らない (組み込みの拒否でも止まる)
 //! - 撮影はフィクスチャの領域だけ。画像は target/ の下に保存し、テストの中で画素を確かめる
 //! - 各テストにウォッチドッグを置き、期限を過ぎたらプロセスごと終わらせる
-//! - 予告の間 (D-093) のテストだけは、人の手の代わりに別スレッドからフィクスチャの中へ入力を送る (D-095)
+//! - 予告の間 (D-093) のテストと、待ちだけの実行を人のマウスで止めるかのテスト (D-233) だけは、人の手の代わりに
+//!   別スレッドからフィクスチャの中へ入力を送る (D-095)
 //! - 帯つきのフィクスチャの drag のテストとその帯なしの対照だけ、矩形をクライアント領域から上へ 120 px 広げる。動いた窓の上の点を送るため
 //!   で、座標の下がフィクスチャであることとプロセスの許可の確かめは残す (D-036 の追記、D-132)
 //! - カーソルの動く範囲 (`ClipCursor`) を掛けるのは、範囲の外の点を断るテストだけ。範囲はフィクスチャの左半分で、
@@ -6333,6 +6334,184 @@ fn wait_until(limit: Duration, mut cond: impl FnMut() -> bool) -> bool {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+// ---- 待ちだけの実行と人のマウス (D-233) ----
+//
+// 待ちだけの実行は、ai-cu の枠が見えているときだけ人のマウスで止まる。人の手の代わりに、別スレッドから
+// フィクスチャの中でカーソルを 1 回動かす。実行器には `RealIndicator` を渡し、フィクスチャは枠なしで開く
+// (枠が見えているかを、この `RealIndicator` だけで決めるため)。
+
+/// 待つ長さ (操作列は `wait` 1 つだけ)
+const WAIT_ONLY_MS: u64 = 1500;
+/// 実行を始めてからカーソルを動かすまで
+const WAIT_ONLY_MOVE_AFTER_MS: u64 = 500;
+/// 動いたことを読んでから待ちが終わるまでに要る余り (停止の確認は 50 ms ごと。動きを見る確認が必ず入るように)
+const WAIT_ONLY_SEEN_MARGIN_MS: u64 = 200;
+/// 枠ありの回で、実行の前に解いた枠を残す時間 (実行より長くし、消えるのが停止のためだと分かるように)
+const WAIT_ONLY_LINGER_MS: u64 = 10_000;
+
+/// カーソルを動かすスレッドの結果
+struct WaitOnlyMove {
+    /// 動かす直前に ai-cu の枠 (どのプロセスでも) が見えていたか
+    frame: bool,
+    /// 動かす直前の時刻
+    at: Instant,
+    /// 動かした後の位置を読み終えた時刻
+    read_at: Instant,
+    /// 前後で読んだカーソルの隔たり (物理ピクセル)
+    moved_px: f64,
+}
+
+/// 待ちだけの実行を撃った 1 回の結果
+struct WaitOnlyOutcome {
+    result: Result<RunReport, AppError>,
+    start: Instant,
+    returned_at: Instant,
+    /// 返ってから自分の枠が見えなくなるまで (500 ms 以内に消えなければ None。枠なしの回は 0 に近い)
+    hidden_in: Option<Duration>,
+    moved: WaitOnlyMove,
+}
+
+/// カーソルをフィクスチャの中心の左 100 px に置き、`frame` なら前の呼び出しが残した形の枠を見せてから、`wait` だけの
+/// 操作列を実行する。始めてから `WAIT_ONLY_MOVE_AFTER_MS` 後に、別スレッドがカーソルを右へ 200 px 動かす。
+/// `FIXTURE wait_only ...` の 1 行を出し、送れたこと・動いたこと・枠の見え方を確かめてから返す
+fn run_wait_only(f: &Fixture, ind: &mut RealIndicator, frame: bool) -> WaitOnlyOutcome {
+    let policy = fixture_policy(f.client, |_| {});
+    let c = f.client.center();
+    let scope = f.scope();
+    RealSink::for_fixture(scope)
+        .send(&[InputEvent::MoveTo {
+            x: c.x - 100,
+            y: c.y,
+        }])
+        .expect("カーソルをフィクスチャの中に置く");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_no_overlay_shown_anywhere();
+    if frame {
+        ind.show(FRAME_SHOW_MS);
+        ind.release(WAIT_ONLY_LINGER_MS);
+        assert!(
+            wait_own_overlay(true, Duration::from_secs(2)).is_some(),
+            "show の後 2 秒以内に枠が見えない: {:?}",
+            own_overlays()
+        );
+    }
+    let start = Instant::now();
+    let mover = std::thread::spawn(move || -> Result<WaitOnlyMove, String> {
+        std::thread::sleep(
+            Duration::from_millis(WAIT_ONLY_MOVE_AFTER_MS).saturating_sub(start.elapsed()),
+        );
+        let frame = overlay_shown_for_ms().is_some();
+        let before = input::cursor_pos().map_err(|e| format!("動かす前の読み: {e:?}"))?;
+        let at = Instant::now();
+        RealSink::for_fixture(scope)
+            .send(&[InputEvent::MoveTo {
+                x: c.x + 100,
+                y: c.y,
+            }])
+            .map_err(|e| format!("送信: {e:?}"))?;
+        std::thread::sleep(Duration::from_millis(30));
+        let after = input::cursor_pos().map_err(|e| format!("動かした後の読み: {e:?}"))?;
+        Ok(WaitOnlyMove {
+            frame,
+            at,
+            read_at: Instant::now(),
+            moved_px: after.distance_to_segment(before, before),
+        })
+    });
+    let result = f.execute_lead(
+        &policy,
+        &format!(r#"{{"type":"wait","ms":{WAIT_ONLY_MS}}}"#),
+        ind,
+        LEAD_LINGER_MS,
+    );
+    let returned_at = Instant::now();
+    let hidden_in = wait_own_overlay(false, Duration::from_millis(500));
+    let moved = mover
+        .join()
+        .expect("カーソルを動かすスレッド")
+        .unwrap_or_else(|e| panic!("カーソルを動かせなかった (frame={frame}): {e}"));
+    let exit = match &result {
+        Ok(_) => 0,
+        Err(e) => e.kind.exit_code(),
+    };
+    println!(
+        "FIXTURE wait_only frame={} exit={exit} returned_ms={} moved_px={}",
+        moved.frame,
+        (returned_at - start).as_millis(),
+        moved.moved_px.round()
+    );
+    assert_eq!(
+        moved.frame, frame,
+        "動かした時点の枠の見え方が違う (別の ai-cu の枠が出たか、自分の枠が消えた)"
+    );
+    // 動いていないと「止まらない」が自明に通る
+    assert!(
+        moved.moved_px > f64::from(policy.mouse_threshold_px()),
+        "カーソルが閾値 {} px を超えて動いていない: {}",
+        policy.mouse_threshold_px(),
+        moved.moved_px
+    );
+    WaitOnlyOutcome {
+        result,
+        start,
+        returned_at,
+        hidden_in,
+        moved,
+    }
+}
+
+/// 待ちだけの実行は、枠が出ていなければ人のマウスで止まらずに最後まで待ち、前の呼び出しが残した枠が見えていれば
+/// 6 で止まって枠もすぐ消える (D-233、D-107)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_wait_only_run_stops_on_mouse_only_with_frame() {
+    lead_preflight();
+    let f = Fixture::open_without_frame("wait-only");
+    // `ind` は枠が消えたかを読み終えるまで drop しない (Drop が窓を壊すと、消えたかの断言が常に通る)
+    let mut ind = RealIndicator::new();
+
+    // (1) 枠なし: 動きを見ても止まらない
+    let o = run_wait_only(&f, &mut ind, false);
+    let rep = match &o.result {
+        Ok(rep) => rep,
+        Err(e) => panic!("枠が無いのに待ちが止まった: {e}"),
+    };
+    assert!(
+        rep.elapsed_ms >= WAIT_ONLY_MS,
+        "最後まで待っていない: {rep:?}"
+    );
+    assert!(
+        o.moved.read_at + Duration::from_millis(WAIT_ONLY_SEEN_MARGIN_MS) <= o.returned_at,
+        "待ちの終わり際に動いたので、止まらないことを確かめられていない (始めてから {:?} に動き、{:?} に返った)",
+        o.moved.read_at - o.start,
+        o.returned_at - o.start
+    );
+
+    // (2) 枠あり: 6 で止まり、残っていた枠が消える
+    let o = run_wait_only(&f, &mut ind, true);
+    let e = match &o.result {
+        Ok(rep) => panic!("枠が見えているのに止まらなかった: {rep:?}"),
+        Err(e) => e,
+    };
+    assert_eq!(e.kind.exit_code(), 6, "{e}");
+    assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+    assert!(
+        o.returned_at >= o.moved.at,
+        "動かす前に止まった (人が触れた可能性): {e}"
+    );
+    assert!(
+        o.returned_at - o.start < Duration::from_millis(WAIT_ONLY_MS),
+        "待ちの途中で返っていない: {:?}",
+        o.returned_at - o.start
+    );
+    assert!(
+        o.hidden_in.is_some(),
+        "止まった後 500 ms 以内に自分の枠が消えない: {:?}",
+        own_overlays()
+    );
+    drop(ind);
 }
 
 // ---- 入力の錠 (D-113) ----

@@ -190,7 +190,7 @@ const FRONT_MOVE_WAIT_MS: u64 = 500;
 /// 人のマウスの動きを見たときの扱い (`Executor::check_user_mouse`。D-184)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MouseMove {
-    /// 止める (6)。停止の確認 (`check_stop`)
+    /// 止める (6)。停止の確認 (`check_stop`)。待ちだけの実行 (`wait_only`) は、ai-cu の枠が見えているときだけ (D-233)
     Stop,
     /// 止めずに基準を読んだ点に置き直し、動いたことを返す。予告の間
     Rebase,
@@ -1649,6 +1649,21 @@ struct State {
     /// 得た前面の pid で、押したままが無くなれば None。操作の中の固定 (D-100) の初期値にして、押している間は
     /// 操作をまたいで固定を延ばす。マウスの束 (押して保つ修飾クリック。D-181) では入れない
     hold_pid: Option<u32>,
+    /// 人のマウスで止めるのは、ai-cu の枠が見えているときだけ (D-233)。待ちだけの実行 (`wait_only`) で、
+    /// TUI からの実行 (`skip_lead`) でないとき真。`execute_checked` の頭で決める
+    mouse_stop_needs_frame: bool,
+}
+
+/// 待ちだけの実行か (D-233): `on_error` が無く、手順が `wait`、`wait_for`、`wait_stable`、`wait_change` のものだけ。
+/// 許可リストで書くので、新しい種類の手順は人のマウスで止める側に倒れる
+fn wait_only(v: &crate::validate::Validation) -> bool {
+    v.on_error.is_none()
+        && v.plans.iter().flatten().all(|s| {
+            matches!(
+                s,
+                Step::Sleep { .. } | Step::WaitFor { .. } | Step::WaitScreen { .. }
+            )
+        })
 }
 
 /// 束 `events` を送った後に押されたままのボタン。`held` は送る前に押されたままのボタン。
@@ -1941,7 +1956,7 @@ pub struct ExecOptions<'w> {
     pub surface: Surface,
     /// 実行の後に枠を残す時間 (ミリ秒)。止められた実行の後は 0 にする (D-093)
     pub linger_ms: u64,
-    /// 予告の間を省く (TUI。枠は出す。D-093)
+    /// 予告の間を省く (TUI。枠は出す。D-093)。待ちだけの実行でも、枠の見え方によらず人のマウスで止める (D-233)
     pub skip_lead: bool,
 }
 
@@ -2348,6 +2363,9 @@ impl Executor<'_> {
             linger_ms,
             skip_lead,
         } = *opts;
+        // 待ちだけの実行は、枠が見えているときだけ人のマウスで止める。TUI は「止めるにはマウスを大きく動かす」と
+        // 人に約束しているので、枠が無くても止める (D-233)
+        state.mouse_stop_needs_frame = wait_only(v) && !skip_lead;
         // 操作に入る前の読み取りの判定 (D-066)。順は ロック・セーバー (14) → 押されたままのキー (10) → カーソル。
         // ここの失敗は何も送る前なので、進み具合 (D-065) は付けない。入力デスクトップの判定は、途中の撮影と
         // focus と restore のステップの直前にも同じ関数で通す (run_plans。D-067、D-182)
@@ -2909,6 +2927,8 @@ impl Executor<'_> {
         .with_hint(hint(Hint::KeysHeld, surface)))
     }
 
+    /// 停止の確認: 停止の要求と期限 (`check_stop_without_mouse`)、続けて人のマウス (`check_user_mouse`。
+    /// 待ちだけの実行では、ai-cu の枠が見えているときだけ止める。D-233)
     fn check_stop(&mut self, state: &mut State, ctx: &Ctx<'_>) -> Result<(), AppError> {
         self.check_stop_without_mouse(ctx)?;
         self.check_user_mouse(state, ctx.surface, MouseMove::Stop)
@@ -2930,9 +2950,12 @@ impl Executor<'_> {
 
     /// 利用者のマウスの移動 (6)。直前に自分が送った移動の線分から閾値より離れていれば止める。
     /// 停止の確認 (`check_stop`) と予告の間 (D-093、D-184) が共有する (判定はここだけ)。停止の確認は
-    /// `MouseMove::Stop` で呼び、動いたら 6。予告の間は `MouseMove::Rebase` で呼び、動いても止めずに基準
-    /// (`prev`・`expected`) を読んだ点に置き直して `Ok(true)` を返す (置き直さないと動き始めた最初の確認で 6 になる)。
+    /// `MouseMove::Stop` で呼び、動いたら 6 (下の D-233 の例外を除く)。予告の間は `MouseMove::Rebase` で呼び、
+    /// 動いても止めずに基準 (`prev`・`expected`) を読んだ点に置き直して `Ok(true)` を返す (置き直さないと動き始めた最初の確認で 6 になる)。
     /// 動いていなければ (監視を始めただけのときも) `Ok(false)`。
+    /// 待ちだけの実行 (`State::mouse_stop_needs_frame`) は `Stop` でも、動きを見た時点で ai-cu の枠 (自分のも他の
+    /// プロセスのも) が見えていなければ、予告の間と同じく基準を置き直して続ける (D-233。枠が見えない人には止める
+    /// 自覚が無い)。枠を読むのは閾値を超えたときだけ。
     /// `Stop` で閾値を超え、この実行で移動を送った後なら、カーソルの動く範囲 (ClipCursor) を読み、予定の点が範囲の外なら
     /// 人の操作ではなく範囲への寄せとして 6 `cursor_clipped` にする (D-151)。ただし読んだカーソルが、予定の点を
     /// 範囲の中へ丸めた点 (OS が寄せる先) から閾値以内にあるときに限る (範囲が掛かったのと同じ頃に人が範囲の中の
@@ -2962,8 +2985,10 @@ impl Executor<'_> {
             let d = actual.distance_to_segment(prev, expected);
             let threshold = f64::from(self.policy.mouse_threshold_px());
             if d > threshold {
-                if on_move == MouseMove::Rebase {
-                    // 予告の間 (D-184): 止めずに、読んだ点から監視し直す
+                if on_move == MouseMove::Rebase
+                    || (state.mouse_stop_needs_frame && self.indicator.shown_for_ms().is_none())
+                {
+                    // 予告の間 (D-184) と、枠の見えていない待ちだけの実行 (D-233): 止めずに、読んだ点から監視し直す
                     state.prev = Some(actual);
                     state.expected = Some(actual);
                     return Ok(true);
@@ -4423,7 +4448,8 @@ impl Executor<'_> {
     /// 待って 15、`absent` なら満たされる。D-139)。名前だけの判定 (4) は検証 (validate) が先に掛ける。
     /// `foreground` の待ちは人のマウスを見ずに待ち (`sleep_unwatched`)、どの出口 (満たされた、15、判定の失敗、停止) でも
     /// 返る前にマウスの見張りの基準を外す。次の `check_user_mouse` (続く操作、失敗の撮影) が今のカーソルから見張りを
-    /// 始め直す (監視なしで始めた枝。D-167)。
+    /// 始め直す (監視なしで始めた枝。D-167)。ほかの待ちは人のマウスも見るが、待ちだけの実行では ai-cu の枠が
+    /// 見えているときだけ止まる (`check_user_mouse`。D-233)。
     /// `trace` があれば、各回の判定の後に名前だけを 1 回読み (`trace_read`)、変わった回だけ件を足して、満たされたら
     /// `waited[].trace`、15 なら `error.detail.trace` に返す (他の失敗では返さない。D-169)。
     /// `observe` なら終わりの条件を持たず、`timeout_ms` まで記録を続けて成功で返す。途中や最後で窓が無くなっても
@@ -17512,10 +17538,12 @@ mod tests {
         assert_eq!(waited[0].note, None);
     }
 
-    /// 記録の途中で人がマウスを動かすと、今の待ちと同じく 6 で止まる (前面の待ちのような見逃しはしない)
+    /// ai-cu の枠が見えていれば (D-233)、記録の途中で人がマウスを動かすと、今の待ちと同じく 6 で止まる
+    /// (前面の待ちのような見逃しはしない)
     #[test]
     fn wait_for_observe_stops_on_user_mouse() {
         let mut w = wait_world();
+        w.indicator_shown_for = Some(1000);
         w.elements = vec![named("生成中 10%")];
         w.cursor_moves_after_reads = vec![(2, FAR)];
         let world = w.shared();
@@ -19890,6 +19918,228 @@ mod tests {
         assert!(w.releases.is_empty());
         assert_eq!(w.indicator_reads, 0);
         assert_eq!(w.close_calls, vec![0x20]);
+    }
+
+    // ---- 枠の見えていない、待ちだけの実行 (D-233) ----
+
+    /// 枠の見え方を決め、待ちの間 (開始と最初の停止の確認の後の、カーソルの読み 2) に人が大きく動かす world
+    fn moved_while_waiting(mut w: World, shown_for: Option<u64>) -> Rc<RefCell<World>> {
+        w.indicator_shown_for = shown_for;
+        w.cursor_moves_after_reads = vec![(2, FAR)];
+        w.shared()
+    }
+
+    /// 決めた回に world を書き換える関数 (`EditAtPolls`)
+    type WorldEdit = fn(&mut World);
+
+    /// 決めた回の poll で world を書き換える停止要因 (同じ確認のカーソルと枠の読みは、書き換えた後になる)。
+    /// 自分では止めない
+    struct EditAtPolls {
+        world: Rc<RefCell<World>>,
+        edits: Vec<(u32, WorldEdit)>,
+        polls: u32,
+    }
+
+    impl StopSource for EditAtPolls {
+        fn poll(&mut self) -> Option<StopReason> {
+            self.polls += 1;
+            for (_, edit) in self.edits.iter().filter(|(at, _)| *at == self.polls) {
+                edit(&mut self.world.borrow_mut());
+            }
+            None
+        }
+    }
+
+    /// 枠が見えていなければ、待ちだけの実行は人のマウスで止まらない: 待ちの種類ごとに、最後まで待つか条件で返る。
+    /// 何も送らず、枠も出さない
+    #[test]
+    fn wait_only_run_without_frame_ignores_user_mouse() {
+        let run = |w: World, json: &str| {
+            let world = moved_while_waiting(w, None);
+            let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &script(json));
+            {
+                let w = world.borrow();
+                assert_eq!(w.cursor, FAR, "人の移動が起きている: {json}");
+                assert_eq!(w.indicator_reads, 1, "動いたときに 1 回だけ読む: {json}");
+                assert!(w.sent.is_empty(), "{json}");
+                assert!(w.shows.is_empty(), "{json}");
+            }
+            (r, world)
+        };
+        // (a) wait は最後まで待つ
+        let (r, world) = run(World::new(), WAIT_500);
+        assert_eq!(r.unwrap_or_else(|e| panic!("{e}")).executed, 1);
+        assert_eq!(world.borrow().now_ms, 500);
+        // (b) 満たされない wait_for は時間切れ
+        let (r, _) = run(World::new(), &wait_json("", 1000));
+        assert_eq!(wait_timeout(&r.unwrap_err())["unmet"], "window");
+        // (c) 途中で条件がそろう wait_for は満たされる
+        let mut w = wait_world();
+        w.elements = vec![named("生成中")];
+        w.elements_seq = vec![(2, vec![named("完了")])];
+        let (r, _) = run(w, &wait_json(r#","element":{"name":"完了"}"#, 5000));
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.waited[0].checks, 3);
+        // (d) observe は時間まで記録して成功
+        let mut w = wait_world();
+        w.elements = vec![named("生成中 10%")];
+        let (r, _) = run(w, &observe_wait_json(1000));
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.waited[0].elapsed_ms, 1000);
+        // (e) wait_stable は落ち着くまで待つ
+        let (r, _) = run(World::new(), &screen_json("wait_stable", ""));
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_at(&report), (300, 4));
+    }
+
+    /// 枠が見えていれば (前の呼び出しが残した枠など)、同じ移動で今までどおり 6
+    #[test]
+    fn wait_only_run_with_frame_stops_on_user_mouse() {
+        for json in [WAIT_500.to_string(), wait_json("", 1000)] {
+            let world = moved_while_waiting(World::new(), Some(1000));
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&json),
+            );
+            let e = r.unwrap_err();
+            assert_eq!(e.kind.exit_code(), 6, "{e}");
+            assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+            assert_eq!(world.borrow().releases, vec![0], "残っている枠を消す");
+        }
+    }
+
+    /// 枠の見え方は、人の動きを見た時点で読む。止めなかった動きは基準を置き直すので、後から枠が出ただけでは止まらない
+    #[test]
+    fn wait_only_run_reads_frame_when_mouse_moves() {
+        let run = |shown_for: Option<u64>, edits: Vec<(u32, WorldEdit)>| {
+            let world = indicator_world(shown_for).shared();
+            let mut stops = StopSet::new();
+            stops.push(Box::new(EditAtPolls {
+                world: world.clone(),
+                edits,
+                polls: 0,
+            }));
+            let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &script(WAIT_500));
+            let reads = world.borrow().indicator_reads;
+            (r, reads)
+        };
+        let hide: WorldEdit = |w| w.indicator_shown_for = None;
+        let show: WorldEdit = |w| w.indicator_shown_for = Some(0);
+        let far: WorldEdit = |w| w.cursor = FAR;
+        let back: WorldEdit = |w| w.cursor = Point::new(100, 100);
+        // (a) 枠が消えた後の移動では止まらない
+        let (r, _) = run(Some(1000), vec![(3, hide), (5, far)]);
+        assert!(r.is_ok(), "{r:?}");
+        // (b) 枠が無い間に動き、その後に枠が出ても、動かなければ止まらない
+        let (r, reads) = run(None, vec![(3, far), (5, show)]);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(reads, 1);
+        // (c) 枠が出た後にさらに大きく動けば 6 (起点は置き直した点)
+        let (r, reads) = run(None, vec![(3, far), (5, show), (7, back)]);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind.exit_code(), 6, "{e}");
+        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert_eq!(
+            detail(&e)["from"],
+            serde_json::json!({ "x": FAR.x, "y": FAR.y })
+        );
+        assert_eq!(reads, 2);
+        // (d) 動かなければ枠を読まない
+        let (r, reads) = run(None, Vec::new());
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(reads, 0);
+    }
+
+    /// TUI からの実行 (skip_lead) は、枠が無くても待ちだけの実行を人のマウスで止める
+    #[test]
+    fn wait_only_run_from_tui_stops_without_frame() {
+        let world = moved_while_waiting(World::new(), None);
+        let e = exec_opts(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(WAIT_500),
+            &lead_opts(0, true),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind.exit_code(), 6, "{e}");
+        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+    }
+
+    /// 画面を変える実行は、枠を切っていて何も見えていなくても、操作の後の待ちの間の移動で 6
+    #[test]
+    fn screen_changing_run_without_frame_still_stops_on_user_mouse() {
+        let world = indicator_world(None).shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(UserMovesAtPoll {
+            world: world.clone(),
+            at: 6,
+            to: FAR,
+            polls: 0,
+        }));
+        let (r, _) = exec(
+            &world,
+            &indicator_policy("enabled = false\n"),
+            &mut stops,
+            &script(&format!("{CLICK},{WAIT_500}")),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind.exit_code(), 6, "{e}");
+        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert_eq!(e.action_index, Some(1), "待ちの間に止まる");
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 1);
+        assert!(w.shows.is_empty());
+    }
+
+    /// 枠が見えず人が動かした待ちだけの実行でも、停止の要求と実行の期限は効く (6)。止めた理由は人のマウスではない
+    #[test]
+    fn wait_only_run_without_frame_honors_stop_request_and_deadline() {
+        // (a) 停止の要求。人の移動 (読み 2) の後の poll で止める
+        let world = moved_while_waiting(World::new(), None);
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterPolls(4)));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &script(WAIT_500));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind.exit_code(), 6, "{e}");
+        assert!(e.message.contains("test"), "{e}");
+        assert!(!e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert_eq!(world.borrow().indicator_reads, 1, "先に人の移動を見ている");
+
+        // (b) 実行の期限。検証は通る長さで、5 回目の poll で時計が進んで期限を越える
+        let world = moved_while_waiting(World::new(), None);
+        let p = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 2000\n"));
+        let mut stops = StopSet::new();
+        stops.push(Box::new(JumpAt(world.clone(), 5, 3000)));
+        let (r, _) = exec(&world, &p, &mut stops, &script(WAIT_500));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind.exit_code(), 6, "{e}");
+        assert!(e.message.contains("最大実行時間"), "{e}");
+        assert!(!e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert_eq!(world.borrow().indicator_reads, 1, "先に人の移動を見ている");
+    }
+
+    /// 撮影を含む実行 (`screenshot`、その `settle`、`on_error`) は、枠が見えていなくても今までどおり人のマウスで 6 に
+    /// 止まり、1 枚も残さない
+    #[test]
+    fn capturing_run_without_frame_still_stops_on_user_mouse() {
+        let run = |s: &Script| {
+            let world = moved_while_waiting(World::new(), None);
+            let (r, images) = exec(&world, &policy(ENABLED), &mut StopSet::new(), s);
+            let e = r.unwrap_err();
+            assert_eq!(e.kind.exit_code(), 6, "{e}");
+            assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+            assert!(images.written.is_empty(), "撮った画像を残さない");
+            world.borrow().capture_calls
+        };
+        // (a) 待ってから撮る
+        assert_eq!(run(&script(&format!("{WAIT_500},{SHOT}"))), 0);
+        // (b) settle の待ちの間 (比べるための撮影はある)
+        assert!(run(&script(&shot_json(10, 10, r#","settle":{}"#))) > 0);
+        // (c) on_error 付きの wait_for
+        assert_eq!(run(&script_on_error(&wait_json("", 1000), ERR_REGION)), 0);
     }
 
     // ---- 入力の錠 (別の ai-cu との排他。D-113) ----
