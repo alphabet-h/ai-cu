@@ -8,6 +8,8 @@
 //! `open_with_controls` は BUTTON と読み取り専用の EDIT を子に持つ (UIA の実機テスト用。子のメッセージは
 //! 記録しない。D-088。子の題名は `set_child_text` で書き換えられる。D-169)。`open_with_password` は `ES_PASSWORD` の EDIT を 1 つ子に持つ (D-090)。`open` は子を持たない。
 //!
+//! `open_with_title_bar` は OS のタイトルバー (`WS_CAPTION`) があって子の無い窓を作る (窓の枠だけの UIA の木の実機テスト用。D-228)。
+//!
 //! `open_dpi_unaware` は窓を DPI 非対応で作る (DPI 非対応の窓の大きさの読みと `resize` の実機テスト用。D-150)。
 //!
 //! `set_hide_on_close(true)` にしたフィクスチャは、`WM_CLOSE` で壊れず隠れるだけになる (トレイに入るアプリを模す。D-096)。
@@ -66,8 +68,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_GETTEXT, WM_GETTEXTLENGTH, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_VISIBLE,
 };
 
 use crate::geometry::{Point, Rect};
@@ -752,6 +755,8 @@ enum Children {
     DpiUnaware,
     /// 小さな入れ物の子の窓に、収まったボタンとはみ出したボタン (`open_with_clipped`。D-176)
     Clipped,
+    /// 子なしで、OS のタイトルバーと枠のボタンがある (`open_with_title_bar`。D-228)
+    TitleBar,
 }
 
 fn window_thread(
@@ -790,8 +795,16 @@ fn window_thread(
         Children::Controls | Children::Password | Children::Clipped
     ) {
         WS_POPUP | WS_VISIBLE | WS_BORDER | WS_CLIPCHILDREN
+    } else if children == Children::TitleBar {
+        WS_POPUP | WS_VISIBLE | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
     } else {
         WS_POPUP | WS_VISIBLE | WS_BORDER
+    };
+    // ツールウィンドウは枠のボタンが減るので、タイトルバーつきのときだけ付けない (D-228)
+    let ex_style = if children == Children::TitleBar {
+        WS_EX_TOPMOST
+    } else {
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW
     };
     // 窓の DPI 認識は作ったときのスレッドの文脈で決まる (D-150)。DPI 非対応の窓だけ、作る直前にこのスレッドの文脈を
     // 非対応にし、作った直後に元へ戻す (このスレッドは窓 1 つ専用だが、窓の手続きの中の処理は OS が窓の文脈に
@@ -814,7 +827,7 @@ fn window_thread(
     // SAFETY: クラス名とタイトルは NUL 終端の UTF-16 で、呼び出しの間生きている。親とメニューは null。
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            ex_style,
             class.as_ptr(),
             title_w.as_ptr(),
             style,
@@ -853,7 +866,11 @@ fn window_thread(
         unsafe { ImmAssociateContextEx(hwnd, std::ptr::null_mut(), 0) };
     }
     let made = match children {
-        Children::None | Children::Caption | Children::Ime | Children::DpiUnaware => Ok(()),
+        Children::None
+        | Children::Caption
+        | Children::Ime
+        | Children::DpiUnaware
+        | Children::TitleBar => Ok(()),
         Children::Controls => create_controls(hwnd, hinst),
         Children::Password => create_password_edit(hwnd, hinst),
         Children::Clipped => create_clipped(hwnd, hinst),
@@ -961,6 +978,13 @@ impl FixtureWindow {
     /// 子の矩形は `clip_child_rect` で読む。DPI 認識の宣言を先に済ませておくのは `open` と同じ。
     pub fn open_with_clipped(rect: Rect, title: &str) -> Result<FixtureWindow, String> {
         Self::open_impl(rect, title, Children::Clipped)
+    }
+
+    /// OS のタイトルバー (`WS_CAPTION`。システムのメニューと最小化・最大化・閉じるのボタンつき) があって子の無い
+    /// フィクスチャを開く (窓の枠だけの UIA の木の実機テスト用。D-228)。ツールウィンドウにしないので、開いている間は
+    /// タスクバーに出る。`rect` はタイトルバーを含む窓全体。DPI 認識の宣言を先に済ませておくのは `open` と同じ。
+    pub fn open_with_title_bar(rect: Rect, title: &str) -> Result<FixtureWindow, String> {
+        Self::open_impl(rect, title, Children::TitleBar)
     }
 
     fn open_impl(rect: Rect, title: &str, children: Children) -> Result<FixtureWindow, String> {

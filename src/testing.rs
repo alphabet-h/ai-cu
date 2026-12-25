@@ -16,7 +16,7 @@ use crate::geometry::{Point, Rect};
 use crate::run::ImageWriter;
 use crate::runner::DeviceFactory;
 
-/// 差し替えの列 (`World::elements_seq`、`World::top_seq`) に 1 要素を、`n` の昇順を保って入れる (同じ `n` は後に)
+/// 差し替えの列 (`World::elements_seq`、`World::top_seq`、`World::tree_seq`) に 1 要素を、`n` の昇順を保って入れる (同じ `n` は後に)
 fn insert_seq<T>(seq: &mut Vec<(usize, T)>, one: (usize, T)) {
     let at = seq.partition_point(|(n, _)| *n <= one.0);
     seq.insert(at, one);
@@ -27,6 +27,9 @@ fn take_due<T>(seq: &mut Vec<(usize, T)>, calls: usize) -> Option<T> {
     let due = seq.partition_point(|(n, _)| *n <= calls);
     seq.drain(..due).last().map(|(_, list)| list)
 }
+
+/// `World::tree` の一覧 (ウィンドウの hwnd, 深さ, 要素)
+pub type TreeRows = Vec<(usize, usize, crate::elements::UiElement)>;
 
 /// モックの世界の状態。sink と desktop で共有する。
 #[derive(Debug)]
@@ -196,7 +199,7 @@ pub struct World {
     /// (アルファ 0xFF) で上書きする。同じ点が重なれば後のものが勝つ。既定は空
     pub pixel_colors: Vec<(Point, [u8; 3])>,
     /// UI Automation の木 (ウィンドウの hwnd, 深さ, 要素)。hwnd ごとに前順で、根が深さ 0 (D-084)
-    pub tree: Vec<(usize, usize, crate::elements::UiElement)>,
+    pub tree: TreeRows,
     /// `describe` が失敗する要素 (その hwnd の木の中の添字。D-084)
     pub tree_unreadable: Vec<usize>,
     /// `describe` が時間切れを返す要素 (その hwnd の木の中の添字。`ui_tree` は `BackendError::TimedOut` になる。D-110)
@@ -205,6 +208,13 @@ pub struct World {
     pub ui_tree_calls: usize,
     /// Some なら `ui_tree` が毎回このエラーを返す (D-084)
     pub ui_tree_fail: Option<BackendError>,
+    /// `(n, list)` の昇順の列: n 回の `ui_tree` の後 (0 始まりで n 番目の呼び出しの前) に `tree` をその一覧に
+    /// 置き換える (起動の直後の木の移り変わりを模す。D-228)
+    pub tree_seq: Vec<(usize, TreeRows)>,
+    /// 各 `ui_tree` の呼び出しの時点の `now_ms` (呼ばれた順。失敗した読みも積む。D-228)。既定は空
+    pub ui_tree_read_at: Vec<u64>,
+    /// `(n, e)`: n 回目 (0 始まり) の `ui_tree` だけ e で失敗する (読み直しの間に窓が閉じた競合を模す。D-228)
+    pub ui_tree_fail_at: Option<(usize, BackendError)>,
     /// `focused_is_password` が返すもの (D-090)。既定は `Ok(None)` (読めなかった)
     pub focused_password: Result<Option<bool>, BackendError>,
     /// `focused_is_password` が呼ばれた回数 (失敗した読みも数える。D-090)
@@ -441,6 +451,9 @@ impl World {
             tree_timed_out: Vec::new(),
             ui_tree_calls: 0,
             ui_tree_fail: None,
+            tree_seq: Vec::new(),
+            ui_tree_read_at: Vec::new(),
+            ui_tree_fail_at: None,
             focused_password: Ok(None),
             focused_password_calls: 0,
             password_after_calls: None,
@@ -1154,7 +1167,18 @@ impl Desktop for MockDesktop {
         max_nodes: usize,
     ) -> Result<crate::elements::UiTree, BackendError> {
         let mut w = self.0.borrow_mut();
+        let now = w.now_ms;
+        w.ui_tree_read_at.push(now);
+        let n = w.ui_tree_calls;
         w.ui_tree_calls += 1;
+        if let Some(list) = take_due(&mut w.tree_seq, n) {
+            w.tree = list;
+        }
+        if let Some((at, e)) = &w.ui_tree_fail_at
+            && n == *at
+        {
+            return Err(e.clone());
+        }
         if let Some(e) = &w.ui_tree_fail {
             return Err(e.clone());
         }
@@ -1939,6 +1963,26 @@ mod tests {
         w.borrow_mut().ui_tree_fail = Some(e.clone());
         assert_eq!(d.ui_tree(0x10, 5, 100), Err(e));
         assert_eq!(w.borrow().ui_tree_calls, 4);
+    }
+
+    /// `tree_seq` は n 回の読みの後に木を置き換え、`ui_tree_fail_at` はその回だけ失敗する。
+    /// 読んだ時刻は失敗した読みも積む (D-228)
+    #[test]
+    fn mock_ui_tree_seq_and_fail_at() {
+        let w = World::new().shared();
+        w.borrow_mut().tree = vec![(0x10, 0, tree_el("A"))];
+        w.borrow_mut().tree_seq = vec![(2, vec![(0x10, 0, tree_el("B"))])];
+        w.borrow_mut().ui_tree_fail_at = Some((1, BackendError::Os("gone".into())));
+        let d = MockDesktop(w.clone());
+        let root = |t: crate::elements::UiTree| t.nodes[0].element.name.clone();
+        assert_eq!(d.ui_tree(0x10, 5, 100).map(root), Ok("A".into()));
+        d.pause_ms(30);
+        assert_eq!(
+            d.ui_tree(0x10, 5, 100),
+            Err(BackendError::Os("gone".into()))
+        );
+        assert_eq!(d.ui_tree(0x10, 5, 100).map(root), Ok("B".into()));
+        assert_eq!(w.borrow().ui_tree_read_at, [0, 30, 30]);
     }
 
     /// `tree_timed_out` の要素の時間切れは、`ui_tree` で `BackendError::TimedOut` に写る (D-110)
