@@ -4042,3 +4042,4 @@
 - 状態: 採用 (2026-12-25)
 - 追記 (2026-12-25、実装 1): `find` の判定、読み直し、文を入れた (src/elements.rs の `FindYield`、`find_note_head`、src/cli.rs の `read_with_reread`)。`tree` の分と文書は続きで足す
 - 追記 (2026-12-25、実装 2): `tree` の判定、読み直し、文を入れた (src/elements.rs の `TreeYield`、`UiTree::tree_yield`、`tree_note_head`)。OS のタイトルバーのある窓で判定の前提を確かめる実機のテスト (`fixture_real_uia_tree_frame_only_for_title_bar_window`) と、そのためのフィクスチャ (`FixtureWindow::open_with_title_bar`) を足した。手引きと参照文書は続きで足す
+- 追記 (2026-12-25、実装 3): 手引き (全文だけ。要点版には足さない)、docs/reference/cli.md、docs/design-notes.md に書いた。実装 2 の実機のテストを主エージェントが走らせて通り、OS のタイトルバーだけの窓の木が枠だけ、子つきの窓の木が普通と判定されることを確かめた (出力は docs/design-notes.md のフィクスチャの UIA の項)。GPUI のアプリでの再現は測っていないまま

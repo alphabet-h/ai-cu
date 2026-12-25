@@ -3054,7 +3054,8 @@ mod tests {
     }
 
     /// 全文の `find` の節は、起動の直後の空の結果を「無い」と決めず `wait_for` で待つよう書き、
-    /// 空なら読み直す間合いを定数と同じ長さで書く (D-135、D-185)
+    /// 空なら読み直す間合いを定数と同じ長さで書く (D-135、D-185)。窓の枠の要素だけの `find` と `tree` も
+    /// 同じ行で書く (D-228)
     #[test]
     fn guide_says_find_empty_right_after_launch_is_not_absent() {
         let lines: Vec<&str> = GUIDE.lines().filter(|l| l.contains("起動の直後")).collect();
@@ -3063,6 +3064,8 @@ mod tests {
         for line in lines {
             assert!(line.contains("wait_for"), "{line}");
             assert!(line.contains(&pause), "{pause} が無い: {line}");
+            assert!(line.contains("画面外で矩形の無い要素"), "{line}");
+            assert!(line.contains("`tree` が窓とその枠だけ"), "{line}");
         }
     }
 
