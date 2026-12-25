@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use crate::config::{
     ConfigPaths, DefaultLocator, EnvLookup, FloorSource, Layer, load_layers, resolve_paths,
 };
-use crate::device::{Desktop, HiddenWindow, TopWindow, WindowInfo, WindowOwner};
+use crate::device::{BackendError, Desktop, HiddenWindow, TopWindow, WindowInfo, WindowOwner};
 use crate::elements::{
-    CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, FIND_REREAD_PAUSE_MS,
+    CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, Elements, REREAD_PAUSE_MS,
     TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX, TREE_DEPTH_DEFAULT, TREE_DEPTH_MAX,
     TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX, TREE_MAX_NODES, TREE_NOTE, control_type_names,
     element_json, find_note_head, first_text, name_exact_is_empty, parse_control_type, render_tree,
@@ -2182,11 +2182,33 @@ fn window_json(w: &TopWindow) -> Value {
     json!({ "hwnd": w.info.hwnd, "process": w.info.process, "title": w.info.title })
 }
 
+/// 読みを 1 回行い、薄い結果 (`thin`) なら `REREAD_PAUSE_MS` 置いて同じ読みを 1 回だけやり直す
+/// (1 回目が `REREAD_MAX_FIRST_MS` 以上かかったときは読み直さない。判定は `elements::should_reread`)。
+/// 戻り値は (1 回目の種類, 返す読み, 読み直したか)。起動・入力・前面化の直後の一時的な欠けを吸収する (D-185、D-228)。
+/// 2 回目の失敗はそのまま返す (窓が消えたのに 1 回目の成功を返さない)。待ちは停止を見ない短い間合いなので
+/// `Desktop::pause_ms`
+fn read_with_reread<T, Y: Copy>(
+    desktop: &dyn Desktop,
+    read: impl Fn() -> Result<T, BackendError>,
+    kind: impl Fn(&T) -> Y,
+    thin: impl Fn(Y) -> bool,
+) -> Result<(Y, T, bool), AppError> {
+    let started = std::time::Instant::now();
+    let found = read().map_err(backend_error)?;
+    let first_read_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let first = kind(&found);
+    if !should_reread(thin(first), first_read_ms) {
+        return Ok((first, found, false));
+    }
+    desktop.pause_ms(REREAD_PAUSE_MS);
+    let second = read().map_err(backend_error)?;
+    Ok((first, second, true))
+}
+
 /// `ai-cu find`: 要素を名前・種類・automation_id・フォーカスで探す (D-054、D-089)。
-/// 結果が空なら (focused の問い合わせを除き) `FIND_REREAD_PAUSE_MS` 置いて同じ問い合わせで 1 回だけ読み直し、
-/// 2 回目の結果を返す (1 回目の読みが `FIND_REREAD_MAX_FIRST_MS` 以上かかったときは読み直さない)。
-/// 読み直したか、空のままかを `note` の頭の文で伝える (判定は `elements::should_reread` と
-/// `elements::find_note_head`。D-183、D-185)
+/// 結果が空か、画面外で矩形の無い要素だけなら (focused の問い合わせを除き)、`read_with_reread` で 1 回だけ読み直し、
+/// 2 回目の結果を返す。読み直したか、何が取れたかを `note` の頭の文で伝える (種類の判定は `Elements::find_yield` と
+/// `FindYield::needs_hint`、文は `elements::find_note_head`。D-183、D-185、D-228)
 pub(crate) fn find_cmd(
     policy: &Policy,
     target: &WindowTarget,
@@ -2208,34 +2230,20 @@ pub(crate) fn find_cmd(
     require_ui_permission(policy)?;
     let desktop = ctx.devices.desktop();
     let w = resolve_ui_window(policy, desktop.as_ref(), target, &ctx.host_pids)?;
-    let started = std::time::Instant::now();
-    let first = desktop
-        .ui_elements(w.info.hwnd, query)
-        .map_err(backend_error)?;
-    let first_read_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let first_empty = first.elements.is_empty();
-    // 入力や前面化の直後の一時的な空を、間を置いて 1 回だけ読み直す (D-185)。2 回目の失敗はそのまま返す
-    // (窓が消えたのに空の成功を返さない)。待ちは停止を見ない短い間合いなので Desktop::pause_ms
-    let (found, reread_empty) = if should_reread(first_empty, query.focused, first_read_ms) {
-        desktop.pause_ms(FIND_REREAD_PAUSE_MS);
-        let second = desktop
-            .ui_elements(w.info.hwnd, query)
-            .map_err(backend_error)?;
-        let empty = second.elements.is_empty();
-        (second, Some(empty))
-    } else {
-        (first, None)
-    };
+    let (first, found, reread) = read_with_reread(
+        desktop.as_ref(),
+        || desktop.ui_elements(w.info.hwnd, query),
+        Elements::find_yield,
+        |y| y.needs_hint(query.focused),
+    )?;
     let elements: Vec<Value> = found.elements.iter().map(element_json).collect();
     let note = format!(
         "rect と center は物理ピクセル。center はそのまま click X Y に渡せる。type は find --help の一覧の名前。skipped は一覧の後に消えて読めなかった要素の数。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (--focused で 0 件でも成功)。password はパスワードの要素 (UIA の IsPassword)。toggle / selected / expanded はそのパターンを持つ要素だけに出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)"
     );
-    // 空の結果は「無い」と読み違えやすいので、頭に手がかりを置く (D-183)。読み直したならそのことも (D-185)。
-    // focused の空は「フォーカスを持つ要素が無い」の正常な結果なので足さない (判定は find_note_head)
-    let note = format!(
-        "{}{note}",
-        find_note_head(first_empty, query.focused, reread_empty)
-    );
+    // 空の結果と枠のボタンだけの結果は「無い」と読み違えやすいので、頭に手がかりを置く (D-183、D-228)。
+    // 読み直したならそのことも (D-185)。focused には足さない (判定は find_note_head)
+    let reread = reread.then(|| found.find_yield());
+    let note = format!("{}{note}", find_note_head(first, reread, query.focused));
     Ok(Outcome::ok(json!({
         "ok": true,
         "window": window_json(&w),
@@ -3045,7 +3053,7 @@ mod tests {
     fn guide_says_find_empty_right_after_launch_is_not_absent() {
         let lines: Vec<&str> = GUIDE.lines().filter(|l| l.contains("起動の直後")).collect();
         assert!(!lines.is_empty(), "全文に「起動の直後」の行が無い");
-        let pause = format!("{} ms", crate::elements::FIND_REREAD_PAUSE_MS);
+        let pause = format!("{} ms", crate::elements::REREAD_PAUSE_MS);
         for line in lines {
             assert!(line.contains("wait_for"), "{line}");
             assert!(line.contains(&pause), "{pause} が無い: {line}");
@@ -8604,7 +8612,7 @@ mod tests {
         w
     }
 
-    /// 空の find は `FIND_REREAD_PAUSE_MS` 置いて 1 回だけ読み直す。focused の空と、1 回目で取れた結果は
+    /// 空の find は `REREAD_PAUSE_MS` 置いて 1 回だけ読み直す。focused の空と、1 回目で取れた結果は
     /// 読み直さず待たない (D-185)
     #[test]
     fn find_cli_rereads_empty_result_once_after_pause() {
@@ -8650,8 +8658,8 @@ mod tests {
         assert_eq!(hit[FIND_REREAD_HIT_NOTE.len()..], plain);
         let at = world.borrow().ui_element_read_at.clone();
         assert_eq!(at.len(), 2, "{at:?}");
-        assert_eq!(at, vec![at[0], at[0] + FIND_REREAD_PAUSE_MS]);
-        // (b) ずっと空: 読みは 2 回で、間は FIND_REREAD_PAUSE_MS
+        assert_eq!(at, vec![at[0], at[0] + REREAD_PAUSE_MS]);
+        // (b) ずっと空: 読みは 2 回で、間は REREAD_PAUSE_MS
         let world = reread_world().shared();
         let (n, _) = run(
             &world,
@@ -8659,7 +8667,7 @@ mod tests {
         );
         assert_eq!(n, 0);
         let at = world.borrow().ui_element_read_at.clone();
-        assert_eq!(at, vec![at[0], at[0] + FIND_REREAD_PAUSE_MS]);
+        assert_eq!(at, vec![at[0], at[0] + REREAD_PAUSE_MS]);
         // (d) focused の空は読み 1 回、待たない
         let world = reread_world().shared();
         world.borrow_mut().elements = vec![save()];
@@ -8669,17 +8677,137 @@ mod tests {
         assert_eq!(world.borrow().now_ms, 0, "focused の空は待たない");
     }
 
-    /// 読み直しの 2 回目が失敗したら、空の成功にせず、1 回目の失敗と同じ code で返す (D-185)
+    /// 窓の枠のボタン 3 つ (最小化・最大化・閉じる)。画面外で矩形が無い
+    fn frame_buttons() -> Vec<(usize, UiElement)> {
+        ["最小化", "最大化", "閉じる"]
+            .map(|n| (0x20, element(n, "button", None)))
+            .to_vec()
+    }
+
+    /// 位置の無い要素だけの find も、`REREAD_PAUSE_MS` 置いて 1 回だけ読み直し、結果を note の頭で伝える。
+    /// 切れた結果、位置のある要素が混じる結果、focused は読み直さず待たない (D-228)
+    #[test]
+    fn find_cli_rereads_unplaced_result_once_after_pause() {
+        use crate::elements::{
+            FIND_REREAD_HIT_NOTE, FIND_REREAD_HIT_UNPLACED_NOTE, FIND_REREAD_UNPLACED_NOTE,
+            FIND_UNPLACED_NOTE,
+        };
+        let dir = unique_temp_dir("cli-find-reread-unplaced");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let with_save = || {
+            let mut list = frame_buttons();
+            let rect = Some(Rect::new(110, 60, 40, 20));
+            list.push((0x20, element("保存", "button", rect)));
+            list
+        };
+        let run = |world: &std::rc::Rc<std::cell::RefCell<World>>,
+                   extra: &[&str]|
+         -> (Vec<String>, String) {
+            let mut args = vec!["find", "--window", "notepad"];
+            args.extend_from_slice(extra);
+            match go(
+                &args,
+                &env,
+                "",
+                &mut MockDevices(world.clone()),
+                (false, false),
+            ) {
+                Outcome::Json { code: 0, value, .. } => (
+                    value["elements"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|e| e["name"].as_str().unwrap().to_string())
+                        .collect(),
+                    value["note"].as_str().unwrap().to_string(),
+                ),
+                other => panic!("{args:?}: {other:?}"),
+            }
+        };
+        let button = ["--type", "button"];
+        let assert_reread_once = |world: &std::rc::Rc<std::cell::RefCell<World>>| {
+            let at = world.borrow().ui_element_read_at.clone();
+            assert_eq!(at, vec![0, REREAD_PAUSE_MS]);
+        };
+        let assert_read_once = |world: &std::rc::Rc<std::cell::RefCell<World>>| {
+            assert_eq!(world.borrow().ui_element_calls, 1);
+            assert_eq!(world.borrow().now_ms, 0, "待たない");
+        };
+
+        // (d) 位置のあるボタンが混じる: 読み 1 回。この note が普通の結果の note
+        let world = reread_world().shared();
+        world.borrow_mut().elements = with_save();
+        let (names, plain) = run(&world, &button);
+        assert_eq!(names.len(), 4);
+        assert!(
+            plain.starts_with("rect と center は物理ピクセル。"),
+            "{plain}"
+        );
+        assert_read_once(&world);
+        // (d) 上限で切れた枠のボタン
+        let world = reread_world().shared();
+        world.borrow_mut().elements = frame_buttons();
+        let (names, note) = run(&world, &["--type", "button", "--limit", "2"]);
+        assert_eq!(names.len(), 2);
+        assert_eq!(note, plain);
+        assert_read_once(&world);
+        // (d) フォーカスを持つ要素に位置が無い
+        let world = reread_world().shared();
+        let mut focused = element("項目", "list_item", None);
+        focused.focused = true;
+        world.borrow_mut().elements = vec![(0x20, focused)];
+        let (names, note) = run(&world, &["--focused"]);
+        assert_eq!(names, ["項目"]);
+        assert_eq!(note, plain);
+        assert_read_once(&world);
+
+        // (a) 1 回目が枠のボタンだけ、2 回目に位置のあるボタンが加わる: 2 回目の結果を返す
+        let world = reread_world().shared();
+        world.borrow_mut().elements = frame_buttons();
+        world.borrow_mut().elements_seq = vec![(1, with_save())];
+        let (names, note) = run(&world, &button);
+        assert_eq!(names, ["最小化", "最大化", "閉じる", "保存"]);
+        assert_eq!(note, format!("{FIND_REREAD_HIT_UNPLACED_NOTE}{plain}"));
+        assert_reread_once(&world);
+
+        // (b) ずっと枠のボタンだけ: 枠のボタンは結果から外さない
+        let still = format!("{FIND_REREAD_UNPLACED_NOTE}{FIND_UNPLACED_NOTE}{plain}");
+        let world = reread_world().shared();
+        world.borrow_mut().elements = frame_buttons();
+        let (names, note) = run(&world, &button);
+        assert_eq!(names, ["最小化", "最大化", "閉じる"]);
+        assert_eq!(note, still);
+        assert_reread_once(&world);
+
+        // (c) 1 回目が空、2 回目が枠のボタンだけ (上限で切れていても): 「取れた」と言わない
+        for (extra, n) in [
+            (&button[..], 3),
+            (&["--type", "button", "--limit", "2"][..], 2),
+        ] {
+            let world = reread_world().shared();
+            world.borrow_mut().elements_seq = vec![(1, frame_buttons())];
+            let (names, note) = run(&world, extra);
+            assert_eq!(names.len(), n, "{extra:?}");
+            assert!(!note.contains(FIND_REREAD_HIT_NOTE), "{extra:?}: {note}");
+            assert_eq!(note, still, "{extra:?}");
+            assert_reread_once(&world);
+        }
+    }
+
+    /// 読み直しの 2 回目が失敗したら、1 回目の結果 (空か、枠のボタンだけ) の成功にせず、1 回目の失敗と同じ code で返す
+    /// (D-185、D-228)
     #[test]
     fn find_cli_reread_failure_is_returned() {
         let dir = unique_temp_dir("cli-find-reread-fail");
         let floor = floor_file(&dir, ENABLED);
         let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
-        let code_when_fail_at = |at: usize| {
+        let code_when_fail_at = |at: usize, elements: Vec<(usize, UiElement)>| {
             let world = reread_world().shared();
+            world.borrow_mut().elements = elements;
             world.borrow_mut().ui_elements_fail_at = Some((at, BackendError::Os("x".into())));
             let o = go(
-                &["find", "--window", "notepad", "--name", "存在しない名前"],
+                &["find", "--window", "notepad", "--type", "button"],
                 &env,
                 "",
                 &mut MockDevices(world.clone()),
@@ -8688,11 +8816,11 @@ mod tests {
             assert_eq!(world.borrow().ui_element_calls, at + 1, "{o:?}");
             o.code()
         };
-        let second = code_when_fail_at(1);
-        let first = code_when_fail_at(0);
-        assert_ne!(second, Some(0));
-        assert!(second.is_some());
-        assert_eq!(second, first);
+        let first = code_when_fail_at(0, vec![]);
+        assert!(first.is_some());
+        assert_ne!(first, Some(0));
+        assert_eq!(code_when_fail_at(1, vec![]), first);
+        assert_eq!(code_when_fail_at(1, frame_buttons()), first);
     }
 
     /// find の automation_id とフォーカスの絞り込み (D-089) の試験用の World: メモ帳の窓 0x20 に、
