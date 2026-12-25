@@ -4055,7 +4055,7 @@
   - 名前は `maximized` (真偽)、`restores_maximized` (真偽)、`normal_rect` (`{x, y, w, h}`)。配置が読めなければ 3 つとも null。`maximized` は `minimize` / `restore` の結果と同じ名前で同じ意味、`normal_rect` は `rect` と同じ形 (名前で読み違えた報告)
   - `restores_maximized` は、最小化でない窓では偽 (null にしない)。null は「読めなかった」だけに使う (最大化中の窓の偽を「戻しても最大化にならない」と読み違えた報告)
   - `maximized` は `showCmd` が `SW_SHOWMAXIMIZED`、`restores_maximized` は `showCmd` が `SW_SHOWMINIMIZED` で `flags` に `WPF_RESTORETOMAXIMIZED`。それ以外の `showCmd` では `flags` を見ない。最大化を解いた普通の窓にも旗が残る (下の表) (実機のテストが落ちたとき)
-  - `normal_rect` は作業領域の座標から画面座標に直して返す。足すのは、窓のモニター (`MonitorFromWindow`、`MONITOR_DEFAULTTONEAREST`) の `rcWork` の左上と `rcMonitor` の左上の差。ツールウィンドウは元から画面座標なので足さない (タスクバーが上か左の画面、複数の画面で合わない報告)
+  - `normal_rect` は作業領域の座標から画面座標に直して返す。足すのは、元に戻したときの矩形のあるモニター (`rcNormalPosition` を `MonitorFromRect`、`MONITOR_DEFAULTTONEAREST` に渡して選ぶ) の `rcWork` の左上と `rcMonitor` の左上の差。窓のいまの位置 (`MonitorFromWindow`) で選ぶと、最大化の窓が元の矩形と別のモニターにあるときに、違う差を足す。ツールウィンドウは元から画面座標なので足さない (タスクバーが上か左の画面、複数の画面で合わない報告)
   - モニターの情報が読めなければ `normal_rect` だけ null にする。ずれた値を画面座標と偽ると、誤ったクリックに使われうる (覆る条件なし)
   - `normal_rect` は `GetWindowRect` の基準 (見えない縁を含む) のまま返し、`rect` (DWM の枠) に合わせて削らない。最大化や最小化の間、元の縁の幅は読めず、推し量って削ると嘘になる (縁の幅の読み違えの報告)
   - 1 つの窓の配置が読めなくても、一覧は成功のまま (その窓の 3 項目が null)。列挙の後に閉じた窓で一覧ごと失敗させない (覆る条件なし)
@@ -4075,8 +4075,10 @@
   最大化の窓では `IsZoomed` も真、最小化の窓では偽だった。DPI 非対応の窓でも、Per-Monitor V2 の読み手には物理ピクセルで返り、`GetWindowRect` と一致した。Microsoft Learn の GetWindowPlacement の Remarks は `flags` を「always zero」と書くが、測ると 0 ではなかった。WINDOWPLACEMENT の頁の「`WPF_RESTORETOMAXIMIZED` は `SW_SHOWMINIMIZED` のときだけ有効」とは合う
 - 限界:
   - タスクバーが上か左にある画面と、複数の画面では測っていない (測った画面では換算のずれが 0)
+  - モニターは作業領域の座標のままの矩形で選ぶので、モニターの境目に掛かる窓では、ずれの分だけ選び違えうる。どのモニターの作業領域を基準にするかは Microsoft Learn に書かれておらず、元の矩形の側とみたのは推定
   - スナップした窓は `maximized` が偽で、`normal_rect` がスナップの前の矩形になる見込み (Microsoft Learn の WINDOW_ACTION の記述からの推定。測っていない)
   - 応答しない窓で待たされないことは、実機のテスト (`fixture_real_window_reads_do_not_wait_on_stalled_own_window`) で測る
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (2026-12-26)
 - 追記 (2026-12-26、実装): 配置の読みと 3 項目 (src/win32/window.rs の `placement`、`placement_from`、src/cli.rs の `windows_cmd`) に続けて、道具 `windows` の説明、`--help`、手引き (要点版にも入る行)、README、docs/reference/、docs/design-notes.md に書いた
+- 追記 (2026-12-26、unsafe のレビュー): 換算に使うモニターを、窓のいまの位置から、元に戻したときの矩形で選ぶ形に変えた (上の細部と限界は変えた後の形)

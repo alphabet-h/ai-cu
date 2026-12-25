@@ -12,7 +12,7 @@ use windows_sys::Win32::Graphics::Dwm::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, GetWindowRgnBox, MONITOR_DEFAULTTONEAREST, MONITORINFO, MapWindowPoints,
-    MonitorFromWindow,
+    MonitorFromRect, MonitorFromWindow,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -970,15 +970,16 @@ pub fn placement(hwnd: usize) -> Option<WindowPlacement> {
         wp.flags,
         &wp.rcNormalPosition,
         ex_style(h) & WS_EX_TOOLWINDOW != 0,
-        work_offset(h),
+        work_offset(&wp.rcNormalPosition),
     ))
 }
 
-/// 窓のモニターの左上から作業領域 (タスクバーなどを除いた所) の左上へのずれ (D-229)。読めなければ None。
-/// 最小化の窓では `MonitorFromWindow` が最小化の前の矩形で選ぶ (Microsoft Learn の MonitorFromWindow の Remarks)。
-fn work_offset(h: HWND) -> Option<(i32, i32)> {
-    // SAFETY: ハンドルの値と旗を渡すだけ。無効なハンドルなら null が返りうる (下で見る)。
-    let m = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) };
+/// `normal` (元に戻したときの矩形) のあるモニターの左上から、作業領域 (タスクバーなどを除いた所) の左上へのずれ (D-229)。
+/// 読めなければ None。窓のいまの位置 (`MonitorFromWindow`) では選ばない: 最大化の窓は、元の矩形と別のモニターに
+/// ありうる。`normal` は作業領域の座標のままなので、モニターの境目に掛かる窓では、ずれの分だけ選び違えうる。
+fn work_offset(normal: &RECT) -> Option<(i32, i32)> {
+    // SAFETY: 読み取り可能な RECT への参照と旗を渡すだけ。MONITOR_DEFAULTTONEAREST でも null は下で見る。
+    let m = unsafe { MonitorFromRect(normal, MONITOR_DEFAULTTONEAREST) };
     if m.is_null() {
         return None;
     }
