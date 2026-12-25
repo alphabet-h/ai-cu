@@ -289,7 +289,8 @@ pub const FIND_EMPTY_NOTE: &str = "一致する要素が今の木に無かった
 /// (D-228)。枠のボタンだけの結果を「中身が無い」と読み違えないための手がかり
 pub const FIND_UNPLACED_NOTE: &str = "返した要素はどれも画面外で矩形が無く (窓の最小化・最大化・閉じるのボタンなど)、押せる位置が無い。求める要素が今の木に無いだけのことがあり、無いとは限らない。起動の直後にこうなり、後で引き直すと取れた事例がある (原因は未確認)。現れるのを待つなら wait_for (中身の要素の name を条件に。type だけだと窓の枠のボタンで満たされうる)、何があるかは tree で見る。一覧の画面外の項目なら scroll で送って引き直す。";
 
-/// 1 回目の読みが薄い (空か、位置の無い要素だけ。`FindYield::needs_hint`) とき、2 回目の読みの前に置く間
+/// 1 回目の読みが薄い (find は空か位置の無い要素だけ、tree は窓の枠だけ。`FindYield::needs_hint`、
+/// `TreeYield::needs_hint`) とき、2 回目の読みの前に置く間
 /// (D-185、D-228)。入力や前面化の直後の UIA の木の組み直しを待つ見込みの長さ (足りるかは未確認)
 pub const REREAD_PAUSE_MS: u64 = 500;
 
@@ -350,7 +351,8 @@ impl FindYield {
     }
 }
 
-/// 1 回目の読みの後に読み直すか (D-185、D-228)。結果が薄く (`thin`。`FindYield::needs_hint`)、1 回目の読みが
+/// 1 回目の読みの後に読み直すか (D-185、D-228)。結果が薄く (`thin`。`FindYield::needs_hint`、
+/// `TreeYield::needs_hint`)、1 回目の読みが
 /// `REREAD_MAX_FIRST_MS` より短いときだけ真
 pub fn should_reread(thin: bool, first_read_ms: u64) -> bool {
     thin && first_read_ms < REREAD_MAX_FIRST_MS
@@ -506,6 +508,85 @@ pub struct UiTree {
     pub node_cap_hit: bool,
     /// 読めなかった要素と、子や兄弟を取れずにたどれなかった枝の数
     pub skipped: usize,
+}
+
+/// `tree` の結果が窓の枠だけのとき (欠けのある木を除く)、`note` の頭に置く文 (D-228)。
+/// 枠だけの木を「中身が無い」と読み違えないための手がかり。CLI と MCP で同じ文なので、コマンドの書き方を含まない
+pub const TREE_FRAME_ONLY_NOTE: &str = "窓とその枠 (タイトルバー、システムのメニューなど) の他に、位置のある要素が今の木に無い。無いとは限らない。起動の直後にこうなり、少し後の読みで中身が取れた事例がある (原因は未確認)。少し待って tree を引き直すか、wait_for (中身の要素の name を条件に) で待つ。続くなら中身を UI Automation に出さないアプリの見込みなので、shot で見る。";
+
+/// 1 回目の木が窓の枠だけで、読み直すと中身が取れたときに `note` の頭に置く文 (D-228)。
+/// 「500 ms」は `REREAD_PAUSE_MS` の値 (テストで照らす)
+pub const TREE_REREAD_HIT_NOTE: &str = "1 回目の読みは窓とその枠だけで、500 ms 置いて読み直すと中身が取れた (起動の直後は木が組み直しの途中のことがある。原因は未確認)。";
+
+/// 読み直しても窓の枠だけだったときに、`TREE_FRAME_ONLY_NOTE` の前に置く文 (D-228)。
+/// 「500 ms」は `REREAD_PAUSE_MS` の値
+pub const TREE_REREAD_SAME_NOTE: &str = "500 ms 置いて 1 回読み直したが、窓とその枠だけだった。";
+
+/// `tree` の 1 回の読みの結果の種類 (D-228)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeYield {
+    /// 根の他は窓の枠だけ (根だけの木も含む)
+    FrameOnly,
+    /// 読めた要素は `FrameOnly` と同じだが、木に欠けがある (欠けた所に中身を持ちうる)
+    FrameOnlyCut,
+    /// それ以外 (中身のある木と、根の無い木)
+    Ordinary,
+}
+
+impl UiTree {
+    /// 木の種類 (D-228)。根以外の読めた要素がどれも、`title_bar` とその子孫か、画面外で矩形の無い要素なら枠だけ。
+    /// 畳む前の木で見る。欠けは、要素の上限で止めた、読めなかった要素か枝がある、深さの上限で切った子があって
+    /// `title_bar` の外に位置の無い要素がある (切った子がその下にありうる)、のどれか
+    pub fn tree_yield(&self) -> TreeYield {
+        let mut nodes = self.nodes.iter();
+        if nodes.next().is_none() {
+            return TreeYield::Ordinary;
+        }
+        // 前順なので、入ったタイトルバーより深い間はその子孫
+        let mut title_bar: Option<usize> = None;
+        let mut unplaced_outside = false;
+        for n in nodes {
+            if title_bar.is_some_and(|depth| n.depth > depth) {
+                continue;
+            }
+            title_bar = None;
+            if n.element.control_type == "title_bar" {
+                title_bar = Some(n.depth);
+            } else if n.element.unplaced() {
+                unplaced_outside = true;
+            } else {
+                return TreeYield::Ordinary;
+            }
+        }
+        if self.node_cap_hit || self.skipped != 0 || (self.depth_cut != 0 && unplaced_outside) {
+            TreeYield::FrameOnlyCut
+        } else {
+            TreeYield::FrameOnly
+        }
+    }
+}
+
+impl TreeYield {
+    /// 薄い結果で、読み直しと手がかりの文が要るか。欠けのある木は、`truncated`・`skipped`・`depth_cut` で
+    /// 欠けが分かるので要らない (D-228)
+    pub fn needs_hint(self) -> bool {
+        self == TreeYield::FrameOnly
+    }
+}
+
+/// `tree` の `note` の頭の文 (D-228)。`reread` は、読み直したなら 2 回目の種類、読み直さなければ `None`。
+/// 1 回目に手がかりが要らなければ空の文字列。読み直しても枠だけなら、木に欠けがあっても「取れた」と言わない
+pub fn tree_note_head(first: TreeYield, reread: Option<TreeYield>) -> String {
+    if !first.needs_hint() {
+        return String::new();
+    }
+    match reread {
+        None => TREE_FRAME_ONLY_NOTE.to_string(),
+        Some(TreeYield::Ordinary) => TREE_REREAD_HIT_NOTE.to_string(),
+        Some(TreeYield::FrameOnly | TreeYield::FrameOnlyCut) => {
+            format!("{TREE_REREAD_SAME_NOTE}{TREE_FRAME_ONLY_NOTE}")
+        }
+    }
 }
 
 /// 要素と木の読みの失敗 (D-110)。`TimedOut` は読み元 (UIA) が時間切れを返した (対象のアプリが応答していない) こと、
@@ -1635,6 +1716,125 @@ mod tests {
             walk_tree(&src, 0, 1, TREE_MAX_NODES),
             Some("深さ 1 の要素の読み: "),
         );
+    }
+
+    /// 窓の枠だけの木: 根と、タイトルバーの中のシステムのメニューと枠のボタン (矩形あり。D-228)
+    fn frame_tree() -> Vec<(usize, UiElement)> {
+        let rect = Some(Rect::new(10, 0, 40, 20));
+        vec![
+            (0, el("窓", "window", rect, None)),
+            (1, el("", "title_bar", rect, None)),
+            (2, el("システム", "menu_bar", rect, None)),
+            (3, el("システム", "menu_item", rect, None)),
+            (2, el("最小化", "button", rect, None)),
+            (2, el("最大化", "button", rect, None)),
+            (2, el("閉じる", "button", rect, None)),
+        ]
+    }
+
+    /// 木が窓の枠だけかは、`title_bar` とその子孫か、位置の無い要素かで決める。欠けのある木は別の種類 (D-228)
+    #[test]
+    fn tree_yield_classifies_trees() {
+        let rect = Some(Rect::new(10, 100, 40, 20));
+        let root = || (0, el("窓", "window", rect, None));
+        let placeless = || {
+            vec![
+                root(),
+                (1, el("システム", "menu_bar", None, None)),
+                (2, el("システム", "menu_item", None, None)),
+            ]
+        };
+        let cut = |items, depth_cut, skipped, node_cap_hit| {
+            UiTree {
+                depth_cut,
+                skipped,
+                node_cap_hit,
+                ..tree_of(items)
+            }
+            .tree_yield()
+        };
+        let whole = |items| cut(items, 0, 0, false);
+
+        // 枠だけ
+        assert_eq!(whole(vec![root()]), TreeYield::FrameOnly, "根だけ");
+        assert_eq!(whole(frame_tree()), TreeYield::FrameOnly);
+        assert_eq!(
+            whole(placeless()),
+            TreeYield::FrameOnly,
+            "位置の無いメニュー"
+        );
+        // 切られた子はタイトルバーの中のもの
+        let bar = vec![root(), (1, el("", "title_bar", rect, None))];
+        assert_eq!(cut(bar, 1, 0, false), TreeYield::FrameOnly);
+
+        // 中身がある
+        let mut after = frame_tree();
+        after.push((1, el("", "pane", rect, None)));
+        assert_eq!(
+            whole(after.clone()),
+            TreeYield::Ordinary,
+            "title_bar の後ろの兄弟"
+        );
+        let mut before = frame_tree();
+        before.insert(1, (1, el("保存", "button", rect, None)));
+        assert_eq!(whole(before), TreeYield::Ordinary, "title_bar の前の兄弟");
+        assert_eq!(whole(vec![]), TreeYield::Ordinary, "根が無い");
+        assert_eq!(
+            cut(after, 0, 1, false),
+            TreeYield::Ordinary,
+            "中身のある木の欠け"
+        );
+
+        // 読めた要素は枠だけだが、欠けの中に中身があるかもしれない
+        assert_eq!(cut(frame_tree(), 0, 0, true), TreeYield::FrameOnlyCut);
+        assert_eq!(cut(frame_tree(), 0, 1, false), TreeYield::FrameOnlyCut);
+        let shallow = placeless()[..2].to_vec();
+        assert_eq!(cut(shallow, 1, 0, false), TreeYield::FrameOnlyCut);
+    }
+
+    /// tree の note の頭の全部の場合と、文の字面 (D-228)
+    #[test]
+    fn tree_note_head_covers_every_case() {
+        use TreeYield::*;
+        for (kind, want) in [(FrameOnly, true), (FrameOnlyCut, false), (Ordinary, false)] {
+            assert_eq!(kind.needs_hint(), want, "{kind:?}");
+        }
+        // 読み直さない: 普通の木と欠けのある木は無し、遅くて読み直さなかった枠だけの木はその文だけ
+        assert_eq!(tree_note_head(Ordinary, None), "");
+        assert_eq!(tree_note_head(FrameOnlyCut, None), "");
+        assert_eq!(tree_note_head(FrameOnly, None), TREE_FRAME_ONLY_NOTE);
+        assert_eq!(
+            tree_note_head(FrameOnly, Some(Ordinary)),
+            TREE_REREAD_HIT_NOTE
+        );
+        // 欠けのある 2 回目も「取れた」と言わない
+        for second in [FrameOnly, FrameOnlyCut] {
+            assert_eq!(
+                tree_note_head(FrameOnly, Some(second)),
+                format!("{TREE_REREAD_SAME_NOTE}{TREE_FRAME_ONLY_NOTE}"),
+                "{second:?}"
+            );
+        }
+
+        let pause = format!("{REREAD_PAUSE_MS} ms");
+        for note in [TREE_REREAD_HIT_NOTE, TREE_REREAD_SAME_NOTE] {
+            assert!(note.contains(&pause), "{pause}: {note}");
+        }
+        for note in [
+            TREE_FRAME_ONLY_NOTE,
+            TREE_REREAD_HIT_NOTE,
+            TREE_REREAD_SAME_NOTE,
+        ] {
+            for not in ["--", "ai-cu "] {
+                assert!(!note.contains(not), "{not}: {note}");
+            }
+        }
+        for want in ["無いとは限らない", "wait_for", "tree", "shot"] {
+            assert!(
+                TREE_FRAME_ONLY_NOTE.contains(want),
+                "{want}: {TREE_FRAME_ONLY_NOTE}"
+            );
+        }
     }
 
     /// 字下げは見かけの深さ。@ は矩形の中心で、矩形が無ければ省く

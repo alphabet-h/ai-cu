@@ -4041,3 +4041,4 @@
 - 覆る条件: 細部のかっこの中のとおり。読み直しても枠の要素だけのまま、少し後の読みでは中身が取れる報告が来たとき (待つ長さを見直す)
 - 状態: 採用 (2026-12-25)
 - 追記 (2026-12-25、実装 1): `find` の判定、読み直し、文を入れた (src/elements.rs の `FindYield`、`find_note_head`、src/cli.rs の `read_with_reread`)。`tree` の分と文書は続きで足す
+- 追記 (2026-12-25、実装 2): `tree` の判定、読み直し、文を入れた (src/elements.rs の `TreeYield`、`UiTree::tree_yield`、`tree_note_head`)。OS のタイトルバーのある窓で判定の前提を確かめる実機のテスト (`fixture_real_uia_tree_frame_only_for_title_bar_window`) と、そのためのフィクスチャ (`FixtureWindow::open_with_title_bar`) を足した。手引きと参照文書は続きで足す

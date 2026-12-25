@@ -13,9 +13,9 @@ use crate::device::{BackendError, Desktop, HiddenWindow, TopWindow, WindowInfo, 
 use crate::elements::{
     CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, Elements, REREAD_PAUSE_MS,
     TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX, TREE_DEPTH_DEFAULT, TREE_DEPTH_MAX,
-    TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX, TREE_MAX_NODES, TREE_NOTE, control_type_names,
-    element_json, find_note_head, first_text, name_exact_is_empty, parse_control_type, render_tree,
-    should_reread, textless_note, truncate_chars,
+    TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX, TREE_MAX_NODES, TREE_NOTE, TreeYield, UiTree,
+    control_type_names, element_json, find_note_head, first_text, name_exact_is_empty,
+    parse_control_type, render_tree, should_reread, textless_note, tree_note_head, truncate_chars,
 };
 use crate::error::{AppError, ErrorKind};
 use crate::estop::StopSource;
@@ -2254,7 +2254,9 @@ pub(crate) fn find_cmd(
     })))
 }
 
-/// `ai-cu tree`: 要素の木を深さで切ってたどり、字下げの文字列 1 本にする (D-084)。許可と窓の探し方は `find` と同じ
+/// `ai-cu tree`: 要素の木を深さで切ってたどり、字下げの文字列 1 本にする (D-084)。許可と窓の探し方は `find` と同じ。
+/// 窓の枠だけの木なら、`find` と同じく `read_with_reread` で 1 回だけ読み直し、2 回目の結果を返して `note` の頭の文で
+/// 伝える (種類の判定は `UiTree::tree_yield` と `TreeYield::needs_hint`、文は `elements::tree_note_head`。D-228)
 pub(crate) fn tree_cmd(
     policy: &Policy,
     target: &WindowTarget,
@@ -2267,9 +2269,13 @@ pub(crate) fn tree_cmd(
     require_ui_permission(policy)?;
     let desktop = ctx.devices.desktop();
     let w = resolve_ui_window(policy, desktop.as_ref(), target, &ctx.host_pids)?;
-    let t = desktop
-        .ui_tree(w.info.hwnd, depth, TREE_MAX_NODES)
-        .map_err(backend_error)?;
+    let (first, t, reread) = read_with_reread(
+        desktop.as_ref(),
+        || desktop.ui_tree(w.info.hwnd, depth, TREE_MAX_NODES),
+        UiTree::tree_yield,
+        TreeYield::needs_hint,
+    )?;
+    let head = tree_note_head(first, reread.then(|| t.tree_yield()));
     let r = render_tree(&t, limit, all, desktop.virtual_screen().ok());
     Ok(Outcome::ok(json!({
         "ok": true,
@@ -2280,7 +2286,7 @@ pub(crate) fn tree_cmd(
         "depth_cut": t.depth_cut,
         "folded": r.folded,
         "skipped": t.skipped,
-        "note": format!("{TREE_NOTE}。行の @x,y の後の {CLIPPED_NOTE}"),
+        "note": format!("{head}{TREE_NOTE}。行の @x,y の後の {CLIPPED_NOTE}"),
     })))
 }
 
@@ -9600,6 +9606,122 @@ mod tests {
         );
         assert_eq!(o.code(), Some(8), "{o:?}");
         assert_eq!(world.borrow().ui_tree_calls, 1);
+    }
+
+    /// 窓の枠だけの木 (根、タイトルバー、その中のシステムのメニュー)
+    fn frame_only_tree() -> Vec<(usize, usize, UiElement)> {
+        let bar = Some(Rect::new(100, 50, 640, 30));
+        vec![
+            (
+                0x20,
+                0,
+                element("a.txt", "window", Some(Rect::new(100, 50, 640, 480))),
+            ),
+            (0x20, 1, element("", "title_bar", bar)),
+            (0x20, 2, element("システム", "menu_bar", bar)),
+        ]
+    }
+
+    /// 窓の枠だけの `tree` は、`REREAD_PAUSE_MS` 置いて 1 回だけ読み直し、結果を note の頭で伝える。
+    /// 中身のある木と、欠けのある 1 回目は読み直さず待たない。2 回目の失敗はその失敗を返す (D-228)
+    #[test]
+    fn tree_cli_rereads_frame_only_tree_once_after_pause() {
+        use crate::elements::{TREE_FRAME_ONLY_NOTE, TREE_REREAD_HIT_NOTE, TREE_REREAD_SAME_NOTE};
+        type Shared = std::rc::Rc<std::cell::RefCell<World>>;
+        let dir = unique_temp_dir("cli-tree-reread");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let with_save = || {
+            let mut t = frame_only_tree();
+            let rect = Some(Rect::new(110, 100, 40, 20));
+            t.push((0x20, 1, element("保存", "button", rect)));
+            t
+        };
+        // 枠だけの木の後ろに、読めない要素になる添字 3 の要素を足したもの
+        let with_unreadable = || {
+            let mut t = frame_only_tree();
+            t.push((0x20, 1, element("消えかけ", "pane", None)));
+            t
+        };
+        let go_tree = |world: &Shared| {
+            go(
+                &["tree", "--window", "notepad"],
+                &env,
+                "",
+                &mut MockDevices(world.clone()),
+                (false, false),
+            )
+        };
+        let run = |world: &Shared| match go_tree(world) {
+            Outcome::Json { code: 0, value, .. } => value,
+            other => panic!("{other:?}"),
+        };
+        let plain = format!("{TREE_NOTE}。行の @x,y の後の {CLIPPED_NOTE}");
+        let still = format!("{TREE_REREAD_SAME_NOTE}{TREE_FRAME_ONLY_NOTE}{plain}");
+        let assert_reread_once = |world: &Shared| {
+            assert_eq!(world.borrow().ui_tree_read_at, [0, REREAD_PAUSE_MS]);
+        };
+        let assert_read_once = |world: &Shared| {
+            assert_eq!(world.borrow().ui_tree_calls, 1);
+            assert_eq!(world.borrow().now_ms, 0, "待たない");
+        };
+
+        // (a) 1 回目が枠だけ、2 回目に中身が出る: 2 回目の木を返す
+        let world = reread_world().shared();
+        world.borrow_mut().tree = frame_only_tree();
+        world.borrow_mut().tree_seq = vec![(1, with_save())];
+        let v = run(&world);
+        assert!(v["tree"].as_str().unwrap().contains("保存"), "{v}");
+        assert_eq!(v["note"], format!("{TREE_REREAD_HIT_NOTE}{plain}"));
+        assert_reread_once(&world);
+
+        // (b) ずっと枠だけ: 枠の行は結果から外さない
+        let world = reread_world().shared();
+        world.borrow_mut().tree = frame_only_tree();
+        let v = run(&world);
+        assert_eq!(v["lines"], 3, "{v}");
+        assert_eq!(v["note"], still);
+        assert_reread_once(&world);
+
+        // (c) 中身のある木
+        let world = reread_world().shared();
+        world.borrow_mut().tree = with_save();
+        let v = run(&world);
+        assert_eq!(v["note"], plain);
+        assert_read_once(&world);
+
+        // (d) 2 回目の失敗は、1 回目の失敗と同じ code で返す
+        let code_when_fail_at = |at: usize| {
+            let world = reread_world().shared();
+            world.borrow_mut().tree = frame_only_tree();
+            world.borrow_mut().ui_tree_fail_at = Some((at, BackendError::Os("x".into())));
+            let o = go_tree(&world);
+            assert_eq!(world.borrow().ui_tree_calls, at + 1, "{o:?}");
+            o.code()
+        };
+        assert_eq!(code_when_fail_at(0), Some(8));
+        assert_eq!(code_when_fail_at(1), Some(8));
+
+        // (e) 2 回目が枠だけで、読めない要素がある: 「取れた」と言わない
+        let world = reread_world().shared();
+        world.borrow_mut().tree = frame_only_tree();
+        world.borrow_mut().tree_seq = vec![(1, with_unreadable())];
+        world.borrow_mut().tree_unreadable = vec![3];
+        let v = run(&world);
+        assert_eq!(v["skipped"], 1, "{v}");
+        let note = v["note"].as_str().unwrap();
+        assert!(!note.contains(TREE_REREAD_HIT_NOTE), "{note}");
+        assert_eq!(note, still);
+        assert_reread_once(&world);
+
+        // (f) 1 回目が枠だけで、読めない要素がある: 欠けは skipped で分かるので読み直さない
+        let world = reread_world().shared();
+        world.borrow_mut().tree = with_unreadable();
+        world.borrow_mut().tree_unreadable = vec![3];
+        let v = run(&world);
+        assert_eq!(v["skipped"], 1, "{v}");
+        assert_eq!(v["note"], plain);
+        assert_read_once(&world);
     }
 
     /// `tree` の `--depth` と `--limit` の範囲は定数から引き、外れは clap が使い方の誤り (2) にする (D-084)

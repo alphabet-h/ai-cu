@@ -29,7 +29,7 @@ use ai_cu::device::{
 };
 use ai_cu::elements::{
     ElementQuery, Elements, ReadError, TREE_DEPTH_DEFAULT, TREE_LIMIT_DEFAULT, TREE_MAX_NODES,
-    UiElement, UiTree, first_text, normalize_newlines, render_tree,
+    TreeYield, UiElement, UiTree, first_text, normalize_newlines, render_tree,
 };
 use ai_cu::error::{AppError, ErrorKind, reason};
 use ai_cu::estop::StopSet;
@@ -135,6 +135,8 @@ enum Kids {
     DpiUnaware,
     /// 小さな入れ物の中に、収まったボタンとはみ出したボタン (D-176)
     Clipped,
+    /// 子なしで、OS のタイトルバーがある (D-228)
+    TitleBar,
 }
 
 /// フィクスチャを開いている間、画面の縁の枠を出すか (D-094)。自分の枠を数えるテストは Hide
@@ -241,6 +243,11 @@ impl Fixture {
         Fixture::open_inner(name, 0, Kids::Clipped, Frame::Show)
     }
 
+    /// OS のタイトルバーがあって中身の無いフィクスチャを開く (窓の枠だけの木の判定の実機テスト用。D-228)
+    fn open_with_title_bar(name: &'static str) -> Fixture {
+        Fixture::open_inner(name, 0, Kids::TitleBar, Frame::Show)
+    }
+
     /// IME を外さないフィクスチャを開く (IME がオンのときの `type` の測定用。D-133)
     fn open_ime(name: &'static str) -> Fixture {
         Fixture::open_inner(name, 0, Kids::Ime, Frame::Show)
@@ -292,6 +299,7 @@ impl Fixture {
             Kids::Controls => FixtureWindow::open_with_controls(rect, &title),
             Kids::Password => FixtureWindow::open_with_password(rect, &title),
             Kids::Clipped => FixtureWindow::open_with_clipped(rect, &title),
+            Kids::TitleBar => FixtureWindow::open_with_title_bar(rect, &title),
             Kids::Caption => FixtureWindow::open_with_caption(rect, &title),
             Kids::Ime => FixtureWindow::open_with_ime(rect, &title),
             Kids::DpiUnaware => FixtureWindow::open_dpi_unaware(rect, &title),
@@ -3909,6 +3917,43 @@ fn fixture_real_uia_tree_lists_fixture_children_with_centers() {
     );
     assert!(f.win.events().is_empty(), "{:?}", f.win.events());
     println!("FIXTURE uia children tree={:?}", r.text);
+}
+
+/// 窓の枠だけの木の判定の前提 (D-228): OS のタイトルバーがあって中身の無いフィクスチャの木は、`title_bar` の要素を
+/// 含み、枠だけ (`TreeYield::FrameOnly`) と判定される。子つきのフィクスチャの木は普通 (`Ordinary`)。
+/// 読むだけ (入力も撮影もしない)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_uia_tree_frame_only_for_title_bar_window() {
+    let read = |f: &Fixture| {
+        Win32Desktop::for_fixture(f.scope())
+            .ui_tree(f.win.hwnd(), TREE_DEPTH_DEFAULT, TREE_MAX_NODES)
+            .expect("UIA の木")
+    };
+    let framed = {
+        let f = Fixture::open_with_title_bar("uia-title-bar");
+        let t = read(&f);
+        assert!(f.win.events().is_empty(), "{:?}", f.win.events());
+        t
+    };
+    let controls = {
+        let f = Fixture::open_with_controls("uia-title-bar-controls");
+        read(&f)
+    };
+    let types: Vec<&str> = framed
+        .nodes
+        .iter()
+        .map(|n| n.element.control_type.as_str())
+        .collect();
+    // 断言より先に出す (前提が外れたときに、実の並びを読めるように)
+    println!(
+        "FIXTURE uia frame_only title_bar={:?} controls={:?} types={types:?}",
+        framed.tree_yield(),
+        controls.tree_yield()
+    );
+    assert!(types.contains(&"title_bar"), "{framed:?}");
+    assert_eq!(framed.tree_yield(), TreeYield::FrameOnly, "{framed:?}");
+    assert_eq!(controls.tree_yield(), TreeYield::Ordinary, "{controls:?}");
 }
 
 /// clipped の印 (D-176): 小さな入れ物 (子の窓) の中で、中心が入れ物の外にはみ出したボタンだけ、find (状態を読む
