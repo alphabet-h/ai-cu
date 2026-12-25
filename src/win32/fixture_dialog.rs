@@ -158,14 +158,14 @@ impl Drop for FixtureDialog {
         };
         if let Some(h) = target {
             // SAFETY: 直前に自分の箱と確かめたハンドルの値と、ボタンの ID (上位の通知コードは BN_CLICKED の 0) を渡す
-            // だけ。lParam は 0 でポインタを渡さない。確かめた後に箱が閉じていれば失敗して 0 が返り、メモリは参照しない。
+            // だけ。lParam は 0 でポインタを渡さない。確かめた後に箱が閉じていれば普通は失敗して 0 が返る (直後の消滅と
+            // ハンドルの再利用の競合は残る)。どちらでもメモリは参照しない。
             unsafe { PostMessageW(h as HWND, WM_COMMAND, self.buttons.dismiss_id() as usize, 0) };
         }
         if !self.wait_finished(DIALOG_TIMEOUT) {
             // join すると固まるので、スレッドを切り離して戻る (箱はプロセスの終わりで消える)
             eprintln!(
-                "FIXTURE 箱 (hwnd={:#x}) が {DIALOG_TIMEOUT:?} 以内に閉じない。スレッドを残して続ける",
-                self.hwnd
+                "FIXTURE 箱 (片付けた窓 {target:#x?}。None は見つからない) が {DIALOG_TIMEOUT:?} 以内に閉じない。スレッドを残して続ける"
             );
         }
     }
