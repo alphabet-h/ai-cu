@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod console;
 pub mod desktop;
 pub mod dpi;
+pub mod fixture_dialog;
 pub mod fixture_window;
 pub mod foreground_hook;
 pub mod input;

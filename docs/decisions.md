@@ -4162,5 +4162,6 @@
   - 報告の箱が OK だけの TaskDialog だった、は推定 (確かめていない)
   - 測ったのは MessageBox と TaskDialog だけで、アプリが自前で作るダイアログは測っていない。クラスが `#32770` でない自前のダイアログには `note` が出ない
   - 閉じるのに 1 秒 (`CLOSE_SETTLE_MS`) より長くかかるダイアログにも `note` が出る
-- 覆る条件: 細部のかっこの中のとおり
+- 実機テスト: `fixture_real_close_reports_note_for_dialog_without_cancel` (tests/fixture_real.rs)。自プロセスの MessageBox (箱は src/win32/fixture_dialog.rs) のうち、残る側の はい+いいえ と閉じる側の OK+キャンセル を 1 つずつ `close` する。TaskDialog は comctl32 v6 のマニフェストが要るので足さない (`note` の条件を TaskDialog で分けるとき)
+- 覆る条件: 細部と実機テストのかっこの中のとおり
 - 状態: 採用 (2026-12-26。D-062 の状態に追記した)

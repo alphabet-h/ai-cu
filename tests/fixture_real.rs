@@ -15,6 +15,8 @@
 //!   で、座標の下がフィクスチャであることとプロセスの許可の確かめは残す (D-036 の追記、D-132)
 //! - カーソルの動く範囲 (`ClipCursor`) を掛けるのは、範囲の外の点を断るテストだけ。範囲はフィクスチャの左半分で、
 //!   `ClipCursorGuard` の Drop と数秒の見張りのスレッドで必ず外す (D-151)
+//! - OS のダイアログのテストだけは、自プロセスの MessageBox の箱を対象にする。入力は送らず、`close` を箱だけに限った
+//!   装置で実行する (D-232)
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,9 +40,10 @@ use ai_cu::geometry::{Point, Rect};
 use ai_cu::hint::{Hint, LEAD_USER_ACTIVE_HINT, Surface, hint};
 use ai_cu::image::{PngFileWriter, decode_png, frame_diff, hex_color, thumb};
 use ai_cu::policy::Policy;
-use ai_cu::run::{self, ExecOptions, Executor, RunReport};
+use ai_cu::run::{self, CloseInfo, ExecOptions, Executor, RunReport};
 use ai_cu::runner::{DeviceFactory, RealDevices};
 use ai_cu::script::{Button, InputTarget, Script};
+use ai_cu::win32::fixture_dialog::{DialogButtons, FixtureDialog};
 use ai_cu::win32::fixture_window::{
     FIXTURE_BUTTON_ID, FIXTURE_BUTTON_TEXT, FIXTURE_CAPTION_HEIGHT, FIXTURE_CLIP_BOX_ID,
     FIXTURE_CLIP_HIDDEN_ID, FIXTURE_CLIP_HIDDEN_TEXT, FIXTURE_CLIP_VISIBLE_ID,
@@ -194,6 +197,34 @@ fn fixture_policy(rect: Rect, edit: impl FnOnce(&mut Config)) -> Policy {
     cfg.capture.min_idle_ms = 0;
     edit(&mut cfg);
     Policy::new(vec![Layer::from_config(&cfg, "fixture").unwrap()])
+}
+
+/// 読んだ操作列を、窓 `scope` に限った実バックエンドと方針 `policy` で実行する (フィクスチャと、OS のダイアログの箱
+/// (D-232) の両方が使う)
+fn execute_in_scope(
+    scope: FixtureScope,
+    policy: &Policy,
+    script: &Script,
+) -> Result<RunReport, AppError> {
+    let mut sink = RealSink::for_fixture(scope);
+    let desktop = Win32Desktop::for_fixture(scope);
+    let mut clock = SystemClock::new();
+    let mut stops = StopSet::new();
+    let mut images = PngFileWriter;
+    Executor {
+        policy,
+        sink: &mut sink,
+        desktop: &desktop,
+        clock: &mut clock,
+        stops: &mut stops,
+        images: &mut images,
+        // 実行器には枠を渡さない。テストの間の枠はフィクスチャ (箱のテストではテスト自身) が持つ (D-094)。枠の窓そのものは overlay の実機テストが見る (D-093)
+        indicator: &mut NoIndicator,
+        // 実機の錠 (D-113) は錠の実機テストだけが使う
+        input_lock: &mut NoInputLock,
+        carry: None,
+    }
+    .execute(script)
 }
 
 struct Fixture {
@@ -411,25 +442,7 @@ impl Fixture {
         policy: &Policy,
         script: &Script,
     ) -> Result<RunReport, AppError> {
-        let mut sink = RealSink::for_fixture(scope);
-        let desktop = Win32Desktop::for_fixture(scope);
-        let mut clock = SystemClock::new();
-        let mut stops = StopSet::new();
-        let mut images = PngFileWriter;
-        Executor {
-            policy,
-            sink: &mut sink,
-            desktop: &desktop,
-            clock: &mut clock,
-            stops: &mut stops,
-            images: &mut images,
-            // 実行器には枠を渡さない。テストの間の枠はフィクスチャが持つ (D-094)。枠の窓そのものは overlay の実機テストが見る (D-093)
-            indicator: &mut NoIndicator,
-            // 実機の錠 (D-113) は錠の実機テストだけが使う
-            input_lock: &mut NoInputLock,
-            carry: None,
-        }
-        .execute(script)
+        execute_in_scope(scope, policy, script)
     }
 
     /// `execute_with` と同じ装置で、実行器に枠 `indicator` を渡し、予告の間を入れて実行する (D-093 の予告の間を
@@ -1718,7 +1731,69 @@ fn fixture_real_close_reports_hidden_for_hide_on_close_fixture() {
     println!("FIXTURE close hidden elapsed_ms={elapsed_ms}");
 }
 
-/// 自プロセスのテストの実行ファイルの名前 (`resize` の `process` に渡す。D-150)
+/// 本物の OS のダイアログ (自プロセスの MessageBox) を `close` する (D-232)。はい+いいえ の箱は残って `note` に理由と次の手が
+/// 出て、OK+キャンセル の箱は閉じて `note` が出ない。入力は送らないので `Watchdog::arm` は呼ばない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_close_reports_note_for_dialog_without_cancel() {
+    let _watchdog = Watchdog::start("close-dialog");
+    dpi::ensure_per_monitor_v2().expect("Per-Monitor V2 を宣言できない");
+    // 箱より先に置き、テストの終わりまで持つ (D-094)
+    let _frame = start_frame(Frame::Show);
+
+    let (mut yes_no, closed) = close_dialog("close-dialog-yesno", DialogButtons::YesNo);
+    assert!(!closed.gone, "はい+いいえ は残る: {closed:?}");
+    assert!(!closed.hidden, "{closed:?}");
+    let note = closed.note.expect("残ったダイアログには note が出る");
+    assert!(note.contains("close では閉じない"), "{note}");
+    assert_eq!(yes_no.wait_result(Duration::ZERO), None, "箱は開いたまま");
+    let hwnd = yes_no.hwnd();
+    drop(yes_no);
+    assert_eq!(
+        window::presence_of(hwnd, std::process::id()),
+        WindowPresence::Destroyed,
+        "drop で箱を片付ける"
+    );
+
+    let (mut ok_cancel, closed) = close_dialog("close-dialog-okcancel", DialogButtons::OkCancel);
+    assert!(closed.gone, "OK+キャンセル は閉じる: {closed:?}");
+    assert_eq!(closed.note, None, "{closed:?}");
+    assert_eq!(
+        ok_cancel.wait_result(Duration::from_secs(2)),
+        Some(2),
+        "戻り値は IDCANCEL"
+    );
+    println!("FIXTURE close dialog: yesno stays with note, okcancel gone");
+}
+
+/// `buttons` の箱を開き、箱だけに限った装置で `close` を 1 回実行して、箱と `closed[0]` を返す (D-232)
+fn close_dialog(name: &str, buttons: DialogButtons) -> (FixtureDialog, CloseInfo) {
+    let title = format!("ai-cu fixture {name} {}", std::process::id());
+    let dialog = FixtureDialog::open(&title, buttons).expect("箱を開けない");
+    let hwnd = dialog.hwnd();
+    let rect = window::describe(hwnd)
+        .and_then(|w| w.rect)
+        .expect("箱の矩形");
+    println!("fixture dialog: hwnd={hwnd:#x} rect={rect}");
+    let exe_name = test_exe_name();
+    let script = Script::from_json(&format!(
+        r#"{{"version":1,"actions":[{{"type":"close","process":"{exe_name}","title":"fixture {name}"}}]}}"#
+    ))
+    .expect("操作列");
+    let mut r = execute_in_scope(
+        FixtureScope { hwnd, rect },
+        &fixture_policy(rect, |_| {}),
+        &script,
+    )
+    .expect("close");
+    assert_eq!(r.executed, 1);
+    assert_eq!(r.closed.len(), 1, "{:?}", r.closed);
+    let closed = r.closed.remove(0);
+    assert_eq!(closed.hwnd, hwnd);
+    (dialog, closed)
+}
+
+/// 自プロセスのテストの実行ファイルの名前 (`close` と `resize` などの `process` に渡す。D-150)
 fn test_exe_name() -> String {
     let exe = std::env::current_exe().unwrap();
     exe.file_name().unwrap().to_string_lossy().into_owned()
