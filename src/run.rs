@@ -54,6 +54,10 @@ pub const CLOSE_DENIED_HINT: &str = "何も閉じていない。閉じようと�
 pub const CLOSE_DISABLED_HINT: &str = "何も閉じていない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) で、閉じるボタンが押せない状態なので閉じなかった。`ai-cu windows` と撮影でダイアログを確かめ、どう答えるかは人間に聞く";
 /// close: 対象が前面で、人が操作中 (D-062。同じ操作列の自分の入力の後は断らない。D-172)
 pub const CLOSE_USER_ACTIVE_HINT: &str = "何も閉じていない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので閉じなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず close だけを別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
+/// OS のダイアログのウィンドウクラス。`close` で残った相手がダイアログかを、この完全一致で見る (D-232)
+const DIALOG_CLASS: &str = "#32770";
+/// close: ダイアログが残ったときの `closed[].note` (理由と次の手。D-232)
+pub(crate) const CLOSE_DIALOG_NOTE: &str = "対象はダイアログで、WM_CLOSE を置いても残った。キャンセルに当たるボタンの無いダイアログ (はい/いいえ だけ、OK だけの TaskDialog など) は close では閉じない。close を繰り返さず、find でボタンと文を読み、focus で前面にしてから click で押す。どのボタンを押すか分からなければ人間に聞く";
 /// ai-cu を起動した側 (エージェント、シェル、端末。親プロセスの連鎖) のウィンドウ (D-055)
 pub const HOST_WINDOW_HINT: &str = "何も送っていない。届く先が ai-cu を起動した側 (エージェント、シェル、端末) のウィンドウなので、設定にかかわらず送らない。先に focus で対象のアプリを前面にしてから送る";
 /// 撮影と要素の読み取りの対象が、ai-cu を起動した側のウィンドウ (D-055)
@@ -1035,6 +1039,10 @@ pub struct CloseInfo {
     pub gone: bool,
     /// `gone` が真で、窓が破棄されず同じプロセスのまま隠れただけ (トレイに入るアプリ。プロセスは動いている)。D-096
     pub hidden: bool,
+    /// `gone` が偽で、相手がダイアログ (`DIALOG_CLASS`) のときだけの、理由と次の手 (`CLOSE_DIALOG_NOTE`)。
+    /// 無ければキーごと省く (D-232)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -3621,7 +3629,8 @@ impl Executor<'_> {
     /// 掛けない。対象 (または対象に所有されたダイアログ) が前面で人が操作中なら、人が使っているウィンドウを
     /// 取り上げないよう 10 で断る。置いた後は消えるのを短く (`CLOSE_SETTLE_MS`) 待ち、見える窓から消えたか (`gone`) と、
     /// 破棄されず同じプロセスのまま隠れただけか (`hidden`。トレイに入るアプリ) を `closed` に残す (消えなくても成功。
-    /// 保存の確認が出ていることが多い)。壊れたら待たずに抜け、隠れている間は上限まで待ってから決める (D-096)。
+    /// 保存の確認が出ていることが多い。残った相手がダイアログなら `note` に理由と次の手も入れる。D-232)。
+    /// 壊れたら待たずに抜け、隠れている間は上限まで待ってから決める (D-096)。
     /// 同じ実行 (MCP では持ち越した前の呼び出しも。D-186) で自分の入力を送った後なら、置く前に送り終えてから
     /// `CLOSE_AFTER_OWN_INPUT_MS` を空ける (D-174)。
     fn close(
@@ -3720,6 +3729,7 @@ impl Executor<'_> {
             title: shown_title(self.policy, &w.info),
             gone,
             hidden,
+            note: (!gone && w.info.class == DIALOG_CLASS).then_some(CLOSE_DIALOG_NOTE),
         });
         Ok(())
     }
@@ -6439,6 +6449,7 @@ mod tests {
                 title: Some("b.txt - メモ帳".into()),
                 gone: true,
                 hidden: false,
+                note: None,
             }]
         );
         let json = serde_json::to_value(&report).unwrap();
@@ -7470,6 +7481,68 @@ mod tests {
         let report = r.unwrap();
         assert!(!report.closed[0].gone);
         assert!(!report.closed[0].hidden);
+    }
+
+    /// close (D-232): 対象がダイアログ (`#32770`) で、WM_CLOSE を置いても残ったら、`note` に理由と次の手を出す
+    #[test]
+    fn close_dialog_left_open_reports_note() {
+        let s = script(r#"{"type":"close","process":"notepad.exe","title":"a.txt"}"#);
+        let mut w = World::new();
+        w.foreground = Some(terminal());
+        w.top = vec![top(0x20, "notepad.exe", "a.txt")];
+        w.top[0].info.class = "#32770".into();
+        w.close_kept = true;
+        let (r, _) = exec(&w.shared(), &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        assert!(!report.closed[0].gone);
+        assert_eq!(report.closed[0].note, Some(CLOSE_DIALOG_NOTE));
+        let json = serde_json::to_value(&report).unwrap();
+        let note = json["closed"][0]["note"].as_str().unwrap();
+        for word in ["find", "focus", "click", "人間に聞く"] {
+            assert!(note.contains(word), "{word}: {note}");
+        }
+    }
+
+    /// close (D-232): 普通の窓が残った、ダイアログが閉じた、ダイアログが隠れただけ、のどれでも `note` はキーごと出ない
+    #[test]
+    fn close_note_absent_unless_dialog_stays() {
+        let s = script(r#"{"type":"close","process":"notepad.exe","title":"a.txt"}"#);
+        for (class, kept, hides) in [
+            ("Notepad", true, false),
+            ("#32770", false, false),
+            ("#32770", false, true),
+        ] {
+            let mut w = World::new();
+            w.foreground = Some(terminal());
+            w.top = vec![top(0x20, "notepad.exe", "a.txt")];
+            w.top[0].info.class = class.into();
+            w.close_kept = kept;
+            w.close_hides = hides;
+            let (r, _) = exec(&w.shared(), &policy(ENABLED), &mut StopSet::new(), &s);
+            let report = r.unwrap();
+            let case = format!("class={class} kept={kept} hides={hides}");
+            assert_eq!(report.closed[0].gone, !kept, "{case}");
+            assert_eq!(report.closed[0].hidden, hides, "{case}");
+            assert_eq!(report.closed[0].note, None, "{case}");
+            let json = serde_json::to_value(&report).unwrap();
+            assert_eq!(json["closed"][0].get("note"), None, "{case}");
+        }
+    }
+
+    /// close (D-232): 隠れた後にまた見えたダイアログは、最後の状態 (見える) で決めるので `note` が出る
+    #[test]
+    fn close_dialog_hidden_then_visible_reports_note() {
+        let s = script(r#"{"type":"close","process":"notepad.exe","title":"a.txt"}"#);
+        let mut w = World::new();
+        w.foreground = Some(terminal());
+        w.top = vec![top(0x20, "notepad.exe", "a.txt")];
+        w.top[0].info.class = "#32770".into();
+        w.close_hides = true;
+        w.hidden_then_visible_after_ms = Some(200);
+        let (r, _) = exec(&w.shared(), &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        assert!(!report.closed[0].gone);
+        assert_eq!(report.closed[0].note, Some(CLOSE_DIALOG_NOTE));
     }
 
     // ---- resize (D-150) ----
