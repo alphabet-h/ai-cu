@@ -2528,17 +2528,39 @@ mod tests {
     /// 手引きの全文は上限 51000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す。上限は
     /// minimize と restore の小見出しを足すときに 45000 から 48000 にした (D-182)。windows の前面の class の
     /// 項目を足すときに 48000 から 49000 にした (D-187)。前面の待ちを裏で回す書き方を足すときに 49000 から
-    /// 50000 にした (D-190)。名前の完全一致と wait_for の合う要素の数を足すときに 50000 から 51000 にした。
-    /// D-195)
+    /// 50000 にした (D-190)。名前の完全一致と wait_for の合う要素の数を足すときに 50000 から 51000 にした
+    /// (D-195)。重なりを削って余白を作り、上限は動かさなかった (D-227))
     #[test]
     fn guide_full_keeps_summary_first_and_stays_within_size_budget() {
         assert!(
             GUIDE.len() <= 51_000,
-            "手引きの全文が {} バイトになった。D-097、D-182、D-187、D-190、D-195 を見直す",
+            "手引きの全文が {} バイトになった。D-097、D-182、D-187、D-190、D-195、D-227 を見直す",
             GUIDE.len()
         );
         let headings: Vec<&str> = GUIDE.lines().filter(|l| l.starts_with("## ")).collect();
         assert_eq!(headings.first(), Some(&"## 要点"));
+    }
+
+    /// 手引きに判断の番号 (`D-` と数字 3 桁) を書かない。使う側の AI は引けず、書き足しのたびに上限を食う (D-227)
+    #[test]
+    fn guide_has_no_decision_numbers() {
+        let found: Vec<(usize, &str)> = GUIDE
+            .lines()
+            .enumerate()
+            .flat_map(|(i, line)| {
+                line.match_indices("D-").filter_map(move |(at, _)| {
+                    let number = line.get(at..at + 5)?;
+                    number[2..]
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
+                        .then_some((i + 1, number))
+                })
+            })
+            .collect();
+        assert!(
+            found.is_empty(),
+            "手引きに判断の番号がある (行, 番号): {found:?}"
+        );
     }
 
     /// 全文の wait_for の foreground の行は、MCP の呼び出しの制限時間を越えて人を待つ書き方 (シェルから CLI の
@@ -2570,7 +2592,7 @@ mod tests {
     /// 全文の wait_for の foreground の行は、起動した側の端末が前面でも満たす `or_host: true` と、
     /// 満たした側の `waited[].front`、host なら数秒空けて focus をやり直すこと、裏で回す CLI の待ちに
     /// `--or-host` も付けることを書く。focus の `refused_other_app` の次の手はこの行と MCP の hint に任せ、
-    /// 要点版 (上限のほぼ上限) には入れない (D-199)
+    /// 要点版 (規則の節だけ。D-097) には入れない (D-199)
     #[test]
     fn guide_full_says_how_to_wait_for_host_front() {
         let line = GUIDE
@@ -2608,13 +2630,13 @@ mod tests {
 
     /// 要点版は上限 21000 バイトに収め、前書き・断り書き・一覧の節を含み、一覧に無い節を含まず、
     /// 断り書きに要点版に無い節の名前を全部挙げる (D-097。上限は終了コード 16 の行を足すときに 20000 から
-    /// 21000 にした。D-114)
+    /// 21000 にした (D-114)。重なりを削って余白を作り、上限は動かさなかった (D-227))
     #[test]
     fn guide_summary_keeps_listed_sections_only_and_stays_within_size_budget() {
         let s = guide_summary();
         assert!(
             s.len() <= 21_000,
-            "要点版が {} バイトになった (全文 {} バイト)。D-097 を見直す",
+            "要点版が {} バイトになった (全文 {} バイト)。D-097、D-114、D-227 を見直す",
             s.len(),
             GUIDE.len()
         );
@@ -2715,7 +2737,7 @@ mod tests {
     }
 
     /// 手引きの全文の操作列の節は、key の `repeat` と `interval_ms`、止まったときの `keys_sent`、操作と操作の
-    /// 間合いを保証しないことを 1 行に書く。要点版は上限 (21000 バイト) のほぼ上限なので、その行は要点版に入れない (D-168)
+    /// 間合いを保証しないことを 1 行に書く。要点版は規則の節だけなので (D-097)、その行は要点版に入れない (D-168)
     #[test]
     fn guide_mentions_key_repeat() {
         let lines: Vec<&str> = GUIDE
@@ -2738,7 +2760,7 @@ mod tests {
 
     /// 手引きの全文の「要素を探す」節は、wait_for の `trace` が名前の移り変わりを `waited[].trace` と
     /// 15 の `error.detail.trace` に返すことと、終わりの条件を完了の印にすることを 1 行に書き、操作列の種類の一覧と
-    /// ほかのコマンドの wait-for の行にも `trace` を書く。要点版は上限 (21000 バイト) のほぼ上限なので、その行は
+    /// ほかのコマンドの wait-for の行にも `trace` を書く。要点版は規則の節だけなので (D-097)、その行は
     /// 要点版に入れない (D-169)。同じ行が、条件なしに時間まで記録する `observe` を案内する (D-211)
     #[test]
     fn guide_mentions_wait_for_trace() {
@@ -2810,7 +2832,7 @@ mod tests {
     }
 
     /// 手引きの全文の操作列の節に、修飾キーを押したままのクリック (`modifiers`) の 1 文がある。
-    /// 要点版は上限 (21000 バイト) のほぼ上限なので、その行は要点版には入れない (D-137)
+    /// 要点版は規則の節だけなので (D-097)、その行は要点版には入れない (D-137)
     #[test]
     fn guide_full_mentions_click_modifiers() {
         let line = GUIDE
@@ -2825,7 +2847,7 @@ mod tests {
     }
 
     /// 手引きの全文の操作列の節に、click は押してすぐ離し、押した後に描き直す UI では `hold_ms` で保つ、の 1 句がある。
-    /// 要点版は上限 (21000 バイト) のほぼ上限なので、その行は要点版には入れない (D-181)
+    /// 要点版は規則の節だけなので (D-097)、その行は要点版には入れない (D-181)
     #[test]
     fn guide_full_mentions_click_hold_ms() {
         let line = GUIDE
