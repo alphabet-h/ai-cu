@@ -186,6 +186,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 `ai-cu minimize PROCESS [--title TEXT] [--hwnd N]` (操作列では `minimize`、MCP では道具 `minimize`) は、許可されたアプリの窓を最小化する。入力は送らない。名指しと `title` の扱いは `resize` と同じ (出力は `minimized[]`)。
 
 - 対象 (か対象が開いたダイアログ) が前面なら、人の最小化のボタンと同じく前面は次の窓に移る。続けて入力するなら先に `focus`。前面でなければ前面は変えない
+- 前面だった窓なら、続く `restore` は、その後に人の入力が無く前面が替わらなければ通る (同じ操作列の中か、MCP の続く呼び出し。CLI の別々の呼び出しは覚えないので、`minimize` と `restore` を 1 つの操作列に入れる)
 - もう最小化なら何も送らず成功 (`changed` が false)。最大化の窓も最小化できる。`reached` が false ならアプリが拒んだ (失敗ではない。`windows` の `minimized` で確かめる)
 - 応答しない窓は 7 (`not_responding`。送らない)、ダイアログを開いていれば 7 (`target_disabled`)、対象が前面で人が操作中なら 10、見つからなければ 12
 
@@ -194,6 +195,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 `ai-cu restore PROCESS [--title TEXT] [--hwnd N]` (操作列では `restore`、MCP では道具 `restore`) は、許可されたアプリの最小化の窓を前面を変えずに戻す (最大化のまま最小化された窓は最大化に戻り、OS が前面にもする。結果の `maximized` が true)。入力は送らず、前面にするのは続く `focus`。名指しは `resize` と同じで、合う窓のうち最小化の窓を先に選ぶ (出力は `restored[]`)。
 
 - 前面があなたの端末か対象と同じアプリのときだけ戻す。違えば 7 (`front_elsewhere`。`error.detail` に前面の `window` と `foreground_is_host`)。前面を移そうとせず、人間に戻してもらうか、端末か同じアプリが前面のときに 1 回だけやり直す
+- 例外: 自分の `minimize` で前面が移っただけなら断らない (前面だった窓を同じ操作列か MCP の前の呼び出しで最小化し、その後に人の入力が無く、前面が移った先のままのとき)
 - 人が操作中なら前面によらず 10。待ってから 1 回だけやり直す
 - 最小化でなければ何も送らず成功 (`changed` が false。最大化は解かない)。`reached` が false ならアプリが拒んだ (`windows` の `minimized` で確かめる)。`maximized` は最大化で戻ったか
 - 応答しない窓は 7 (`not_responding`)、ダイアログを開いていれば 7 (`target_disabled`)、見つからなければ 12、画面のロック中は 14

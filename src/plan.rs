@@ -177,7 +177,7 @@ pub enum Step {
         hwnd: Option<u64>,
     },
     /// 最小化された許可のアプリのウィンドウを、前面を変えずに戻す (D-182)。入力は送らない。前面が起動した側か
-    /// 対象と同じプロセスのときだけ
+    /// 対象と同じプロセスのときと、自分の `minimize` で前面が移っただけのとき (D-230) だけ
     Restore {
         process: String,
         #[serde(skip_serializing_if = "Option::is_none")]

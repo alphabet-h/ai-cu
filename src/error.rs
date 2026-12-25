@@ -204,7 +204,7 @@ pub mod reason {
     /// close、resize、minimize、restore: 対象がモーダルのダイアログを開いていて無効 (D-062、D-150、D-182)
     pub const TARGET_DISABLED: &str = "target_disabled";
     /// restore (7、D-182): 前面が ai-cu を起動した側でも対象と同じプロセスでもない (前面が無いときも)。
-    /// 人が別のアプリを使っている間は窓を戻さない
+    /// 人が別のアプリを使っている間は窓を戻さない (自分の minimize で前面が移っただけなら断らない。D-230)
     pub const FRONT_ELSEWHERE: &str = "front_elsewhere";
     /// 14: スクリーンセーバーが動いている (D-066)
     pub const SCREENSAVER: &str = "screensaver";
