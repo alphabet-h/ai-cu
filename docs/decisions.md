@@ -4079,3 +4079,4 @@
   - 応答しない窓で待たされないことは、実機のテスト (`fixture_real_window_reads_do_not_wait_on_stalled_own_window`) で測る
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (2026-12-26)
+- 追記 (2026-12-26、実装): 配置の読みと 3 項目 (src/win32/window.rs の `placement`、`placement_from`、src/cli.rs の `windows_cmd`) に続けて、道具 `windows` の説明、`--help`、手引き (要点版にも入る行)、README、docs/reference/、docs/design-notes.md に書いた

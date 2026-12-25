@@ -74,7 +74,7 @@ cargo install --git https://github.com/alphabet-h/ai-cu --locked
 | コマンド | 何をするか |
 |---|---|
 | `ai-cu guide [--full \| --setup]` | AI 向けの手引き (既定は要点版、`--full` で全文) か、人間向けの導入の文例を出す |
-| `ai-cu windows` | 許可されたアプリのウィンドウの一覧 (矩形、前面か、前面にできるクリック点) を出す |
+| `ai-cu windows` | 許可されたアプリのウィンドウの一覧 (矩形、最大化か、元に戻したときの矩形、前面か、前面にできるクリック点) を出す |
 | `ai-cu shot --out <PNG> [--region X,Y,W,H] [--window PROCESS]` | 画面の矩形か、対象のウィンドウを png に撮る (両方なら窓の中の矩形) |
 | `ai-cu pixel [オプション] X,Y [X,Y ...]` | 画面の点 (1〜64 個) の色を `#RRGGBB` で読む。撮影と同じ許可と守りを点ごとに掛け、1 点でも断れば何も返さない |
 | `ai-cu find` / `tree` / `text` `--window PROCESS` | 許可されたウィンドウの要素 (UI Automation) を探す、木で見る、文字列を読む |

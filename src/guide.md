@@ -17,7 +17,7 @@ ai-cu は、Windows のデスクトップを操作する CLI。あなた (AI) �
 
 1. `ai-cu config show`: 何が許可されているか (`allow.processes` など。空なら制限なし)
 2. `ai-cu windows`: 許可されたアプリのウィンドウの一覧。撮影の許可が要る
-   - `windows[]`: 各ウィンドウの位置 (`rect`。最小化なら null)、前面か (`foreground`)、題名の帯の点 (`click_point`)、中身の点 (`content_point`)。前面にするには下の `focus` を使う
+   - `windows[]`: 各ウィンドウの位置 (`rect`。最小化なら null)、前面か (`foreground`)、題名の帯の点 (`click_point`)、中身の点 (`content_point`)。最大化か (`maximized`)、最小化の窓を戻すと最大化になるか (`restores_maximized`)、元に戻したときの矩形 (`normal_rect`。見えない縁を含み普通の窓でも `rect` と数ピクセル違う) も出る。前面にするには下の `focus` を使う
    - 最上位の `foreground`: いま前面にいるプロセスと、それが許可対象か (`allowed`)。エラーではない
    - `other_windows`: 許可されていないウィンドウの数 (中身は出さない)
    - `hidden_allowed`: 許可済みで動いているが見える窓が無いプロセス (トレイなど。人間に出してもらう)。一覧が空なら `hint` が理由を言う

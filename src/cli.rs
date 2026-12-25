@@ -167,7 +167,7 @@ pub enum Command {
         )]
         points: Vec<String>,
     },
-    /// 許可されたアプリのウィンドウの一覧 (位置、前面か、クリックで前面にできる点)。読み取りだけ
+    /// 許可されたアプリのウィンドウの一覧 (位置、最大化か、元に戻したときの矩形、前面か、クリックで前面にできる点)。読み取りだけ
     Windows {
         /// 許可済みのプロセスの隠れた窓 (hidden_windows) も返す。読むだけ
         #[arg(long)]
@@ -2646,6 +2646,20 @@ mod tests {
             "{section}"
         );
         assert!(!guide_summary().contains("CabinetWClass"));
+    }
+
+    /// 手引きの `windows[]` の行は、各窓の配置の 3 項目を書く。要点版にも入る (D-229)
+    #[test]
+    fn guide_mentions_window_placement() {
+        for text in [GUIDE.to_string(), guide_summary()] {
+            let line = text
+                .lines()
+                .find(|l| l.trim_start().starts_with("- `windows[]`"))
+                .expect("windows[] の行がある");
+            for word in ["`maximized`", "`restores_maximized`", "`normal_rect`"] {
+                assert!(line.contains(word), "{word}: {line}");
+            }
+        }
     }
 
     /// 要点版は上限 21000 バイトに収め、前書き・断り書き・一覧の節を含み、一覧に無い節を含まず、

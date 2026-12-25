@@ -844,7 +844,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "windows",
             "ウィンドウの一覧",
-            "許可されたアプリの見えているウィンドウの一覧 (hwnd、process、class、title、rect、minimized、foreground、content_point) と、いま前面のプロセスとクラス (最上位の foreground。許可の外でも。題名は出さない。操作で OS が開いた許可の外の窓 (エクスプローラのフォルダは CabinetWClass) は中身を読めないが、開いたことはこれで分かる) と、許可済みで窓が隠れたプロセス (hidden_allowed。一覧が空なら hint が理由を言う。ただし include_hidden で隠れた窓が出て hidden_allowed が空なら出さない)。include_hidden: true で、許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked。最大 200 件で、超えたら hidden_windows_truncated が true) も返す。見えているが題名の無い窓やツールウィンドウ、ai-cu 自身の窓は出ない。隠れた窓は操作の対象にならない。座標は物理ピクセル。撮影の許可 (capture_enabled) が要る。読むだけ",
+            "許可されたアプリの見えているウィンドウの一覧 (hwnd、process、class、title、rect、minimized、maximized、restores_maximized、normal_rect、foreground、content_point。restores_maximized は最小化の窓でだけ真になりうる (戻すと最大化になる)。normal_rect は元に戻したときの矩形で、見えない縁を含むので普通の窓でも rect と数ピクセル違う) と、いま前面のプロセスとクラス (最上位の foreground。許可の外でも。題名は出さない。操作で OS が開いた許可の外の窓 (エクスプローラのフォルダは CabinetWClass) は中身を読めないが、開いたことはこれで分かる) と、許可済みで窓が隠れたプロセス (hidden_allowed。一覧が空なら hint が理由を言う。ただし include_hidden で隠れた窓が出て hidden_allowed が空なら出さない)。include_hidden: true で、許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked。最大 200 件で、超えたら hidden_windows_truncated が true) も返す。見えているが題名の無い窓やツールウィンドウ、ai-cu 自身の窓は出ない。隠れた窓は操作の対象にならない。座標は物理ピクセル。撮影の許可 (capture_enabled) が要る。読むだけ",
             json!({ "type": "object", "additionalProperties": false, "properties": { "include_hidden": { "type": "boolean", "description": "許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked) も返す。既定 false。読むだけで操作の対象にはならない" } } }),
             read_only(),
         ),
@@ -9244,6 +9244,20 @@ mod tests {
         assert!(d.contains("前の呼び出しを含む ai-cu 自身の入力"), "{d}");
         assert!(d.contains("前の呼び出しが人の入力を見たとき"), "{d}");
         assert!(!d.contains("別の呼び出し"), "{d}");
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
+    }
+
+    /// 道具 windows の説明は、各窓の配置の 3 項目を結果の並びの順に書き、2048 字に収まる (D-229)。
+    /// `maximized` だけを探すと `restores_maximized` に当たるので、並びの文字列で見る
+    #[test]
+    fn mcp_windows_tool_description_mentions_placement() {
+        let t = tools();
+        let windows = t.iter().find(|t| t["name"] == "windows").unwrap();
+        let d = windows["description"].as_str().unwrap();
+        assert!(
+            d.contains("minimized、maximized、restores_maximized、normal_rect"),
+            "{d}"
+        );
         assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 
