@@ -181,9 +181,9 @@ impl RunOptions<'_> {
     }
 }
 
-/// MCP の常駐の間、実行をまたいで持つ自分の入力の記録と時計の基準 (D-186)。
-/// 各実行の `SystemClock` をセッションの開始時刻から数えるので、前の実行で記録した時刻 (`OwnInputCarry::end_ms`)
-/// を次の実行の時刻から引ける (呼び出しごとに 0 から数える時計では引けない)
+/// MCP の常駐の間、実行をまたいで持つ自分の入力の記録と時計の基準 (D-186)、自分の minimize で前面が移った記録 (D-230)。
+/// 各実行の `SystemClock` をセッションの開始時刻から数えるので、前の実行で記録した時刻 (`OwnInputCarry::end_ms` と
+/// `OwnMinimize::quiet_since_ms`) を次の実行の時刻から引ける (呼び出しごとに 0 から数える時計では引けない)
 #[derive(Debug)]
 pub struct InputSession {
     start: Instant,

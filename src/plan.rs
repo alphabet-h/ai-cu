@@ -31,7 +31,7 @@ pub const CLOSE_AFTER_OWN_INPUT_MS: u64 = 200;
 /// `resize` で大きさの要求を置いた後、狙いの大きさに届くのを読み直して待つ上限 (D-150)。時間の予算にも数える
 pub const RESIZE_SETTLE_MS: u64 = 1000;
 /// `minimize` (と `restore`) で表示の状態の要求を置いた後、目的の状態に届くのを読み直して待つ上限 (D-182)。
-/// 時間の予算にも数える
+/// 前面だった窓の `minimize` では、届いた後に前面が移った先を読む待ちも合わせてこの上限まで (D-230)。時間の予算にも数える
 pub const SHOW_SETTLE_MS: u64 = 1000;
 /// `clipboard` で他のアプリが開いているとき、開き直す上限 (D-157)。間隔は実行器の `STOP_POLL_MS`。時間の予算にも数える
 pub const CLIPBOARD_OPEN_MS: u64 = 1000;
@@ -727,7 +727,7 @@ pub fn total_sleep_ms(steps: &[Step]) -> u64 {
 
 /// 時間の予算 (ミリ秒): 待ちの合計に、`focus` が前面になるのを待つ上限、`close` で消えるのを待つ上限と
 /// 自分の入力の後に置く前の間 (`CLOSE_AFTER_OWN_INPUT_MS`。前に入力があるかによらず常に。D-174)、`resize` で狙いの大きさに届くのを待つ上限、
-/// `minimize` で最小化に届くのを待つ上限と `restore` で戻るのを待つ上限 (D-182)、`clipboard` を開き直す上限、
+/// `minimize` で最小化に届くのを待つ上限 (前面が移った先を読む待ちも含む。D-230) と `restore` で戻るのを待つ上限 (D-182)、`clipboard` を開き直す上限、
 /// `wait_for`、`wait_stable`、`wait_change` と screenshot の `settle` の `timeout_ms` (全額) を足したもの。実行時の期限の検証に使う。
 pub fn time_budget_ms(steps: &[Step]) -> u64 {
     steps

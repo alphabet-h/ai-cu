@@ -1799,7 +1799,8 @@ pub struct Server<'a> {
     /// 直前の実行を人か停止の仕組みが止めた。人が離れる (無操作) まで実入力の道具を断る
     cooldown: bool,
     /// 呼び出しをまたいで持ち越す自分の入力の記録と時計の基準 (D-186)。close・resize・minimize・restore の
-    /// 無操作の判定 (D-172) で、前の呼び出しの自分の入力を人の操作に数えないため
+    /// 無操作の判定 (D-172) で、前の呼び出しの自分の入力を人の操作に数えないため。自分の minimize で前面が移った
+    /// 記録 (D-230) も持ち、restore の前面の条件で使う
     input_session: InputSession,
 }
 
@@ -8920,6 +8921,65 @@ mod tests {
         );
         assert!(w.focus_calls.is_empty() && w.sent.is_empty());
         assert_eq!(w.foreground.as_ref().unwrap().hwnd, host.hwnd);
+    }
+
+    /// 道具 minimize と restore を別々に呼んでも (D-230)、自分の minimize で前面が別のアプリに移っただけなら戻す
+    /// (記録がセッションの持ち越しで次の呼び出しに渡る)。前面がさらに別の窓に替わっていれば 7 の front_elsewhere
+    #[test]
+    fn mcp_restore_after_own_minimize_passes() {
+        let dir = unique_temp_dir("mcp-own-minimize");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let world = f.world.clone();
+        let host = window("Zed.exe", "Zed::Window");
+        let app = |process: &str, hwnd: usize, pid: u32| {
+            let mut w = window(process, "App");
+            w.hwnd = hwnd;
+            w.pid = pid;
+            w
+        };
+        let target = app("notepad.exe", 0x20, 7);
+        {
+            let mut w = world.borrow_mut();
+            w.foreground = Some(target.clone());
+            w.front_after_minimize = Some(app("explorer.exe", 0x30, 9));
+            w.top = vec![crate::device::TopWindow {
+                info: target.clone(),
+                rect: Some(Rect::new(107, 100, 986, 693)),
+                minimized: false,
+            }];
+            w.geometry.insert(
+                0x20,
+                crate::device::WindowGeometry {
+                    outer: Rect::new(100, 100, 1000, 700),
+                    frame: Rect::new(107, 100, 986, 693),
+                    client: Rect::new(108, 131, 984, 661),
+                    maximized: false,
+                    dpi: Some(120),
+                    minimized: false,
+                    hung: false,
+                },
+            );
+        }
+        let mut s = f.server(paths(&floor));
+        s.host_pids = vec![host.pid];
+        let args = json!({ "process": "notepad.exe" });
+        let v = text_json(&reply(&mut s, &call(1, "minimize", args.clone())));
+        assert_eq!(v["minimized"][0]["reached"], true, "{v}");
+        assert_eq!(world.borrow().foreground.as_ref().unwrap().hwnd, 0x30);
+        let v = text_json(&reply(&mut s, &call(2, "restore", args.clone())));
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["restored"][0]["reached"], true, "{v}");
+        // もう一度最小化してから、前面が別の窓に替わると断る
+        world.borrow_mut().foreground = Some(target);
+        let v = text_json(&reply(&mut s, &call(3, "minimize", args.clone())));
+        assert_eq!(v["ok"], true, "{v}");
+        assert!(s.input_session.carry().own_minimize.is_some());
+        world.borrow_mut().foreground = Some(app("chrome.exe", 0x31, 11));
+        let v = text_json(&reply(&mut s, &call(4, "restore", args)));
+        assert_eq!(v["error"]["exit_code"], 7, "{v}");
+        assert_eq!(v["error"]["reason"], "front_elsewhere", "{v}");
+        assert_eq!(world.borrow().show_calls.len(), 3, "断った分は送らない");
     }
 
     /// clipboard の道具 (D-157): 端末 (ホスト) が前面のままでも置き、結果の clipboard に数だけが出る (文は出さない)。
