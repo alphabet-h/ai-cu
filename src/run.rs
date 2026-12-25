@@ -8786,7 +8786,8 @@ mod tests {
         );
     }
 
-    /// 最大化のまま最小化された窓を戻すと、結果の maximized は真 (モックは最大化に戻す。実機はステップ 9 で測る)
+    /// 最大化のまま最小化された窓を戻すと、結果の maximized は真 (モックは最大化に戻す。実機は
+    /// `fixture_real_restore_from_maximized`)
     #[test]
     fn restore_reports_maximized_after_restore() {
         let mut w = resize_world(Some(96));
@@ -8807,7 +8808,8 @@ mod tests {
                 (0x20, ShowCmd::ShowNoActivate)
             ]
         );
-        // 最大化に戻った窓は前面にもなる (実機の測り。利用者が許した。D-182)。ai-cu は入力を送っていない
+        // モックは最大化に戻した窓を前面にもする (同じプロセスのフィクスチャの測り。利用者が許した。D-182。
+        // メモ帳では移らなかった。D-231。厳しい側の模擬)。ai-cu は入力を送っていない
         let w = world.borrow();
         assert_eq!(w.foreground.as_ref().map(|f| f.hwnd), Some(0x20));
         assert!(w.sent.is_empty());
@@ -9066,7 +9068,8 @@ mod tests {
         assert_eq!(carry.own_minimize, None);
     }
 
-    /// 最大化の窓も同じ条件で戻す。最大化に戻り、前面にもなる (本人が決めた)
+    /// 最大化の窓も同じ条件で戻す (本人が決めた)。モックは前面にもする (同じプロセスのフィクスチャの測り。メモ帳では
+    /// 移らなかった。D-231。厳しい側の模擬)
     #[test]
     fn restore_after_own_minimize_of_maximized_window_restores() {
         let mut w = own_minimize_world();
