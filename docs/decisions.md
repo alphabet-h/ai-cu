@@ -1730,7 +1730,7 @@
 - 根拠: CI でビルドすれば、配る exe が手元の環境 (dirty な木や作業中の変更) に左右されず、来歴の証明で「このリポジトリのこのタグから GitHub Actions でビルドした」ことを利用者が `gh attestation verify` で確かめられる。署名の無い exe の出どころを示す手段として、費用のかからない範囲で最も強い。ビルドを書き込みの権限の無いジョブに分け、キャッシュを使わないのは、配る exe に前の実行や PR の成果物が混ざる経路を減らすため。`gh` はランナーに入っていて、他者の action を 1 つ減らせる
 - 限界: 署名が無いので、SmartScreen の警告は評判が貯まるまで出うる。スマート アプリ コントロールが「オン」の PC では止められる。ブロックの解除でも、手元でソースからビルドした exe (これも署名が無い) でも避けられず、使うにはスマート アプリ コントロールを「オフ」にするしかない (Microsoft Learn の「SmartScreen reputation for Windows app developers」の Tip、「Smart App Control overview」、「Test your app's signature with Smart App Control」(オフへの切り替えは一方向) による。この PC では確かめていない)。タグを付けられるのは書き込みの権限を持つ人 (今は作者だけ) で、タグの保護の ruleset は置いていない
 - 覆る条件: 署名の無いことで導入に困った報告が続いたとき (コード署名か、winget などの配布を考える)。他の人が開発に加わったとき (タグの保護を置く)。GitHub の Immutable releases を有効にしたくなったとき (`gh release create` は下書き、アセットの追加、公開の順に呼ぶので、このままで使える)
-- 状態: 採用 (2026-11-07)
+- 状態: 採用 (2026-11-07。D-237 で、タグのコミットが main にあることの確認と、zip の中の exe の来歴の証明を足した)
 
 ### D-129 TUI の配色を「役割で引くテーマ」にし、同梱の 4 つを設定 `[tui] theme` で選べるようにする
 - 日付: 2026-11-07
@@ -4279,3 +4279,26 @@
 - テスト: `bstr_text_replaces_invalid_utf16`、`is_uia_timeout_matches_only_uia_timeout` (字面の値の断言を足した) (src/win32/uia.rs)
 - 覆る条件: 細部のかっこの中のとおり。どれか 1 つに不具合が見つかり、切り離して戻す必要が出たとき
 - 状態: 採用 (2026-12-26。D-027 と D-054 の状態に追記した)
+
+### D-237 release のタグが main のコミットを指すことを確かめ、展開した exe にも来歴の証明を付ける
+- 日付: 2026-12-26
+- 場面: 配布の流れ (D-128) に足りない所が 2 つある。(1) タグ `v*` の push だけで配布のジョブが走り、版の一致は見るが、そのコミットが main にあるかは見ない。CI を通っていないコミットに誤ってタグを付けても配布される (2) 来歴の証明は zip だけに付き、展開して置いた `ai-cu.exe` は確かめられない
+- 本人 (利用者) が決めたこと: この 2 つを片付ける。仕組みは `release.yml` だけを変え、GitHub の設定 (タグの ruleset、Immutable releases) は変えない
+- 選択肢: main にあるかの確認を A build のジョブで git の祖先を見る / B GitHub の API (`compare`) で見る。exe の証明を C release のジョブで zip から exe を取り出して証明する / D build のジョブが exe を成果物に足す
+- 判断: A と C (○)。細部は次のとおり
+  - build のジョブの checkout を `fetch-depth: 0` にし、ツールチェーンを入れる前に `git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main` で確かめる。`origin/main` が読めることは毎回 (PR と手での起動でも) 確かめ、祖先はタグの push のときだけ見る (PR の `GITHUB_SHA` は仮のマージで、main の祖先ではない)
+  - 祖先であれば通す。main の先頭やマージのコミットに限らない (main が先に進んだ後のタグを断らない)
+  - release のジョブで、zip から `ai-cu.exe` を取り出し、中身があることを確かめてから、zip と並べて同じ証明に入れる
+  - `SHA256SUMS.txt` に exe は足さない (`sha256sum -c` が、落とした zip と一覧だけでは失敗するようになる)
+  - ジョブの権限、action、ツールチェーンの扱いは D-128 のまま
+- 根拠: A は、書き込みの権限が無いジョブでビルドの前に落ち、release のジョブは `needs: build` なので走らない。手元で同じコマンドを確かめられる。B はトークンを build に渡す。C は、証明する exe が配る zip の中の exe そのものになる。D は、zip の中と同じ物かを別に見る必要がある。確かめた事実は次のとおり
+  - 使っている版の actions/checkout の `src/ref-helper.ts`: 既定のタグの push はそのタグだけを取り、`origin/main` が無い。`fetch-depth: 0` は `+refs/heads/*:refs/remotes/origin/*` とタグを取る
+  - 使っている版の actions/attest (attest-build-provenance が呼ぶ) の `src/subject.ts`: `subject-path` は改行で並べられ、実在するファイルだけに解く。何も当たらないときだけ誤りになるので、並べたパスのどれかが無くても黙って通る。だから証明の前に exe があることを確かめる
+  - 公開中の v0.2.0 に `gh attestation verify <file> --repo alphabet-h/ai-cu --signer-workflow alphabet-h/ai-cu/.github/workflows/release.yml --source-ref refs/tags/v0.2.0` を打つと、zip は exit 0、展開した exe は HTTP 404 で exit 1
+- 限界:
+  - 祖先の確認は、付け間違いを止めるもの。ワークフローはタグの指すコミットのファイルで走るので、書き込みの権限を持つ人が、確認を消したコミットにタグを付ければ通る。それを止めるのはタグの ruleset (GitHub の設定)
+  - 取り出しと exe の証明は、次にタグを付けるまで走らない。手元では、`unzip` は同じ引数を受ける代役 (Python の zipfile) で確かめ、本物の `unzip` では走らせていない。失敗しても、証明とリリースの作成の前に止まる
+  - exe の証明があるのは v0.2.0 より後の版から。v0.2.0 までの exe は「見つからない」になる (README に書いた)
+- 対照: `release.yml` から `run` の本文を取り出し、手元の bash で走らせた (作業領域のスクリプト。CI には入れていない)。v0.2.0 のタグは通り、main に無いコミットはタグの形なら exit 1、PR の形なら通り、`origin/main` の無いリポジトリではどちらの形も exit 1。exe の無い zip と空の exe の zip は 0 以外で止まる。リリースの本文は標準エラーが空で、バッククォートも字のまま出る。写しを壊すと、対応する確かめが落ちた: 祖先の確認の失敗を無視する、タグ以外でも祖先を見る、`origin/main` の確認を外す、`test -s` を外す、`unzip` の失敗も無視する、足した文のバッククォートを逃がさない、`subject-path` の exe のパスを 1 字変える
+- 覆る条件: build を待たずに走る配布のジョブを足すとき。履歴が大きくなり、取得の時間が目立ったとき。祖先だがマージの途中のコミットにタグを付けた事例が出たとき。zip の形を変えるとき。証明を使えない利用者から exe の SHA256 を求められたとき
+- 状態: 採用 (2026-12-26。D-128 の状態に追記した)

@@ -1,5 +1,6 @@
 # タグ v<版> を push したら、release の exe を CI でビルドし、zip にして GitHub の Releases に添える (D-128)。
 # exe は署名しない。代わりに SHA256 の一覧と、GitHub の来歴の証明 (artifact attestation) を付ける。
+# 来歴の証明の対象は、zip と、その中の ai-cu.exe (D-237)。
 # PR で配る exe の作りに関わるファイルを変えたときと、手で起動したとき (workflow_dispatch) は、
 # リリースを作らずに build のジョブ (ビルド、版の印の確認、梱包) だけを走らせて確かめる。
 name: Release
@@ -42,6 +43,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # 次の祖先の確認に origin/main の履歴が要る。既定では、タグの push でそのタグしか取らない
+          fetch-depth: 0
+
+      # origin/main を読めることは毎回 (PR でも) 確かめ、main の祖先かはタグの push のときだけ見る。
+      # 止めるのはタグの付け間違いだけ (確認を消したコミットにタグを付ければ通る。限界は D-237)
+      - name: main のコミットか
+        shell: bash
+        run: |
+          git rev-parse --verify --quiet "refs/remotes/origin/main^{commit}" || { echo "::error::origin/main を読めない"; exit 1; }
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || { echo "::error::タグ $GITHUB_REF_NAME のコミット $GITHUB_SHA が main に無い"; exit 1; }
+          fi
 
       - name: Rust のツールチェーン
         shell: bash
@@ -114,9 +127,20 @@ jobs:
           name: dist
           path: dist
 
+      # 配る zip の中の exe そのものを証明する。証明の action は、並べたパスのどれかが無くても、
+      # 残りがあれば黙って通るので、exe があることをここで確かめる
+      - name: zip から exe を取り出す
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+        run: |
+          unzip -q "dist/$NAME.zip" "$NAME/ai-cu.exe" -d extracted
+          test -s "extracted/$NAME/ai-cu.exe" || { echo "::error::zip に ai-cu.exe が無い"; exit 1; }
+
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/${{ needs.build.outputs.name }}.zip
+          subject-path: |
+            dist/${{ needs.build.outputs.name }}.zip
+            extracted/${{ needs.build.outputs.name }}/ai-cu.exe
 
       - name: リリースを作る
         env:
@@ -131,12 +155,13 @@ jobs:
             echo "Windows 10 / 11 (x64) 用の \`$NAME.zip\` を展開し、中の \`ai-cu.exe\` を PATH の通ったフォルダに置く。手順と注意は [README の「導入」](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/README.md#導入)。"
             echo
             echo "- **exe はコード署名していない。** 初めて起動するとき、Windows の SmartScreen の警告が出ることがある。スマート アプリ コントロールが「オン」の PC では止められる"
-            echo "- この zip が、このリポジトリのこのタグから \`release.yml\` でビルドされたことは、次で確かめられる"
+            echo "- この zip と、中の \`ai-cu.exe\` が、このリポジトリのこのタグから \`release.yml\` でビルドされたことは、次で確かめられる"
             echo
             echo '```sh'
             echo "gh attestation verify $NAME.zip --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref $GITHUB_REF"
             echo '```'
             echo
+            echo "- 展開した exe は、上のコマンドの \`$NAME.zip\` を \`ai-cu.exe\` のパスに替えて確かめられる"
             echo "- \`SHA256SUMS.txt\` に zip の SHA256 がある (PowerShell なら \`Get-FileHash $NAME.zip\`)"
             echo "- ビルドに使った Rust: \`$RUSTC\`"
             echo

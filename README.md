@@ -48,6 +48,8 @@ Windows 10 / 11 (x64) で動く。管理者権限は要らない (管理者権�
   gh attestation verify <zip> --repo alphabet-h/ai-cu --signer-workflow alphabet-h/ai-cu/.github/workflows/release.yml --source-ref refs/tags/v<版>
   ```
 
+  v0.2.0 より後の版では、展開した `ai-cu.exe` も、`<zip>` の所にそのパスを書けば確かめられる。v0.2.0 までの exe には証明が無く、改ざんが無くても「見つからない」(HTTP 404) で失敗するので、zip で確かめる
+
 - 新しい版にするときは、同じ場所の `ai-cu.exe` を置き換える。MCP に登録して常駐していると置き換えられないので、先にクライアントの側で MCP を切断する
 
 ### ソースからビルドする
