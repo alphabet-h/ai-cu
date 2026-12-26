@@ -184,9 +184,26 @@ pub fn log(msg: &str) {
 // ---------------------------------------------------------------------------
 // 受信箱と取り消し
 
+/// リクエストの取り消しの通知の method
+const CANCELLED_METHOD: &str = "notifications/cancelled";
+
+/// 待ち行列の 1 行。取り消しを含むかは入れるときに 1 回だけ読んで持つ (停止の確かめは待ちの間も
+/// ドラッグの各歩でも走るので、確かめのたびに長い行を読み直さない。D-242)
+struct InboxLine {
+    text: String,
+    has_cancel: bool,
+}
+
+impl InboxLine {
+    fn new(text: String) -> Self {
+        let has_cancel = has_cancel(&text);
+        InboxLine { text, has_cancel }
+    }
+}
+
 #[derive(Default)]
 struct InboxState {
-    lines: VecDeque<String>,
+    lines: VecDeque<InboxLine>,
     closed: bool,
 }
 
@@ -203,6 +220,8 @@ impl Inbox {
     }
 
     pub fn push(&self, line: String) {
+        // 解析は錠の外で済ませる (主スレッドの停止の確かめを待たせない)
+        let line = InboxLine::new(line);
         self.lock().lines.push_back(line);
         self.cv.notify_all();
     }
@@ -223,20 +242,22 @@ impl Inbox {
             .cv
             .wait_while(self.lock(), |s| s.lines.is_empty() && !s.closed)
             .unwrap_or_else(|e| e.into_inner());
-        st.lines.pop_front()
+        st.lines.pop_front().map(|l| l.text)
     }
 
     /// `id` のリクエストへの取り消しの通知が待ち行列にあれば取り除いて、その理由を返す (受信箱全体を見る)。
     /// 旧版のバッチ (配列) の中にあれば、その要素だけを取り除いて残りを戻す
     pub fn take_cancel(&self, id: &Value) -> Option<String> {
         let mut st = self.lock();
-        let pos = st.lines.iter().position(|l| {
-            l.contains("notifications/cancelled") && cancel_in_line(l, id).is_some()
-        })?;
+        let pos = st
+            .lines
+            .iter()
+            .position(|l| l.has_cancel && cancel_in_line(&l.text, id).is_some())?;
         let line = st.lines.remove(pos)?;
-        let (reason, rest) = cancel_in_line(&line, id)?;
+        let (reason, rest) = cancel_in_line(&line.text, id)?;
         if let Some(rest) = rest {
-            st.lines.insert(pos, rest);
+            // 残りに別の id への取り消しがありうるので、印を付け直す
+            st.lines.insert(pos, InboxLine::new(rest));
         }
         Some(reason)
     }
@@ -250,9 +271,30 @@ fn id_key(v: &Value) -> String {
     }
 }
 
+/// メッセージが取り消しの通知か (どの id へのものかは見ない)
+fn is_cancel(v: &Value) -> bool {
+    v.get("method").and_then(Value::as_str) == Some(CANCELLED_METHOD)
+}
+
+/// 行 (1 メッセージ、または旧版のバッチの配列) に取り消しの通知があるか。JSON として読めない行は偽
+/// (待ち行列に残り、主スレッドが -32700 を返す)。
+///
+/// 解析の前に字面で絞る。JSON の文字列で ASCII の字を別の綴りにする手段は `\` のエスケープ (`\/`、
+/// `\u002f` など) だけなので、method の字も `\` も無い行に取り消しは無く、見落とさない (D-242)
+fn has_cancel(line: &str) -> bool {
+    if !(line.contains(CANCELLED_METHOD) || line.contains('\\')) {
+        return false;
+    }
+    match serde_json::from_str(line) {
+        Ok(Value::Array(items)) => items.iter().any(is_cancel),
+        Ok(v) => is_cancel(&v),
+        Err(_) => false,
+    }
+}
+
 /// メッセージが `id` への `notifications/cancelled` なら、その理由 (無ければ空)。
 fn cancel_reason(v: &Value, id: &Value) -> Option<String> {
-    if v.get("method").and_then(Value::as_str) != Some("notifications/cancelled") {
+    if !is_cancel(v) {
         return None;
     }
     let p = v.get("params")?;
@@ -1874,7 +1916,7 @@ impl<'a> Server<'a> {
     fn handle_notification(&mut self, method: &str, params: &Value) {
         match method {
             "notifications/initialized" => {}
-            "notifications/cancelled" => {
+            CANCELLED_METHOD => {
                 // 実行中なら CancelStop が拾っている。ここに来るのは、もう終わったリクエストへの取り消し
                 log(&format!(
                     "取り消しの通知 (requestId={}) は、もう終わったリクエストのもの。無視する",
@@ -2975,6 +3017,37 @@ mod tests {
     fn cancel(request_id: Value) -> String {
         json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": request_id, "reason": "user" } }).to_string()
     }
+
+    /// `cancel(json!(id))` と JSON として同じで、綴りだけをエスケープした行
+    fn escaped_cancels(id: i64) -> Vec<String> {
+        let plain = cancel(json!(id));
+        let value: Value = serde_json::from_str(&plain).unwrap();
+        let method = |m: &str| plain.replace("notifications/cancelled", m);
+        let lines = vec![
+            method(r"notifications\/cancelled"),
+            method(r"notifications\u002fcancelled"),
+            method(r"notifications\u002Fcancelled"),
+            method(r"\u006eotifications/cancelled"),
+            plain.replace(r#""method""#, r#""\u006dethod""#),
+        ];
+        for l in &lines {
+            assert!(l.contains('\\'), "エスケープした綴り: {l}");
+            assert_eq!(serde_json::from_str::<Value>(l).unwrap(), value, "{l}");
+        }
+        lines
+    }
+
+    /// 取り消しの字と `\` を引数に持つだけの `tools/call` (取り消しではない)
+    fn call_mentioning_cancel() -> String {
+        json!({ "jsonrpc": "2.0", "id": 50, "method": "tools/call", "params": {
+            "requestId": 7, "name": "type",
+            "arguments": { "text": "notifications/cancelled C:\\a" }
+        } })
+        .to_string()
+    }
+
+    /// 取り消しの method の後ろで切れた (閉じ括弧の無い)、JSON として読めない行
+    const BROKEN_CANCEL: &str = r#"{"method":"notifications\/cancelled""#;
 
     fn reply(server: &mut Server, line: &str) -> Value {
         let out = server.handle_line(line).expect("応答がある");
@@ -9944,6 +10017,131 @@ mod tests {
         );
         s.inbox.close();
         assert_eq!(s.inbox.pop(), None);
+    }
+
+    #[test]
+    fn mcp_estop_escaped_cancel_is_taken_like_a_plain_one() {
+        for line in escaped_cancels(7) {
+            let inbox = Inbox::default();
+            inbox.push(line.clone());
+            assert_eq!(
+                inbox.take_cancel(&json!(7)).as_deref(),
+                Some("user"),
+                "{line}"
+            );
+            assert_eq!(inbox.take_cancel(&json!(7)), None, "消費済み: {line}");
+            inbox.close();
+            assert_eq!(inbox.pop(), None, "行ごと消える: {line}");
+        }
+    }
+
+    #[test]
+    fn mcp_estop_escaped_cancel_mid_drag_stops_releases_and_starts_cooldown() {
+        let dir = unique_temp_dir("mcp-cancel-escaped");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        let inbox = s.inbox.clone();
+        // ボタンを押した束 (drag の 2 回目の send) の後に届く (D-160)
+        world.borrow_mut().hooks_after_sends.push((
+            1,
+            SendHook(std::rc::Rc::new(move || {
+                inbox.push(escaped_cancels(9).swap_remove(0))
+            })),
+        ));
+        let line = call(
+            9,
+            "drag",
+            json!({ "x1": 10, "y1": 10, "x2": 500, "y2": 10, "steps": 40, "duration_ms": 4000 }),
+        );
+        assert!(s.handle_line(&line).is_none(), "応答しない");
+        {
+            let w = world.borrow();
+            assert_eq!(w.sent.len(), 4, "途中で止まった: {:?}", w.sent);
+            assert!(
+                w.sent[3]
+                    .iter()
+                    .any(|e| matches!(e, InputEvent::Button { down: false, .. })),
+                "押したままのボタンを離す: {:?}",
+                w.sent
+            );
+        }
+        // 人が止めた直後なので、次の実入力は人が離れるまで断る
+        world.borrow_mut().idle_ms = 100;
+        assert_eq!(
+            exit_code(&reply(
+                &mut s,
+                &call(10, "click", json!({ "x": 1, "y": 1 }))
+            )),
+            10
+        );
+    }
+
+    #[test]
+    fn mcp_estop_escaped_cancels_in_one_batch_are_both_taken() {
+        let inbox = Inbox::default();
+        inbox.push(format!(
+            "[{},{},{}]",
+            escaped_cancels(7)[0],
+            escaped_cancels(8)[1],
+            legacy(99, "ping", json!({}))
+        ));
+        assert_eq!(inbox.take_cancel(&json!(7)).as_deref(), Some("user"));
+        assert_eq!(
+            inbox.take_cancel(&json!(8)).as_deref(),
+            Some("user"),
+            "配列の残りの取り消しも拾える"
+        );
+        let rest: Value = serde_json::from_str(&inbox.pop().unwrap()).unwrap();
+        assert_eq!(rest.as_array().unwrap().len(), 1, "{rest}");
+        assert_eq!(rest[0]["id"], 99);
+        inbox.close();
+        assert_eq!(inbox.pop(), None);
+    }
+
+    #[test]
+    fn mcp_estop_lines_that_only_mention_a_cancel_stay_in_order() {
+        let lines = [
+            call_mentioning_cancel(),
+            BROKEN_CANCEL.to_string(),
+            // requestId の無い取り消し
+            r#"{"jsonrpc":"2.0","method":"notifications\/cancelled","params":{}}"#.to_string(),
+            // 別の id への取り消し
+            escaped_cancels(8).swap_remove(0),
+        ];
+        let inbox = Inbox::default();
+        for l in &lines {
+            inbox.push(l.clone());
+        }
+        assert_eq!(inbox.take_cancel(&json!(7)), None);
+        for l in &lines {
+            assert_eq!(inbox.pop().as_ref(), Some(l), "順番も中身も変えない");
+        }
+    }
+
+    #[test]
+    fn mcp_estop_cancel_mark_is_set_only_for_cancels() {
+        let ping = legacy(99, "ping", json!({}));
+        let mut cancels = escaped_cancels(7);
+        cancels.push(format!("[{ping},{}]", cancels[0]));
+        cancels.push(cancel(json!(7)));
+        for l in &cancels {
+            assert!(has_cancel(l), "取り消しを含む: {l}");
+        }
+        let others = [
+            call_mentioning_cancel(),
+            BROKEN_CANCEL.to_string(),
+            call(
+                1,
+                "run",
+                json!({ "actions": [{ "type": "type", "text": "C:\\a" }] }),
+            ),
+            format!("[{ping}]"),
+        ];
+        for l in &others {
+            assert!(!has_cancel(l), "取り消しを含まない: {l}");
+        }
     }
 
     #[test]
