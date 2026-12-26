@@ -24,6 +24,7 @@ pub mod keys;
 pub mod mcp;
 pub mod plan;
 pub mod policy;
+pub mod response_watch;
 pub mod run;
 pub mod runner;
 pub mod script;
