@@ -4275,6 +4275,7 @@
   - 両版の比較はソースの読みで、実機の確かめはフィクスチャ限定の `--ignored` のテストによる
   - clipboard の FFI は、既定の `--ignored` では走らない (D-157) ので、宣言の比較とレビューの読みだけで見ていて、実機では確かめていない
   - 他の依存が使う windows-sys 0.61.2 と windows-link 0.2.1 は `Cargo.lock` に並んで残る
+- レビュー: win32-reviewer の指摘は無し (2026-12-26)。`src/` が取り込む windows-sys のモジュールを丸ごと新旧で比べ、差はこのリポジトリが使わない名前 (`Rtl*` の関数の `bool` など) だけだった。BSTR の所有と解放、null の変換、`SetWinEventHook` の宣言も同じ
 - テスト: `bstr_text_replaces_invalid_utf16`、`is_uia_timeout_matches_only_uia_timeout` (字面の値の断言を足した) (src/win32/uia.rs)
 - 覆る条件: 細部のかっこの中のとおり。どれか 1 つに不具合が見つかり、切り離して戻す必要が出たとき
 - 状態: 採用 (2026-12-26。D-027 と D-054 の状態に追記した)
