@@ -6625,7 +6625,7 @@ fn fixture_real_wait_only_run_stops_on_mouse_only_with_frame() {
         Err(e) => e,
     };
     assert_eq!(e.kind.exit_code(), 6, "{e}");
-    assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+    assert!(e.message.contains("マウスが予定の位置から"), "{e}");
     assert!(
         o.returned_at >= o.moved.at,
         "動かす前に止まった (人が触れた可能性): {e}"
@@ -6810,7 +6810,7 @@ fn fixture_real_scroll_stops_on_slow_mouse_drift() {
     let e = r.expect_err("ゆっくり動かし続けても止まらなかった");
     assert_eq!(e.kind.exit_code(), 6, "{e}");
     assert_eq!(e.reason, None, "{e}");
-    assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+    assert!(e.message.contains("マウスが予定の位置から"), "{e}");
     assert!(e.message.contains("束の頭で戻した分を含む"), "{e}");
     let threshold = i64::from(f.policy.mouse_threshold_px());
     assert!(

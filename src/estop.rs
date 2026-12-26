@@ -12,7 +12,8 @@ pub enum StopReason {
     Sentinel { path: String },
     /// 最大実行時間を超えた
     Deadline { limit_ms: u64 },
-    /// 利用者がマウスを動かした。`anchored` は、距離に束の頭でカーソルを戻した分を含むか (D-240)
+    /// マウスが予定の位置から離れた。出どころ (人か別のプログラムか) は見ていない (D-243)。
+    /// `anchored` は、距離に束の頭でカーソルを戻した分を含むか (D-240)
     UserMouse { distance_px: f64, anchored: bool },
     /// その他の停止要因 (テストや将来の拡張)
     External { message: String },
@@ -34,7 +35,7 @@ impl std::fmt::Display for StopReason {
                 };
                 write!(
                     f,
-                    "利用者がマウスを動かした (予定の位置から {distance_px:.0} px{note})"
+                    "マウスが予定の位置から {distance_px:.0} px 動いた (人の操作か、別のプログラムの入力。ai-cu には見分けられない{note})"
                 )
             }
             StopReason::External { message } => write!(f, "停止: {message}"),
@@ -115,7 +116,7 @@ mod tests {
         assert!(matches!(s.poll(), Some(StopReason::Sentinel { .. })));
     }
 
-    /// 戻した分を含まない停止の文は変えない (D-240)
+    /// 戻した分の 1 句は、含むときだけ添える (D-240、D-243)
     #[test]
     fn estop_user_mouse_text_notes_anchored_part_only_when_present() {
         let text = |anchored| {
@@ -127,11 +128,11 @@ mod tests {
         };
         assert_eq!(
             text(false),
-            "利用者がマウスを動かした (予定の位置から 60 px)"
+            "マウスが予定の位置から 60 px 動いた (人の操作か、別のプログラムの入力。ai-cu には見分けられない)"
         );
         assert_eq!(
             text(true),
-            "利用者がマウスを動かした (予定の位置から 60 px。束の頭で戻した分を含む)"
+            "マウスが予定の位置から 60 px 動いた (人の操作か、別のプログラムの入力。ai-cu には見分けられない。束の頭で戻した分を含む)"
         );
     }
 

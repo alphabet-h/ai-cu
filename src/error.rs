@@ -90,7 +90,7 @@ impl ErrorKind {
             }
             ErrorKind::Config => "設定ファイルが壊れているか見つからない。人間に直してもらう",
             ErrorKind::Stopped => {
-                "人間か停止の仕組みが実行を止めた。勝手に再実行せず、人間に確かめる"
+                "人間か停止の仕組みが実行を止めた (マウスの移動なら、別のプログラムの入力のこともある)。勝手に再実行せず、人間に確かめる"
             }
             ErrorKind::ForegroundGuard => {
                 "何も送っていない。入力が届く先のウィンドウが許可されていないか、前面にない。`ai-cu windows` で対象を確かめ、先に focus で対象を前面にしてから再試行する (一手ずつなら `ai-cu focus`、操作列なら先頭に focus)。focus が 11 なら人間に前面に出してもらう"
@@ -423,6 +423,14 @@ mod tests {
             exit_code_rows("## 終了コード\n| 13 | x |\n", "## 終了コード"),
             Some(vec![(13, "x".to_string(), String::new())])
         );
+    }
+
+    /// 6 の hint は、人の操作と言い切らず、次の手 (再実行せず人間に確かめる) は残す (D-243)
+    #[test]
+    fn stopped_hint_does_not_assert_human() {
+        let h = ErrorKind::Stopped.hint();
+        assert!(h.contains("別のプログラム"), "{h}");
+        assert!(h.contains("人間に確かめる"), "{h}");
     }
 
     /// README と guide の終了コードの表が、`ErrorKind` の並びと完全に一致する (D-076)

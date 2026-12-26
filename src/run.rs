@@ -14315,7 +14315,11 @@ mod tests {
             assert!(100 > i64::from(policy(ENABLED).mouse_threshold_px()));
             assert!(e.message.contains("予定の位置 (800, 100)"), "{}", e.message);
             assert!(e.message.contains("(499, 200)"), "{}", e.message);
-            assert!(!e.message.contains("利用者"), "{}", e.message);
+            assert!(
+                !e.message.contains("マウスが予定の位置から"),
+                "{}",
+                e.message
+            );
             assert!(!e.stopped_by_user(), "{e:?}");
             assert!(!crate::error::stopped_by_user_json(&e.to_json()["error"]));
             let h = e.hint.as_deref().unwrap();
@@ -17928,7 +17932,7 @@ mod tests {
         let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
         let e = r.unwrap_err();
         assert_eq!(e.kind.exit_code(), 6, "{e}");
-        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert!(e.message.contains("マウスが予定の位置から"), "{e}");
         assert!(world.borrow().now_ms < 5000, "時間まで待たない");
         assert!(world.borrow().sent.is_empty());
     }
@@ -18713,7 +18717,7 @@ mod tests {
         );
         let e = r.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
-        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert!(e.message.contains("マウスが予定の位置から"), "{e}");
     }
 
     /// 待ち終えたら見張りの基準を今のカーソルに置き直す: 待つ間の移動で後の操作が 6 にならず最後まで実行する。
@@ -18747,7 +18751,7 @@ mod tests {
         let (r, world) = run(vec![(2, FAR), (reads - 1, Point::new(10, 2000))]);
         let e = r.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
-        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert!(e.message.contains("マウスが予定の位置から"), "{e}");
         assert_eq!(e.action_index, Some(2), "{e}");
         assert_eq!(world.borrow().sent.len(), 1);
     }
@@ -20382,7 +20386,7 @@ mod tests {
             );
             let e = r.unwrap_err();
             assert_eq!(e.kind.exit_code(), 6, "{e}");
-            assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+            assert!(e.message.contains("マウスが予定の位置から"), "{e}");
             assert_eq!(world.borrow().releases, vec![0], "残っている枠を消す");
         }
     }
@@ -20417,7 +20421,7 @@ mod tests {
         let (r, reads) = run(None, vec![(3, far), (5, show), (7, back)]);
         let e = r.unwrap_err();
         assert_eq!(e.kind.exit_code(), 6, "{e}");
-        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert!(e.message.contains("マウスが予定の位置から"), "{e}");
         assert_eq!(
             detail(&e)["from"],
             serde_json::json!({ "x": FAR.x, "y": FAR.y })
@@ -20442,7 +20446,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(e.kind.exit_code(), 6, "{e}");
-        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert!(e.message.contains("マウスが予定の位置から"), "{e}");
     }
 
     /// 画面を変える実行は、枠を切っていて何も見えていなくても、操作の後の待ちの間の移動で 6
@@ -20464,7 +20468,7 @@ mod tests {
         );
         let e = r.unwrap_err();
         assert_eq!(e.kind.exit_code(), 6, "{e}");
-        assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert!(e.message.contains("マウスが予定の位置から"), "{e}");
         assert_eq!(e.action_index, Some(1), "待ちの間に止まる");
         let w = world.borrow();
         assert_eq!(w.sent.len(), 1);
@@ -20482,7 +20486,7 @@ mod tests {
         let e = r.unwrap_err();
         assert_eq!(e.kind.exit_code(), 6, "{e}");
         assert!(e.message.contains("test"), "{e}");
-        assert!(!e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert!(!e.message.contains("マウスが予定の位置から"), "{e}");
         assert_eq!(world.borrow().indicator_reads, 1, "先に人の移動を見ている");
 
         // (b) 実行の期限。検証は通る長さで、5 回目の poll で時計が進んで期限を越える
@@ -20494,7 +20498,7 @@ mod tests {
         let e = r.unwrap_err();
         assert_eq!(e.kind.exit_code(), 6, "{e}");
         assert!(e.message.contains("最大実行時間"), "{e}");
-        assert!(!e.message.contains("利用者がマウスを動かした"), "{e}");
+        assert!(!e.message.contains("マウスが予定の位置から"), "{e}");
         assert_eq!(world.borrow().indicator_reads, 1, "先に人の移動を見ている");
     }
 
@@ -20507,7 +20511,7 @@ mod tests {
             let (r, images) = exec(&world, &policy(ENABLED), &mut StopSet::new(), s);
             let e = r.unwrap_err();
             assert_eq!(e.kind.exit_code(), 6, "{e}");
-            assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+            assert!(e.message.contains("マウスが予定の位置から"), "{e}");
             assert!(images.written.is_empty(), "撮った画像を残さない");
             world.borrow().capture_calls
         };
