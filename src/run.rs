@@ -3247,7 +3247,7 @@ impl Executor<'_> {
         ctx: &Ctx<'_>,
     ) -> Result<(), AppError> {
         let read = self.check_password(
-            |me| Some(me.desktop.focused_is_password()),
+            |me| Some(me.desktop.focused_element(false).map(|r| r.password)),
             Hint::PasswordField,
             serde_json::json!({ "window": window_detail(fg) }),
             "ここから先を送らずに",

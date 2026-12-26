@@ -527,10 +527,20 @@ impl Desktop for Win32Desktop {
         win32::uia::tree(hwnd, max_depth, max_nodes).map_err(uia_error)
     }
 
-    fn focused_is_password(&self) -> Result<Option<bool>, BackendError> {
-        // uia_allowed (hwnd の門) と capture_enabled は通さない (D-090。focused_password_allowed の doc)
+    fn focused_element(
+        &self,
+        describe: bool,
+    ) -> Result<crate::elements::FocusedRead, BackendError> {
+        // IsPassword だけなら uia_allowed (hwnd の門) と capture_enabled は通さない (D-090。focused_password_allowed の
+        // doc)。種類などは、フィクスチャ専用の装置では前面がフィクスチャのときだけ読む (D-246)
         focused_password_allowed(self.fixture_hwnd, &ProcessEnv)?;
-        win32::uia::focused_is_password().map_err(uia_error)
+        let describe = describe
+            && describes_focus(
+                self.fixture_hwnd,
+                || Some(win32::window::foreground_hwnd()).filter(|h| *h != 0),
+                &ProcessEnv,
+            );
+        win32::uia::focused_element(describe).map_err(uia_error)
     }
 
     fn point_is_password(&self, p: Point) -> Result<Option<bool>, BackendError> {
@@ -586,10 +596,11 @@ pub fn focus_allowed(fixture_hwnd: Option<usize>, env: &dyn EnvLookup) -> Result
     Ok(())
 }
 
-/// フォーカスの要素が IsPassword かを読む最下層の拒否 (D-090)。開発シェルでは読まない (入力の装置
+/// フォーカスの要素を読む最下層の拒否 (D-090)。開発シェルでは読まない (入力の装置
 /// `RealSink::new` の `general_allowed` が先に断るので、開発シェルでキーが送られる経路は無く、断っても守りは外れない)。
 /// フィクスチャ専用の装置では hwnd で絞らずに読む: `GetFocusedElement` は hwnd を取らないので `uia_allowed` の
-/// hwnd の門を当てられず、読むのは真偽 1 つで窓の中身を返さない (D-054 の例外。D-090)。
+/// hwnd の門を当てられない。この門だけで読めるのは IsPassword の真偽 1 つ (D-054 の例外。D-090)。画面の情報になる
+/// 種類・名前・automation_id も読むかは、`describes_focus` が続けて決める (D-246)。
 /// 純粋な判定なので単体でテストする。
 pub fn focused_password_allowed(
     fixture_hwnd: Option<usize>,
@@ -602,6 +613,18 @@ pub fn focused_password_allowed(
         )));
     }
     Ok(())
+}
+
+/// 頼まれたフォーカスの要素の種類・名前・automation_id を読むか (D-246)。普通の装置は読む (`foreground` を呼ばない)。
+/// フィクスチャ専用の装置は、前面の窓 `foreground` に門 `uia_allowed` を当てて通るとき (前面がフィクスチャ) だけ読み、
+/// 前面を読めなければ読まない (名前は画面の情報なので、真偽 1 つだけの例外 (D-090) を広げない)
+fn describes_focus(
+    fixture_hwnd: Option<usize>,
+    foreground: impl FnOnce() -> Option<usize>,
+    env: &dyn EnvLookup,
+) -> bool {
+    fixture_hwnd.is_none()
+        || foreground().is_some_and(|fg| uia_allowed(fixture_hwnd, fg, env).is_ok())
 }
 
 /// `close` の最下層の拒否 (D-062)。開発シェルでは閉じない。フィクスチャ専用の装置はフィクスチャの hwnd だけに送る。
@@ -1614,6 +1637,23 @@ mod tests {
         ));
         assert!(focused_password_allowed(Some(0x10), &dev).is_ok());
         assert!(focused_password_allowed(None, &MapEnv::default()).is_ok());
+    }
+
+    /// フィクスチャ専用の装置では、前面がフィクスチャのときだけフォーカスの要素の種類などを読む。別の窓が前面か、前面を
+    /// 読めなければ読まない。普通の装置は前面を読まずに通す (D-246)
+    #[test]
+    fn describe_focus_limited_to_fixture_foreground() {
+        let dev = MapEnv::new(&[(ENV_DEV_FORBID, "1")]);
+        for env in [&dev, &MapEnv::default()] {
+            assert!(describes_focus(Some(0x10), || Some(0x10), env));
+            assert!(!describes_focus(Some(0x10), || Some(0xDEAD), env));
+            assert!(!describes_focus(Some(0x10), || None, env));
+        }
+        assert!(describes_focus(
+            None,
+            || panic!("普通の装置が前面を余分に読む"),
+            &MapEnv::default()
+        ));
     }
 
     /// 前面の見張りの門 (D-166): 開発シェルでは立てず、理由に変数の名前と「前面の履歴」が入る。変数が無ければ通す

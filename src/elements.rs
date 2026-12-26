@@ -778,6 +778,36 @@ pub fn short_name(name: &str) -> String {
     }
 }
 
+/// キーボードフォーカスの要素の見分け (種類、名前、automation_id。D-246)。名前は画面の情報なので、返すのは撮影の
+/// 許可があるときだけ (`Desktop::focused_element` の doc)。値 (欄の中身) は持たない
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FocusedElement {
+    #[serde(rename = "type")]
+    control_type: String,
+    name: String,
+    automation_id: String,
+}
+
+impl FocusedElement {
+    /// 名前と automation_id を `short_name` で切って作る (切る所はここだけ)
+    pub fn new(control_type: String, name: &str, automation_id: &str) -> FocusedElement {
+        FocusedElement {
+            control_type,
+            name: short_name(name),
+            automation_id: short_name(automation_id),
+        }
+    }
+}
+
+/// フォーカスの要素の 1 回の読みの結果 (D-090、D-246)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FocusedRead {
+    /// パスワードの要素 (UIA の IsPassword) か。None は読めなかった (フォーカスの要素が無い、IsPassword が読めない)
+    pub password: Option<bool>,
+    /// 種類、名前、automation_id。None は頼まなかったか読めなかった
+    pub element: Option<FocusedElement>,
+}
+
 /// 1 行 (字下げを除く): `種類[ "名前"][ @cx,cy][ clipped][ disabled]`。名前は 80 char を超えたら 79 char + `…` に
 /// 切ってから JSON の文字列として引用する。`clipped` は `render_tree` が `clip_verdict` で決めた印 (D-176)
 fn tree_line(e: &UiElement, clipped: bool) -> String {
@@ -1213,6 +1243,27 @@ mod tests {
         assert_eq!(cut.chars().count(), 80);
         assert_eq!(cut, format!("{}…", "い".repeat(79)));
         assert_eq!(short_name(""), "");
+    }
+
+    /// フォーカスの要素の名前と automation_id は `tree` と同じく 80 字を超えたら切り、JSON のキーは 3 つだけ (D-246)
+    #[test]
+    fn focused_element_cuts_long_name_and_id() {
+        let json = |name: &str, id: &str| {
+            serde_json::to_value(FocusedElement::new("edit".into(), name, id)).unwrap()
+        };
+        let (name80, id80) = ("あ".repeat(80), "a".repeat(80));
+        assert_eq!(
+            json(&name80, &id80),
+            serde_json::json!({ "type": "edit", "name": name80, "automation_id": id80 })
+        );
+        assert_eq!(
+            json(&"い".repeat(81), &"b".repeat(81)),
+            serde_json::json!({
+                "type": "edit",
+                "name": format!("{}…", "い".repeat(79)),
+                "automation_id": format!("{}…", "b".repeat(79)),
+            })
+        );
     }
 
     /// names_only の問い合わせは状態もフォーカスとパスワードも読まない。立てない問い合わせは読む (D-169)

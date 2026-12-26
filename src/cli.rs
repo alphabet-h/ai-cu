@@ -4048,7 +4048,7 @@ mod tests {
             (ENV_DEV_FLOOR, &floor_file(&dir, ENABLED)),
         ]);
         // NoDevices は呼ばれたら panic する。キーの操作 (type と key) でも装置に触れない
-        // (パスワード欄の判定 `focused_is_password` は実行器の中だけで読む。D-090)
+        // (パスワード欄の判定 `focused_element` は実行器の中だけで読む。D-090)
         let script = r#"{"version":1,"actions":[{"type":"click","x":10,"y":10},{"type":"type","text":"a"},{"type":"key","keys":"enter"}]}"#;
         let o = go(
             &["run", "--dry-run", "-"],

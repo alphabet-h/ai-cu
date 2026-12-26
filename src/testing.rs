@@ -231,14 +231,18 @@ pub struct World {
     pub ui_tree_read_at: Vec<u64>,
     /// `(n, e)`: n 回目 (0 始まり) の `ui_tree` だけ e で失敗する (読み直しの間に窓が閉じた競合を模す。D-228)
     pub ui_tree_fail_at: Option<(usize, BackendError)>,
-    /// `focused_is_password` が返すもの (D-090)。既定は `Ok(None)` (読めなかった)
+    /// `focused_element` の `password` か、読みの Err (D-090)。既定は `Ok(None)` (読めなかった)
     pub focused_password: Result<Option<bool>, BackendError>,
-    /// `focused_is_password` が呼ばれた回数 (失敗した読みも数える。D-090)
+    /// `focused_element` が呼ばれた回数 (失敗した読みも数える。D-090)
     pub focused_password_calls: usize,
-    /// Some なら `focused_is_password` を読んだときに前面をこの窓に差し替える (読む間に前面が変わるのを模す。D-090)。
+    /// `focused_element` の `element` (D-246)。`describe` が偽の読みでは返さない。既定は None (読めなかった)
+    pub focused_element: Option<crate::elements::FocusedElement>,
+    /// `focused_element` に渡された `describe` (呼ばれた順。失敗した読みも積む。D-246)
+    pub focused_describe: Vec<bool>,
+    /// Some なら `focused_element` を読んだときに前面をこの窓に差し替える (読む間に前面が変わるのを模す。D-090)。
     /// `point_is_password` を読んだときも同じく差し替える (D-149)
     pub foreground_after_password_read: Option<WindowInfo>,
-    /// Some((n, r)) なら、n 回呼ばれた後の `focused_is_password` は `focused_password` の代わりに r を返す
+    /// Some((n, r)) なら、n 回呼ばれた後の `focused_element` は `focused_password` の代わりに r を返す
     /// (途中でフォーカスがパスワード欄に移るのを模す。D-090)
     pub password_after_calls: Option<(usize, Result<Option<bool>, BackendError>)>,
     /// `point_is_password` が返すもの (D-149)。既定は `Ok(None)` (読めなかった)
@@ -520,6 +524,8 @@ impl World {
             ui_tree_fail_at: None,
             focused_password: Ok(None),
             focused_password_calls: 0,
+            focused_element: None,
+            focused_describe: Vec::new(),
             password_after_calls: None,
             foreground_after_password_read: None,
             point_password: Ok(None),
@@ -1342,18 +1348,26 @@ impl Desktop for MockDesktop {
         })
     }
 
-    fn focused_is_password(&self) -> Result<Option<bool>, BackendError> {
+    fn focused_element(
+        &self,
+        describe: bool,
+    ) -> Result<crate::elements::FocusedRead, BackendError> {
         let mut w = self.0.borrow_mut();
         let n = w.focused_password_calls;
         w.focused_password_calls += 1;
+        w.focused_describe.push(describe);
         // 読む間に前面が変わったことを模す (D-090)
         if let Some(fg) = w.foreground_after_password_read.clone() {
             w.foreground = Some(fg);
         }
-        match &w.password_after_calls {
+        let password = match &w.password_after_calls {
             Some((after, r)) if n >= *after => r.clone(),
             _ => w.focused_password.clone(),
-        }
+        }?;
+        Ok(crate::elements::FocusedRead {
+            password,
+            element: w.focused_element.clone().filter(|_| describe),
+        })
     }
 
     fn point_is_password(&self, p: Point) -> Result<Option<bool>, BackendError> {

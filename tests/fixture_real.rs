@@ -60,7 +60,7 @@ use ai_cu::win32::overlay::{
     OVERLAY_CLASS, OverlayThread, OverlayWindow, overlay_shown_for_ms, overlay_windows,
 };
 use ai_cu::win32::uia::{
-    FocusProbe, ReadProbe, UiaError, elements as uia_elements, focused_is_password, probe_elements,
+    FocusProbe, ReadProbe, UiaError, elements as uia_elements, focused_element, probe_elements,
     probe_focused_password, probe_tree,
 };
 use ai_cu::win32::{dpi, input, screen, window};
@@ -2957,7 +2957,7 @@ fn fixture_real_uia_focus_probe_stalled_before_get_focused() {
 }
 
 /// 固まった窓のパスワード欄の判定 (D-108 の (a')): 前面のフィクスチャのスレッドを 6 秒眠らせてから本番の判定
-/// (`focused_is_password`) を読み、結果と経過を `FIXTURE focus_probe a_prod=` の行に出す。断言は場の対照 (眠らせない
+/// (`focused_element`) を読み、結果と経過を `FIXTURE focus_probe a_prod=` の行に出す。断言は場の対照 (眠らせない
 /// 本番の判定が `Ok(Some(false))`)、読みの始めと終わりの両方で眠っていたこと、本番の判定が `Err(TimedOut)` で断る
 /// こと (fail-closed。ステップ 2 で足した)。入力は `activate` の前面化のクリックだけ
 #[test]
@@ -2965,7 +2965,7 @@ fn fixture_real_uia_focus_probe_stalled_before_get_focused() {
 fn fixture_real_uia_focus_check_on_stalled_fixture() {
     let f = Fixture::open("uia-focus-a-prod");
     f.activate();
-    let base = focused_is_password();
+    let base = focused_element(false).map(|r| r.password);
     println!(
         "FIXTURE focus_probe a_prod_base={}",
         focus_result_text(&base)
@@ -2974,7 +2974,7 @@ fn fixture_real_uia_focus_check_on_stalled_fixture() {
     let stalled = f.win.stall(FOCUS_STALL);
     let stalled_before = f.win.is_stalled();
     let start = Instant::now();
-    let r = focused_is_password();
+    let r = focused_element(false).map(|r| r.password);
     let ms = start.elapsed().as_millis();
     let stalled_after = f.win.is_stalled();
     let woke = wait_focus_stall_end(&f);
@@ -4804,7 +4804,7 @@ fn fixture_real_type_into_password_edit_refused_by_default_and_allowed_by_config
         1,
         "クリックの後 2 秒でパスワード欄がフォーカスを持たない: {focused:?}"
     );
-    let focus = desktop.focused_is_password();
+    let focus = desktop.focused_element(false).map(|r| r.password);
     println!("FIXTURE password focus={focus:?}");
     assert_password_refused(f.execute(type_x), "既定の設定");
     std::thread::sleep(Duration::from_millis(200));
