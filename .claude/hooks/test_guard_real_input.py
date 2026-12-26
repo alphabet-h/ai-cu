@@ -4470,5 +4470,102 @@ class SegmentMemo(unittest.TestCase):
         self.assertEqual([judge(ignored, subagent=True), judge(ignored), judge(ignored, subagent=True)], [True, False, True])
 
 
+class ScriptVariables(unittest.TestCase):
+    """値が 1 語の .py のパスだとコマンドの字面で決まる bash の変数は、python の引数の ai-cu のパスと読まない (D-241)。"""
+
+    D = "target/debug/ai-cu.exe"
+
+    def check(self, want, cases):
+        for tool, cmd in cases:
+            for env in ({}, {g.OPT_IN_ENV: "1"}):
+                with self.subTest(tool=tool, cmd=cmd, env=env):
+                    self.assertEqual(want, g.violation(cmd, environ=env, tool=tool), cmd)
+
+    def test_known_script_is_allowed(self):
+        self.check(False, [
+            ("Bash", "B=C:/t/brk.py; python $B anchor && { cargo test > x.log 2>&1; echo $?; }; python $B restore; git -C D:/x/ai-cu status --short"),
+            ("Bash", "cd D:/x/ai-cu && S=C:/t/S/ctx.py; export PYTHONIOENCODING=utf-8; python $S resize 200 150 docs/a.md | grep x"),
+            ("Bash", 'S=C:/t/c.py && python "$S" run'),
+            ("Bash", 'S="C:/t/c.py" && python $S run'),
+            ("Bash", "S='t/c.pyw'\npython -B $S click 1 2"),
+            ("Bash", "export S=t/c.py ; python $S run"),
+            ("Bash", "S=a.py; python $S run; S=b.py; python $S run; echo ${S}"),
+            ("Bash", "S=t/c.py; python d.py $S run"),  # 字面で d.py t/c.py run と書いたときと同じ
+            ("Bash", "S=t/c.py; python -S $S run"),  # オプションの -S は変数の名前と数えない
+            ("Monitor", "S=t/c.py; python $S run"),
+            # 引数の . (今のフォルダ) は、ファイルを読み込む `. ファイル` ではない
+            ("Bash", "S=c.py; python $S run; git add . && ls"),
+            ("Bash", "S=c.py; python $S run; grep -rn x . | head; find . -name y; ls . 2>&1; ls ."),
+        ])
+
+    def test_unknown_value_is_denied(self):
+        D = self.D
+        self.check(True, [("Bash", c) for c in (
+            "python $S restore",  # 文が無い
+            "S=" + D + "; python c.py $S click 1 2",
+            "S=c.py; S=" + D + "; python c.py $S click 1 2",  # どれかが .py でない
+            "s=c.py; python c.py $S click 1 2",  # bash では別の変数
+            'S="c.py ' + D + '"; python $S click 1 2',  # 引用しない参照は語に割れる
+            'S="' + D + ' c.py"; python c.py $S click 1 2',
+            "S=$X/c.py; python $S run",
+            "S=c.py$X; python $S run",
+            "S=c.py\\ " + D + "; python $S click 1 2",
+            "S=(c.py " + D + "); python $S click 1 2",
+            "S=c.py true; python c.py $S click 1 2",  # そのコマンドの環境だけを変える
+            "S=c.py python c.py $S click 1 2",
+            "S=c.py & python c.py $S click 1 2",  # サブシェルで走る
+            "S=c.py | python c.py $S click 1 2",
+            "S=c.py; S+=x; python $S run",
+            "S=c.py; read S < f; python c.py $S click 1 2",
+            "S=c.py; for S in " + D + "; do python c.py $S click 1 2; done",
+            "f() { local S=$1; python c.py $S click 1 2; }; S=c.py; f " + D,
+            "S=c.py; printf -v S %s " + D + "; python c.py $S click 1 2",
+            "S=c.py; A=S; declare $A=" + D + "; python c.py $S click 1 2",
+            "S=c.py; echo ${S:=x}; python $S run",
+            "S=c.py; . ./env.sh; python c.py $S click 1 2",  # 名前が字面に出ない書き換え
+            "S=c.py; if true; then . env.sh; fi; python c.py $S click 1 2",
+            "S=c.py; . <(cat x); python c.py $S click 1 2",
+            "S=c.py; . -- env.sh; python c.py $S click 1 2",
+            "S=c.py; bash -c '. ./env.sh; python c.py $S click 1 2'",  # 引用符の直後
+            "S=c.py; source env.sh; python c.py $S click 1 2",
+            'S=c.py; eval "$(cat x)"; python c.py $S click 1 2',
+            "S=c.py; T=x; python $T run",  # 別の変数
+            "S=c.py; python ${S} run",  # 畳んだ読みで名前が消える (範囲の外)
+            # 名前の端の読み (D-220) が引用符の対を逆に取り、python"$S" と読む (範囲の外)
+            'S="c.py"; python "$S" run',
+        )])
+
+    def test_powershell_is_not_relaxed(self):
+        D = self.D
+        self.check(True, [
+            ("PowerShell", "$S = 'c.py'; python $S run"),  # 範囲の外
+            ("PowerShell", "S=c.py; python c.py $S click 1 2"),
+            (None, "S=c.py; python c.py $S click 1 2"),
+            ("PowerShell", "$p = 'a.py'; function Go($p) { python c.py $p click 1 2 }; Go " + D),
+            ("Bash", "S=c.py; pwsh -c '$S = \"" + D + "\"; python c.py $S click 1 2'"),
+        ])
+
+    def test_later_launch_is_still_read(self):
+        # 決まった変数は読み飛ばすだけで、後ろの ai-cu のパスと決まらない変数は今までどおり読む
+        self.check(True, [
+            ("Bash", "S=c.py; python $S " + self.D + " click 1 2"),
+            ("Bash", "S=c.py; python $S $cu click 1 2"),
+            ("Bash", "S=c.py; python $S restore; " + self.D + " click 1 2"),
+            ("Bash", "S=c.py; $S click 1 2"),  # 段の頭の変数は変えない
+        ])
+
+    def test_value_does_not_outlive_one_judgement(self):
+        self.assertFalse(g.violation("S=c.py; python $S run", environ={}, tool="Bash"))
+        self.assertTrue(g.violation("python $S run", environ={}, tool="Bash"))
+
+    def test_stays_fast(self):
+        for make, n in (
+            (lambda k: "S=c.py; python " + "$S run " * k, 700),  # 同じ変数の繰り返し
+            (lambda k: "".join("S%d=c.py; " % i for i in range(k)) + "python " + " ".join("$S%d run" % i for i in range(k)), 300),
+        ):
+            with self.subTest(cmd=make(2)):
+                assert_scales_linearly(self, lambda k: self.assertFalse(g.violation(make(k), environ={}, tool="Bash")), n)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
