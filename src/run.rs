@@ -15,7 +15,7 @@ use crate::elements::{
 };
 use crate::error::{AppError, ErrorKind, reason};
 use crate::estop::{StopReason, StopSet};
-use crate::geometry::{Point, Rect, bounding, visible_parts};
+use crate::geometry::{Point, Rect, bounding, offset_length, visible_parts};
 use crate::hint::{Hint, Surface, hint};
 use crate::plan::{
     CLIPBOARD_OPEN_MS, CLOSE_AFTER_OWN_INPUT_MS, CLOSE_SETTLE_MS, FOCUS_SETTLE_MS,
@@ -1658,6 +1658,11 @@ struct State {
     /// 直前に自分が送った移動の始点と終点 (この線分から離れたら、利用者が動かしたとみなす)
     prev: Option<Point>,
     expected: Option<Point>,
+    /// 束の頭でカーソルを戻して打ち消した、人の動きの足し込み (向きつき。D-240)。人のマウスの見張りは
+    /// 「読んだカーソル + これ」で距離を測る。計画にある移動を送るか、見張りの基準を置き直すと 0 に戻る
+    nudge: (i32, i32),
+    /// `check_user_mouse` が最後に求めた、線分からの向きつきのずれ (px に丸めた値。`nudge` を含む。D-240)
+    stray: (i32, i32),
     /// この実行で移動 (MoveTo) を含む束を送ったか。送った後のずれだけをカーソルの動く範囲への寄せと読む (D-151)
     sent_move: bool,
     /// この実行で最後に入力の束を送り終えた (`send` が Ok の直後の) 時計の時刻 (D-172)。後始末の束では更新しない。
@@ -1828,7 +1833,31 @@ fn hold_click_shape(steps: &[Step]) -> bool {
         && held_after(&held, release).is_empty()
 }
 
+/// 移動を含まないマウスの束を送る前に、カーソルを戻す点 (D-240)。ボタンとホイールは実際のカーソルの位置に
+/// 届くので、ガードが判定した点 (束の最初の点) へ戻してから送る。点の無い束 (座標を省いた `scroll`) と、
+/// 移動を含む束、キーの束は None
+fn anchor_point(target: &Target, events: &[InputEvent]) -> Option<Point> {
+    let Target::Mouse { points } = target else {
+        return None;
+    };
+    if events
+        .iter()
+        .any(|e| matches!(e, InputEvent::MoveTo { .. }))
+    {
+        return None;
+    }
+    points.first().copied()
+}
+
 impl State {
+    /// 人のマウスの見張りの基準を `at` に置き直す (None なら外す)。戻しの足し込みも 0 に戻す (D-240)
+    fn watch_from(&mut self, at: Option<Point>) {
+        self.prev = at;
+        self.expected = at;
+        self.nudge = (0, 0);
+        self.stray = (0, 0);
+    }
+
     /// close と resize の無操作の判定で、自分の入力の後とみなす起点 (D-172)。同じ実行か、MCP では持ち越した前の
     /// 呼び出しの時刻 (D-186)。人の入力を見た実行では None
     fn own_input_exemption(&self) -> Option<u64> {
@@ -1846,6 +1875,7 @@ impl State {
                 InputEvent::MoveTo { x, y } => {
                     self.prev = self.expected;
                     self.expected = Some(Point::new(x, y));
+                    self.nudge = (0, 0);
                     self.sent_move = true;
                 }
                 InputEvent::Button { .. } => {}
@@ -2419,8 +2449,7 @@ impl Executor<'_> {
         }
         match self.desktop.cursor_pos() {
             Ok(cursor) => {
-                state.prev = Some(cursor);
-                state.expected = Some(cursor);
+                state.watch_from(Some(cursor));
             }
             // close、resize、minimize、clipboard、wait、wait_for だけの操作列は、入力デスクトップが使えない (ロック中) ときもマウスの監視なしで進む。
             // 読めるようになったら check_stop が監視を始める (D-066、D-068)
@@ -2738,12 +2767,27 @@ impl Executor<'_> {
                             self.check_password_point(c, target, events, mid_drag, state, ctx)
                                 .map_err(|e| e.at(i))?;
                         }
+                        // 移動を含まないマウスの束は、判定した点へ戻す移動を頭に足して 1 回で送る (D-240)。
+                        // ガードと UIA の読みの間の大きな動きを打ち消さないよう、戻す前に人のマウスをもう一度見る
+                        let anchor = anchor_point(target, events);
+                        let anchored: Vec<InputEvent>;
+                        let sending: &[InputEvent] = match anchor {
+                            Some(p) => {
+                                self.check_user_mouse(state, ctx.surface, MouseMove::Stop)
+                                    .map_err(|e| e.at(i))?;
+                                anchored = std::iter::once(InputEvent::move_to(p))
+                                    .chain(events.iter().copied())
+                                    .collect();
+                                &anchored
+                            }
+                            None => events,
+                        };
                         // 送る直前 (UIA の読みの後) に、前の束 (か実行の始まり) からの人の入力を見る (D-172)
                         self.note_human_input_before_batch(state);
-                        if let Err(e) = self.sink.send(events) {
+                        if let Err(e) = self.sink.send(sending) {
                             if matches!(e, BackendError::Os(_)) {
                                 // OS の呼び出しで失敗したときは、一部が挿入された可能性がある
-                                state.record_failed(events);
+                                state.record_failed(sending);
                                 ctx.partial = true;
                             }
                             return Err(backend_error(e).at(i));
@@ -2759,7 +2803,11 @@ impl Executor<'_> {
                         state.sent_own_batch = true;
                         ctx.partial = true;
                         ctx.batches_sent += 1;
-                        state.apply(events);
+                        state.apply(sending);
+                        if anchor.is_some() {
+                            // 戻す前のずれを足し込む (前の足し込みを含む値なので、足さずに置き換える。D-240)
+                            state.nudge = state.stray;
+                        }
                         // 押したままの間の届く先 (D-189): キーの束 (前面を確かめた束) で押したままが残れば、その
                         // 前面の pid を控える。押したままが無くなれば外す
                         if state.held_keys.is_empty() {
@@ -2990,7 +3038,10 @@ impl Executor<'_> {
     /// 人の操作ではなく範囲への寄せとして 6 `cursor_clipped` にする (D-151)。ただし読んだカーソルが、予定の点を
     /// 範囲の中へ丸めた点 (OS が寄せる先) から閾値以内にあるときに限る (範囲が掛かったのと同じ頃に人が範囲の中の
     /// 別の所へ動かしたなら人の操作)。範囲が読めないか絞られていなければ今どおり人の操作の 6。
-    /// 閾値の内のずれと、移動を送る前 (予告の間、待ちだけの経路) は範囲を読まない
+    /// 閾値の内のずれと、移動を送る前 (予告の間、待ちだけの経路) は範囲を読まない。
+    /// 移動を含まないマウスの束の頭でカーソルを戻した分 (`State::nudge`) は、読んだ点に足して測る (D-240。戻すたびに
+    /// 人の動きが 0 に戻らないように)。`distance_px` もその合計。求めたずれは `State::stray` に残し、送れた束が次の
+    /// 足し込みにする。到着と範囲への寄せの判定は、読んだ点のまま
     fn check_user_mouse(
         &mut self,
         state: &mut State,
@@ -3002,8 +3053,7 @@ impl Executor<'_> {
         if state.prev.is_none() && state.expected.is_none() {
             match self.desktop.cursor_pos() {
                 Ok(p) => {
-                    state.prev = Some(p);
-                    state.expected = Some(p);
+                    state.watch_from(Some(p));
                 }
                 Err(BackendError::DesktopUnavailable(_)) => {}
                 Err(e) => return Err(backend_error(e)),
@@ -3012,15 +3062,22 @@ impl Executor<'_> {
         }
         if let (Some(prev), Some(expected)) = (state.prev, state.expected) {
             let actual = self.desktop.cursor_pos().map_err(backend_error)?;
-            let d = actual.distance_to_segment(prev, expected);
+            // 束の頭で戻した分を足した点で測る (D-240)。足し込みが無ければ読んだ点のまま
+            let watched = Point::new(
+                actual.x.saturating_add(state.nudge.0),
+                actual.y.saturating_add(state.nudge.1),
+            );
+            // ずれは 1 回だけ求め、足し込む量と判定の距離の両方に使う
+            let offset = watched.offset_from_segment(prev, expected);
+            state.stray = (offset.0.round() as i32, offset.1.round() as i32);
+            let d = offset_length(offset);
             let threshold = f64::from(self.policy.mouse_threshold_px());
             if d > threshold {
                 if on_move == MouseMove::Rebase
                     || (state.mouse_stop_needs_frame && self.indicator.shown_for_ms().is_none())
                 {
                     // 予告の間 (D-184) と、枠の見えていない待ちだけの実行 (D-233): 止めずに、読んだ点から監視し直す
-                    state.prev = Some(actual);
-                    state.expected = Some(actual);
+                    state.watch_from(Some(actual));
                     return Ok(true);
                 }
                 // 停止の状況: 読んだカーソルと、直前の移動の線分 (D-065)。cursor_clipped の 6 も同じ形に clip を足す
@@ -3050,9 +3107,11 @@ impl Executor<'_> {
                     .with_detail(detail)
                     .with_hint(hint(Hint::CursorClipped, surface)));
                 }
-                return Err(
-                    Self::stopped(StopReason::UserMouse { distance_px: d }).with_detail(detail)
-                );
+                return Err(Self::stopped(StopReason::UserMouse {
+                    distance_px: d,
+                    anchored: state.nudge != (0, 0),
+                })
+                .with_detail(detail));
             }
             // 到着したら線分を終点に縮める。以後は終点からの距離で見る (長い移動を戻る操作を見逃さない)
             if actual.distance_to_segment(expected, expected) <= 2.0 {
@@ -4523,8 +4582,7 @@ impl Executor<'_> {
     ) -> Result<(), AppError> {
         let r = self.wait_for_loop(i, spec, state, ctx);
         if spec.foreground {
-            state.prev = None;
-            state.expected = None;
+            state.watch_from(None);
         }
         r
     }
@@ -11037,7 +11095,11 @@ mod tests {
             "{h}"
         );
         let w = world.borrow();
-        assert!(w.sent.iter().any(|b| is_button(b, true)), "{:?}", w.sent);
+        assert!(
+            w.sent.contains(&anchored_left(300, 300, true)),
+            "{:?}",
+            w.sent
+        );
         // ドラッグの間隔 (40 ms) の分だけ進み、猶予の分は延びない (時計の断言を message より先に置く)
         assert!(
             w.now_ms - base < OCCLUDED_GRACE_MS,
@@ -13830,6 +13892,17 @@ mod tests {
         matches!(events, [InputEvent::Button { down: d, .. }] if *d == down)
     }
 
+    /// 実行器が `(x, y)` へ戻してから送る、左ボタン 1 つの束 (D-240)
+    fn anchored_left(x: i32, y: i32, down: bool) -> Vec<InputEvent> {
+        vec![
+            InputEvent::MoveTo { x, y },
+            InputEvent::Button {
+                button: Button::Left,
+                down,
+            },
+        ]
+    }
+
     #[test]
     fn drag_refused_midway_says_partial_and_how_to_rebuild() {
         let world = drag_world(chrome());
@@ -13861,7 +13934,7 @@ mod tests {
             w.sent
         );
         assert!(
-            w.sent.iter().any(|b| is_button(b, true)),
+            w.sent.contains(&anchored_left(10, 10, true)),
             "押してある: {:?}",
             w.sent
         );
@@ -13914,11 +13987,7 @@ mod tests {
         assert!(h.ends_with(hint(Hint::MouseGuard, Surface::Cli)), "{h}");
         let w = world.borrow();
         assert_eq!(w.sent.len(), 1, "始点への移動だけ: {:?}", w.sent);
-        assert!(
-            !w.sent.iter().any(|b| is_button(b, true)),
-            "押していない: {:?}",
-            w.sent
-        );
+        assert!(!sent_button_down(&w), "押していない: {:?}", w.sent);
     }
 
     /// 途中の点の下がホストの窓なら、個々の hint (focus の案内) でなくドラッグの途中の文を呼ばれ方で出す
@@ -14068,7 +14137,11 @@ mod tests {
             "断った点は送らない: {:?}",
             w.sent
         );
-        assert!(w.sent.iter().any(|b| is_button(b, true)), "{:?}", w.sent);
+        assert!(
+            w.sent.contains(&anchored_left(10, 10, true)),
+            "{:?}",
+            w.sent
+        );
         assert!(
             is_button(w.sent.last().unwrap(), false),
             "押したボタンは離す: {:?}",
@@ -14168,7 +14241,11 @@ mod tests {
         );
         let w = world.borrow();
         assert_eq!(w.point_password_calls, 0);
-        assert!(w.sent.iter().any(|b| is_button(b, true)), "{:?}", w.sent);
+        assert!(
+            w.sent.contains(&anchored_left(10, 10, true)),
+            "{:?}",
+            w.sent
+        );
         assert!(is_button(w.sent.last().unwrap(), false), "{:?}", w.sent);
     }
 
@@ -14196,7 +14273,11 @@ mod tests {
         );
         let w = world.borrow();
         assert_eq!(w.point_password_calls, 0);
-        assert!(w.sent.iter().any(|b| is_button(b, true)), "{:?}", w.sent);
+        assert!(
+            w.sent.contains(&anchored_left(10, 10, true)),
+            "{:?}",
+            w.sent
+        );
         assert!(is_button(w.sent.last().unwrap(), false), "{:?}", w.sent);
     }
 
@@ -15031,7 +15112,7 @@ mod tests {
             w.sent,
             vec![
                 vec![InputEvent::MoveTo { x: 10, y: 10 }, left(true)],
-                vec![left(false)],
+                vec![InputEvent::MoveTo { x: 10, y: 10 }, left(false)],
             ]
         );
         assert!(
@@ -15273,7 +15354,7 @@ mod tests {
             w.sent,
             vec![
                 vec![InputEvent::MoveTo { x: 10, y: 10 }, left(true)],
-                vec![left(false)],
+                vec![InputEvent::MoveTo { x: 10, y: 10 }, left(false)],
             ]
         );
     }
@@ -15707,7 +15788,11 @@ mod tests {
         );
         let w = world.borrow();
         assert_eq!(w.point_password_calls, 0);
-        assert!(w.sent.iter().any(|b| is_button(b, true)), "{:?}", w.sent);
+        assert!(
+            w.sent.contains(&anchored_left(10, 10, true)),
+            "{:?}",
+            w.sent
+        );
         assert!(is_button(w.sent.last().unwrap(), false), "{:?}", w.sent);
     }
 
@@ -22110,7 +22195,11 @@ mod tests {
             "{:?}",
             w.sent
         );
-        assert!(w.sent.iter().any(|b| is_button(b, true)), "{:?}", w.sent);
+        assert!(
+            w.sent.contains(&anchored_left(10, 10, true)),
+            "{:?}",
+            w.sent
+        );
         assert!(is_button(w.sent.last().unwrap(), false), "{:?}", w.sent);
     }
 
@@ -22164,12 +22253,12 @@ mod tests {
         assert_eq!(r.unwrap().executed, 1);
         let w = world.borrow();
         assert_eq!(w.sent.len(), 8, "{:?}", w.sent);
-        assert!(is_button(&w.sent[1], true), "{:?}", w.sent);
+        assert_eq!(w.sent[1], anchored_left(10, 10, true));
         for b in &w.sent[2..6] {
             assert!(matches!(b[..], [InputEvent::MoveTo { .. }]), "{:?}", w.sent);
         }
         assert_eq!(w.sent[6], [esc_event(true), esc_event(false)]);
-        assert!(is_button(&w.sent[7], false), "{:?}", w.sent);
+        assert_eq!(w.sent[7], anchored_left(200, 10, false));
         assert!(w.sent_at_ms[6] - w.sent_at_ms[5] >= 50);
         assert!(w.sent_at_ms[7] - w.sent_at_ms[6] >= 50);
     }
@@ -22321,5 +22410,353 @@ mod tests {
             }
             assert_eq!(of(ErrorKind::Stopped, true, &Target::Keyboard), "元の文");
         }
+    }
+
+    // --- 移動を含まないマウスの束の戻しと、戻した分の足し込み (D-240) ---
+
+    const SCROLL_AT: Point = Point::new(300, 300);
+
+    /// `at` での、下へ `n` ノッチの scroll
+    fn scroll_down(at: Point, n: u32) -> String {
+        format!(
+            r#"{{"type":"scroll","x":{},"y":{},"clicks":{n}}}"#,
+            at.x, at.y
+        )
+    }
+
+    /// `at` から x へ `dx` ずれた点
+    fn right_of(at: Point, dx: i32) -> Point {
+        Point::new(at.x + dx, at.y)
+    }
+
+    /// 1 ノッチの束 (戻しの移動つき)。向きは計画から取る
+    fn notch_at(at: Point) -> Vec<InputEvent> {
+        let plan = plan_of(&scroll_down(at, 1));
+        let [Step::Batch { events, .. }] = &plan[..] else {
+            panic!("{plan:?}");
+        };
+        assert!(
+            matches!(events[..], [InputEvent::MoveTo { x, y }, InputEvent::Wheel { .. }]
+                if (x, y) == (at.x, at.y)),
+            "{events:?}"
+        );
+        events.clone()
+    }
+
+    /// 計画の束 (戻しの無い列)
+    fn planned_batches(action: &str) -> Vec<Vec<InputEvent>> {
+        plan_of(action)
+            .into_iter()
+            .filter_map(|s| match s {
+                Step::Batch { events, .. } => Some(events),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `events` の頭に `at` への移動を足した列
+    fn anchored(at: Point, events: &[InputEvent]) -> Vec<InputEvent> {
+        std::iter::once(InputEvent::move_to(at))
+            .chain(events.iter().copied())
+            .collect()
+    }
+
+    fn run_enabled(
+        w: World,
+        stops: &mut StopSet,
+        actions: &str,
+    ) -> (Result<RunReport, AppError>, Rc<RefCell<World>>) {
+        let world = w.shared();
+        let (r, _) = exec(&world, &policy(ENABLED), stops, &script(actions));
+        (r, world)
+    }
+
+    /// scroll の 2 ノッチ目以降も、判定した点への移動を頭に足した 1 つの束で送る
+    #[test]
+    fn anchor_scroll_returns_to_point_on_every_notch() {
+        let mut w = World::new();
+        w.user_moves.push((0, right_of(SCROLL_AT, 10)));
+        let (r, world) = run_enabled(w, &mut StopSet::new(), &scroll_down(SCROLL_AT, 3));
+        assert_eq!(r.unwrap().executed, 1);
+        assert_eq!(world.borrow().sent, vec![notch_at(SCROLL_AT); 3]);
+    }
+
+    /// drag の押下は始点へ、離しは終点へ戻してから送る。ほかの束は計画のまま
+    #[test]
+    fn anchor_drag_press_and_release_return_to_their_points() {
+        let mut w = World::new();
+        // 始点への移動 (0) の後と、最後の補間の移動 (5) の後に、人が少し動かす
+        w.user_moves.push((0, Point::new(20, 10)));
+        w.user_moves.push((5, Point::new(210, 10)));
+        let (r, world) = run_enabled(w, &mut StopSet::new(), DRAG_4);
+        assert_eq!(r.unwrap().executed, 1);
+        let mut want = planned_batches(DRAG_4);
+        assert_eq!(want.len(), 7, "{want:?}");
+        assert!(is_button(&want[1], true) && is_button(&want[6], false));
+        want[1] = anchored(Point::new(10, 10), &want[1]);
+        want[6] = anchored(Point::new(200, 10), &want[6]);
+        assert_eq!(world.borrow().sent, want);
+    }
+
+    /// 保つ click の離しも押した点へ戻してから送る。修飾つきでも、後ろは計画の列のまま
+    #[test]
+    fn anchor_hold_click_release_returns_to_point() {
+        for modifiers in ["", r#","modifiers":["ctrl","shift"]"#] {
+            let action = hold_click("left", modifiers);
+            let mut w = World::new();
+            w.user_moves.push((0, Point::new(25, 10)));
+            let (r, world) = run_enabled(w, &mut StopSet::new(), &action);
+            assert_eq!(r.unwrap().executed, 1, "{action}");
+            let mut want = planned_batches(&action);
+            assert_eq!(want.len(), 2, "{want:?}");
+            want[1] = anchored(Point::new(10, 10), &want[1]);
+            assert_eq!(world.borrow().sent, want, "{action}");
+        }
+    }
+
+    /// 座標を省いた scroll は「今のカーソルの位置」への指定なので、戻さない
+    #[test]
+    fn anchor_not_added_to_scroll_without_point() {
+        let mut w = World::new();
+        w.user_moves.push((0, Point::new(110, 100)));
+        let action = r#"{"type":"scroll","clicks":3}"#;
+        let (r, world) = run_enabled(w, &mut StopSet::new(), action);
+        assert_eq!(r.unwrap().executed, 1);
+        let w = world.borrow();
+        assert_eq!(w.sent, planned_batches(action));
+        assert_eq!(w.sent.len(), 3);
+        assert!(
+            !w.all_events()
+                .iter()
+                .any(|e| matches!(e, InputEvent::MoveTo { .. })),
+            "{:?}",
+            w.sent
+        );
+        assert_eq!(w.cursor, Point::new(110, 100));
+    }
+
+    /// 戻すたびに人の動きが 0 に戻らない: 束ごとに 20 px なら、3 束の後に合計 60 px で 6
+    #[test]
+    fn anchor_nudges_add_up_to_user_mouse_stop() {
+        let mut w = World::new();
+        for n in 0..10 {
+            w.user_moves.push((n, right_of(SCROLL_AT, 20)));
+        }
+        let (r, world) = run_enabled(w, &mut StopSet::new(), &scroll_down(SCROLL_AT, 10));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(e.reason, None);
+        assert!(e.stopped_by_user());
+        assert_eq!(world.borrow().sent.len(), 3, "{:?}", world.borrow().sent);
+        let d = detail(&e);
+        assert_eq!(d["distance_px"], 60, "{d}");
+        assert_eq!(d["cursor"], serde_json::json!({"x": 320, "y": 300}));
+        assert_eq!(d["expected"], serde_json::json!({"x": 300, "y": 300}));
+        assert!(e.message.contains("戻した分を含む"), "{}", e.message);
+    }
+
+    /// 足し込みは向きつき: 行って戻る小さな揺れでは止まらない
+    #[test]
+    fn anchor_nudges_in_opposite_directions_cancel() {
+        let mut w = World::new();
+        for n in 0..10usize {
+            let dx = if n % 2 == 0 { 20 } else { -20 };
+            w.user_moves.push((n, right_of(SCROLL_AT, dx)));
+        }
+        let (r, world) = run_enabled(w, &mut StopSet::new(), &scroll_down(SCROLL_AT, 10));
+        assert_eq!(r.unwrap().executed, 1);
+        assert_eq!(world.borrow().sent.len(), 10);
+    }
+
+    /// 計画にある移動を送ったら、足し込みは 0 から数え直す
+    #[test]
+    fn anchor_nudge_is_cleared_by_planned_move() {
+        let mut w = World::new();
+        // 束 0〜2 が scroll (足し込みは 40)、束 3 が move
+        w.user_moves.push((0, right_of(SCROLL_AT, 20)));
+        w.user_moves.push((1, right_of(SCROLL_AT, 20)));
+        w.user_moves.push((3, Point::new(640, 300)));
+        let (r, world) = run_enabled(
+            w,
+            &mut StopSet::new(),
+            &format!(
+                r#"{},{{"type":"move","x":600,"y":300}},{{"type":"wait","ms":100}}"#,
+                scroll_down(SCROLL_AT, 3)
+            ),
+        );
+        assert_eq!(r.unwrap_or_else(|e| panic!("{e}")).executed, 3);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 4);
+        assert_eq!(w.cursor, Point::new(640, 300), "move の後に人が動かした");
+    }
+
+    /// ループの頭の確認の後、送る直前の読みで閾値を超えていれば、戻して打ち消さずに 6
+    #[test]
+    fn anchor_checks_user_mouse_again_right_before_sending() {
+        let mut w = World::new();
+        // 読み: 0 開始、1 束 0 の前、2 待ちの前、3 待ちの後、4 束 1 の前 (ループの頭)、5 束 1 を送る直前
+        w.cursor_moves_after_reads = vec![(5, Point::new(1500, 900))];
+        let (r, world) = run_enabled(w, &mut StopSet::new(), &scroll_down(SCROLL_AT, 2));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(e.reason, None);
+        assert_eq!(e.action_index, Some(0));
+        assert!(!e.message.contains("戻した分"), "{}", e.message);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 1, "{:?}", w.sent);
+        assert_eq!(w.cursor_reads, 6);
+    }
+
+    /// 足し込みは、scroll の後の待ちの間の見張りにも効く
+    #[test]
+    fn anchor_nudge_counts_during_following_wait() {
+        let mut w = World::new();
+        w.user_moves.push((0, right_of(SCROLL_AT, 30)));
+        let world = w.shared();
+        let mut stops = StopSet::new();
+        // 確認: 1 束 0、2 と 3 ノッチの間の待ち、4 束 1、5 wait の頭、6 wait の 50 ms 後
+        stops.push(Box::new(UserMovesAtPoll {
+            world: world.clone(),
+            at: 6,
+            to: right_of(SCROLL_AT, 30),
+            polls: 0,
+        }));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut stops,
+            &script(&format!(
+                r#"{},{{"type":"wait","ms":200}}"#,
+                scroll_down(SCROLL_AT, 2)
+            )),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(e.action_index, Some(1), "{e}");
+        assert_eq!(detail(&e)["distance_px"], 60);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2);
+        assert_eq!(w.now_ms - w.sent_at_ms[1], 50, "wait の間に止まった");
+    }
+
+    /// 自分の移動の線分の途中を読んだだけなら、人の動きに数えない (遠い点でも、閾値の内の短い移動でも)
+    #[test]
+    fn anchor_midway_of_own_move_is_not_a_nudge() {
+        // モックの始めのカーソルは (100, 100)
+        let mut w = World::new();
+        w.user_moves.push((0, Point::new(500, 100)));
+        let (r, world) = run_enabled(
+            w,
+            &mut StopSet::new(),
+            &scroll_down(Point::new(1000, 100), 3),
+        );
+        assert_eq!(r.unwrap_or_else(|e| panic!("{e}")).executed, 1);
+        assert_eq!(
+            world.borrow().sent,
+            vec![notch_at(Point::new(1000, 100)); 3]
+        );
+
+        // 45 px の移動の始点をまだ読み、続けて人が同じ向きに 6 px 動かす (終点から測れば合計 51 px)
+        let near = Point::new(145, 100);
+        let mut w = World::new();
+        w.user_moves.push((0, Point::new(100, 100)));
+        w.user_moves.push((1, right_of(near, -6)));
+        let (r, world) = run_enabled(w, &mut StopSet::new(), &scroll_down(near, 3));
+        assert_eq!(r.unwrap_or_else(|e| panic!("{e}")).executed, 1);
+        assert_eq!(world.borrow().sent, vec![notch_at(near); 3]);
+    }
+
+    /// 前面の待ちで見張りの基準を外したら、足し込みも 0 に戻る
+    #[test]
+    fn anchor_nudge_is_cleared_by_foreground_wait() {
+        let mut w = wait_world();
+        w.foreground = Some(notepad_front());
+        w.user_moves.push((0, right_of(SCROLL_AT, 40)));
+        let world = w.shared();
+        let mut stops = StopSet::new();
+        // 確認: 1〜4 scroll、5 wait_for の頭、6 wait の頭 (見張りの始め直し)、7〜10 wait の途中
+        stops.push(Box::new(UserMovesAtPoll {
+            world: world.clone(),
+            at: 8,
+            to: right_of(SCROLL_AT, 20),
+            polls: 0,
+        }));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut stops,
+            &script(&format!(
+                r#"{},{},{{"type":"wait","ms":200}}"#,
+                scroll_down(SCROLL_AT, 2),
+                fg_wait(1000)
+            )),
+        );
+        assert_eq!(r.unwrap_or_else(|e| panic!("{e}")).executed, 3);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2);
+        assert_eq!(w.cursor, right_of(SCROLL_AT, 20), "wait の間に人が動かした");
+    }
+
+    /// 戻しつきの離しの束が OS の失敗になっても、後始末は点へ戻してから離す。
+    /// 失敗の記録は戻しを含む列で行うので、見張りの線分は戻した点に縮み、後始末の後に人が始めの点 (押す前の移動の
+    /// 始点) へ動かせば、失敗の撮影は 6 で断る
+    #[test]
+    fn anchor_failed_release_still_returns_to_point_and_releases() {
+        let p = Point::new(10, 10);
+        let up = InputEvent::Button {
+            button: Button::Left,
+            down: false,
+        };
+        let mut w = on_error_world();
+        let start = w.cursor;
+        assert!(start.distance_to_segment(p, p) > 50.0, "{start:?}");
+        // 送れた束: 0 押下、1 後始末の戻し、2 後始末の離し
+        w.user_moves.push((0, right_of(p, 30)));
+        w.user_moves.push((2, start));
+        let world = w.shared();
+        let policy = policy(ENABLED);
+        let mut sink = FailOnce {
+            world: world.clone(),
+            fail_at: 2,
+            calls: 0,
+        };
+        let r = Executor {
+            policy: &policy,
+            sink: &mut sink,
+            desktop: &MockDesktop(world.clone()),
+            clock: &mut MockClock(world.clone()),
+            stops: &mut StopSet::new(),
+            images: &mut MemoryImages::default(),
+            indicator: &mut MockIndicator(world.clone()),
+            input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
+        }
+        .execute(&script_on_error(&hold_click("left", ""), ERR_NOTEPAD));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::OsError, "{e}");
+        assert_eq!(progress(&e)["partial"], true);
+        assert_eq!(
+            world.borrow().sent[1..],
+            [vec![InputEvent::move_to(p)], vec![up]]
+        );
+
+        let json = e.to_json();
+        assert_eq!(json["error_shot"]["ok"], false, "{json}");
+        assert_eq!(json["error_shot"]["exit_code"], 6, "{json}");
+    }
+
+    /// 戻す点を持つのは、移動を含まず、点のあるマウスの束だけ
+    #[test]
+    fn anchor_point_only_for_mouse_batches_without_move() {
+        let p = Point::new(10, 20);
+        let up = InputEvent::Button {
+            button: Button::Left,
+            down: false,
+        };
+        let at = Target::Mouse { points: vec![p] };
+        assert_eq!(anchor_point(&at, &[up]), Some(p));
+        assert_eq!(anchor_point(&at, &[InputEvent::move_to(p), up]), None);
+        assert_eq!(anchor_point(&Target::Mouse { points: vec![] }, &[up]), None);
+        assert_eq!(anchor_point(&Target::Keyboard, &[esc_event(true)]), None);
     }
 }

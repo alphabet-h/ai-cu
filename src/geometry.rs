@@ -16,8 +16,8 @@ impl Point {
         Self { x, y }
     }
 
-    /// 線分 a-b からこの点までの距離 (ピクセル)。停止要因の「実ユーザーのマウス移動」の判定に使う。
-    pub fn distance_to_segment(self, a: Point, b: Point) -> f64 {
+    /// 線分 a-b の最も近い点からこの点への、向きつきのずれ (x、y。ピクセル)。線分の上なら 0
+    pub fn offset_from_segment(self, a: Point, b: Point) -> (f64, f64) {
         let (px, py) = (f64::from(self.x), f64::from(self.y));
         let (ax, ay) = (f64::from(a.x), f64::from(a.y));
         let (bx, by) = (f64::from(b.x), f64::from(b.y));
@@ -29,8 +29,18 @@ impl Point {
             (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
         };
         let (cx, cy) = (ax + t * dx, ay + t * dy);
-        ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+        (px - cx, py - cy)
     }
+
+    /// 線分 a-b からこの点までの距離 (ピクセル)。停止要因の「実ユーザーのマウス移動」の判定に使う。
+    pub fn distance_to_segment(self, a: Point, b: Point) -> f64 {
+        offset_length(self.offset_from_segment(a, b))
+    }
+}
+
+/// 向きつきのずれ (`Point::offset_from_segment`) の長さ (ピクセル)
+pub fn offset_length((dx, dy): (f64, f64)) -> f64 {
+    (dx.powi(2) + dy.powi(2)).sqrt()
 }
 
 /// 左上と幅・高さで表す矩形。右端と下端は含まない (`x <= px < x + w`)。
@@ -339,5 +349,8 @@ mod tests {
         assert_eq!(Point::new(5, 3).distance_to_segment(a, b), 3.0);
         assert_eq!(Point::new(13, 4).distance_to_segment(a, b), 5.0);
         assert_eq!(Point::new(3, 4).distance_to_segment(a, a), 5.0);
+        assert_eq!(Point::new(5, -3).offset_from_segment(a, b), (0.0, -3.0));
+        assert_eq!(Point::new(-2, 4).offset_from_segment(a, b), (-2.0, 4.0));
+        assert_eq!(Point::new(5, 0).offset_from_segment(a, b), (0.0, 0.0));
     }
 }

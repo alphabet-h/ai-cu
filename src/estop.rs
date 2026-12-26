@@ -12,8 +12,8 @@ pub enum StopReason {
     Sentinel { path: String },
     /// 最大実行時間を超えた
     Deadline { limit_ms: u64 },
-    /// 利用者がマウスを動かした
-    UserMouse { distance_px: f64 },
+    /// 利用者がマウスを動かした。`anchored` は、距離に束の頭でカーソルを戻した分を含むか (D-240)
+    UserMouse { distance_px: f64, anchored: bool },
     /// その他の停止要因 (テストや将来の拡張)
     External { message: String },
 }
@@ -23,10 +23,18 @@ impl std::fmt::Display for StopReason {
         match self {
             StopReason::Sentinel { path } => write!(f, "停止の目印のファイルが現れた: {path}"),
             StopReason::Deadline { limit_ms } => write!(f, "最大実行時間 {limit_ms} ms を超えた"),
-            StopReason::UserMouse { distance_px } => {
+            StopReason::UserMouse {
+                distance_px,
+                anchored,
+            } => {
+                let note = if *anchored {
+                    "。束の頭で戻した分を含む"
+                } else {
+                    ""
+                };
                 write!(
                     f,
-                    "利用者がマウスを動かした (予定の位置から {distance_px:.0} px)"
+                    "利用者がマウスを動かした (予定の位置から {distance_px:.0} px{note})"
                 )
             }
             StopReason::External { message } => write!(f, "停止: {message}"),
@@ -105,6 +113,26 @@ mod tests {
         assert_eq!(s.poll(), None);
         std::fs::write(&f, b"").unwrap();
         assert!(matches!(s.poll(), Some(StopReason::Sentinel { .. })));
+    }
+
+    /// 戻した分を含まない停止の文は変えない (D-240)
+    #[test]
+    fn estop_user_mouse_text_notes_anchored_part_only_when_present() {
+        let text = |anchored| {
+            StopReason::UserMouse {
+                distance_px: 60.4,
+                anchored,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            text(false),
+            "利用者がマウスを動かした (予定の位置から 60 px)"
+        );
+        assert_eq!(
+            text(true),
+            "利用者がマウスを動かした (予定の位置から 60 px。束の頭で戻した分を含む)"
+        );
     }
 
     #[test]
