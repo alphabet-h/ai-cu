@@ -2600,12 +2600,20 @@ fn raw_summary(a: &Action) -> String {
             line
         }
         Action::Drag {
-            from, to, button, ..
+            from,
+            to,
+            button,
+            keys_before_release,
+            ..
         } => {
             let mut line = format!("{kind} ({}, {}) → ({}, {})", from.x, from.y, to.x, to.y);
             // 左以外のボタンだけ添える (D-213)
             if *button != Button::Left {
                 line.push_str(&format!(" {button:?}").to_lowercase());
+            }
+            // 離す直前に送るキー。失敗した操作の表示からも落とさない (D-239)
+            if let Some(keys) = keys_before_release {
+                line.push_str(&format!(" keys={keys}"));
             }
             line
         }
@@ -6929,6 +6937,27 @@ mod tests {
                 "[6] screenshot app.exe \"メモ\" → a.png",
             ]
         );
+    }
+
+    /// drag の離す直前のキーは、送る前に人が見る要約に出す。無ければ今の文字列のまま (D-239)
+    #[test]
+    fn tui_action_summary_shows_drag_keys() {
+        let line = |rest: &str| {
+            let s = Script::from_json(&format!(
+                r#"{{"version":1,"actions":[{{"type":"drag","from":{{"x":1,"y":2}},"to":{{"x":3,"y":4}}{rest}}}]}}"#
+            ))
+            .unwrap();
+            action_summary(&s.actions[0])
+        };
+        assert_eq!(
+            line(r#","keys_before_release":"esc""#),
+            "drag (1, 2) → (3, 4) keys=esc"
+        );
+        assert_eq!(
+            line(r#","button":"right","keys_before_release":"esc""#),
+            "drag (1, 2) → (3, 4) right keys=esc"
+        );
+        assert_eq!(line(""), "drag (1, 2) → (3, 4)");
     }
 
     #[test]

@@ -102,6 +102,9 @@ pub enum Hint {
     /// ドラッグの途中の点の下が、許可された窓だが `target` のアプリの窓でない (7。`reason: target_mismatch`。D-226)。
     /// `DragGuardMidway` の「許可された窓が無かった」は事実と違うので使わない
     DragTargetMidway,
+    /// drag の離す直前のキー (`keys_before_release`) を送る前の確かめで断られた (7、4、8。D-239)。押下と移動は送ってあり、
+    /// ボタンは終点で離すので、取り消すつもりの引きがドロップとして働きうる。「何も送っていない」とは言わない
+    DragKeysMidway,
     /// pixel: 読む点に、設定で拒否されたウィンドウが見えている (7。D-146)。shot 向けの region / window を示さない
     PixelSensitive,
     /// pixel: 人が操作中 (10。D-146)
@@ -174,7 +177,7 @@ pub enum Hint {
 }
 
 impl Hint {
-    pub const ALL: [Hint; 65] = [
+    pub const ALL: [Hint; 66] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -240,6 +243,7 @@ impl Hint {
         Hint::TargetChangedHeld,
         Hint::TargetMismatch,
         Hint::DragTargetMidway,
+        Hint::DragKeysMidway,
     ];
 }
 
@@ -371,6 +375,10 @@ const MCP_DRAG_GUARD_MIDWAY_HINT: &str = "途中まで送った。ドラッグ�
 pub const DRAG_TARGET_MIDWAY_HINT: &str = "途中まで送った。ドラッグの途中の点の下が、target で指定したアプリの窓ではなかった (今の窓は error.detail.window、断った点は error.detail.point) ので、残りの点を送らず、押したボタンを離して止めた。窓を動かす drag (タイトルバーを掴むなど) なら、窓が途中まで動いていることがあるので `ai-cu windows` で rect を読み直す。窓はカーソルの後から動くので、1 歩を、掴んだ点から進む向きの窓の端までの距離の半分以下にする (`--steps` を増やし、`--duration-ms` も 1 歩 50 ms ほどに。操作列なら `steps` と `duration_ms`)。同じ始点と終点で送り直さず、読み直した rect から新しい始点で作る。それ以外の drag なら、途中の点と終点の下がどれも target の窓になる経路にする。通すために target を外したり書き換えたりしない (別のアプリへ運ぶのが目的なら人間に確かめる)。組み直しは 1 回だけで、また断られたら繰り返さず人間に頼む";
 /// ドラッグの途中の点の下が target のアプリの窓でない (MCP。D-226)
 const MCP_DRAG_TARGET_MIDWAY_HINT: &str = "途中まで送った。ドラッグの途中の点の下が、target で指定したアプリの窓ではなかった (今の窓は error.detail.window、断った点は error.detail.point) ので、残りの点を送らず、押したボタンを離して止めた。窓を動かす drag (タイトルバーを掴むなど) なら、窓が途中まで動いていることがあるので windows の道具 で rect を読み直す。窓はカーソルの後から動くので、1 歩を、掴んだ点から進む向きの窓の端までの距離の半分以下にする (steps を増やし、duration_ms も 1 歩 50 ms ほどに)。同じ始点と終点で送り直さず、読み直した rect から新しい始点で作る。それ以外の drag なら、途中の点と終点の下がどれも target の窓になる経路にする。通すために target を外したり書き換えたりしない (別のアプリへ運ぶのが目的なら人間に確かめる)。組み直しは 1 回だけで、また断られたら繰り返さず人間に頼む";
+/// drag の離す直前のキーを送る前に断られた (CLI。D-239)
+pub const DRAG_KEYS_MIDWAY_HINT: &str = "途中まで送った。drag の離す前のキー (keys_before_release) は、error.message の理由で送らず、押したボタンは終点で離した。キーで引きを取り消すつもりだったなら、取り消されずにドロップとして働いた可能性がある。まず `ai-cu shot` か `ai-cu find` で今の状態を確かめる。error.code が foreground_guard なら、前面の窓 (error.detail.window) が理由なので、`ai-cu focus` で対象を前面にしてから、読み直した座標で 1 回だけやり直す (target を書いていれば、通すために target を外したり書き換えたりしない)。policy_denied なら、前面のフォーカスがパスワード欄なので、focus ややり直しでは変わらない。error.fix を人間にそのまま伝え、設定は書き換えない。os_error (判定の時間切れなど) なら、1 秒ほど待ち、状態と座標を読み直してから 1 回だけやり直す。同じ理由で断られたら繰り返さず人間に伝える";
+/// drag の離す直前のキーを送る前に断られた (MCP。D-239)
+const MCP_DRAG_KEYS_MIDWAY_HINT: &str = "途中まで送った。drag の離す前のキー (keys_before_release) は、error.message の理由で送らず、押したボタンは終点で離した。キーで引きを取り消すつもりだったなら、取り消されずにドロップとして働いた可能性がある。まず shot か find の道具で今の状態を確かめる。error.code が foreground_guard なら、前面の窓 (error.detail.window) が理由なので、focus の道具で対象を前面にしてから、読み直した座標で 1 回だけやり直す (target を書いていれば、通すために target を外したり書き換えたりしない)。policy_denied なら、前面のフォーカスがパスワード欄なので、focus ややり直しでは変わらない。error.fix を人間にそのまま伝え、設定は書き換えない。os_error (判定の時間切れなど) なら、1 秒ほど待ち、状態と座標を読み直してから 1 回だけやり直す。同じ理由で断られたら繰り返さず人間に伝える";
 
 /// 操作の途中で前面が別のプロセスに変わった (CLI。D-100)
 pub const TARGET_CHANGED_HINT: &str = "途中まで送った。入力の途中で前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、最初の窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、`ai-cu focus` で対象を前面にしてから残りだけを送る。操作ごと送り直すと二重に入る";
@@ -533,6 +541,8 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::DragGuardMidway => DRAG_GUARD_MIDWAY_HINT,
         Hint::DragTargetMidway if mcp => MCP_DRAG_TARGET_MIDWAY_HINT,
         Hint::DragTargetMidway => DRAG_TARGET_MIDWAY_HINT,
+        Hint::DragKeysMidway if mcp => MCP_DRAG_KEYS_MIDWAY_HINT,
+        Hint::DragKeysMidway => DRAG_KEYS_MIDWAY_HINT,
         Hint::PixelSensitive if mcp => MCP_PIXEL_SENSITIVE_HINT,
         Hint::PixelSensitive => PIXEL_SENSITIVE_HINT,
         Hint::PixelUserActive if mcp => MCP_PIXEL_USER_ACTIVE_HINT,
@@ -999,6 +1009,7 @@ mod tests {
                 Hint::TargetChangedHeld => 62,
                 Hint::TargetMismatch => 63,
                 Hint::DragTargetMidway => 64,
+                Hint::DragKeysMidway => 65,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1045,6 +1056,7 @@ mod tests {
             Hint::TargetMismatch,
             Hint::DragGuardMidway,
             Hint::DragTargetMidway,
+            Hint::DragKeysMidway,
             Hint::PixelUserActive,
             Hint::ResizeNotFound,
             Hint::ResizeGoneAfterRequest,
@@ -1472,7 +1484,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 65);
+        assert_eq!(Hint::ALL.len(), 66);
     }
 
     /// close、resize、minimize、restore の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、
@@ -1618,6 +1630,32 @@ mod tests {
                 assert!(h.contains(word), "{word}: {h}");
             }
         }
+    }
+
+    /// drag の離す直前のキーが断られた (D-239): 途中まで送ったこと、終点で離したこと、ドロップとして働きうること、
+    /// 理由 (error.code) ごとの次の手、target を外さないこと、やり直しの上限を書く
+    #[test]
+    fn drag_keys_midway_hint_has_required_parts() {
+        for s in SURFACES {
+            let h = hint(Hint::DragKeysMidway, s);
+            assert!(h.starts_with("途中まで送った"), "{h}");
+            assert!(!h.contains("何も送っていない"), "{h}");
+            for word in [
+                "keys_before_release",
+                "ドロップとして働いた可能性",
+                "終点で離した",
+                "error.fix",
+                "1 回だけ",
+                "target を外したり書き換えたりしない",
+                "時間切れ",
+                "foreground_guard",
+                "policy_denied なら、前面のフォーカスがパスワード欄なので、focus ややり直しでは変わらない",
+            ] {
+                assert!(h.contains(word), "{word}: {h}");
+            }
+        }
+        let mcp = hint(Hint::DragKeysMidway, Surface::Mcp);
+        assert!(!mcp.contains("ai-cu "), "{mcp}");
     }
 
     /// モニターの隙間と ClipCursor の範囲の外 (D-151): CLI と MCP で同じ文。隙間は何も送っていないと言い、

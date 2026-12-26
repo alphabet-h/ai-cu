@@ -304,11 +304,20 @@ fn check_one(
     };
     match policy.check_action_kind(action.kind()) {
         Err(d) => issues.push(Issue::denied(Some(i), d)),
-        // 修飾キーつきのクリック (D-137): 操作の種類が通ったときだけ見る (input_enabled が偽の設定で、
-        // 同じ理由の issue を 2 つ出さない)
+        // 修飾キーつきのクリック (D-137) と drag の離す直前のキー (D-239): 操作の種類が通ったときだけ見る
+        // (input_enabled が偽の設定で、同じ理由の issue を 2 つ出さない)
         Ok(()) => {
             if let Action::Click { modifiers, .. } | Action::DoubleClick { modifiers, .. } = action
                 && let Err(d) = policy.check_click_modifiers(modifiers)
+            {
+                issues.push(Issue::denied(Some(i), d));
+            }
+            if let Action::Drag {
+                keys_before_release: Some(keys),
+                ..
+            } = action
+                && let Ok(combo) = keys.parse::<KeyCombo>()
+                && let Err(d) = policy.check_drag_keys(&combo)
             {
                 issues.push(Issue::denied(Some(i), d));
             }
@@ -692,6 +701,63 @@ mod tests {
         let limit = |ms: u64| policy(&format!("{ENABLED}[limits]\nmax_duration_ms = {ms}\n"));
         assert!(validate(&s, &limit(1250), None).ok());
         assert!(!validate(&s, &limit(1249), None).ok());
+    }
+
+    /// drag の離す直前のキー (D-239) は、操作の種類 key の許可と、キーの規則と、組み込みの拒否にも通す。
+    /// 項目の無い drag は同じ設定で通る
+    #[test]
+    fn validate_drag_keys_checks_key_kind_and_key_rules() {
+        let drag = |keys: &str| {
+            script(&format!(
+                r#"{{"type":"drag","from":{{"x":1,"y":1}},"to":{{"x":9,"y":9}}{keys}}}"#
+            ))
+        };
+        let esc = drag(r#","keys_before_release":"esc""#);
+        let plain = drag("");
+        let only = |v: &Validation| -> Issue {
+            assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+            assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
+            v.issues[0].clone()
+        };
+        for (toml, rule, by_kind) in [
+            ("[deny]\nactions = [\"key\"]\n", "deny.actions", true),
+            ("[allow]\nactions = [\"drag\"]\n", "allow.actions", true),
+            ("[deny]\nkeys = [\"esc\"]\n", "deny.keys", false),
+            ("[allow]\nkeys = [\"enter\"]\n", "allow.keys", false),
+        ] {
+            let p = policy(&format!("{ENABLED}{toml}"));
+            let issue = only(&validate(&esc, &p, None));
+            assert_eq!(issue.rule, Some(rule), "{toml}");
+            assert_eq!(
+                issue
+                    .message
+                    .starts_with("drag の keys_before_release は操作の種類 key の許可にも通す: "),
+                by_kind,
+                "{}",
+                issue.message
+            );
+            assert!(validate(&plain, &p, None).ok(), "{toml}");
+        }
+        // 組み込みの拒否は設定で緩められない
+        let ctrl_esc = drag(r#","keys_before_release":"ctrl+esc""#);
+        let issue = only(&validate(&ctrl_esc, &policy(ENABLED), None));
+        assert_eq!(issue.rule, Some(crate::policy::RULE_BUILTIN));
+        assert_eq!(issue.hint.as_deref(), Some(crate::policy::BUILTIN_HINT));
+        // 許す設定なら通る
+        for toml in [
+            "",
+            "[allow]\nkeys = [\"esc\"]\n",
+            "[allow]\nactions = [\"drag\", \"key\"]\n",
+        ] {
+            let v = validate(&esc, &policy(&format!("{ENABLED}{toml}")), None);
+            assert!(v.ok(), "{toml}: {:?}", v.issues);
+        }
+        // input_enabled が偽: 同じ理由の issue は 1 つだけ
+        let disabled = policy("[general]\ninput_enabled = false\n");
+        assert_eq!(
+            only(&validate(&esc, &disabled, None)).rule,
+            Some("general.input_enabled")
+        );
     }
 
     /// 修飾キーつきのクリック (D-137) は、操作の種類 key の許可にも通し、allow.keys を使う設定では断り、

@@ -999,6 +999,7 @@ fn arb_action() -> BoxedStrategy<Action> {
                 button: Button::Left,
                 steps,
                 duration_ms,
+                keys_before_release: None,
             }
         }),
         (prop::option::of(arb_point()), clicks, any::<bool>()).prop_map(

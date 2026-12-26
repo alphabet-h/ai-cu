@@ -140,7 +140,7 @@ codex mcp add ai-cu -- C:\Users\<名前>\.cargo\bin\ai-cu.exe mcp    # Codex CLI
 | type | 何をするか |
 |---|---|
 | `click` / `double_click` | 座標へ移動してクリック / ダブルクリックする (`modifiers` で Ctrl / Shift / Alt を押したまま。`click` は `hold_ms` で押してから離すまで保つ) |
-| `drag` | 始点で押し、補間して移動し、終点で離す |
+| `drag` | 始点で押し、補間して移動し、終点で離す (`keys_before_release` で、離す直前に前面の窓へ `esc` などのキー 1 組を送る) |
 | `move` | カーソルを動かす |
 | `scroll` | ホイールを 1 ノッチずつ回す (縦か横) |
 | `type` | 文字を 1 文字ずつ入れる (既定で文字の間を 20 ミリ秒空ける) |

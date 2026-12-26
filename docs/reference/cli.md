@@ -33,6 +33,7 @@ ai-cu click X Y [--button right]           クリック          ai-cu double-cl
   click と double-click は [--modifiers ctrl,shift,alt] で修飾キーを押したままクリックする (カンマ区切り、繰り返しも可。前面の窓も許可された窓であること。D-137)
   click は [--hold-ms N] で押してから N ミリ秒保って離す (既定 0、最大 10000。超えれば 3。double-click には無い。D-181)
 ai-cu drag X1 Y1 X2 Y2 [--steps N]         ドラッグ          ai-cu move X Y             マウスを動かす
+  drag は [--keys-before-release KEYS] で、終点で離す直前に前面の窓へキー 1 組 (例 esc) を送る (引きの取り消しなど。Alt を含む組は 3。前面の窓も許可された窓であること。D-239)
 ai-cu scroll CLICKS [--at X,Y]             スクロール        ai-cu type TEXT|-          文字を入れる (- で標準入力)
 ai-cu key ctrl+s                           キーの組み合わせ  ai-cu focus notepad.exe    ウィンドウを前面にする
   key は [--repeat N] [--interval-ms MS] で同じ組み合わせを N 回 (既定 1、100 まで)、回の間を MS ミリ秒 (既定 50、1000 まで) 空けて送る (D-168)

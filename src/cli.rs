@@ -337,6 +337,9 @@ pub enum Command {
         /// 全体の時間 (ミリ秒。既定 300)
         #[arg(long, value_name = "MS")]
         duration_ms: Option<u64>,
+        /// 終点で離す直前に送るキー (例 esc)
+        #[arg(long, value_name = "KEYS")]
+        keys_before_release: Option<String>,
         #[command(flatten)]
         target: TargetOpts,
         #[command(flatten)]
@@ -852,6 +855,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             button,
             steps,
             duration_ms,
+            keys_before_release,
             ..
         } => Action::Drag {
             from: Pos { x: *x1, y: *y1 },
@@ -859,6 +863,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             button: *button,
             steps: steps.unwrap_or(DEFAULT_DRAG_STEPS),
             duration_ms: duration_ms.unwrap_or(DEFAULT_DRAG_MS),
+            keys_before_release: keys_before_release.clone(),
         },
         Command::Move { x, y, .. } => Action::Move { x: *x, y: *y },
         Command::Scroll {
@@ -2490,6 +2495,9 @@ pub(crate) const KEY_HOLD_BLOCKED_NOTE: &str = "同じキーの押下 (key、typ
 pub(crate) const CLICK_MODIFIERS_NOTE: &str =
     "修飾キーは前面の窓に届くので、前面も許可された窓であること。ctrl と alt の組は断る";
 
+/// `drag` の `keys_before_release` の説明 (D-239)。`ai-cu schema` と MCP の `drag` と `run` の drag の説明が使う (1 か所)
+pub(crate) const DRAG_KEYS_NOTE: &str = "省略可。終点で離す直前に送るキー 1 組 (例 esc。引きの取り消しなど)。Alt を含む組は書けない。前面の窓に届くので、前面も許可された窓であること。操作の種類 key の許可とキーの規則にも通す";
+
 /// 操作列 JSON の書式 (`ai-cu schema`)。
 pub fn schema() -> Value {
     let point = json!({ "x": "整数 (物理ピクセル)", "y": "整数 (物理ピクセル)" });
@@ -2517,7 +2525,7 @@ pub fn schema() -> Value {
         "actions": {
             "click": { "x": "整数", "y": "整数", "button": "left | right | middle (既定 left)", "modifiers": modifiers, "hold_ms": format!("押してから離すまで待つミリ秒 (既定 0、最大 {MAX_CLICK_HOLD_MS})。0 は押してすぐ離す (1 回で送る)。1 以上は押下と離しを分けて送り、間は押したまま (修飾キーも)。押した瞬間に描き直すアプリで人の押下に近づける") },
             "double_click": { "x": "整数", "y": "整数", "button": "left | right | middle (既定 left)", "modifiers": modifiers },
-            "drag": { "from": point, "to": point, "button": "既定 left", "steps": "補間の回数 1..=1000 (既定 20)", "duration_ms": "全体の時間 (既定 300、最大 60000)" },
+            "drag": { "from": point, "to": point, "button": "既定 left", "steps": "補間の回数 1..=1000 (既定 20)", "duration_ms": "全体の時間 (既定 300、最大 60000)", "keys_before_release": DRAG_KEYS_NOTE },
             "move": { "x": "整数", "y": "整数" },
             "scroll": { "clicks": "0 以外で絶対値 100 以下の整数。正で上 / 右 (1 = 1 ノッチ。1 ノッチずつ 20 ミリ秒空けて送る)", "horizontal": "真偽 (既定 false)", "x": "省略可 (y と組で、先にそこへ移動)", "y": "省略可" },
             "type": { "text": format!("文字列 (改行は Enter、タブは Tab、その他は KEYEVENTF_UNICODE)。{TYPE_IME_NOTE}"), "interval_ms": "文字と文字の間の待ち (既定 20、最大 1000。1 文字ずつ送る。0 は受け手が文字を落としうる)" },
@@ -5894,6 +5902,33 @@ mod tests {
         // 使い方の誤りは終了コード 2
         let err = usage_error_for(&["double-click", "1", "2", "--hold-ms", "400"]);
         assert_eq!(err.kind.exit_code(), 2);
+    }
+
+    /// `drag --keys-before-release` は Action の keys_before_release に写り、無ければ None。`schema` の drag にも項目がある (D-239)
+    #[test]
+    fn cli_drag_keys_before_release_builds_action() {
+        let keys_of = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["ai-cu"], args].concat())
+                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            let s = step_script(&cli.command.unwrap(), &mut "".as_bytes()).unwrap();
+            match &s.actions[0] {
+                Action::Drag {
+                    keys_before_release,
+                    ..
+                } => keys_before_release.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let base = ["drag", "1", "2", "3", "4"];
+        assert_eq!(keys_of(&base), None);
+        assert_eq!(
+            keys_of(&[&base[..], &["--keys-before-release", "esc"]].concat()).as_deref(),
+            Some("esc")
+        );
+        assert_eq!(
+            schema()["actions"]["drag"]["keys_before_release"],
+            DRAG_KEYS_NOTE
+        );
     }
 
     /// `click --hold-ms` の dry-run の計画は束・待ち・束の 3 手順。上限の外は clap ではなく形の検査で 3 (D-181)

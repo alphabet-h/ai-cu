@@ -150,6 +150,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 - `key` の例: `ctrl+s`、`alt+tab`、`enter`、`f5`、`shift+left`。`Win` を含む組み合わせ、`Alt+F4`、`Ctrl+Alt+` 系、`Ctrl+Shift+Esc`、`Ctrl+Esc`、`PrintScreen` (修飾キーにかかわらず。画面は `screenshot` か `shot` で撮る) は常に拒否される (設定でも許可できない。`modifiers` に `ctrl` と `alt` を両方書いたクリックも)
 - 同じキーを続けて押すなら `key` の `repeat` (100 まで) と `interval_ms` (回の間。既定 50)。止まると `keys_sent` が送った回数。操作と操作の間合いは保証しないので、詰めて送るならこれか `type` の文字列で
 - 窓のタイトルバーの `drag` は窓がカーソルの後から動くので、1 歩を掴んだ点から進む向きの窓の端までの距離の半分以下にする (`steps` を増やし、`duration_ms` は 1 歩 50 ms ほど)。各点の下が許可された窓かを見るため
+- 引いている途中の Esc を試すなら `drag` に `keys_before_release: "esc"`。離す直前に前面の窓へ送る。断られるとボタンは終点で離れる (ドロップになりうる)
 - マウスの点がモニターの間の隙間なら 7 の `off_monitor`、別のアプリが絞ったカーソルの動く範囲 (ClipCursor) の外なら 7 の `cursor_clipped` で、送らずに断る (`error.detail.clip` が範囲。範囲の中の点を選び直す)。送った後に範囲へ寄せられて止まったときは 6 の `cursor_clipped` で、人の操作ではない
 - 1 回の操作列は短く保つ (数個から十数個)。長い手順は区切りごとに撮って確かめる
 - `screenshot`、`wait_stable`、`wait_change` の `region` は必ず書く (省略すると全画面になる)。`path` は絶対パスで書く (相対パスは ai-cu を起動した作業ディレクトリが基準)
@@ -234,7 +235,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 | 4 | policy_denied | 設定で拒否。回避せず、何を許可してほしいかを人間に伝える (`error.fix` があればそのまま。設定は書き換えない)。組み込みの拒否なら別の手段を使い、保存先の規則なら path を直す、待ちの上限なら `hint` に従う |
 | 5 | config | 設定ファイルが壊れている。人間に直してもらう |
 | 6 | stopped | 人間がマウスを動かした、または停止の目印などで止まった。勝手に再実行せず、人間に確かめる |
-| 7 | foreground_guard | `reason` が `target_changed` (`type` か repeat の `key` の途中で前面が別のアプリに変わった。残りだけを送り、全文を打ち直さない) か `partial` が true なら途中まで行った (入力か前面化を一部起こした。drag か `hold_ms` の click の途中で断られたら押したボタンは離してあり、drag なら `detail.point` が断った点)。`partial` が false なら失敗した操作の入力は送っていない。届く先の窓が許可されていないか、`target` と違う (`target_mismatch`) か、前面にない。`windows` で確かめる。`partial` が true なら打ち直さず `hint` に従う。`executed` が 0 で `partial` も false なら操作列の先頭に `focus` を置いて再試行する。許可の外れなら 4 と同じ。`reason` が `host_unknown` (MCP で、ai-cu を起動した側を特定できず、実入力の道具をすべて断る) なら `focus` や再試行で変わらない。撮影の 7 も含め `hint` に従う |
+| 7 | foreground_guard | `reason` が `target_changed` (`type` か repeat の `key` の途中で前面が別のアプリに変わった。残りだけを送り、全文を打ち直さない) か `partial` が true なら途中まで行った (入力か前面化を一部起こした。drag か `hold_ms` の click の途中で断られたら押したボタンは離してあり、点で断られた drag なら `detail.point` がその点)。`partial` が false なら失敗した操作の入力は送っていない。届く先の窓が許可されていないか、`target` と違う (`target_mismatch`) か、前面にない。`windows` で確かめる。`partial` が true なら打ち直さず `hint` に従う。`executed` が 0 で `partial` も false なら操作列の先頭に `focus` を置いて再試行する。許可の外れなら 4 と同じ。`reason` が `host_unknown` (MCP で、ai-cu を起動した側を特定できず、実入力の道具をすべて断る) なら `focus` や再試行で変わらない。撮影の 7 も含め `hint` に従う |
 | 8 | os_error | OS の呼び出しの失敗。少し待って 1 回だけ再試行し、だめなら人間に伝える |
 | 9 | forbidden_dev_env | ai-cu の開発用の環境で実行している。使う側では出ない。人間に伝える |
 | 10 | user_active | 何もしていない (撮影、色の読み取り、前面化、窓の操作、クリップボードのどれも)。人がマウスやキーボードを使っている最中 (自分の `run` の直後も)。数秒待って 1 回だけ再試行し、だめなら人間に確かめる。`reason` が `keys_held` なら、押されたままのキーやボタンを人間に確かめる |

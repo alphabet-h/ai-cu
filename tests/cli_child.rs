@@ -184,6 +184,58 @@ fn dry_run_child_outputs_plan_with_dev_floor() {
     assert_eq!(v["plan"].as_array().unwrap().len(), 2);
 }
 
+/// drag の `keys_before_release` (D-239): 操作列の dry-run の計画に Esc が入り、Alt を含む組は形の誤り (3)。
+/// 一手ずつの `--keys-before-release` も同じ計画になる
+#[test]
+fn child_dry_run_drag_keys_before_release() {
+    let dir = temp_dir("drag-keys");
+    let floor = dir.join("floor.toml");
+    std::fs::write(&floor, "version = 1\n[general]\ninput_enabled = true\n").unwrap();
+    let floor_s = floor.display().to_string();
+    let envs = [("AI_CU_DEV_FLOOR", floor_s.as_str())];
+    let run_keys = |keys: &str| {
+        let script = format!(
+            r#"{{"version":1,"actions":[{{"type":"drag","from":{{"x":10,"y":10}},"to":{{"x":50,"y":10}},"steps":4,"keys_before_release":"{keys}"}}]}}"#
+        );
+        run(&["run", "-", "--dry-run"], &envs, script.as_bytes())
+    };
+    let (code, stdout, stderr) = run_keys("esc");
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let by_run: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    let has_esc = by_run["plan"][0]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["events"].as_array())
+        .flatten()
+        .any(|e| e["event"] == "key" && e["vk"] == 0x1B);
+    assert!(has_esc, "{by_run}");
+
+    let (code, stdout, _) = run_keys("alt+tab");
+    assert_eq!(code, 3, "{stdout}");
+    assert!(stdout.contains("keys_before_release"), "{stdout}");
+
+    let (code, stdout, stderr) = run(
+        &[
+            "drag",
+            "10",
+            "10",
+            "50",
+            "10",
+            "--steps",
+            "4",
+            "--keys-before-release",
+            "esc",
+            "--dry-run",
+        ],
+        &envs,
+        b"",
+    );
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let by_step: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    assert_eq!(by_step["plan"], by_run["plan"]);
+}
+
 /// 一手ずつの操作 (D-052): 操作ごとのサブコマンドも、実際のバイナリで dry-run が装置に触れず、負の座標を受ける
 #[test]
 fn step_child_click_with_shot_dry_run_outputs_plan() {

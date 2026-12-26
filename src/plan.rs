@@ -437,6 +437,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             button: b,
             steps,
             duration_ms,
+            keys_before_release,
         } => {
             let (from, to): (Point, Point) = ((*from).into(), (*to).into());
             let mut out = vec![
@@ -452,6 +453,15 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
                 out.push(mouse(vec![p], vec![InputEvent::move_to(p)]));
             }
             out.push(Step::Sleep { ms: DRAG_SETTLE_MS });
+            // 離す直前のキー (引きの取り消しの Esc など。D-239)。前面の窓に届くので、キーボードの束として守りに通す
+            if let Some(keys) = keys_before_release {
+                let combo: KeyCombo = keys.parse()?;
+                out.push(Step::Batch {
+                    target: Target::Keyboard,
+                    events: key_events(&combo),
+                });
+                out.push(Step::Sleep { ms: KEY_SETTLE_MS });
+            }
             out.push(mouse(vec![to], vec![button(*b, false)]));
             out
         }
@@ -1066,6 +1076,7 @@ mod tests {
             button: Button::Left,
             steps: 4,
             duration_ms: 400,
+            keys_before_release: None,
         })
         .unwrap();
         let pts = mouse_points(&steps);
@@ -1089,6 +1100,46 @@ mod tests {
             .count();
         assert_eq!((downs, ups), (1, 1));
         assert_eq!(total_sleep_ms(&steps), 400 + 2 * DRAG_SETTLE_MS);
+    }
+
+    /// 離す直前のキー (D-239): 終点への移動 → 待ち → キーの束 → 待ち → 離し。無い計画は、キーの束と後の待ちを
+    /// 除いたものと等しい
+    #[test]
+    fn plan_drag_sends_keys_between_last_settle_and_release() {
+        let drag = |keys: Option<&str>| {
+            plan(&Action::Drag {
+                from: Pos { x: 0, y: 0 },
+                to: Pos { x: 100, y: 50 },
+                button: Button::Left,
+                steps: 2,
+                duration_ms: 0,
+                keys_before_release: keys.map(str::to_string),
+            })
+            .unwrap()
+        };
+        let to = Point::new(100, 50);
+        let esc = |down| InputEvent::Key {
+            vk: 0x1B,
+            down,
+            extended: false,
+        };
+        let mut with = drag(Some("esc"));
+        let tail = with.len() - 5;
+        assert_eq!(
+            with[tail..],
+            [
+                mouse(vec![to], vec![InputEvent::move_to(to)]),
+                Step::Sleep { ms: 50 },
+                Step::Batch {
+                    target: Target::Keyboard,
+                    events: vec![esc(true), esc(false)],
+                },
+                Step::Sleep { ms: 50 },
+                mouse(vec![to], vec![button(Button::Left, false)]),
+            ]
+        );
+        with.drain(tail + 2..tail + 4);
+        assert_eq!(with, drag(None));
     }
 
     #[test]
