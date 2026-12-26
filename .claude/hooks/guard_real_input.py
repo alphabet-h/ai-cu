@@ -130,6 +130,8 @@ PowerShell のメンバーの参照 (`$x.Exe`、`$x['exe']`) を字面で決ま�
 PowerShell が引用符と読む Unicode の字 (‘ ’ “ ” など) を ASCII の引用符に替えた字も足して読む (`& “target/debug/ai-cu.exe” click`。D-221)。
 起動先が式で決まる PowerShell の呼び出し (`& (Join-Path target ai-cu.exe) run`) は、中身を読まずに止める。Bash の道具の
 `ls & (cd <ai-cu で終わるパス>; …)` は裏で走らせる & とサブシェルなので、PowerShell の名前があるか、& が文字列の頭か区切りの直後にあるときだけ止める (D-223)。
+python の引数の変数の後ろに実入力のサブコマンドと同じ字があれば、変数は ai-cu のパスかもしれないので止める。ただし Bash の道具で、
+その変数の値が 1 語の .py のパスだとコマンドの字面で決まるとき (`S=t/c.py; python $S restore`) は、パスを字面で書いたときと同じに通す (D-241)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 release の場所は字面で比べる (入力の cwd と組み、区切り・`..`・大文字小文字・Git Bash の `/x/…` をそろえる)。cd の類は段の頭の語と
@@ -324,7 +326,8 @@ PWSH_TAIL_OPT = re.compile(r"^[-/](?:" + PWSH_COMMAND + r"|f(?:i(?:l(?:e)?)?)?)$
 # シェルの中身の前で読み飛ばすオプション: -lc、-Command、/c、Git Bash の //c、オプションの終わりの -- と - (D-207)
 SHELL_LEAD_OPT = re.compile(r"^(?:-[A-Za-z]+|/{1,2}[A-Za-z]+|--?)$")
 # スクリプトの実行器。引数のどこかにある ai-cu のパス (手動確認の客 docs/manual-check/mcp_client.py が
-# release のパスを引数に取る形。D-055) を、その起動として見る。パスが変数なら起動先が分からないので止める。
+# release のパスを引数に取る形。D-055) を、その起動として見る。パスが変数なら起動先が分からないので止める
+# (値が .py のパスだと決まる bash の変数を除く。D-241)。
 # python の名前の族は _runner_key で畳んで引く (表に版つきの名前を足さない。`python3` は _is_known_head が引くので残す。D-209)
 SCRIPT_RUNNERS = {"python", "python3", "py"}
 
@@ -359,6 +362,13 @@ BARE_VAR = re.compile(r"^(?:\$\{?[A-Za-z_][\w:]*\}?|" + FOLDED_VAR + r")$")
 # 語の中の変数 (`ai-$X`、`$B-cu`)。cargo の --bin / -p の値で、別のパッケージと読まない印 (D-204)。頭の語の basename の
 # 途中の変数 (_embedded_var。D-208)
 VAR_IN_WORD = re.compile(r"\$\{?[A-Za-z_]")
+# bash の変数に 1 語の .py / .pyw のパスを入れる文 (`S=t/c.py;`。_script_vars。D-241)。group 1 が名前。値の後ろは文の終わりまで見る:
+# `S=c.py cmd` はそのコマンドの環境だけを変え、`S=c.py &` と `S=c.py |` はサブシェルで走るので、後ろの $S に残らない
+SCRIPT_ASSIGN = re.compile(r"(?<![^\s;&|(){}])([A-Za-z_]\w*)=(['\"]?)[\w.:/\\~-]+\.pyw?\2[ \t]*(?=[\r\n;]|&&|$)")
+SHELL_NAME = re.compile(r"[A-Za-z_]\w*")
+# 名前が字面に出ないまま変数を書き換えうる文 (eval、source、`. ./env.sh`)。`.` は、後ろに読むファイルの語が続くときだけ
+# (`git add . && …`、`grep x . | …`、`find . -name …`、`ls . 2>&1` の `.` は引数)
+INDIRECT_SET = re.compile(r"\b(?:eval|source)\b|(?<![^\s;&|(){}'\"])\.[ \t]+(?!-(?!-[ \t])|\d*>|<(?!\())[^\s;&|)]")
 NUMBER = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 SLASH_OPT = re.compile(r"^/[A-Za-z]{1,3}$")
 _AI_CU_NAME = r"ai[-_]cu(?:-[0-9a-f]{8,})?"  # EXT_NAME と _EDGE_NAME も同じ字から組む (D-215、D-220)
@@ -474,8 +484,8 @@ TOOLS = ("Bash", "PowerShell", "Monitor")
 _MEMO = {}
 # 1 回の判定の間だけの置き場 (D-219)。violation が判定のたびに書き直す。cwd は相対のパスの場所、moved は根でない所への移動が
 # あった印、ignored は実入力のテストの起動があった印 (どちらも _segment_head が立てる)。印を起動の並びに足さないのは、起動の数を
-# 見る所 (開きの読み直し、xargs) の判定を変えないため
-_PLACE = {"cwd": ROOT, "moved": False, "ignored": False}
+# 見る所 (開きの読み直し、xargs) の判定を変えないため。scripts は、値が .py のパスだと決まる変数の名前 (_script_vars。D-241)
+_PLACE = {"cwd": ROOT, "moved": False, "ignored": False, "scripts": frozenset()}
 
 # 止まった読み取りや --dry-run の書き直し方。REASON と REASON_SUBAGENT が使う (% で埋める文に繋ぐので、% の字を入れない)
 _HOW_TO_WRITE = (
@@ -1023,6 +1033,37 @@ def _payload_texts(toks, mode):
     if len(toks) > 1:
         forms.append(" ".join(toks).replace(BARE, ""))
     return list(dict.fromkeys(forms))
+
+
+def _script_vars(command, tool):
+    """値が 1 語の .py / .pyw のパスだと、コマンドの字面で決まる bash の変数の名前の集合 (D-241)。.py のパスを入れる文 (SCRIPT_ASSIGN)
+    があり、その名前のほかの出方がどれも参照 (`$S`、`${S}`) か同じ形の文のものだけ。知らない出方 (`S=x`、`S+=…`、`read S`、
+    `for S in …`、`${S:=…}`、`A=S`) が 1 つでもあれば入れない (止める側)。オプションの `-S` と、パスの途中のフォルダの名前
+    (`C:/t/S/c.py`) は数えない。PowerShell の変数は書き換えの形が多い (関数の引数、[ref] など) ので、道具が Bash と Monitor の
+    ときだけ、PowerShell の名前の無いコマンドで見る。文の順番と、文が走るかは見ない: 走らなければ値は空か外側の環境変数。
+    コマンドの走査は 1 回だけ (変数の出方ごとに走査すると二乗になる)。"""
+    sets = {m.start(1): m[1] for m in SCRIPT_ASSIGN.finditer(command)}
+    names = set(sets.values())
+    if not names or INDIRECT_SET.search(command) or not _bash_only(command, tool):
+        return frozenset()
+    for m in SHELL_NAME.finditer(command):
+        i, end = m.span()
+        if m[0] not in names or i in sets:
+            continue
+        before, after = command[max(i - 2, 0):i], command[end:end + 1]
+        if before == "${":
+            known = after == "}"
+        else:
+            known = before[-1:] in ("$", "-") or (before[-1:] in ("/", "\\") and after in ("/", "\\"))
+        if not known:
+            names.discard(m[0])
+    return frozenset(names)
+
+
+def _script_ref(word):
+    """引用符を外した語 word が、値が .py のパスだと決まる変数 (_script_vars) の参照 `$S` か (D-241)。`${S}` は、畳んだ読みで
+    名前が消えるので見ない (止まるまま)。"""
+    return word[:1] == "$" and word[1:] in _PLACE["scripts"]
 
 
 def _has_mark(tok):
@@ -1863,6 +1904,12 @@ def invocations(command, depth=0, tool=None, open_tail=False):
     return list(_MEMO[key])
 
 
+def _bash_only(command, tool):
+    """bash が読むコマンドで、PowerShell に渡る中身がありえないか: 道具が Bash か Monitor で、PowerShell の名前が、語の形の
+    どれにも無い (D-223、D-241)。"""
+    return CONT_RULES.get(tool) == (_BASH_CONT,) and not any(POWERSHELL_TEXT.search(f) for f in _word_forms(command))
+
+
 def _dynamic_call(command, tool):
     """起動先が式で決まる PowerShell の呼び出し (`& (Join-Path target ai-cu.exe) run`。DYNAMIC_CALL) と読む形があるか。
     Bash と Monitor の `ls & (cd <ai-cu で終わるパス>; …)` は、前のコマンドを裏で走らせる & とサブシェルの ( で、呼び出しではない。
@@ -1870,9 +1917,7 @@ def _dynamic_call(command, tool):
     語の形のどれにも無い) ときは当てない。引用符の中か外かは見ない: 走査が読み違える形が残る (D-223)。"""
     if not DYNAMIC_CALL.search(command):
         return False
-    if CONT_RULES.get(tool) != (_BASH_CONT,) or LEADING_CALL.search(command):
-        return True
-    return any(POWERSHELL_TEXT.search(f) for f in _word_forms(command))
+    return bool(LEADING_CALL.search(command)) or not _bash_only(command, tool)
 
 
 def _brace_variants(command):
@@ -2531,6 +2576,7 @@ def _is_directory_not_binary(tok, tool):
 def _script_runner_invocations(rest, relax=False, tool=None, expr=False):
     """`python client.py <ai-cu のパス> <引数...>` の形: 引数の中の ai-cu のパスを起動として見る。
     パスが変数 (`$cu mcp`) か basename の途中に変数がある語 (`A$B click`。D-208) で、その後ろが実入力のサブコマンドなら、起動先が分からないので止める。
+    値が .py のパスだと決まる変数 (_script_ref) は除く (D-241)。
     relax (1 段のコマンドか、先頭の段の python。_runner_relax) のときは、ai-cu という名前のフォルダの絶対パスを
     起動と見ずに次の語へ進む (D-165、D-192)。中身が ai-cu を名指す置き換えだけの語 (FOLDED_AI) は ai-cu のパスと同じに
     読む (`python c.py "$(which ai-cu)" click 1 2`。D-204)。その語で走査を終えず、後ろの語も読む (FOLDED として読み飛ばして
@@ -2548,7 +2594,8 @@ def _script_runner_invocations(rest, relax=False, tool=None, expr=False):
             return found + [(kind, rest[idx + 1:])]
         # 語の途中の変数も (`python c.py A$B click`。D-208)。PowerShell の参照は、段の全体が式のとき (expr) だけ外す (D-218)
         if BARE_VAR.match(raw) or _embedded_var(tok, expr):
-            if _subcommand_at(rest, idx + 1)[0] in ACTIONS:  # 後ろを写さない (二乗にしない。D-204)
+            # 値が .py のパスだと決まる変数は、そのパスを字面で書いたときと同じに読み飛ばす (`S=c.py; python $S restore`。D-241)
+            if not _script_ref(raw) and _subcommand_at(rest, idx + 1)[0] in ACTIONS:  # 後ろを写さない (二乗にしない。D-204)
                 return found + [("wrapped", [])]
     return found
 
@@ -2561,7 +2608,7 @@ def violation(command, environ=None, tool=None, cwd=None, subagent=False):
     if any(ch in command for ch in MARKS + BARE):
         return True
     opted_in = manual_check_enabled(environ) and not subagent
-    _PLACE.update(cwd=cwd if cwd and isinstance(cwd, str) else ROOT, moved=False, ignored=False)
+    _PLACE.update(cwd=cwd if cwd and isinstance(cwd, str) else ROOT, moved=False, ignored=False, scripts=_script_vars(command, tool))
     found = invocations(command, tool=tool)  # 先に全部読む (印は読みの途中で立つ)
     if subagent and _PLACE["ignored"]:
         return True
