@@ -431,6 +431,10 @@ pub trait Desktop {
     /// ハンドルのウィンドウの状態 (`close` の後に消えたかを見る)。`Destroyed` はハンドルが無効か、持ち主の pid が
     /// 違う (再利用された)。`Hidden` は同じ pid のまま見えない (トレイに隠したアプリ)。読み取りだけ。D-062、D-096
     fn window_presence(&self, hwnd: usize, pid: u32) -> Result<WindowPresence, BackendError>;
+    /// 窓がメッセージに応答しているか (`close` の後に残った窓に使う。D-234)。何もしない問い合わせ (`WM_NULL`) を
+    /// 1 回送り、短い上限 (100 ミリ秒) まで返事を待つ。時間切れなら `Some(false)`、確かめられなければ `None`。
+    /// 入力は送らず、窓の状態も前面も変えない
+    fn window_responding(&self, hwnd: usize) -> Result<Option<bool>, BackendError>;
     /// ウィンドウが無効になっていない (モーダルのダイアログを開いていない) か (D-062)。読み取りだけ
     fn window_enabled(&self, hwnd: usize) -> Result<bool, BackendError>;
     /// 所有者の連鎖の根 (`GA_ROOTOWNER`)。所有者の無いウィンドウなら自分自身。モーダルダイアログが

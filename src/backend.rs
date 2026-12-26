@@ -467,6 +467,12 @@ impl Desktop for Win32Desktop {
         Ok(win32::window::presence_of(hwnd, pid))
     }
 
+    fn window_responding(&self, hwnd: usize) -> Result<Option<bool>, BackendError> {
+        // 相手へメッセージを送るので、post_close と同じ門を通す (D-234)
+        close_allowed(self.fixture_hwnd, hwnd, &ProcessEnv)?;
+        Ok(win32::window::responding(hwnd))
+    }
+
     fn window_enabled(&self, hwnd: usize) -> Result<bool, BackendError> {
         focus_allowed(self.fixture_hwnd, &ProcessEnv)?;
         Ok(win32::window::is_enabled(hwnd))
@@ -1603,6 +1609,11 @@ mod tests {
         let desktop = Win32Desktop::for_fixture(scope());
         assert!(matches!(
             desktop.post_close(0xDEAD),
+            Err(BackendError::OutOfScope(_))
+        ));
+        // 応答の問い合わせも同じ門 (D-234)
+        assert!(matches!(
+            desktop.window_responding(0xDEAD),
             Err(BackendError::OutOfScope(_))
         ));
     }

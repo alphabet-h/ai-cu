@@ -868,7 +868,7 @@
   - 画面領域 (`allow.regions` / `deny.regions`) は `close` に掛けない。`focus` と同じく領域はマウスの点と撮影の矩形の規則 (D-028) なので。領域で絞った設定で閉じさせたくなければ `deny.actions = ["close"]` (README に書いた)
   - `PostMessageW` の失敗はすべて 12 にしている (閉じられた場合と、置けない相手の場合を分けない)。見つけた直後の失敗はまれなので、分けるのは報告が来てから
   - ガード hook (`.claude/hooks/guard_real_input.py`) の `ACTIONS` に `close` が無い。未知の語は実入力として扱う (fail-safe) ので通常の経路では止まるが、実行ファイルを変数で渡す経路などは `ACTIONS` の語だけを見る。`.claude/` は AI が編集しないので、利用者が足した (同じコミット)
-- 状態: 採用 (ロック中の close だけの操作列のマウスの監視は D-066 で外した。隠れただけの窓を見分ける `hidden` は D-096 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。close で title がポップアップと本体の両方に当たると、今までのポップアップではなく本体に WM_CLOSE が届く (title は一意に当たるものにし、結果の closed で確かめる)。D-152 で、撮影の許可が無ければ close は 4 (title が必須のため、題名を見ずに閉じる手は足さない)。D-172 で、同じ実行の自分の入力の直後は断らない (実装レビューの追記の「判定は緩めず」を置き換えた。送り終えた後に人の入力があれば今までどおり 10)。D-174 で、同じ実行の自分の入力の後の close は、送り終えてから 200 ms 空けて WM_CLOSE を置く (Alt+F4 を入力として送る案は、この判断に拠って採らなかった)。同じ題名の窓の選び分けは D-180 で hwnd の任意の欄を足した (覆る条件の後半を採った)。覆る条件の後半「WM_CLOSE を無視するアプリで困る報告 (別の手段は足さない。人に閉じてもらう)」は、ダイアログ (クラス `#32770`) に限り D-232 で置き換えた: close に別の手段は足さないまま、次の手を「ボタンを読んで click、分からなければ人に聞く」にし、`closed[].note` に出す)
+- 状態: 採用 (ロック中の close だけの操作列のマウスの監視は D-066 で外した。隠れただけの窓を見分ける `hidden` は D-096 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。close で title がポップアップと本体の両方に当たると、今までのポップアップではなく本体に WM_CLOSE が届く (title は一意に当たるものにし、結果の closed で確かめる)。D-152 で、撮影の許可が無ければ close は 4 (title が必須のため、題名を見ずに閉じる手は足さない)。D-172 で、同じ実行の自分の入力の直後は断らない (実装レビューの追記の「判定は緩めず」を置き換えた。送り終えた後に人の入力があれば今までどおり 10)。D-174 で、同じ実行の自分の入力の後の close は、送り終えてから 200 ms 空けて WM_CLOSE を置く (Alt+F4 を入力として送る案は、この判断に拠って採らなかった)。同じ題名の窓の選び分けは D-180 で hwnd の任意の欄を足した (覆る条件の後半を採った)。覆る条件の後半「WM_CLOSE を無視するアプリで困る報告 (別の手段は足さない。人に閉じてもらう)」は、ダイアログ (クラス `#32770`) に限り D-232 で置き換えた: close に別の手段は足さないまま、次の手を「ボタンを読んで click、分からなければ人に聞く」にし、`closed[].note` に出す。D-234 で、上限まで見えて残った窓に応答の問い合わせ (`WM_NULL`) を 1 回送り、`closed[].responding` を返す)
 
 ### D-063 `scroll` は 1 ノッチずつ、間に 20 ミリ秒を空けて送る
 - 日付: 2026-10-10
@@ -1284,7 +1284,7 @@
 - 判断: A (○。利用者が /autopilot の ② で選んだ)。装置の trait の `window_alive` (bool) を `window_presence` (`Visible` / `Hidden` / `Destroyed`) に置き換え、close は `Destroyed` を見るか `CLOSE_SETTLE_MS` (1000) の上限まで読み直し、最後の状態で `gone` と `hidden` を決める (`Hidden` なら `gone: true, hidden: true`)
 - 根拠: `gone` を読む今の呼び出し側を壊さずに、隠れただけを読み分けられる。B は `gone: false` のときに `destroyed: false` となり、「隠れた」と「まだ見えている」の区別が字面から読みにくい。C では区別が AI の側で付かないまま。壊れる途中やアプリが隠してから後始末して壊す間の「隠れた」を取り違えないよう、隠れた瞬間に抜けず上限まで待って壊れないことを見てから `hidden` と言う (トレイのアプリでは 1 秒かかる。上限は今と同じ。`DestroyWindow` が壊す前に隠すかは Microsoft Learn の文書に無く、推定)
 - 覆る条件: トレイのアプリで 1 秒の待ちが問題になったとき (隠れた状態が続いたら早く抜ける)。`gone` の意味そのものを「破棄」に変えたくなったとき (出力の形の変更なので利用者に聞く)
-- 状態: 採用 (2026-11-03)
+- 状態: 採用 (2026-11-03。D-234 で、上限まで見えて残ったときは応答の問い合わせの後に状態を 1 回だけ読み直す。壊れていれば `gone: true`、隠れただけなら `gone: false, hidden: false` のまま)
 - 追記 (2026-11-03、実装と実機): e0ee252 (装置の `window_presence` と close の判定)、cd4b41e (説明)、f8bc79b (隠れるだけのフィクスチャと実機テスト)、0733472 (win32-reviewer の指摘の直し) で実装。根拠の「壊す前に隠すかは文書に無い」は誤りで、Microsoft Learn の「Using Windows」の「Destroying a Window」に WM_DESTROY は窓を画面から外した後に送られるとある (win32-reviewer が見つけた)。だから WM_DESTROY の処理に上限 (1 秒) より長くかかるアプリは `hidden: true` になりうる。`hidden: true` は「上限の間、隠れたまま壊れなかった」の意味。また `IsWindowVisible` は無効なハンドルにも 0 を返すので、`presence_of` は見えないと読んだ後にハンドルと pid を読み直す (最後の読みで壊れた窓を `Hidden` と言わない)。`python scripts/verify.py --ignored` (HEAD 0733472) の ignored が `test result: ok. 37 passed; 0 failed ... finished in 31.47s` を出し、`target/verify/ignored.log` に `FIXTURE close hidden elapsed_ms=1006` と `FIXTURE presence: visible -> hidden -> destroyed`。対照は重い検査の前に、作業領域の control_presence.py で `cargo test --test fixture_real <名前> -- --ignored --nocapture --test-threads=1 --exact` を 1 本ずつ走らせた: (a) 隠れた窓を `Destroyed` と言わせると新しい 2 本が落ちた (exit 101) (b) 可視を先に見て隠れた窓の pid を照らさないと、presence のテストが「隠れた窓でも pid が違えば再利用とみなす」で落ちた (close のテストは通る。見込みどおり)。どちらも書き戻した後の `git diff --stat src/` は空
 
 ### D-097 手引きを要点版 (`ai-cu guide`、MCP の `guide` の引数なし) と全文 (`ai-cu guide --full`、MCP の `full: true`) に分ける。要点版は全文から節の見出しで切り出す (D-060 を置換)
@@ -4165,7 +4165,7 @@
   - 閉じるのに 1 秒 (`CLOSE_SETTLE_MS`) より長くかかるダイアログにも `note` が出る
 - 実機テスト: `fixture_real_close_reports_note_for_dialog_without_cancel` (tests/fixture_real.rs)。自プロセスの MessageBox (箱は src/win32/fixture_dialog.rs) のうち、残る側の はい+いいえ と閉じる側の OK+キャンセル を 1 つずつ `close` する。TaskDialog は comctl32 v6 のマニフェストが要るので足さない (`note` の条件を TaskDialog で分けるとき)
 - 覆る条件: 細部と実機テストのかっこの中のとおり
-- 状態: 採用 (2026-12-26。D-062 の状態に追記した)
+- 状態: 採用 (2026-12-26。D-062 の状態に追記した。応答しないダイアログでは、この文ではなく D-234 の文が出る)
 
 ### D-233 待ちだけの実行は、ai-cu の枠が見えているときだけ人のマウスで止める
 - 日付: 2026-12-26
@@ -4191,3 +4191,36 @@
 - テスト: `wait_only_run_without_frame_ignores_user_mouse`、`wait_only_run_with_frame_stops_on_user_mouse`、`wait_only_run_reads_frame_when_mouse_moves`、`wait_only_run_from_tui_stops_without_frame`、`screen_changing_run_without_frame_still_stops_on_user_mouse`、`wait_only_run_without_frame_honors_stop_request_and_deadline`、`capturing_run_without_frame_still_stops_on_user_mouse` (src/run.rs)、`mcp_wait_for_without_overlay_ignores_user_mouse`、`mcp_wait_only_run_without_overlay_sets_no_cooldown` (src/mcp.rs)。実の枠と実のカーソルでは、実機テスト `fixture_real_wait_only_run_stops_on_mouse_only_with_frame` (tests/fixture_real.rs)
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (2026-12-26。D-032、D-068、D-093、D-134、D-167、D-211 に追記した)
+
+### D-234 `close` で残った窓が、メッセージに応答しているかを `closed[].responding` で返す
+- 日付: 2026-12-26
+- 場面: 最小化した窓に `close` を打つと、アプリは WM_CLOSE の処理の中で約 1.8 秒の保存を試してから窓を前へ出した。`close` は約 1 秒で `gone: false` を返し、直後の `windows` では最小化のままだったので、「前に出てこない = アプリの不具合」と読み違えかけた。結果からは、アプリがまだ処理の途中かどうかが読めない
+- 選択肢: A 残った窓に無害な問い合わせ (`WM_NULL`) を短い上限で 1 回送り、`closed[]` に `responding` を足して、応答しなければ `note` でも伝える / B `note` だけを足す / C 説明の文だけ直す
+- 判断: A (◎。利用者が選んだ)。細部は次のとおり (かっこの中は覆る条件)
+  - 問い合わせは、待ちの上限 (`CLOSE_SETTLE_MS`、1 秒) まで見えて残ったときだけ 1 回。消えたか隠れただけなら送らず、`responding` はキーごと省く (隠れただけの窓で応答の有無が要る報告)
+  - `SendMessageTimeoutW(WM_NULL)` を `SMTO_NORMAL`、上限 100 ミリ秒で送る。非 0 なら true、0 で `GetLastError` が `ERROR_TIMEOUT` (1460) なら false、それ以外は「分からない」でキーごと省く (100 ミリ秒より長い 1 コマの描画で false になって困る報告)
+  - resize・minimize・restore の `not_responding` (`IsHungAppWindow`) は使わず、そちらの判定も変えない。閾値が約 5 秒なので、1 秒後の「保存の途中」を見分けられない (覆る条件なし)
+  - 送った後に状態を 1 回だけ読み直し、壊れていれば `gone: true`、`hidden: false` で、`responding` と `note` は出さない。隠れただけなら、隠れた瞬間では決めない (D-096) ので残ったままとする (覆る条件なし)
+  - `note` は「応答しない」を「ダイアログ」(D-232) より先に見る。両方に当たれば応答しないほうの文だけを出す。応答しないダイアログはまだ WM_CLOSE を処理していないので、「close では閉じない」と言うのは早い (覆る条件なし)
+  - 100 ミリ秒は時間の予算 (`max_duration_ms` の検証) に数えない。数えると、今通る操作列が検証で 4 になりうる。実行中の期限の見張りはそのまま効く (close を並べた長い操作列で期限を越える報告)
+  - `gone` と `hidden` の意味、`ok: true`、終了コード、置く前の判定は変えない。例外は、問い合わせの間に壊れた窓が、1 秒を少し過ぎた時点でも `gone: true` になること。TUI の結果の画面も変えない (TUI の利用者から困る報告)
+  - false の説明は「処理の途中か、固まっている」と両方を書く。`WM_NULL` の時間切れでは見分けられない (覆る条件なし)
+- 根拠: B では、応答した場合と確かめられなかった場合を見分けられない。C では、処理の途中かが結果から分からないまま。測りは次の表 (Windows 11。`WM_CLOSE` を 1 回置き、しばらく後に `WM_NULL` を上限 100 ms で送った。各 1 回)
+
+  | 窓 | 送った時点 | `SMTO_ABORTIFHUNG` | `SMTO_NORMAL` |
+  |---|---|---|---|
+  | WM_CLOSE を断ってすぐ戻る | +1.0 秒 | 応答 (0.1 ms) | 応答 |
+  | WM_CLOSE の中で 1.8 秒眠る | +1.0 秒 | 0、1460 (106 ms) | 0、1460 (109 ms) |
+  | 同じ窓 | +2.5 秒 | 応答 | 応答 |
+  | WM_CLOSE の中で MessageBox を出したまま | +1.0 秒 | 応答 | 応答 |
+  | WM_CLOSE の中で 9 秒眠る | +6.5 秒 (`IsHungAppWindow` が 1) | 0、0 (0.0 ms) | 0、1460 (112 ms) |
+  | 壊れたハンドル | - | 0、1400 | 測っていない |
+
+  0 の後の数は `GetLastError`。`SMTO_ABORTIFHUNG` は、約 5 秒以上メッセージを汲まない窓で待たずに 0 を返し、`GetLastError` が 0 のままで、ほかの失敗と見分けられないので使わない
+  (via: 作者の手元の調査スクリプト。自前の子プロセスの窓に `PostMessageW` で WM_CLOSE を置き、`SendMessageTimeoutW` の戻り値、`GetLastError`、時間を読んだ。入力は送っていない。2026-12-26)
+- 限界:
+  - true は「メッセージを汲んでいる」だけ。裏のスレッドや非同期で保存を続けるアプリも、確認の箱を出しているアプリも true になる。閉じるのを断ったとは言い切れない
+  - false は、WM_CLOSE の処理の途中、別の重い処理、固まっている、のどれか。見分けない
+- テスト: `close_left_open_reports_responding`、`close_not_responding_dialog_prefers_not_responding_note`、`close_gone_during_probe_reports_gone`、`close_hidden_during_probe_stays_not_gone`、`close_does_not_probe_when_gone_or_hidden` (src/run.rs)、`responding_from_tells_timeout_from_other_failures` (src/win32/window.rs)
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用 (2026-12-26。D-062、D-096、D-232 の状態に追記した)
