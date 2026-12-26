@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::device::ClipboardSet;
 
-/// 標準の形式 `CF_UNICODETEXT` の値。windows-sys 0.61.2 ではこの定数が feature `Win32_System_Ole` にあり、
+/// 標準の形式 `CF_UNICODETEXT` の値。windows-sys 0.101.0 ではこの定数が feature `Win32_System_Ole` にあり、
 /// 使う feature (`Win32_System_DataExchange`、`Win32_System_Memory`) の外なのでここに持つ。
 /// 値は Microsoft Learn の「Standard Clipboard Formats」で 13 に決まっている (D-157)
 const CF_UNICODETEXT: u32 = 13;
