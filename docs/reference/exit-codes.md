@@ -26,7 +26,7 @@ README の「終了コード」の詳細。[README に戻る](../../README.md#�
 
 ### `policy_denied`
 
-設定による拒否 (総スイッチ、allow / deny、組み込みの拒否、上限、撮影の保存先の規則、パスワード欄への入力。保存先の形と既存ファイルの規則は設定では緩められないので path を直す)。窓の名指し (`find`、`tree`、`text`、`shot --window`、操作列の検証) で実行ファイル名が許可の外なら、窓が無くても 4 (名前だけの判定で、窓を探す前に断る。D-139)。パスワード欄の上の右クリックとパスワード欄へのドロップの 4 (`rule` が `general.password_input`) は、何も押していない。`detail.point` が読んだ点 (右クリックは押す点、ドロップは `drag` の `to`) で、`detail.window` は無い (D-149)。`drag` の `keys_before_release` のキーの直前に、前面のフォーカスがパスワード欄で断った 4 (`rule` は同じ) は、途中まで送ってあり (`partial` が真)、キーは送らず、押したボタンは終点で離してある (ドロップとして働きうる)。`detail.window` は前面の窓で、`detail.point` は無い (D-239)。撮影の許可が無いときの `focus` / `resize` / `minimize` の `title` の指定と `close` も 4 (`rule` は撮影を断った軸。`general.capture_enabled`、`allow.actions`、`deny.actions` のどれか。D-152)。画面を読む待ち (`wait_for` / `wait_stable` / `wait_change`) も、撮影の許可が無ければ検証で 4 (自分の名前の許可に加えて撮影の許可が要る。`rule` は撮影を断った軸。D-153)。`clipboard` の文にも `type` と同じ `limits.max_text_len` と、改行を含めば `enter`、タブを含めば `tab` のキーの規則が掛かり、断れば 4 で何も置いていない (D-157)。待ちの合計の上限の 4 (`rule` が `limits.max_duration_ms`) は、縮められる待ちを `hint` の量だけ縮めれば設定を変えずに通る (focus や close などの決まった待ちは縮められない。D-210)
+設定による拒否 (総スイッチ、allow / deny、組み込みの拒否、上限、撮影の保存先の規則、パスワード欄への入力。保存先の形と既存ファイルの規則は設定では緩められないので path を直す)。窓の名指し (`find`、`tree`、`text`、`shot --window`、操作列の検証) で実行ファイル名が許可の外なら、窓が無くても 4 (名前だけの判定で、窓を探す前に断る。D-139)。パスワード欄の上の右クリックとパスワード欄へのドロップの 4 (`rule` が `general.password_input`) は、何も押していない。`detail.point` が読んだ点 (右クリックは押す点、ドロップは `drag` の `to`) で、`detail.window` は無い (D-149)。`drag` の `keys_before_release` のキーの直前に、前面のフォーカスがパスワード欄で断った 4 (`rule` は同じ) は、途中まで送ってあり (`partial` が真)、キーは送らず、押したボタンは終点で離してある (ドロップとして働きうる)。`detail.window` は前面の窓で、`detail.point` は無い (D-239)。撮影の許可が無いときの `focus` / `resize` / `minimize` の `title` の指定と `close` も 4 (`rule` は撮影を断った軸。`general.capture_enabled`、`allow.actions`、`deny.actions` のどれか。D-152)。画面を読む待ち (`wait_for` / `wait_stable` / `wait_change`) も、撮影の許可が無ければ検証で 4 (自分の名前の許可に加えて撮影の許可が要る。`rule` は撮影を断った軸。D-153)。操作列の `watch_responding` も、撮影の許可が無ければ検証で 4 (`rule` は撮影を断った軸)、`process` が許可の外でも 4 で、`action_index` は null、文の頭が `watch_responding: ` (D-245)。`clipboard` の文にも `type` と同じ `limits.max_text_len` と、改行を含めば `enter`、タブを含めば `tab` のキーの規則が掛かり、断れば 4 で何も置いていない (D-157)。待ちの合計の上限の 4 (`rule` が `limits.max_duration_ms`) は、縮められる待ちを `hint` の量だけ縮めれば設定を変えずに通る (focus や close などの決まった待ちは縮められない。D-210)
 
 ### `config`
 
@@ -54,6 +54,8 @@ README の「終了コード」の詳細。[README に戻る](../../README.md#�
 
 操作列で `focus` した窓が前面なのに、マウスの点の下の窓 (`error.detail` に `point` と `window` がある 7。`target` と違う窓の 7 も含む。D-226) で断るときは、前面の切り替わりの直後の過渡とみなし、500 ms まで 50 ms ごとに確かめ直してから 7 になる。待つ間は何も送らず、通れば 1 回だけ送る。待ったなら message の末尾に待った時間が付く (hint と `error.detail` は変わらない)。押している最中 (drag の途中)、点そのものの判定 (`off_monitor`、`cursor_clipped`、点の下に窓が無い)、一手ずつの呼び出しどうしの間では待たない (D-175)
 
+操作列の `watch_responding` で見張る窓が、応答を問い合わせてよい相手でない (管理者権限か権限を確かめられない窓、応答しないアプリの代わりに OS が出すゴーストの窓) ときも 7 で、操作に入る前なので何も送っていない (`executed` が無い)。`error.detail.window` は見張る対象。見張らずに操作するなら `watch_responding` を外す (D-245)
+
 ### `os_error`
 
 OS の呼び出しの失敗 (`SendInput`、撮影、保存)。UIA の読み取り (find、text、tree、wait_for の要素) が 30 秒で返らなければ 8。返らない読み取りが 4 本残っている間は読まずにすぐ 8 で、ai-cu を起動し直すまで続きうる (D-104)。読みの途中で UIA が時間切れを返したら (対象のアプリが固まったとき)、残りを読まずに 8 (既定の待ちでは UIA の処理の時間切れ 20 秒の 1 回分。20 秒は Microsoft Learn の既定値からの推定で、測っていない。D-110)。時間切れで読めなかった要素を `skipped` に数えたり、属性を空にして入れたりはしない。`drag` の `keys_before_release` のキーの直前のパスワード欄の判定が時間切れになった 8 は、途中まで送ってあり (`partial` が真)、キーは送らず、押したボタンは終点で離してある (ドロップとして働きうる。D-239)。入力の錠 (D-113) を作れない・開けない・試せないときも 8 で、何も送っていない (`executed` が無い)。message が権限の違うプロセスの錠か、同じ名前のミューテックスでない物を言うときは、やり直しても直らないので人間に伝える
@@ -61,6 +63,8 @@ OS の呼び出しの失敗 (`SendInput`、撮影、保存)。UIA の読み取�
 `resize` では、`logical: true` で窓の画面の DPI を読めないとき、窓の大きさの読みが物理と見なせない (中身か枠が外側より大きい) とき、読みそのものに失敗したときも 8 で、大きさの要求を置いていない。窓を見つけた後に分かるので、`validate` と `--dry-run` では見えない (D-150)
 
 `clipboard` では、別のアプリがクリップボードを開いていて、50 ミリ秒おきに 1 秒試し直しても開けなければ 8 (`reason` が `clipboard_busy`。message の末尾に最後の `GetLastError` が付く) で、中身は変わらない。少し待って `clipboard` の手だけを 1 回置き直す。印の登録や置き場の確保に失敗したときも、開く前なので中身は変わらない 8。中身を空にした後に置けなかったときは 8 で `partial` が true になり、クリップボードは空 (元の中身は失われている。D-157)
+
+操作列の `watch_responding` で、見張りのスレッドを始められなかったときも 8 で、操作に入る前なので何も送っていない (`executed` が無く、`on_error` の 1 枚も撮らない。D-245)
 
 ### `forbidden_dev_env`
 
@@ -78,7 +82,7 @@ OS の呼び出しの失敗 (`SendInput`、撮影、保存)。UIA の読み取�
 
 ### `window_not_found`
 
-対象のウィンドウ (`screenshot` の `window`、`shot --window`、`find`、`tree`、`text`、`wait_stable` と `wait_change` の `window`) が見つからない、最小化されている、または画面の外。撮影の `window` と一緒に渡した `region` が、窓の矩形 (画面で切り詰めたもの) に収まらないときも 12 (`error.reason` が `region_outside_window`。窓が動いたか大きさが変わった。D-178)。撮影も読み取りもしていない (操作の後の `--shot` や操作列の `screenshot` なら、どこまで済んだかは最上位の `executed` で分かる)。`close` の対象が見つからない、または `WM_CLOSE` を置けなかったときも 12 で、何も閉じていない。`resize` の対象が見つからない、窓の大きさを読む前に消えた、または大きさの要求を置けなかったときも 12 で、大きさは変えていない。ただし `partial` が true の 12 は、大きさの要求を置いた後の読み直しで窓が消えたもので、打ち直さず `windows` で確かめる (D-150)。`minimize` も同じで、対象が見つからない、状態を読む前に消えた、要求を置けなかったときは 12 で何もしておらず、`partial` が true の 12 は最小化の要求を置いた後に窓が消えた (D-182)。`restore` も同じで、`partial` が true の 12 は戻す要求を置いた後に窓が消えた (D-182)。対象が最小化されていて 12 なら、`restore` で前面を変えずに戻してからやり直す (`restore` が 7 の `front_elsewhere` なら人間に戻してもらう。D-182)
+対象のウィンドウ (`screenshot` の `window`、`shot --window`、`find`、`tree`、`text`、`wait_stable` と `wait_change` の `window`) が見つからない、最小化されている、または画面の外。撮影の `window` と一緒に渡した `region` が、窓の矩形 (画面で切り詰めたもの) に収まらないときも 12 (`error.reason` が `region_outside_window`。窓が動いたか大きさが変わった。D-178)。撮影も読み取りもしていない (操作の後の `--shot` や操作列の `screenshot` なら、どこまで済んだかは最上位の `executed` で分かる)。`close` の対象が見つからない、または `WM_CLOSE` を置けなかったときも 12 で、何も閉じていない。`resize` の対象が見つからない、窓の大きさを読む前に消えた、または大きさの要求を置けなかったときも 12 で、大きさは変えていない。ただし `partial` が true の 12 は、大きさの要求を置いた後の読み直しで窓が消えたもので、打ち直さず `windows` で確かめる (D-150)。`minimize` も同じで、対象が見つからない、状態を読む前に消えた、要求を置けなかったときは 12 で何もしておらず、`partial` が true の 12 は最小化の要求を置いた後に窓が消えた (D-182)。`restore` も同じで、`partial` が true の 12 は戻す要求を置いた後に窓が消えた (D-182)。操作列の `watch_responding` で見張る窓が始めに無いときも 12 で、操作に入る前なので何も送っていない (`executed` が無い。起動を待つなら、待つ run と測る run に分ける。見張りの途中で消えたときは失敗にせず、結果の `lost_at_ms` に出る。D-245)。対象が最小化されていて 12 なら、`restore` で前面を変えずに戻してからやり直す (`restore` が 7 の `front_elsewhere` なら人間に戻してもらう。D-182)
 
 名指しは `windows` に出る窓 (設定のプロセスとクラスの判定を通り、ai-cu を起動した側でない。操作列ではさらに TUI の端末でない) だけから探す。許可の外と起動した側の窓は、あっても見つからないときと同じ 12 で、message も同じ (末尾に「許可の外と ai-cu を起動した側の窓は探さない (windows に出る窓だけを名指しできる)」が付く)。`focus` の 11 の `not_found` も同じ (D-139)。`hwnd` を渡したなら、process と title にも合う窓が無いときも同じ 12 (`focus` は 11) で、message の対象の表示に `hwnd=0x..` (16 進) が付く。`windows` で hwnd が今もあるかを確かめる (D-180)。`windows` に出ていない窓を名指ししていないかを確かめ、出ていなければ人間に許可を頼む
 

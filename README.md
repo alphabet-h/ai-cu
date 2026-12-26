@@ -135,7 +135,7 @@ codex mcp add ai-cu -- C:\Users\<名前>\.cargo\bin\ai-cu.exe mcp    # Codex CLI
 
 ## 操作列 JSON
 
-最上位は `{"version": 1, "actions": [...]}`。各操作は `"type"` で種類を表し、未知のフィールド、種類、版は拒否する (終了コード 3)。最上位に省略可の `target` (`{"process": "notepad.exe"}`) を書くと、入力の届く先をそのアプリの窓に限り、違う窓に届くなら送らずに 7 で断る (一手ずつは `--target`。詳しくは [操作列 JSON](docs/reference/actions.md#入力の届く先を限る-target))。最上位に省略可の `on_error` (`{"screenshot": {...}}`) を書くと、操作に入った後に失敗したとき 1 枚撮り、失敗の結果の `error_shot` に入れる (詳しくは [操作列 JSON](docs/reference/actions.md#失敗したとき撮る-1-枚-on_error))。
+最上位は `{"version": 1, "actions": [...]}`。各操作は `"type"` で種類を表し、未知のフィールド、種類、版は拒否する (終了コード 3)。最上位に省略可の `target` (`{"process": "notepad.exe"}`) を書くと、入力の届く先をそのアプリの窓に限り、違う窓に届くなら送らずに 7 で断る (一手ずつは `--target`。詳しくは [操作列 JSON](docs/reference/actions.md#入力の届く先を限る-target))。最上位に省略可の `on_error` (`{"screenshot": {...}}`) を書くと、操作に入った後に失敗したとき 1 枚撮り、失敗の結果の `error_shot` に入れる (詳しくは [操作列 JSON](docs/reference/actions.md#失敗したとき撮る-1-枚-on_error))。最上位に省略可の `watch_responding` (`{"process": "notepad.exe"}`) を書くと、操作列の間にその窓が応答しなかった区間の始まりと長さを測り、結果の `watch_responding` に入れる (詳しくは [操作列 JSON](docs/reference/actions.md#窓が応答しなかった時間を測る-watch_responding))。
 
 | type | 何をするか |
 |---|---|

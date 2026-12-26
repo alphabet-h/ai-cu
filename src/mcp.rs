@@ -49,10 +49,11 @@ use crate::runner::{DeviceFactory, InputSession, load_policy, require_dpi, senti
 use crate::script::{
     Action, ActionKind, Button, ClickModifier, DEFAULT_DRAG_MS, DEFAULT_DRAG_STEPS,
     DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS,
-    DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter, InputTarget,
-    MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS,
-    MAX_STABLE_MS, MAX_TRACE_NAME_CHARS, MAX_TRACE_NAMES, MIN_STABLE_MS, OnError, Pos, Region,
-    ResizeArea, SCRIPT_VERSION, Script, WindowTarget,
+    DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, DEFAULT_WATCH_THRESHOLD_MS,
+    ElementFilter, InputTarget, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT,
+    MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MAX_TRACE_NAME_CHARS, MAX_TRACE_NAMES,
+    MAX_WATCH_THRESHOLD_MS, MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, Pos, Region,
+    ResizeArea, SCRIPT_VERSION, Script, WatchResponding, WindowTarget,
 };
 
 pub const SERVER_NAME: &str = "ai-cu";
@@ -839,6 +840,21 @@ fn schema_target() -> Value {
     })
 }
 
+/// 応答を見張る窓 (D-245)。run の最上位だけにある
+fn schema_watch_responding() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "操作列の間、この窓が応答しなかった区間を測り、結果の watch_responding に返す (省略可。操作の前後でアプリがどれだけ固まったかを見る)。unresponsive[] の at_ms は elapsed_ms と同じ起点、recovered が false なら終わりまで返らなかった。longest_ms は一番長い待ち、probes が 0 なら測れていない、lost_at_ms があれば窓が途中で消えた。最後の操作の後の固まりまで測るなら後ろに wait を置く。窓は始めに在ること (無ければ window_not_found で何も送らない)。撮影 (screenshot) と同じ許可が要る。入力は送らない",
+        "properties": {
+            "process": { "type": "string", "minLength": 1, "description": "実行ファイル名 (例 notepad.exe)" },
+            "hwnd": { "type": "integer", "minimum": 1, "description": "windows が返した hwnd (10 進の整数)。process も合うこと。同じアプリの窓が複数あるときに書く" },
+            "threshold_ms": { "type": "integer", "minimum": MIN_WATCH_THRESHOLD_MS, "maximum": MAX_WATCH_THRESHOLD_MS, "default": DEFAULT_WATCH_THRESHOLD_MS, "description": format!("応答までがこの長さ (ミリ秒) を超えた区間だけを返す (既定 {DEFAULT_WATCH_THRESHOLD_MS})") }
+        },
+        "required": ["process"]
+    })
+}
+
 /// 入力を送る一手の道具の項目。`step_props` に届く先の `target` を足す (D-226)
 fn input_step_props(extra: Value) -> Value {
     let mut props = extra;
@@ -1065,9 +1081,9 @@ pub fn tools() -> Vec<Value> {
             "run",
             "操作列を実行する",
             &format!(
-                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。{LEAD_NOTE}"
+                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。watch_responding を書けば窓が応答しなかった区間が watch_responding に入る。{LEAD_NOTE}"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": { "actions": { "type": "array", "minItems": 1, "items": schema_action() }, "on_error": schema_on_error(), "target": schema_target(), "dry_run": schema_dry_run(), "inline": schema_inline() }, "required": ["actions"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": { "actions": { "type": "array", "minItems": 1, "items": schema_action() }, "on_error": schema_on_error(), "target": schema_target(), "watch_responding": schema_watch_responding(), "dry_run": schema_dry_run(), "inline": schema_inline() }, "required": ["actions"] }),
             input_tool(false),
         ),
     ]
@@ -1360,6 +1376,8 @@ struct RunArgs {
     on_error: Option<OnError>,
     /// 入力の届く先 (D-226)
     target: Option<InputTarget>,
+    /// 応答を見張る窓 (D-245)
+    watch_responding: Option<WatchResponding>,
     #[serde(default)]
     dry_run: bool,
     #[serde(default = "default_true")]
@@ -2720,7 +2738,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                     actions: a.actions,
                     on_error: a.on_error,
                     target: a.target,
-                    watch_responding: None,
+                    watch_responding: a.watch_responding,
                 };
                 with_policy(paths, |policy| run_script(&s, a.dry_run, policy, ctx))
             }
@@ -10730,6 +10748,137 @@ mod tests {
             args["target"] = json!({ "process": "notepad.exe", "title": "a" });
             let r = reply(&mut s, &call(i as i64 + 1, tool, args));
             assert_usage(&r, "unknown field `title`");
+        }
+    }
+
+    /// 見張りの結果を決めた世界で道具を呼び、応答と、始めた見張り・送った束の数を返す (D-245)
+    #[allow(clippy::type_complexity)]
+    fn call_watched(tool: &str, args: Value) -> (Value, Vec<(usize, u32, u64)>, usize) {
+        let dir = unique_temp_dir("mcp-watch");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let world = f.world.clone();
+        {
+            let mut w = world.borrow_mut();
+            w.top = vec![crate::device::TopWindow {
+                info: WindowInfo {
+                    hwnd: 0x20,
+                    pid: 4242,
+                    ..window("notepad.exe", "memo")
+                },
+                rect: Some(Rect::new(100, 50, 640, 480)),
+                minimized: false,
+            }];
+            w.watch_outcome = crate::response_watch::WatchOutcome {
+                watched_ms: 3020,
+                probes: 171,
+                longest_ms: 412,
+                unresponsive: vec![crate::response_watch::Gap {
+                    at_ms: 18,
+                    duration_ms: 412,
+                    recovered: true,
+                }],
+                omitted: 0,
+                lost_at_ms: None,
+            };
+        }
+        let mut s = f.server(paths(&floor));
+        let r = reply(&mut s, &call(1, tool, args));
+        let w = world.borrow();
+        (r, w.watch_started.clone(), w.sent.len())
+    }
+
+    /// run の watch_responding は実行器に届き、結果の最上位に出る。省けば見張らず、キーも無い (D-245)
+    #[test]
+    fn mcp_run_watch_responding_reaches_runner_and_result() {
+        let actions = json!([{ "type": "wait", "ms": 1 }]);
+        for (watch, threshold) in [
+            (
+                json!({ "process": "notepad.exe" }),
+                DEFAULT_WATCH_THRESHOLD_MS,
+            ),
+            (
+                json!({ "process": "notepad", "hwnd": 0x20, "threshold_ms": 80 }),
+                80,
+            ),
+        ] {
+            let (r, started, _) = call_watched(
+                "run",
+                json!({ "actions": actions, "watch_responding": watch }),
+            );
+            assert_eq!(r["result"]["isError"], false, "{r}");
+            assert_eq!(started, vec![(0x20, 4242, threshold)]);
+            assert_eq!(
+                text_json(&r)["watch_responding"],
+                json!({
+                    "hwnd": 0x20,
+                    "process": "notepad.exe",
+                    "threshold_ms": threshold,
+                    "watched_ms": 3020,
+                    "probes": 171,
+                    "longest_ms": 412,
+                    "unresponsive": [{ "at_ms": 18, "duration_ms": 412, "recovered": true }],
+                })
+            );
+        }
+        let (r, started, _) = call_watched("run", json!({ "actions": actions }));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert!(started.is_empty());
+        assert!(text_json(&r).get("watch_responding").is_none(), "{r}");
+    }
+
+    /// dry_run では見張らず、出力は watch_responding の無い呼び出しと同じ (D-245)
+    #[test]
+    fn mcp_run_dry_run_does_not_watch() {
+        let actions = json!([{ "type": "click", "x": 10, "y": 10 }]);
+        let (plain, _, _) = call_watched("run", json!({ "actions": actions, "dry_run": true }));
+        let (r, started, sent) = call_watched(
+            "run",
+            json!({ "actions": actions, "dry_run": true, "watch_responding": { "process": "notepad.exe" } }),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(text_json(&r), text_json(&plain));
+        assert!(started.is_empty());
+        assert_eq!(sent, 0);
+    }
+
+    /// watch_responding を持つのは run だけで、題名と未知の欄は断る。範囲と既定は定数から出る (D-245)
+    #[test]
+    fn mcp_watch_responding_schema_matches_constants_and_only_on_run() {
+        let with: Vec<String> = tools()
+            .iter()
+            .filter(|t| !t["inputSchema"]["properties"]["watch_responding"].is_null())
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(with, ["run"]);
+        let run = tools().into_iter().find(|t| t["name"] == "run").unwrap();
+        let w = &run["inputSchema"]["properties"]["watch_responding"];
+        assert_eq!(w["additionalProperties"], false, "{w}");
+        assert_eq!(w["required"], json!(["process"]), "{w}");
+        assert_eq!(w["properties"]["hwnd"]["minimum"], 1, "{w}");
+        let t = &w["properties"]["threshold_ms"];
+        assert_eq!(t["minimum"], MIN_WATCH_THRESHOLD_MS, "{t}");
+        assert_eq!(t["maximum"], MAX_WATCH_THRESHOLD_MS, "{t}");
+        assert_eq!(t["default"], DEFAULT_WATCH_THRESHOLD_MS, "{t}");
+        assert_eq!(run["inputSchema"]["required"], json!(["actions"]));
+        let d = run["description"].as_str().unwrap();
+        assert!(d.contains("watch_responding"), "{d}");
+        for (tool, args, unknown) in [
+            (
+                "run",
+                json!({ "actions": [{ "type": "wait", "ms": 1 }], "watch_responding": { "process": "notepad.exe", "title": "a" } }),
+                "unknown field `title`",
+            ),
+            (
+                "click",
+                json!({ "x": 10, "y": 10, "watch_responding": { "process": "notepad.exe" } }),
+                "unknown field `watch_responding`",
+            ),
+        ] {
+            let (r, started, sent) = call_watched(tool, args);
+            assert_usage(&r, unknown);
+            assert!(started.is_empty(), "{tool}");
+            assert_eq!(sent, 0, "{tool}");
         }
     }
 

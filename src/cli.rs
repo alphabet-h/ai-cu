@@ -26,6 +26,7 @@ use crate::image::{MAX_UPSCALE, UPSCALE_EDGE_LIMIT, effective_scale, rescale, sc
 use crate::keys::{usable_key_names, usable_modifier_names};
 use crate::plan::Step;
 use crate::policy::Policy;
+use crate::response_watch::MAX_GAPS;
 use crate::run::{
     ImageWriter, backend_error, check_ui_window, input_desktop_error, resolve_capture_window,
 };
@@ -34,10 +35,11 @@ use crate::runner::{RunOptions, read_script_file, require_dpi};
 use crate::script::{
     Action, ActionKind, Button, CLIPBOARD_MAX_CHARS, ClickModifier, DEFAULT_DRAG_MS,
     DEFAULT_DRAG_STEPS, DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE,
-    DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter,
-    ErrorShot, InputTarget, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT,
-    MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MIN_STABLE_MS, OnError, PROCESS_EMPTY_ISSUE, Pos,
-    RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION, Script, Settle, WindowTarget,
+    DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS,
+    DEFAULT_WATCH_THRESHOLD_MS, ElementFilter, ErrorShot, InputTarget, MAX_CLICK_HOLD_MS,
+    MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MAX_WATCH_THRESHOLD_MS,
+    MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, PROCESS_EMPTY_ISSUE, Pos, RESIZE_MAX, Region,
+    ResizeArea, SCRIPT_VERSION, Script, Settle, WindowTarget,
 };
 use crate::validate::{Validation, validate};
 
@@ -2519,7 +2521,13 @@ pub fn schema() -> Value {
             "version": SCRIPT_VERSION,
             "actions": "操作の配列 (順に実行)",
             "on_error": { "screenshot": "省略可。screenshot の操作と同じ項目 (path、region、window、scale、max_edge、settle。type は書かない) と同じ規則 (撮影の許可、全画面の禁止、保存先)。誤りは操作の前に issues に出る (action_index は null、文の頭に on_error.screenshot: )", "備考": "操作に入った後の失敗で、同じ守り (停止の判定、ロック、窓の解決と隠れ、deny の窓) を通して 1 枚撮り、失敗の出力の最上位の error_shot に入れる (撮れたら ok: true と screenshots[] の 1 要素と同じ項目 (action_index は失敗した操作)、撮れなければ ok: false と code、exit_code、message)。screenshots と executed には数えない。停止 (6)、人が操作中 (10)、ロック (14)、操作の前の失敗、失敗した操作が同じ対象の screenshot のときは撮らない (error_shot が無い)。一手ずつは --shot-on-error" },
-            "target": { "process": "省略可の target の中では必須。実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)。許可の外なら 4", "hwnd": "省略可。windows の hwnd (1 以上)。その窓と、その窓に属する窓 (ダイアログ、メニューなど) だけに限る。process も合うこと", "備考": "省略可。入力の届く先をこのアプリの窓に限る。マウスは点の下の窓、キーと文字は前面の窓、修飾キーつきのクリックは両方を、送る前に見る。違えばその入力を送らずに 7 (foreground_guard、reason は target_mismatch、error.detail に window と target。マウスなら point も)。入力でない操作 (focus、close、screenshot、待ちなど) には掛からず、入力の操作が無い操作列に書くと 3。省略すると、許可された窓ならどれにも送る。一手ずつは --target と --target-hwnd" }
+            "target": { "process": "省略可の target の中では必須。実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)。許可の外なら 4", "hwnd": "省略可。windows の hwnd (1 以上)。その窓と、その窓に属する窓 (ダイアログ、メニューなど) だけに限る。process も合うこと", "備考": "省略可。入力の届く先をこのアプリの窓に限る。マウスは点の下の窓、キーと文字は前面の窓、修飾キーつきのクリックは両方を、送る前に見る。違えばその入力を送らずに 7 (foreground_guard、reason は target_mismatch、error.detail に window と target。マウスなら point も)。入力でない操作 (focus、close、screenshot、待ちなど) には掛からず、入力の操作が無い操作列に書くと 3。省略すると、許可された窓ならどれにも送る。一手ずつは --target と --target-hwnd" },
+            "watch_responding": {
+                "process": "省略可の watch_responding の中では必須。実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)。許可の外なら 4",
+                "hwnd": "省略可。windows の hwnd (1 以上)。process も合うこと。title は受けない",
+                "threshold_ms": format!("省略可。応答までがこの長さ (ミリ秒) を超えた区間だけを返す (既定 {DEFAULT_WATCH_THRESHOLD_MS}、{MIN_WATCH_THRESHOLD_MS} 以上 {MAX_WATCH_THRESHOLD_MS} 以下)"),
+                "備考": format!("省略可。操作列の間、この窓が応答しなかった区間を裏で測り、結果の最上位の watch_responding に {{hwnd, process, threshold_ms, watched_ms, probes, longest_ms, unresponsive: [{{at_ms, duration_ms, recovered}}], omitted?, lost_at_ms?}} を入れる (操作に入った後の失敗でも)。at_ms の起点は elapsed_ms と同じ。recovered が false なら、実行の終わりか窓が消えた時点まで応答が返らなかった。probes が 0 なら測れていない。unresponsive は {MAX_GAPS} 件までで、超えた数が omitted。窓が途中で消えたら lost_at_ms。最後の操作の後の固まりまで測るなら後ろに wait を置く。窓は始めに在ること (無ければ何も送らずに 12)。撮影 (screenshot) と同じ許可が要り、無ければ 4。入力は送らない。一手ずつには無い")
+            }
         },
         "coordinates": "物理ピクセルのスクリーン座標 (仮想デスクトップ。スクリーンショットと同じ)",
         "unknown_fields": "拒否する",
@@ -2580,7 +2588,7 @@ mod tests {
     /// minimize と restore の小見出しを足すときに 45000 から 48000 にした (D-182)。windows の前面の class の
     /// 項目を足すときに 48000 から 49000 にした (D-187)。前面の待ちを裏で回す書き方を足すときに 49000 から
     /// 50000 にした (D-190)。名前の完全一致と wait_for の合う要素の数を足すときに 50000 から 51000 にした
-    /// (D-195)。重なりを削って余白を作り、上限は動かさなかった (D-227))
+    /// (D-195)。重なりを削って余白を作り、上限は動かさなかった (D-227、D-245))
     #[test]
     fn guide_full_keeps_summary_first_and_stays_within_size_budget() {
         assert!(
@@ -2707,9 +2715,28 @@ mod tests {
         }
     }
 
+    /// 手引きの全文は、操作列の watch_responding の行に、既定のしきい値、窓が始めに在ること、最後の操作の後は
+    /// wait を置くこと、測れていない印を書く。要点版には入れない (D-245)
+    #[test]
+    fn guide_full_mentions_watch_responding() {
+        let line = GUIDE
+            .lines()
+            .find(|l| l.contains("`\"watch_responding\":"))
+            .expect("watch_responding の行がある");
+        for needle in [
+            format!("既定 {DEFAULT_WATCH_THRESHOLD_MS} ms"),
+            "無ければ 12".to_string(),
+            "後ろに `wait`".to_string(),
+            "`probes` が 0".to_string(),
+        ] {
+            assert!(line.contains(&needle), "{needle}: {line}");
+        }
+        assert!(!guide_summary().contains("watch_responding"));
+    }
+
     /// 要点版は上限 21000 バイトに収め、前書き・断り書き・一覧の節を含み、一覧に無い節を含まず、
     /// 断り書きに要点版に無い節の名前を全部挙げる (D-097。上限は終了コード 16 の行を足すときに 20000 から
-    /// 21000 にした (D-114)。重なりを削って余白を作り、上限は動かさなかった (D-227))
+    /// 21000 にした (D-114)。重なりを削って余白を作り、上限は動かさなかった (D-227、D-245))
     #[test]
     fn guide_summary_keeps_listed_sections_only_and_stays_within_size_budget() {
         let s = guide_summary();
@@ -8143,14 +8170,20 @@ mod tests {
         assert!(images.written.is_empty(), "撮っていない");
     }
 
-    /// schema の top_level に on_error (D-158) と target (D-226) がある
+    /// schema の top_level に on_error (D-158)、target (D-226)、watch_responding (D-245) がある
     #[test]
-    fn schema_top_level_lists_on_error_and_target() {
+    fn schema_top_level_lists_on_error_target_and_watch_responding() {
         let s = schema();
         let top = s["top_level"].as_object().unwrap();
         assert_eq!(
             top.keys().map(String::as_str).collect::<Vec<_>>(),
-            vec!["actions", "on_error", "target", "version"]
+            vec![
+                "actions",
+                "on_error",
+                "target",
+                "version",
+                "watch_responding"
+            ]
         );
         let oe = &top["on_error"];
         assert!(oe["screenshot"].as_str().unwrap().contains("path"), "{oe}");
@@ -8163,6 +8196,45 @@ mod tests {
             note.contains(crate::error::reason::TARGET_MISMATCH),
             "{note}"
         );
+        let watch = &top["watch_responding"];
+        assert!(watch["process"].is_string(), "{watch}");
+        assert!(watch["hwnd"].is_string(), "{watch}");
+        let threshold = watch["threshold_ms"].as_str().unwrap();
+        for needle in [
+            format!("既定 {DEFAULT_WATCH_THRESHOLD_MS}、"),
+            format!("{MIN_WATCH_THRESHOLD_MS} 以上"),
+            format!("{MAX_WATCH_THRESHOLD_MS} 以下"),
+        ] {
+            assert!(threshold.contains(&needle), "{needle}: {threshold}");
+        }
+        // 備考に書いた結果の形 (波かっこの中) は、実際の結果のキーを落とさない。後ろの文にも同じ語が出るので、
+        // 形だけを切り出して語の単位で比べる
+        let note = watch["備考"].as_str().unwrap();
+        let shape = &note[note.find('{').unwrap()..=note.rfind('}').unwrap()];
+        let words: Vec<&str> = shape
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .collect();
+        let outcome = crate::response_watch::WatchOutcome {
+            unresponsive: vec![crate::response_watch::Gap {
+                at_ms: 0,
+                duration_ms: 0,
+                recovered: false,
+            }],
+            omitted: 1,
+            lost_at_ms: Some(0),
+            ..Default::default()
+        };
+        let report = serde_json::to_value(crate::run::WatchReport {
+            hwnd: 1,
+            process: String::new(),
+            threshold_ms: 0,
+            outcome,
+        })
+        .unwrap();
+        let gap = report["unresponsive"][0].as_object().unwrap();
+        for key in report.as_object().unwrap().keys().chain(gap.keys()) {
+            assert!(words.contains(&key.as_str()), "{key}: {shape}");
+        }
     }
 
     /// dry-run は on_error の撮影の拒否を issues に出し (action_index は無し、文の頭は ON_ERROR_PREFIX)、
