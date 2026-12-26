@@ -22,10 +22,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    CLICK_MODIFIERS_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS, GUIDE, KEY_HOLD_BLOCKED_NOTE,
-    KEY_HOLD_NOTE, KEY_SYMBOL_NOTE, Outcome, PIXEL_MAX_POINTS, SettleOpt, ShotSpec, TYPE_IME_NOTE,
-    click_modifier_names, config_cmd, find_cmd, guide_summary, pixel, run_script, shot,
-    step_with_shot, text_cmd, tree_cmd, window_allowed, windows_cmd, with_policy,
+    CLICK_MODIFIERS_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS, DRAG_KEYS_NOTE, GUIDE,
+    KEY_HOLD_BLOCKED_NOTE, KEY_HOLD_NOTE, KEY_SYMBOL_NOTE, Outcome, PIXEL_MAX_POINTS, SettleOpt,
+    ShotSpec, TYPE_IME_NOTE, click_modifier_names, config_cmd, find_cmd, guide_summary, pixel,
+    run_script, shot, step_with_shot, text_cmd, tree_cmd, window_allowed, windows_cmd, with_policy,
 };
 use crate::config::{ConfigPaths, DefaultLocator, EnvLookup};
 use crate::device::{BackendError, FrameState, HeldInputs, Image, InputDesktop, WindowInfo};
@@ -441,6 +441,11 @@ fn schema_click_hold() -> Value {
     })
 }
 
+/// drag の `keys_before_release` (D-239)。道具 drag と run の操作の drag の両方で使う
+fn schema_drag_keys() -> Value {
+    json!({ "type": "string", "description": DRAG_KEYS_NOTE })
+}
+
 /// click / double_click の `modifiers` (D-137)。名前の並びは `ClickModifier::ALL` の正規の順
 fn schema_modifiers() -> Value {
     json!({
@@ -727,7 +732,7 @@ fn schema_action() -> Value {
         "oneOf": [
             { "type": "object", "additionalProperties": false, "properties": { "type": t("click"), "x": schema_int("X"), "y": schema_int("Y"), "button": schema_button(), "modifiers": schema_modifiers(), "hold_ms": schema_click_hold() }, "required": ["type", "x", "y"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("double_click"), "x": schema_int("X"), "y": schema_int("Y"), "button": schema_button(), "modifiers": schema_modifiers() }, "required": ["type", "x", "y"] },
-            { "type": "object", "additionalProperties": false, "properties": { "type": t("drag"), "from": point, "to": point, "button": schema_button(), "steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "補間の回数 (既定 20)" }, "duration_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "description": "全体の時間 (既定 300)" } }, "required": ["type", "from", "to"] },
+            { "type": "object", "additionalProperties": false, "properties": { "type": t("drag"), "from": point, "to": point, "button": schema_button(), "steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "補間の回数 (既定 20)" }, "duration_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "description": "全体の時間 (既定 300)" }, "keys_before_release": schema_drag_keys() }, "required": ["type", "from", "to"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("move"), "x": schema_int("X"), "y": schema_int("Y") }, "required": ["type", "x", "y"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("scroll"), "clicks": schema_scroll_clicks(), "x": schema_int("省略可 (y と組)"), "y": schema_int("省略可 (x と組)"), "horizontal": { "type": "boolean" } }, "required": ["type", "clicks"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("type"), "text": { "type": "string", "description": format!("改行は Enter、タブは Tab。{TYPE_IME_NOTE}") }, "interval_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "文字の間の待ち (既定 20)" } }, "required": ["type", "text"] },
@@ -932,7 +937,7 @@ pub fn tools() -> Vec<Value> {
             "drag",
             "ドラッグ",
             &format!("始点で押し、補間して動かし、終点で離す。{STEP_NOTE}。{LEAD_NOTE}"),
-            json!({ "type": "object", "additionalProperties": false, "properties": input_step_props(json!({ "x1": schema_int("始点の X"), "y1": schema_int("始点の Y"), "x2": schema_int("終点の X"), "y2": schema_int("終点の Y"), "button": schema_button(), "steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "補間の回数 (既定 20)" }, "duration_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "description": "全体の時間 (既定 300)" } })), "required": ["x1", "y1", "x2", "y2"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": input_step_props(json!({ "x1": schema_int("始点の X"), "y1": schema_int("始点の Y"), "x2": schema_int("終点の X"), "y2": schema_int("終点の Y"), "button": schema_button(), "steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "補間の回数 (既定 20)" }, "duration_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "description": "全体の時間 (既定 300)" }, "keys_before_release": schema_drag_keys() })), "required": ["x1", "y1", "x2", "y2"] }),
             input_tool(false),
         ),
         tool(
@@ -1167,6 +1172,8 @@ struct DragArgs {
     button: Button,
     steps: Option<u32>,
     duration_ms: Option<u64>,
+    /// 終点で離す直前に送るキー (D-239)
+    keys_before_release: Option<String>,
     /// 入力の届く先 (D-226)
     target: Option<InputTarget>,
     shot: Option<ShotArgs>,
@@ -2582,7 +2589,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         button: a.button,
                         steps: a.steps.unwrap_or(DEFAULT_DRAG_STEPS),
                         duration_ms: a.duration_ms.unwrap_or(DEFAULT_DRAG_MS),
-                        keys_before_release: None,
+                        keys_before_release: a.keys_before_release,
                     },
                     a.target,
                     a.shot,
@@ -4002,6 +4009,66 @@ mod tests {
                 .find(|i| i["properties"]["type"]["const"] == kind)
                 .unwrap();
             check(&format!("run.{kind}"), &item["properties"]["modifiers"]);
+        }
+    }
+
+    /// drag の `keys_before_release` (D-239) は道具 drag と run の操作の drag のどちらでも dry_run の計画に入り、
+    /// 両方の schema に同じ説明の項目がある
+    #[test]
+    fn mcp_drag_and_run_accept_keys_before_release() {
+        let dir = unique_temp_dir("mcp-drag-keys");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::default();
+        let locator = TripwireLocator;
+        let world = World::new().shared();
+        let mut devices = DesktopOnly(world.clone());
+        let mut disk = MemoryImages::default();
+        let mut s = Server::new(
+            paths(&floor),
+            &env,
+            &locator,
+            &mut devices,
+            &mut disk,
+            Ok(()),
+            Vec::new(),
+            Arc::new(Inbox::default()),
+        );
+        let drag = json!({ "x1": 10, "y1": 10, "x2": 20, "y2": 20, "keys_before_release": "esc", "dry_run": true });
+        let run = json!({ "actions": [{ "type": "drag", "from": { "x": 10, "y": 10 }, "to": { "x": 20, "y": 20 }, "keys_before_release": "esc" }], "dry_run": true });
+        for (id, tool, args) in [(1, "drag", drag), (2, "run", run)] {
+            let r = reply(&mut s, &call(id, tool, args));
+            assert_eq!(exit_code(&r), 0, "{tool}: {r}");
+            let v = text_json(&r);
+            let esc: Vec<bool> = v["plan"][0]["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|s| s["events"].as_array())
+                .flatten()
+                .filter(|e| e["event"] == "key" && e["vk"] == 0x1B)
+                .map(|e| e["down"].as_bool().unwrap())
+                .collect();
+            assert_eq!(esc, [true, false], "{tool}: {v}");
+        }
+        assert!(world.borrow().sent.is_empty());
+
+        let all = tools();
+        let tool = |name: &str| all.iter().find(|t| t["name"] == name).unwrap().clone();
+        let run = tool("run");
+        let run_drag = run["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["properties"]["type"]["const"] == "drag")
+            .unwrap()
+            .clone();
+        for (where_, props) in [
+            ("drag", &tool("drag")["inputSchema"]["properties"]),
+            ("run.drag", &run_drag["properties"]),
+        ] {
+            let k = &props["keys_before_release"];
+            assert_eq!(k["type"], "string", "{where_}: {k}");
+            assert_eq!(k["description"], DRAG_KEYS_NOTE, "{where_}");
         }
     }
 

@@ -754,6 +754,40 @@ fn fixture_real_drag_interpolates_between_endpoints() {
     println!("FIXTURE drag from=(60,60) to=(420,260) moves={moves}");
 }
 
+/// drag の `keys_before_release` (D-239): 終点に着いた後、離しの前に Esc が前面のフィクスチャへ届く
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_drag_sends_keys_before_release() {
+    let f = Fixture::open("drag_keys");
+    f.activate();
+    // 前面にする手の予備のクリックの ButtonUp を拾わない (activate も消すが、ここで要ることを明示する)
+    f.win.clear_events();
+    let (a, b) = (f.at(60, 60), f.at(420, 260));
+    f.execute(&format!(
+        r#"{{"type":"drag","from":{{"x":{},"y":{}}},"to":{{"x":{},"y":{}}},"steps":12,"duration_ms":240,"keys_before_release":"esc"}}"#,
+        a.x, a.y, b.x, b.y
+    ))
+    .expect("離す前にキーを送るドラッグの操作列");
+    let up = FixtureEvent::ButtonUp {
+        button: Button::Left,
+        x: 420,
+        y: 260,
+    };
+    let ev = f.events_until(|e| e.contains(&up));
+    println!("events: {ev:?}");
+    let last_move = ev
+        .iter()
+        .rposition(|e| *e == FixtureEvent::DragMove { x: 420, y: 260 })
+        .expect("終点への移動");
+    let key = ev
+        .iter()
+        .position(|e| *e == FixtureEvent::KeyDown { vk: 0x1B })
+        .expect("Esc の押下");
+    let release = ev.iter().position(|e| *e == up).expect("終点の離し");
+    assert!(last_move < key && key < release, "{ev:?}");
+    println!("FIXTURE drag_keys order=ok");
+}
+
 // ---- タイトルバーの帯の drag (D-132) ----
 //
 // 窓はカーソルの後から動くので、次の点が窓の外に出ない歩幅なら窓が運ばれ、出る歩幅なら途中の点でガードに断られる
