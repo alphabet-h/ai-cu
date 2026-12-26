@@ -180,6 +180,9 @@ pub struct World {
     /// `(n, k)` の列: n 回目 (0 始まり。`ui_element_calls` の値) の `ui_elements` の結果の `skipped` を k にする
     /// (読めずに飛ばした要素があった回を模す。結果の要素は変えない。D-195)。既定は空
     pub ui_elements_skipped_at: Vec<(usize, usize)>,
+    /// `(n, ms)` の列: n 回目 (0 始まり。`ui_element_calls` の値) の `ui_elements` に ms かかったことにして `now_ms` を
+    /// 進める (失敗する読みも。`ui_element_read_at` は読みの始まりの時刻のまま。D-195)。既定は空
+    pub ui_element_read_ms: Vec<(usize, u64)>,
     /// `idle_ms` がこのエラーを返す (ロック中の読み取りの失敗を模す。D-073)。既定は None
     pub idle_ms_err: Option<BackendError>,
     /// `keys_held` がこのエラーを返す (D-073)。既定は None
@@ -459,6 +462,7 @@ impl World {
             top_seq: Vec::new(),
             ui_elements_fail_at: None,
             ui_elements_skipped_at: Vec::new(),
+            ui_element_read_ms: Vec::new(),
             idle_ms_err: None,
             keys_held_err: None,
             foreground_err: None,
@@ -1151,6 +1155,10 @@ impl Desktop for MockDesktop {
         w.ui_element_read_at.push(now);
         let n = w.ui_element_calls;
         w.ui_element_calls += 1;
+        // この番の読みにかかった時間 (失敗する読みにもかかるので、失敗を返すより前に進める。D-195)
+        if let Some((_, ms)) = w.ui_element_read_ms.iter().find(|(at, _)| *at == n) {
+            w.now_ms = now + *ms;
+        }
         if let Some(one) = w.elements_after_reads.take() {
             insert_seq(&mut w.elements_seq, one);
         }
