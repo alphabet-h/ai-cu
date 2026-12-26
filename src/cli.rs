@@ -1131,6 +1131,7 @@ pub fn step_with_shot(action: Action, shot: Option<ShotSpec>) -> Script {
         actions,
         on_error,
         target: None,
+        watch_responding: None,
     }
 }
 
@@ -8201,6 +8202,54 @@ mod tests {
                 assert!(value.get("error_shot").is_none(), "{value}");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// `run --dry-run` と `validate` は見張らず (装置に触れない)、出力は watch_responding の無い操作列と同じ (D-245)。
+    /// 許可の外のアプリなら、操作列全体の誤りとして issues に出る
+    #[test]
+    fn watch_dry_run_and_validate_do_not_watch() {
+        let dir = unique_temp_dir("cli-dry-watch");
+        let env = MapEnv::new(&[
+            (ENV_DEV_FORBID, "1"),
+            (
+                ENV_DEV_FLOOR,
+                &floor_file(
+                    &dir,
+                    &format!("{ENABLED}[allow]\nprocesses = [\"notepad\"]\n"),
+                ),
+            ),
+        ]);
+        let script = |extra: &str| {
+            format!(r#"{{"version":1,"actions":[{{"type":"click","x":10,"y":10}}]{extra}}}"#)
+        };
+        for args in [&["run", "--dry-run", "-"][..], &["validate", "-"][..]] {
+            let out = |extra: &str| match go(
+                args,
+                &env,
+                &script(extra),
+                &mut NoDevices,
+                (false, false),
+            ) {
+                Outcome::Json { code, value, .. } => (code, value),
+                other => panic!("{other:?}"),
+            };
+            let plain = out("");
+            assert_eq!(plain.0, 0, "{args:?}: {}", plain.1);
+            let watched = out(r#","watch_responding":{"process":"notepad.exe"}"#);
+            assert_eq!(watched, plain, "{args:?}");
+            let (code, value) = out(r#","watch_responding":{"process":"chrome.exe"}"#);
+            assert_eq!(code, 4, "{args:?}: {value}");
+            let issues = value["issues"].as_array().unwrap();
+            assert_eq!(issues.len(), 1, "{args:?}: {value}");
+            assert!(
+                issues[0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(crate::validate::WATCH_PREFIX),
+                "{args:?}: {value}"
+            );
+            assert!(issues[0]["action_index"].is_null(), "{args:?}: {value}");
         }
     }
 

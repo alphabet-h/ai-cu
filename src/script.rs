@@ -33,6 +33,9 @@ pub struct Script {
     /// 入力の届く先をこのアプリの窓に限る (D-226)。省略すると、許可された窓ならどれにも送る (今までどおり)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<InputTarget>,
+    /// 操作列のあいだ、この窓が応答しなかった時間を測る (D-245)。省略すると測らない (結果にも出ない)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_responding: Option<WatchResponding>,
 }
 
 /// 操作列の最上位の `target` (D-226)。入力 (マウスは点の下、キーは前面、修飾キーつきのクリックは両方) の届く先が
@@ -51,10 +54,56 @@ impl InputTarget {
     /// 形の誤りの文 (無ければ None)。頭の `target: ` は検証 (`validate`) が付ける。process が空かは
     /// `process_name_is_empty` で見る (D-235)
     pub fn shape_issue(&self) -> Option<String> {
-        if process_name_is_empty(&self.process) {
-            return Some(format!("process が{PROCESS_EMPTY_ISSUE}"));
-        }
-        (self.hwnd == Some(0)).then(|| HWND_ZERO_ISSUE.to_string())
+        named_window_issue(&self.process, self.hwnd)
+    }
+}
+
+/// 操作列の最上位で窓を指す `process` と `hwnd` の形の誤りの文 (`target` と `watch_responding` が共有する)
+fn named_window_issue(process: &str, hwnd: Option<u64>) -> Option<String> {
+    if process_name_is_empty(process) {
+        return Some(format!("process が{PROCESS_EMPTY_ISSUE}"));
+    }
+    (hwnd == Some(0)).then(|| HWND_ZERO_ISSUE.to_string())
+}
+
+/// `watch_responding` の `threshold_ms` の既定 (D-245)
+pub const DEFAULT_WATCH_THRESHOLD_MS: u64 = 60;
+/// `watch_responding` の `threshold_ms` の下限 (D-245)。これより短いと OS の割り当ての揺れを拾うだけになる
+pub const MIN_WATCH_THRESHOLD_MS: u64 = 10;
+/// `watch_responding` の `threshold_ms` の上限 (D-245)
+pub const MAX_WATCH_THRESHOLD_MS: u64 = 60_000;
+
+fn default_watch_threshold() -> u64 {
+    DEFAULT_WATCH_THRESHOLD_MS
+}
+
+/// 操作列の最上位の `watch_responding` (D-245)。見張る窓と、これを超えたら区間として返すしきい値。
+/// 題名は受けない (`target` と同じ。同じアプリの窓が複数なら hwnd で選ぶ)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchResponding {
+    /// 実行ファイル名 (例 `notepad.exe`。大文字小文字と `.exe` の有無は問わない)
+    pub process: String,
+    /// `windows` の hwnd。process にも合う窓だけに解く
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwnd: Option<u64>,
+    /// 応答までがこの長さを超えた区間だけを返す (既定 60、10 以上 60000 以下)
+    #[serde(default = "default_watch_threshold")]
+    pub threshold_ms: u64,
+}
+
+impl WatchResponding {
+    /// 形の誤りの文 (無ければ None)。頭の `watch_responding: ` は検証 (`validate`) が付ける
+    pub fn shape_issue(&self) -> Option<String> {
+        named_window_issue(&self.process, self.hwnd).or_else(|| {
+            (!(MIN_WATCH_THRESHOLD_MS..=MAX_WATCH_THRESHOLD_MS).contains(&self.threshold_ms)).then(
+                || {
+                    format!(
+                        "threshold_ms は {MIN_WATCH_THRESHOLD_MS} 以上 {MAX_WATCH_THRESHOLD_MS} 以下"
+                    )
+                },
+            )
+        })
     }
 }
 
@@ -1313,6 +1362,46 @@ mod tests {
             "{action:?}"
         );
         assert_eq!(shape_issue(&action), None);
+    }
+
+    /// watch_responding (D-245) は threshold_ms を省くと既定が入り、未知の欄と process の無い形は書式の誤り。
+    /// 無い操作列の出力にはキーが出ない
+    #[test]
+    fn script_watch_responding_defaults_and_is_omitted_when_absent() {
+        let with = |watch: &str| {
+            format!(
+                r#"{{"version":1,"actions":[{{"type":"wait","ms":1}}],"watch_responding":{watch}}}"#
+            )
+        };
+        let s = Script::from_json(&with(r#"{"process":"notepad.exe"}"#)).unwrap();
+        assert_eq!(
+            s.watch_responding,
+            Some(WatchResponding {
+                process: "notepad.exe".into(),
+                hwnd: None,
+                threshold_ms: DEFAULT_WATCH_THRESHOLD_MS,
+            })
+        );
+        assert_eq!(DEFAULT_WATCH_THRESHOLD_MS, 60);
+        let full = with(r#"{"process":"notepad.exe","hwnd":32,"threshold_ms":200}"#);
+        let input: serde_json::Value = serde_json::from_str(&full).unwrap();
+        let s = Script::from_json(&full).unwrap();
+        assert_eq!(serde_json::to_value(&s).unwrap(), input);
+        for bad in [
+            r#"{"process":"notepad.exe","title":"a"}"#,
+            r#"{"process":"notepad.exe","thresold_ms":60}"#,
+            r#"{"threshold_ms":60}"#,
+        ] {
+            assert!(
+                matches!(Script::from_json(&with(bad)), Err(ScriptError::Parse(_))),
+                "{bad}"
+            );
+        }
+        let plain =
+            Script::from_json(r#"{"version":1,"actions":[{"type":"wait","ms":1}]}"#).unwrap();
+        assert_eq!(plain.watch_responding, None);
+        let out = serde_json::to_value(&plain).unwrap();
+        assert!(out.get("watch_responding").is_none(), "{out}");
     }
 
     /// target (D-226) は process だけでも hwnd つきでも読んで書き戻すと同じになり、無い操作列の出力にはキーが出ない。

@@ -2720,6 +2720,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                     actions: a.actions,
                     on_error: a.on_error,
                     target: a.target,
+                    watch_responding: None,
                 };
                 with_policy(paths, |policy| run_script(&s, a.dry_run, policy, ctx))
             }

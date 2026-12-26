@@ -1536,6 +1536,15 @@ impl App {
                         }
                     ));
                 }
+                if let Some(w) = &r.watch_responding {
+                    let o = &w.outcome;
+                    lines.push(watch_line(
+                        o.probes,
+                        o.unresponsive.len() + o.omitted,
+                        o.longest_ms,
+                        o.lost_at_ms.is_some(),
+                    ));
+                }
                 self.overlay = Overlay::RunResult {
                     title: "実行した".into(),
                     lines,
@@ -2858,7 +2867,40 @@ fn error_lines(e: &AppError, script: Option<&crate::script::Script>) -> Vec<Stri
     if let Some(line) = error_shot_line(e) {
         lines.push(line);
     }
+    if let Some(line) = error_watch_line(e) {
+        lines.push(line);
+    }
     lines
+}
+
+/// 窓の応答の見張り (`watch_responding`。D-245) の結果を 1 行にする。`gaps` は省いた区間も含めた数
+fn watch_line(probes: u64, gaps: usize, longest_ms: u64, lost: bool) -> String {
+    let mut line = if probes == 0 {
+        "窓の応答は測れなかった".to_string()
+    } else {
+        format!("応答しなかった区間 {gaps} 件、最長 {longest_ms} ms")
+    };
+    if lost {
+        line.push_str(" (途中で窓が消えた)");
+    }
+    line
+}
+
+/// 失敗の結果の `watch_responding` (D-245) を 1 行にする。キーが無ければ None
+fn error_watch_line(e: &AppError) -> Option<String> {
+    let w = e.progress.as_deref()?.get("watch_responding")?;
+    let number = |key: &str| w.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    let listed = w
+        .get("unresponsive")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    let omitted = usize::try_from(number("omitted")).unwrap_or(usize::MAX);
+    Some(watch_line(
+        number("probes"),
+        listed.saturating_add(omitted),
+        number("longest_ms"),
+        w.get("lost_at_ms").is_some(),
+    ))
 }
 
 /// 失敗の結果の `error_shot` (操作列の on_error で撮った 1 枚。D-158) を 1 行にする。キーが無ければ None
@@ -2936,6 +2978,18 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
                 "入力の届く先: {}{} だけ (違えば送らずに 7)",
                 crate::text::escape_line_breaks(&t.process),
                 crate::run::hwnd_shown(t.hwnd)
+            ),
+        );
+    }
+    // 応答を見張る窓 (D-245)。process の扱いは上の行と同じ
+    if let Some(w) = &r.script.watch_responding {
+        lines.insert(
+            2,
+            format!(
+                "応答を見張る窓: {}{} (しきい値 {} ms)",
+                crate::text::escape_line_breaks(&w.process),
+                crate::run::hwnd_shown(w.hwnd),
+                w.threshold_ms
             ),
         );
     }
@@ -7237,6 +7291,7 @@ mod tests {
                 clipboard: Vec::new(),
                 elapsed_ms: 1,
                 error_shot: None,
+                watch_responding: None,
             })
         }
     }
@@ -7316,6 +7371,7 @@ mod tests {
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
+                watch_responding: None,
             }));
             draw(a, 120, 32)
         };
@@ -7393,6 +7449,7 @@ mod tests {
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
+                watch_responding: None,
             }));
             draw(a, 160, 32)
         };
@@ -7462,6 +7519,7 @@ mod tests {
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
+                watch_responding: None,
             }));
             draw(a, 160, 32)
         };
@@ -7531,6 +7589,7 @@ mod tests {
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
+                watch_responding: None,
             }));
             draw(a, 160, 32)
         };
@@ -7643,6 +7702,7 @@ mod tests {
             }],
             elapsed_ms: 900,
             error_shot: None,
+            watch_responding: None,
         }));
         let text = draw(&a, 160, 32);
         assert!(
@@ -7822,6 +7882,114 @@ mod tests {
         assert!(!lines.contains("入力の届く先"), "{lines}");
     }
 
+    /// watch_responding (D-245): 確認の画面に見張る窓としきい値の行を出す。無ければ出さない
+    #[test]
+    fn tui_confirm_shows_watched_window() {
+        let cfg = Config::parse(&format!("version = 1\n{ENABLED}")).unwrap();
+        let policy = crate::policy::Policy::new(vec![
+            config::Layer::from_config(&cfg, "C:\\cfg\\config.toml").unwrap(),
+        ]);
+        for (watch, want) in [
+            (
+                r#"{"process":"notepad.exe"}"#,
+                "応答を見張る窓: notepad.exe (しきい値 60 ms)",
+            ),
+            (
+                r#"{"process":"a\u001b[2J.exe","hwnd":32,"threshold_ms":200}"#,
+                "応答を見張る窓: a\\u{1b}[2J.exe, hwnd=0x20 (しきい値 200 ms)",
+            ),
+        ] {
+            let script = crate::script::Script::from_json(&format!(
+                r#"{{"version":1,"actions":[{{"type":"wait","ms":1}}],"watch_responding":{watch}}}"#
+            ))
+            .unwrap();
+            let r = PreflightReport::build(
+                Path::new("C:\\scripts\\steps.json"),
+                script,
+                &policy,
+                Some(Rect::new(0, 0, 3840, 2160)),
+                vec![],
+            );
+            assert!(r.runnable(), "{:?}", r.validation.issues);
+            let lines = confirm_lines(&r);
+            assert!(lines.iter().any(|l| l == want), "{want}: {lines:?}");
+        }
+        let plain = report(r#"{"type":"wait","ms":1}"#, ENABLED);
+        let lines = confirm_lines(&plain).join("\n");
+        assert!(!lines.contains("応答を見張る窓"), "{lines}");
+    }
+
+    /// watch_responding の結果の行 (D-245): 区間の数 (省いた分を含む) と最長、測れなかった、途中で消えた。
+    /// 成功でも失敗でも同じ文で、欄が無ければ出さない
+    #[test]
+    fn tui_run_result_shows_watch_line() {
+        use crate::response_watch::{Gap, WatchOutcome};
+        let gap = Gap {
+            at_ms: 18,
+            duration_ms: 412,
+            recovered: true,
+        };
+        let measured = WatchOutcome {
+            watched_ms: 3020,
+            probes: 171,
+            longest_ms: 412,
+            unresponsive: vec![gap],
+            omitted: 2,
+            lost_at_ms: None,
+        };
+        let lost = WatchOutcome {
+            lost_at_ms: Some(500),
+            ..measured.clone()
+        };
+        for (outcome, want) in [
+            (Some(measured), Some("応答しなかった区間 3 件、最長 412 ms")),
+            (
+                Some(lost),
+                Some("応答しなかった区間 3 件、最長 412 ms (途中で窓が消えた)"),
+            ),
+            (
+                Some(WatchOutcome::default()),
+                Some("窓の応答は測れなかった"),
+            ),
+            (None, None),
+        ] {
+            let done = RunReport {
+                executed: 1,
+                screenshots: Vec::new(),
+                focused: Vec::new(),
+                closed: Vec::new(),
+                waited: Vec::new(),
+                resized: Vec::new(),
+                minimized: Vec::new(),
+                restored: Vec::new(),
+                clipboard: Vec::new(),
+                elapsed_ms: 3000,
+                error_shot: None,
+                watch_responding: outcome.map(|outcome| crate::run::WatchReport {
+                    hwnd: 0x20,
+                    process: "notepad.exe".into(),
+                    threshold_ms: 60,
+                    outcome,
+                }),
+            };
+            let failed =
+                crate::error::AppError::new(crate::error::ErrorKind::ForegroundGuard, "前面が違う")
+                    .with_progress(serde_json::to_value(&done).unwrap());
+            for result in [Ok(done), Err(failed)] {
+                let mut a = app();
+                a.on_run_finished(result);
+                let Overlay::RunResult { lines, .. } = &a.overlay else {
+                    panic!("{:?}", a.overlay);
+                };
+                let found = lines
+                    .iter()
+                    .find(|l| l.contains("応答"))
+                    .map(String::as_str);
+                assert_eq!(found, want, "{lines:?}");
+            }
+        }
+    }
+
     /// 失敗の結果の画面: error_shot が ok: true なら撮った path、ok: false なら code と message、無ければ出さない (D-158)
     #[test]
     fn tui_run_failure_shows_error_shot_line() {
@@ -7904,6 +8072,7 @@ mod tests {
             clipboard: Vec::new(),
             elapsed_ms: 1234,
             error_shot: None,
+            watch_responding: None,
         }));
         assert!(matches!(a.overlay, Overlay::RunResult { ok: true, .. }));
         let text = draw(&a, 120, 32);
