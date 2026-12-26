@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::normalize_process;
+use crate::config::process_name_is_empty;
 use crate::geometry::{Point, Rect};
 use crate::keys::{KeyCombo, Modifier};
 
@@ -17,6 +17,10 @@ pub const MAX_CLICK_HOLD_MS: u64 = 10_000;
 /// MCP で `path` の無い撮影に使う仮のパス。ディスクには書かず、結果の `image` にだけ入れる。
 /// 保存先の規則 (D-075) は判定しない。検証 (`validate`) が `mcp` に依らないよう、ここに置く
 pub const INLINE_PATH: &str = "mcp:inline";
+/// 名指しの process が空 (`config::process_name_is_empty`) のときの文の後半 (D-235)。使う側が頭に主語
+/// (`focus の process が` など) を付ける。`.exe` と書いた人に「空」だけでは理由が伝わらないので、空とみなす形も書く
+pub(crate) const PROCESS_EMPTY_ISSUE: &str =
+    "空 (実行ファイル名を書く。例 notepad.exe。フォルダと .exe だけでは空とみなす)";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,11 +48,11 @@ pub struct InputTarget {
 }
 
 impl InputTarget {
-    /// 形の誤りの文 (無ければ None)。頭の `target: ` は検証 (`validate`) が付ける。process は、比べるときと同じ
-    /// 正規化の後に空かで見る (`.exe` だけやフォルダで終わるパスは、どの窓にも合わない)
+    /// 形の誤りの文 (無ければ None)。頭の `target: ` は検証 (`validate`) が付ける。process が空かは
+    /// `process_name_is_empty` で見る (D-235)
     pub fn shape_issue(&self) -> Option<String> {
-        if normalize_process(&self.process).is_empty() {
-            return Some("process が空 (実行ファイル名を書く。例 notepad.exe)".into());
+        if process_name_is_empty(&self.process) {
+            return Some(format!("process が{PROCESS_EMPTY_ISSUE}"));
         }
         (self.hwnd == Some(0)).then(|| HWND_ZERO_ISSUE.to_string())
     }
@@ -897,8 +901,8 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             title,
             hwnd,
         } => {
-            if process.trim().is_empty() {
-                return Some("focus の process が空".into());
+            if process_name_is_empty(process) {
+                return Some(format!("focus の process が{PROCESS_EMPTY_ISSUE}"));
             }
             if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
                 return Some("focus の title は省略するか、空でない文字列にする".into());
@@ -910,8 +914,8 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             title,
             hwnd,
         } => {
-            if process.trim().is_empty() {
-                return Some("close の process が空".into());
+            if process_name_is_empty(process) {
+                return Some(format!("close の process が{PROCESS_EMPTY_ISSUE}"));
             }
             if title.trim().is_empty() {
                 return Some(
@@ -934,8 +938,8 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             timeout_ms,
             ..
         } => {
-            if process.trim().is_empty() {
-                return Some("wait_for の process が空".into());
+            if process_name_is_empty(process) {
+                return Some(format!("wait_for の process が{PROCESS_EMPTY_ISSUE}"));
             }
             if *foreground && (element.is_some() || text.is_some()) {
                 return Some(
@@ -1046,8 +1050,8 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             height,
             ..
         } => {
-            if process.trim().is_empty() {
-                return Some("resize の process が空".into());
+            if process_name_is_empty(process) {
+                return Some(format!("resize の process が{PROCESS_EMPTY_ISSUE}"));
             }
             if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
                 return Some("resize の title は省略するか、空でない文字列にする".into());
@@ -1087,8 +1091,8 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             hwnd,
         } => {
             let name = action.kind().name();
-            if process.trim().is_empty() {
-                return Some(format!("{name} の process が空"));
+            if process_name_is_empty(process) {
+                return Some(format!("{name} の process が{PROCESS_EMPTY_ISSUE}"));
             }
             if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
                 return Some(format!(
@@ -1134,8 +1138,8 @@ fn capture_target_issue(
     }
     // region と window の併用は、region を窓の中の撮る範囲 (画面の座標) として受ける (D-178)
     if let Some(w) = window {
-        if w.process.trim().is_empty() {
-            return Some(format!("{name} の window.process が空"));
+        if process_name_is_empty(&w.process) {
+            return Some(format!("{name} の window.process が{PROCESS_EMPTY_ISSUE}"));
         }
         if w.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
             return Some(format!(
@@ -3226,5 +3230,49 @@ mod tests {
             Some("screenshot の window.hwnd は 1 以上 (windows の hwnd)")
         );
         assert_eq!(shape_issue(&on_error(1)), None);
+    }
+
+    /// 窓を process で名指す操作は、正規化で空になる名前 (`.exe`、フォルダで終わるパスなど) を形の誤りにする (D-235)
+    #[test]
+    fn shape_issue_refuses_process_that_normalizes_to_empty() {
+        use serde_json::json;
+        let actions = |p: &str| {
+            vec![
+                json!({"type":"focus","process":p}),
+                json!({"type":"close","process":p,"title":"t"}),
+                json!({"type":"resize","process":p,"width":1,"height":1}),
+                json!({"type":"minimize","process":p}),
+                json!({"type":"restore","process":p}),
+                json!({"type":"wait_for","process":p}),
+                json!({"type":"wait_for","process":p,"absent":true}),
+                json!({"type":"screenshot","path":"a.png","window":{"process":p}}),
+                json!({"type":"wait_stable","window":{"process":p}}),
+                json!({"type":"wait_change","window":{"process":p}}),
+            ]
+        };
+        for p in [
+            "",
+            " ",
+            ".exe",
+            ".EXE",
+            " .exe ",
+            "C:\\x\\",
+            "C:/x/",
+            "C:\\x\\.exe",
+        ] {
+            for a in actions(p) {
+                let m = shape_issue(&one_action(&a.to_string()).unwrap())
+                    .unwrap_or_else(|| panic!("{a} が通った"));
+                assert!(m.contains("process が空"), "{a}: {m}");
+                assert!(m.contains("notepad.exe"), "{a}: {m}");
+            }
+        }
+        for a in actions("C:\\x\\a.exe") {
+            assert_eq!(
+                shape_issue(&one_action(&a.to_string()).unwrap()),
+                None,
+                "{a}"
+            );
+        }
     }
 }
