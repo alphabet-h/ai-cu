@@ -10,6 +10,8 @@
 //!   フィクスチャが SC_KEYMENU を出すかを測る対照のテストだけ)。Win+、Alt+F4、Ctrl+Alt+ 系は送らない (組み込みの拒否でも止まる)
 //! - 撮影はフィクスチャの領域だけ。画像は target/ の下に保存し、テストの中で画素を確かめる
 //! - 各テストにウォッチドッグを置き、期限を過ぎたらプロセスごと終わらせる
+//! - 最初の実機テストで製品の入力の錠 (`INPUT_LOCK_NAME`) を取り、プロセスの終わりまで持つ (D-244)。別の ai-cu の
+//!   画面を変える操作と交ざらない。取れなければ、窓も枠も入力も出さずに失敗にする
 //! - 予告の間 (D-093) のテスト、待ちだけの実行を人のマウスで止めるかのテスト (D-233)、マウスの束の戻しのテスト
 //!   (D-240) だけは、人の手の代わりに別スレッドからフィクスチャの中へ入力を送る (D-095)
 //! - 帯つきのフィクスチャの drag のテストとその帯なしの対照だけ、矩形をクライアント領域から上へ 120 px 広げる。動いた窓の上の点を送るため
@@ -21,10 +23,10 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use ai_cu::backend::{FixtureScope, RealIndicator, RealSink, Win32Desktop};
+use ai_cu::backend::{FixtureScope, RealIndicator, RealInputLock, RealSink, Win32Desktop};
 use ai_cu::config::{Config, IndicatorConfig, Layer};
 use ai_cu::device::{
     BackendError, Desktop, HeldInputs, Indicator, InputDesktop, InputEvent, InputLock, InputSink,
@@ -53,7 +55,7 @@ use ai_cu::win32::fixture_window::{
     FixtureRegion, FixtureWindow, clip_cursor_for_test,
 };
 use ai_cu::win32::foreground_hook::{self, WatchOptions};
-use ai_cu::win32::input_mutex::InputMutex;
+use ai_cu::win32::input_mutex::{INPUT_LOCK_NAME, InputMutex};
 use ai_cu::win32::overlay::{
     OVERLAY_CLASS, OverlayThread, OverlayWindow, overlay_shown_for_ms, overlay_windows,
 };
@@ -64,6 +66,64 @@ use ai_cu::win32::uia::{
 use ai_cu::win32::{dpi, input, screen, window};
 
 const WATCHDOG: Duration = Duration::from_secs(30);
+
+/// 製品の入力の錠を待つ上限 (D-244)。設定の画面 (TUI) は開いている間ずっと錠を持つので、上限が要る
+const PRODUCT_LOCK_WAIT: Duration = Duration::from_secs(60);
+/// 錠を試し直す間隔
+const PRODUCT_LOCK_POLL: Duration = Duration::from_millis(50);
+
+/// 名前 `name` の錠を `limit` まで待って取り、プロセスの終わりまで持ち続ける (D-244)。Ok は待った長さ。
+///
+/// 錠は専用のスレッドが持つ。ミューテックスは持ったスレッドが終わると放棄になり、テストのスレッドはテストごとに
+/// 替わりうるため。解くのはプロセスの終わりに任せる (放棄された錠は、次の ai-cu が取れたとみなす。D-113)
+fn hold_lock_for_process(name: &str, limit: Duration) -> Result<Duration, String> {
+    let (tx, rx) = mpsc::channel::<Result<Duration, String>>();
+    let name = name.to_string();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut lock = RealInputLock::with_name(&name);
+        loop {
+            match lock.try_acquire() {
+                Ok(true) => break,
+                Ok(false) if start.elapsed() < limit => std::thread::sleep(PRODUCT_LOCK_POLL),
+                Ok(false) => {
+                    let _ = tx.send(Err(format!(
+                        "入力の錠 {name} を {} ms 待っても取れない (D-244)。別の ai-cu が画面を操作しているか、設定の画面 (TUI) が開いたままになっている。終わらせて (設定の画面は閉じて) からやり直す。入力は送っていない",
+                        limit.as_millis()
+                    )));
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(Ok(start.elapsed()));
+        // 錠 (`lock`) を持ったまま眠り続ける。park は理由なく戻りうるので繰り返す
+        loop {
+            std::thread::park();
+        }
+    });
+    rx.recv()
+        .unwrap_or_else(|_| Err("入力の錠を取るスレッドが答えずに終わった (D-244)".to_string()))
+}
+
+/// 製品の入力の錠を、プロセスで最初の 1 回だけ取りに行き、終わりまで持つ (D-244)。入力、窓、枠を出すより前に呼ぶ。
+/// 取れなければ失敗にする。結果は覚えるので、残りのテストは待たずに同じ文で失敗する
+fn hold_product_input_lock() {
+    static HELD: OnceLock<Result<Duration, String>> = OnceLock::new();
+    let held = HELD.get_or_init(|| {
+        let r = hold_lock_for_process(INPUT_LOCK_NAME, PRODUCT_LOCK_WAIT);
+        if let Ok(waited) = &r {
+            println!("FIXTURE product_lock held waited_ms={}", waited.as_millis());
+        }
+        r
+    });
+    if let Err(e) = held {
+        panic!("{e}");
+    }
+}
 
 struct Watchdog {
     done: Arc<AtomicBool>,
@@ -90,7 +150,9 @@ fn release_all() -> Vec<InputEvent> {
 }
 
 impl Watchdog {
+    /// 製品の入力の錠 (D-244) を持ってから時計を始める (錠を待つ時間を期限に数えない)
     fn start(name: &'static str) -> Watchdog {
+        hold_product_input_lock();
         let done = Arc::new(AtomicBool::new(false));
         let scope: Arc<Mutex<Option<FixtureScope>>> = Arc::new(Mutex::new(None));
         let (flag, scope2) = (done.clone(), scope.clone());
@@ -162,23 +224,27 @@ static NOTICE_GIVEN: AtomicBool = AtomicBool::new(false);
 fn start_frame(frame: Frame) -> Option<OverlayThread> {
     match frame {
         Frame::Hide => None,
-        Frame::Show => match OverlayThread::start() {
-            Err(e) => {
-                eprintln!("FIXTURE 枠を出せない ({e})。枠なしで続ける");
-                None
-            }
-            Ok(t) => {
-                t.show(FRAME_SHOW_MS);
-                if !NOTICE_GIVEN.swap(true, Ordering::SeqCst) {
-                    let lead = IndicatorConfig::default().lead_ms;
-                    println!(
-                        "FIXTURE notice: 実入力のテストを始める。画面の縁の枠が出ている間はマウスとキーボードから手を離す (触れるとテストが落ちることがある。{lead} ms 後に始める)"
-                    );
-                    std::thread::sleep(Duration::from_millis(lead));
+        Frame::Show => {
+            // `Watchdog` より先に枠を出すテストがあるので、ここでも錠を確かめる (D-244)
+            hold_product_input_lock();
+            match OverlayThread::start() {
+                Err(e) => {
+                    eprintln!("FIXTURE 枠を出せない ({e})。枠なしで続ける");
+                    None
                 }
-                Some(t)
+                Ok(t) => {
+                    t.show(FRAME_SHOW_MS);
+                    if !NOTICE_GIVEN.swap(true, Ordering::SeqCst) {
+                        let lead = IndicatorConfig::default().lead_ms;
+                        println!(
+                            "FIXTURE notice: 実入力のテストを始める。画面の縁の枠が出ている間はマウスとキーボードから手を離す (触れるとテストが落ちることがある。{lead} ms 後に始める)"
+                        );
+                        std::thread::sleep(Duration::from_millis(lead));
+                    }
+                    Some(t)
+                }
             }
-        },
+        }
     }
 }
 
@@ -221,7 +287,8 @@ fn execute_in_scope(
         images: &mut images,
         // 実行器には枠を渡さない。テストの間の枠はフィクスチャ (箱のテストではテスト自身) が持つ (D-094)。枠の窓そのものは overlay の実機テストが見る (D-093)
         indicator: &mut NoIndicator,
-        // 実機の錠 (D-113) は錠の実機テストだけが使う
+        // 製品の錠 (D-113) はプロセスとして別のスレッドが持っている (`hold_product_input_lock`)。実行器のスレッドは
+        // 持ち主でないので、同じ名前を渡すと 30 秒待って 16 になる (D-244)
         input_lock: &mut NoInputLock,
         carry: None,
     }
@@ -5374,6 +5441,8 @@ fn fixture_real_click_outside_cursor_clip_is_refused() {
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_input_desktop_is_available_and_no_keys_held() {
+    // フィクスチャもウォッチドッグも通らないので、ここで錠を取る (別の ai-cu の押下を拾わない。D-244)
+    hold_product_input_lock();
     let desktop = Win32Desktop::new();
     assert_eq!(
         desktop.input_desktop().expect("入力デスクトップを読めない"),
@@ -6826,7 +6895,9 @@ fn fixture_real_scroll_stops_on_slow_mouse_drift() {
 // ---- 入力の錠 (D-113) ----
 //
 // 別のスレッドが pid 入りの名前の錠を持っている間、工場 (`RealDevices`) の配線ごとの実行器が待ち、解かれてから
-// フィクスチャの中をクリックすることを確かめる。既定の名前 `Local\ai-cu-input` は使わない (利用者の ai-cu の錠を握らない)
+// フィクスチャの中をクリックすることを確かめる。実行器に渡す錠に既定の名前 `Local\ai-cu-input` は使わない (その錠は
+// このプロセスの専用のスレッドが持っていて (D-244)、実行器のスレッドからは取れない)。
+// 既定の名前の錠をプロセスとして持てていることは `fixture_real_process_holds_product_input_lock` が見る
 
 /// 別のスレッドが錠を持ち続ける長さ
 const LOCK_HOLD_MS: u64 = 700;
@@ -6902,6 +6973,67 @@ fn fixture_real_input_lock_waits_for_other_holder() {
         returned_at > released_at,
         "錠が解かれる前に返った (返るまで {waited:?})"
     );
+}
+
+/// フィクスチャを開いている間、製品の入力の錠はこのプロセスの専用のスレッドが持っていて、別のスレッドからは
+/// 取れない (別のプロセスからも同じ。D-244)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_process_holds_product_input_lock() {
+    let _f = Fixture::open("product_lock");
+    let other = InputMutex::open(INPUT_LOCK_NAME).expect("錠を開ける");
+    let took = other.try_lock().expect("錠を試せる");
+    if took {
+        other.unlock().expect("持ったスレッドで解ける");
+    }
+    println!("FIXTURE product_lock other_try={took}");
+    assert!(!took, "実機テストの間、製品の入力の錠が空いている");
+}
+
+/// 取った錠は、`hold_lock_for_process` が返った後も持ち続ける (D-244)。実デスクトップに触れない
+#[test]
+fn hold_lock_for_process_keeps_others_out() {
+    let name = format!("Local\\ai-cu-input-test-{}-hold", std::process::id());
+    hold_lock_for_process(&name, Duration::from_secs(5)).expect("空いている錠を取れる");
+    let other = InputMutex::open(&name).expect("錠を開ける");
+    assert!(
+        !other.try_lock().expect("錠を試せる"),
+        "持ち続けるはずの錠が別のスレッドから取れた"
+    );
+}
+
+/// 別の持ち主がいる間は `limit` で諦め、次の手が分かる文を返し、錠を残さない (D-244)。実デスクトップに触れない
+#[test]
+fn hold_lock_for_process_gives_up_when_held() {
+    const LIMIT: Duration = Duration::from_millis(200);
+    /// 持ち主が自分で解くまでの上限 (`limit` を見ない誤りでも固まらせず、断言で落とす)
+    const HOLDER_LIMIT: Duration = Duration::from_secs(5);
+    let name = format!("Local\\ai-cu-input-test-{}-give-up", std::process::id());
+    let (held_tx, held_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let holder_name = name.clone();
+    let holder = std::thread::spawn(move || {
+        let m = InputMutex::open(&holder_name).expect("錠を開ける");
+        assert!(m.try_lock().expect("錠を試せる"), "空いている錠が取れない");
+        held_tx.send(()).unwrap();
+        let _ = go_rx.recv_timeout(HOLDER_LIMIT);
+        m.unlock().expect("持ったスレッドで解ける");
+    });
+    held_rx.recv().expect("錠を取った知らせ");
+    let start = Instant::now();
+    let r = hold_lock_for_process(&name, LIMIT);
+    let elapsed = start.elapsed();
+    let _ = go_tx.send(());
+    holder.join().expect("錠を持つスレッド");
+    let e = r.expect_err("別の持ち主がいるのに取れた");
+    assert!(e.contains("設定の画面"), "{e}");
+    assert!(elapsed >= LIMIT, "待たずに諦めた: {elapsed:?}");
+    let other = InputMutex::open(&name).expect("錠を開ける");
+    assert!(
+        other.try_lock().expect("錠を試せる"),
+        "諦めた側が錠を残している"
+    );
+    other.unlock().expect("解ける");
 }
 
 /// clipboard の実機テストを走らせる環境変数 (D-157)。`1` のときだけ利用者のクリップボードに触れる

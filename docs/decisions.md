@@ -1261,7 +1261,7 @@
 - 判断: A (○)
 - 根拠: B は 1 回の実行が数十 ms なので枠が点滅にしか見えない。C は verify.py から枠を出す入口 (ai-cu のサブコマンドか別のバイナリ) とガード hook の扱いが要る。A はテストの道具 (tests/fixture_real.rs) だけで済み、src/ を変えない。細部は当時の設計メモ (非公開) の「自分で決めたこと」の表 (始まりの 3 秒の間の人の入力は見ない、音は D-093 の本人の決定どおり既定の鳴らさないに従う、自分の枠を数えるテストは枠を出さないフィクスチャを使う、閉じるときは `OverlayThread` の Drop に任せる、枠を出せなければ警告して続ける)。テストの枠は、同じ机の他の ai-cu の予告の間を縮めうる (`overlay_shown_for_ms` は全プロセスの枠を数える)。枠が見えていれば知らせは届いているので受け入れる。札は D-093 と同じ「マウスを動かすと止まる」のまま (src/ を変えない)。テストでは実行器が人のマウスを見つければ止まって落ちるが、実行と実行の間は見ないので、知らせの行と README に「触れるとテストが落ちることがある」と書く
 - 覆る条件: 実行器の枠の配線そのものを実機テストで撃ちたくなったとき (B に寄せる。D-095)、3 秒でも気付けない・待ちが邪魔と言われたとき、verify --ignored の最中に利用者の入力でテストが落ちて切り分けに困ったとき
-- 状態: 採用 (2026-10-29。重い検査の始まりから終わりまでの枠を D-111 で足した。A は維持)
+- 状態: 採用 (2026-10-29。重い検査の始まりから終わりまでの枠を D-111 で足した。A は維持)。テストの枠が他の ai-cu の予告の間を縮めうる点は D-244 で変わった (実機テストの間、他の ai-cu の画面を変える操作は入力の錠で待つ)
 - 追記 (2026-10-29、実機): 4a9864b と 38c880b で実装。`python scripts/verify.py --ignored` (HEAD 38c880b) の ignored の手順が `test result: ok. 33 passed; 0 failed ... finished in 25.93s` を出した (32 件のときは約 20 秒。始まりの 3 秒とフィクスチャごとの枠のスレッドの分が増えた)。`grep -c "FIXTURE notice:" target/verify/ignored.log` は 1、新しいテストは `FIXTURE frame shown_in_ms=Some(6) hidden_in_ms=Some(6)`。枠を出したまま、入力・撮影・UIA・窓の一覧のテストはすべて通った。実機の対照は、`fixture_real_fixture_frame_follows_open_and_drop` と `fixture_real_overlay_does_not_take_foreground` を 1 本ずつ `cargo test --test fixture_real <名前> -- --ignored --nocapture --test-threads=1 --exact` で走らせた。(a) `show` を外すと 2149 行目の「見えない」で落ちた (b) 枠の欄を `forget` すると `hidden_in_ms=None` で落ちた (c) `open_without_frame` を `Frame::Show` にすると `assert_no_own_overlay_shown` で落ちた。3 本とも exit 101 で、戻した後の `git diff --stat tests/fixture_real.rs` は空
 - 追記 (2026-10-29): 覆る条件 (実行器の枠の配線を実機で撃つ) は D-095 で部分的に扱った。予告の間を撃つ 2 本だけが実行器に `RealIndicator` を渡し (フィクスチャは枠なし。始まりの知らせはまだなら下ごしらえで済ませる)、他のテストはフィクスチャの枠 (A) のまま。A は維持
 - 追記 (2026-11-03、人の目): 利用者が「テストが走る前や ai-cu を使う一連の作業の最中に青枠が出ない」と報告した。テストの経路の枠が人の目に見えるかはそれまで機械の判定 (`IsWindowVisible`) だけだったので、入力を送らない `cargo test --test fixture_real fixture_real_fixture_frame_follows_open_and_drop -- --ignored --nocapture --test-threads=1 --exact` を利用者が画面を見ている間に走らせ (exit 0、`FIXTURE notice: … 3000 ms 後に始める`、`finished in 3.41s`)、利用者が「青い縁と札が見えた」と答えた。描画は正常で、見えなかった原因は出る場面の狭さ (枠が出るのは verify.py の最後の ignored の段の約 30 秒だけで、手前の fmt・clippy・test・release の段には出ない。3 秒待つのは最初のフィクスチャの 1 回だけで、その後はテストごとに点滅する。MCP / CLI では画面を変える操作の前と、MCP は操作の後 5 秒だけ) と見る。コードの読みの調査 (3 観点、候補 20 件、反証 0 件) の要点は会話にあり、この覆る条件「3 秒でも気付けない」に当たるかは利用者の判断を待つ
@@ -1524,7 +1524,7 @@
   - 名前の頭の `Local\` はセッションごとの名前空間。入力は見ているセッションの入力デスクトップに届くので、別のセッション (RDP など) の ai-cu とは交ざらない
   - 待った時間は結果に出さない (時間の上限 `limits.max_duration_ms` と `elapsed_ms` にも数えない。予告の間と同じく、その前の待ち)
 - 覆る条件: 30 秒では足りず 16 がよく出る (長い操作列を別の AI が流している) とき (設定のキーにするか、待ちを延ばす)。MCP の連続の呼び出し (focus → click → type) の間に別の AI の入力が挟まって誤操作した事例が出たとき (呼び出しをまたいで持つ仕組みが要る。今は 1 回の実行の間だけ)。同じ名前を別の種類の物で先に作られて 8 が続く事例、または管理者権限の ai-cu と通常権限の ai-cu を並べて使い 8 (開けない) になる事例が出たとき (明示のセキュリティ記述子を付ける)
-- 状態: 採用 (2026-11-06)。一部置換 (TUI は開いている間ずっと錠を持ち、TUI の中の実行は錠を待たない細部は D-147。2026-11-15)
+- 状態: 採用 (2026-11-06)。一部置換 (TUI は開いている間ずっと錠を持ち、TUI の中の実行は錠を待たない細部は D-147。2026-11-15)。一部置換 (実機テストは既定の名前の錠を持つ。D-244。2026-12-27)
 - 追記 (2026-11-06、実装、ステップ 1): src/device.rs に trait `InputLock` (`try_acquire`、`release`)、`&mut T` の転送、`NoInputLock`。src/error.rs に `ErrorKind::InputBusy` (16、`input_busy`、CLI と MCP で同じ hint)。src/run.rs に `INPUT_LOCK_WAIT_MS` (30000)、`Executor::input_lock`、`execute_on` を「検証 → 画面を変える操作があれば `acquire_input_lock` → 本体 (`execute_checked`) → 錠を解く → 止められた実行で枠を解いていなければ `release(0)`」の形にした。本体は今までの判定から枠を解くまでで、枠を出して自分で解いたかを `&mut bool` で返す (実装の計画の「(Result, bool) を返す」を、本体の中の `?` を残すために出力の引数にした)。錠を待った実行は予告の間の計算の 1 か所 (`wait_ms`) で `lead_ms` をまるごと待つ。そのため TUI の `skip_lead` の判定も同じ式に移した (待っていない TUI は今までどおり枠を読まず待たない)。16 の hint は `default_hint(InputBusy, surface)` を明示で付ける。src/runner.rs に `DeviceFactory::indicator_and_lock` (`RealDevices` は錠に `NoInputLock` を返し、ステップ 2 で実装置に替える)、src/testing.rs に `MockInputLock` と `LockEvent`、`World` の `lock_busy`・`lock_try_calls`・`lock_err`・`lock_events`。src/mcp.rs の `LEAD_NOTE` を関数の外 (モジュールの定数) に出して錠の待ちの 1 句を足し、src/cli.rs の after_help、README.md と src/guide.md の終了コードの表と `error.detail` の段落に 16 を足した。
   - 手引きの要点版の上限 (D-097) を 20000 から 21000 バイトにした (利用者の決定、D-114)。16 の行と `waited_ms` の 1 文 (367 バイト) を足すと要点版が 20318 バイト (テスト `guide_summary_keeps_listed_sections_only_and_stays_within_size_budget` の失敗の message) になり、足す前の余りは 49 バイトで、表の行 (表と `ErrorKind::ALL` を読み比べるテストが要る) 1 つも収まらない。要点版と全文に分ける判断 (D-097 の A、利用者の選択) は変えず、上限だけを動かす (利用者の決定。D-114)。21000 はステップ 3 で足す手引きの 1 文の余地を見た値。全文は `wc -c src/guide.md` で 32699 バイト (上限 45000)。覆る条件: 要点版が 21000 を超えたとき (節を全文だけに移すか、上限の決め方を利用者に聞き直す)
   - テスト (src/run.rs): `input_lock_taken_before_checks_and_released_after_release_batches`、`input_lock_taken_for_focus_only_and_close_only`、`input_lock_not_taken_for_capture_wait_or_read_only_scripts`、`input_lock_not_taken_when_validation_refuses`、`input_lock_waits_until_free_then_runs`、`input_lock_wait_runs_full_lead_even_if_frame_shown`、`input_lock_timeout_is_16_without_sending`、`input_lock_wait_honors_stop_file`、`input_lock_released_after_failure_and_stop`、`input_lock_error_is_8_without_sending`。src/hint.rs の `input_busy_exit_code_and_hint`、src/mcp.rs の `lead_note_mentions_input_lock_wait`
@@ -4428,3 +4428,19 @@
 - 却下した案: B は、`WH_MOUSE_LL` のフックを実行の間ずっと立てる必要があり、全アプリの入力の遅れに関わる。`LLMHF_INJECTED` の印で分かるのは合成かどうかまでで、誰の入力かは分からない。欄を足すのは外に見える表面の変更にもなる。C は、枠を読む時点とカーソルが動いた時点がずれ、外れた断定をまた作る
 - 覆る条件: 出どころを見分ける手段を入れたとき。合成の入力か実物かが要る報告がまた来たとき
 - 状態: 採用 (D-240 に追記した)
+
+### D-244 実機テストのプロセスは、走っている間ずっと製品の入力の錠を持つ
+- 日付: 2026-12-27
+- 場面: 実機テスト (tests/fixture_real.rs) は実行器に `NoInputLock` を渡し、製品の入力の錠 `Local\ai-cu-input` (D-113) を取らずに実入力を送っていた。同じ画面で別の ai-cu の実行と同時に動くと、互いの入力が交ざり、双方が失敗した
+- 選択肢: A 実機テストのプロセスが、最初の実機テストで製品の錠を取り、終わりまで持つ / B テストごとに取って解く / C `scripts/verify.py` が錠を持つ
+- 判断: A (○)。D-113 の「テストは既定の名前を使わない」を、実機テストに限って覆す。細部は次のとおり (自分で決めたこと)
+  - 錠は専用のスレッドが持ち、解かずにプロセスの終わりに任せる。ミューテックスは持ったスレッドでしか解けず、テストのスレッドはテストごとに替わりうる。時間切れで落とされても OS が放棄として解き、次の ai-cu は取れたとみなす (D-113)
+  - 最大 60 秒待ち、取れなければ窓も枠も入力も出さずに失敗にする。結果は覚え、残りのテストは待たずに失敗する。TUI は開いている間ずっと錠を持つ (D-147) ので、待ちに上限が要る
+  - 錠は各テストのウォッチドッグ (30 秒) の時計を始める前に取る
+  - 実行器に渡す錠は `NoInputLock` のまま。実行器のスレッドは持ち主でないので、同じ名前を渡すと 30 秒待って 16 になる
+  - 単体テストと、錠の待ちを見る実機テストは、今までどおり pid 入りの名前を使う
+- 根拠: 製品の実行どうしと同じ錠に入れば、入力を送る実行が交ざらない。D-113 の細部の理由は「常駐の ai-cu の錠を握らない」だったが、握らないと互いの入力が壊れる
+- 却下した案: B は、テストの合間に別の ai-cu の実行が割り込み、残した枠 (常駐の MCP は 30 秒。D-107) が次のテストの予告の間を縮める。C は、手で `cargo test -- --ignored` を打つと効かず、Python から Win32 を呼ぶ所が増える。錠なしで続けるのは、元の不具合に戻る
+- 限界: 錠を取らないものの入力 (人、別のソフト) は防げない。別の ai-cu の一続きの呼び出しの合間にテストが始まることも防げない。実機テストの間、別の ai-cu の画面を変える操作は 30 秒待って 16 になり、開いた TUI は Ctrl+C 以外のキーを受け付けない。待ちだけ、撮影だけの操作列は錠を取らないのでテストの間も走り、テストのマウスの動きで 6 になりうる (文は D-243)。始める直前まで動いていた別の ai-cu の枠は 30 秒残り、予告の間のテストだけを単独で打つと落ちることがある
+- 覆る条件: 実機テストの間、別の ai-cu が 16 になるのが困ると言われたとき (B に替える)。60 秒では足りない実行がよくあるとき
+- 状態: 採用 (D-094、D-113 に追記した)
