@@ -2582,6 +2582,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         button: a.button,
                         steps: a.steps.unwrap_or(DEFAULT_DRAG_STEPS),
                         duration_ms: a.duration_ms.unwrap_or(DEFAULT_DRAG_MS),
+                        keys_before_release: None,
                     },
                     a.target,
                     a.shot,

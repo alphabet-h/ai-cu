@@ -379,6 +379,10 @@ pub enum Action {
         /// ドラッグ全体にかける時間
         #[serde(default = "default_drag_ms")]
         duration_ms: u64,
+        /// 終点で離す直前に、前面の窓へ送るキー 1 組 (`key` の `keys` と同じ書き方。例 `esc`。Alt を含む組は書けない。
+        /// D-239)。無ければ出力に出さない
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keys_before_release: Option<String>,
     },
     Move {
         x: i32,
@@ -809,7 +813,10 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             click_modifiers_issue(action.kind().name(), modifiers)
         }
         Action::Drag {
-            steps, duration_ms, ..
+            steps,
+            duration_ms,
+            keys_before_release,
+            ..
         } => {
             if *steps == 0 || *steps > MAX_DRAG_STEPS {
                 return Some(format!("drag の steps は 1 から {MAX_DRAG_STEPS}"));
@@ -819,7 +826,15 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                     "drag の duration_ms は {MAX_DRAG_DURATION_MS} 以下"
                 ));
             }
-            None
+            // 離す直前のキー (D-239)。Alt は、押したままの間の key と同じ理由で断る (D-189)
+            match keys_before_release.as_deref().map(str::parse::<KeyCombo>) {
+                Some(Err(m)) => Some(format!("drag の keys_before_release: {m}")),
+                Some(Ok(combo)) if combo.has(Modifier::Alt) => Some(
+                    "drag の keys_before_release に Alt を含む組は書けない (ボタンを押したまま前面やメニューに移りうる)"
+                        .into(),
+                ),
+                _ => None,
+            }
         }
         Action::Scroll { x, y, clicks, .. } => {
             if x.is_some() != y.is_some() {
@@ -3057,6 +3072,38 @@ mod tests {
         }
     }
 
+    /// drag の離す直前のキー (D-239): 往復し、無ければ出力に出ない。Alt を含む組、修飾キーだけ、空、知らないキーは形の誤り
+    #[test]
+    fn script_drag_keys_before_release_parses_and_is_omitted_when_absent() {
+        let drag = |keys: &str| {
+            Script::from_json(&format!(
+                r#"{{"version":1,"actions":[{{"type":"drag","from":{{"x":1,"y":2}},"to":{{"x":3,"y":4}}{keys}}}]}}"#
+            ))
+            .unwrap()
+        };
+        for keys in ["esc", "ctrl+a"] {
+            let s = drag(&format!(r#","keys_before_release":"{keys}""#));
+            assert!(
+                matches!(&s.actions[0], Action::Drag { keys_before_release: Some(k), .. } if k == keys),
+                "{:?}",
+                s.actions[0]
+            );
+            assert_eq!(shape_issue(&s.actions[0]), None, "{keys}");
+            let json = serde_json::to_string(&s).unwrap();
+            assert!(json.contains("keys_before_release"), "{json}");
+            assert_eq!(Script::from_json(&json).unwrap(), s);
+        }
+        let s = drag("");
+        assert_eq!(shape_issue(&s.actions[0]), None);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("keys_before_release"), "{json}");
+        for keys in ["alt+tab", "shift", "", "nosuch"] {
+            let s = drag(&format!(r#","keys_before_release":"{keys}""#));
+            let m = shape_issue(&s.actions[0]).unwrap_or_else(|| panic!("{keys:?} が通った"));
+            assert!(m.contains("keys_before_release"), "{keys:?}: {m}");
+        }
+    }
+
     #[test]
     fn shape_issues() {
         let bad = [
@@ -3066,6 +3113,7 @@ mod tests {
                 button: Button::Left,
                 steps: 0,
                 duration_ms: 1,
+                keys_before_release: None,
             },
             Action::Scroll {
                 x: Some(1),

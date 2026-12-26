@@ -347,6 +347,19 @@ impl Policy {
         Ok(())
     }
 
+    /// `drag` の `keys_before_release` (離す直前に送るキー) の判定 (D-239)。前面の窓に届くキーの入力そのものなので、
+    /// 操作の種類 `key` の許可 (`deny.actions = ["key"]` をくぐらせない) と、キーの規則 (`check_key`) に通す
+    pub fn check_drag_keys(&self, combo: &KeyCombo) -> Check {
+        if let Err(mut d) = self.check_action_kind(ActionKind::Key) {
+            d.message = format!(
+                "drag の keys_before_release は操作の種類 key の許可にも通す: {}",
+                d.message
+            );
+            return Err(d);
+        }
+        self.check_key(combo)
+    }
+
     pub fn check_point(&self, p: Point) -> Check {
         for l in &self.layers {
             if let Some(r) = l.deny.regions.iter().find(|r| r.contains(p)) {

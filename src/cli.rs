@@ -859,6 +859,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             button: *button,
             steps: steps.unwrap_or(DEFAULT_DRAG_STEPS),
             duration_ms: duration_ms.unwrap_or(DEFAULT_DRAG_MS),
+            keys_before_release: None,
         },
         Command::Move { x, y, .. } => Action::Move { x: *x, y: *y },
         Command::Scroll {

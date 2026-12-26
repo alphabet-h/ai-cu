@@ -1270,7 +1270,8 @@ fn target_changed(now: &WindowInfo, pinned_pid: u32, held: bool, surface: Surfac
 
 /// ボタンを押したままのマウスの束がガードの 7 で断られたら、次の手をドラッグの途中の文に置き換える (D-132)。
 /// 個々の hint の次の手 (focus して rect の中の点を使う、など) は途中の drag に合わない。判定と `reason`、`detail` は変えない。
-/// `target` と違う窓 (`target_mismatch`) は許可済みなので、許可の話をしない target 用の途中の文にする (D-226)
+/// `target` と違う窓 (`target_mismatch`) は許可済みなので、許可の話をしない target 用の途中の文にする (D-226)。
+/// 離す直前のキーの束 (キーの側) の次の手は `drag_keys_hint` だけが替える (D-239)
 fn mid_drag_hint(e: AppError, mid_drag: bool, target: &Target, surface: Surface) -> AppError {
     if mid_drag && matches!(target, Target::Mouse { .. }) && e.kind == ErrorKind::ForegroundGuard {
         let kind = if e.reason == Some(reason::TARGET_MISMATCH) {
@@ -1279,6 +1280,25 @@ fn mid_drag_hint(e: AppError, mid_drag: bool, target: &Target, surface: Surface)
             Hint::DragGuardMidway
         };
         e.with_hint(hint(kind, surface))
+    } else {
+        e
+    }
+}
+
+/// drag の離す直前のキー (`keys_before_release`) を送る前の確かめ (前面のガードとパスワード欄の判定) の失敗なら、
+/// 次の手を drag のキー用の文に置き換える (D-239)。個々の hint は「何も送っていない」で始まり、押下と移動を送った後の
+/// 事実と違う。替えるのは確かめで断った 7・4・8 だけで、停止 (6) などは替えない。kind、`reason`、`detail`、`rule`、`fix`
+/// も変えない。ボタンを押したまま (`mid_drag`) キーボードの束が出るのは drag のこの項目だけ (validate が key_down で
+/// 押したままの間の drag を断り、押して保つ click は 1 操作の中にキーボードの束を持たない) なので、操作の種類は見ない
+fn drag_keys_hint(e: AppError, mid_drag: bool, target: &Target, surface: Surface) -> AppError {
+    if mid_drag
+        && matches!(target, Target::Keyboard)
+        && matches!(
+            e.kind,
+            ErrorKind::ForegroundGuard | ErrorKind::PolicyDenied | ErrorKind::OsError
+        )
+    {
+        e.with_hint(hint(Hint::DragKeysMidway, surface))
     } else {
         e
     }
@@ -2689,7 +2709,7 @@ impl Executor<'_> {
                         let mid_drag = !state.held_buttons.is_empty();
                         let fg = self
                             .batch_guard_after_focus(target, events, mid_drag, state, ctx)
-                            .map_err(|e| e.at(i))?;
+                            .map_err(|e| drag_keys_hint(e, mid_drag, target, ctx.surface).at(i))?;
                         let fg_pid = fg.as_ref().map(|w| w.pid);
                         if let Some(fg) = &fg {
                             match pinned_pid {
@@ -2710,7 +2730,9 @@ impl Executor<'_> {
                         {
                             password_checked = true;
                             self.recheck_after_password_read(&fg, target, state, ctx)
-                                .map_err(|e| e.at(i))?;
+                                .map_err(|e| {
+                                    drag_keys_hint(e, mid_drag, target, ctx.surface).at(i)
+                                })?;
                         }
                         for c in mouse_checks.iter().filter(|c| c.step == j) {
                             self.check_password_point(c, target, events, mid_drag, state, ctx)
@@ -22090,5 +22112,214 @@ mod tests {
         );
         assert!(w.sent.iter().any(|b| is_button(b, true)), "{:?}", w.sent);
         assert!(is_button(w.sent.last().unwrap(), false), "{:?}", w.sent);
+    }
+
+    // --- drag の離す直前のキー (D-239) ---
+
+    /// `DRAG_4` と同じ引きで、離す直前に Esc を送る。束は 移動、押下、補間の移動 4 つ、Esc、離し の 8 つ
+    const DRAG_4_ESC: &str = r#"{"type":"drag","from":{"x":10,"y":10},"to":{"x":200,"y":10},"steps":4,"duration_ms":40,"keys_before_release":"esc"}"#;
+    const VK_ESC: u16 = 0x1B;
+
+    fn esc_event(down: bool) -> InputEvent {
+        InputEvent::Key {
+            vk: VK_ESC,
+            down,
+            extended: false,
+        }
+    }
+
+    /// キーを送らずに断った後の形: 押してあり、キーのイベントは無く、最後にボタンを離している
+    fn assert_released_without_keys(w: &World) {
+        assert!(sent_button_down(w), "押してある: {:?}", w.sent);
+        assert!(
+            !crate::plan::has_key_events(&w.all_events()),
+            "キーは送らない: {:?}",
+            w.sent
+        );
+        assert!(
+            is_button(w.sent.last().unwrap(), false),
+            "ボタンは離す: {:?}",
+            w.sent
+        );
+    }
+
+    /// 断りの次の手は、頭書きの後に drag のキー用の文。「何も送っていない」とは言わない
+    fn assert_drag_keys_hint(e: &AppError, surface: Surface) {
+        assert_eq!(progress(e)["executed"], 0);
+        assert_eq!(progress(e)["partial"], true);
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.ends_with(hint(Hint::DragKeysMidway, surface)), "{h}");
+        assert!(!h.contains("何も送っていない"), "{h}");
+    }
+
+    #[test]
+    fn run_drag_keys_before_release_order_and_result() {
+        let world = World::new().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &script(DRAG_4_ESC),
+        );
+        assert_eq!(r.unwrap().executed, 1);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 8, "{:?}", w.sent);
+        assert!(is_button(&w.sent[1], true), "{:?}", w.sent);
+        for b in &w.sent[2..6] {
+            assert!(matches!(b[..], [InputEvent::MoveTo { .. }]), "{:?}", w.sent);
+        }
+        assert_eq!(w.sent[6], [esc_event(true), esc_event(false)]);
+        assert!(is_button(&w.sent[7], false), "{:?}", w.sent);
+        assert!(w.sent_at_ms[6] - w.sent_at_ms[5] >= 50);
+        assert!(w.sent_at_ms[7] - w.sent_at_ms[6] >= 50);
+    }
+
+    /// 点の下は許可された窓でも、キーの届く前面が許可の外か target と違えば、キーを送らずにボタンを離して 7
+    #[test]
+    fn run_drag_keys_refused_by_foreground_releases_button_with_drag_hint() {
+        for surface in [Surface::Cli, Surface::Mcp] {
+            let foreground_chrome = || {
+                let mut w = World::new();
+                w.foreground = Some(chrome());
+                w.shared()
+            };
+            for (toml, s, reason) in [
+                (ALLOW_TARGET, script(DRAG_4_ESC), None),
+                (
+                    "",
+                    script_to(r#"{"process":"target.exe"}"#, DRAG_4_ESC),
+                    Some(reason::TARGET_MISMATCH),
+                ),
+            ] {
+                let world = foreground_chrome();
+                let e = exec_on_with(
+                    &world,
+                    &policy(&format!("{ENABLED}{toml}")),
+                    &mut StopSet::new(),
+                    &s,
+                    &[],
+                    surface,
+                )
+                .unwrap_err();
+                assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+                assert_eq!(e.reason, reason);
+                assert_eq!(detail(&e)["window"]["process"], "chrome.exe");
+                assert!(detail(&e).get("point").is_none(), "{e}");
+                assert_drag_keys_hint(&e, surface);
+                assert_released_without_keys(&world.borrow());
+            }
+        }
+    }
+
+    /// 前面のフォーカスがパスワード欄なら 4、判定が時間切れなら 8。どちらもキーを送らずにボタンを離す
+    #[test]
+    fn run_drag_keys_refused_by_password_field_releases_button() {
+        for surface in [Surface::Cli, Surface::Mcp] {
+            for (read, kind, rule) in [
+                (
+                    Ok(Some(true)),
+                    ErrorKind::PolicyDenied,
+                    Some("general.password_input"),
+                ),
+                (
+                    Err(BackendError::TimedOut("時間切れ".into())),
+                    ErrorKind::OsError,
+                    None,
+                ),
+            ] {
+                let world = pw_world(read);
+                let e = exec_on(
+                    &world,
+                    &mut StopSet::new(),
+                    &script(DRAG_4_ESC),
+                    &[],
+                    surface,
+                )
+                .unwrap_err();
+                assert_eq!(e.kind, kind, "{e}");
+                assert_eq!(e.deny.as_ref().map(|d| d.rule), rule);
+                assert_drag_keys_hint(&e, surface);
+                assert_released_without_keys(&world.borrow());
+            }
+        }
+    }
+
+    /// キーを送った後の待ちで止まれば 6。ボタンは離れ、キーは押したままにならず、次の手は停止の文のまま
+    #[test]
+    fn run_drag_keys_stop_after_keys_releases_button_and_leaves_no_key() {
+        let world = World::new().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopWhenSent(world.clone(), 7)));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &script(DRAG_4_ESC));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(
+            h.ends_with(crate::hint::default_hint(ErrorKind::Stopped, Surface::Cli)),
+            "{h}"
+        );
+        let w = world.borrow();
+        assert_eq!(w.sent[6], [esc_event(true), esc_event(false)]);
+        let keys = |down| {
+            w.all_events()
+                .iter()
+                .filter(|e| **e == esc_event(down))
+                .count()
+        };
+        assert_eq!((keys(true), keys(false)), (1, 1), "{:?}", w.sent);
+        assert!(is_button(w.sent.last().unwrap(), false), "{:?}", w.sent);
+    }
+
+    /// パスワード欄の読みの直後の停止の確認で止まれば、キーを送らずに 6。次の手は停止の文のまま
+    #[test]
+    fn run_drag_keys_stop_during_password_read_keeps_stop_hint() {
+        let world = pw_world(Ok(Some(false)));
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopWhen(world.clone(), |w| {
+            w.focused_password_calls > 0
+        })));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &script(DRAG_4_ESC));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(
+            h.ends_with(crate::hint::default_hint(ErrorKind::Stopped, Surface::Cli)),
+            "{h}"
+        );
+        let w = world.borrow();
+        assert_eq!(w.focused_password_calls, 1);
+        assert_released_without_keys(&w);
+    }
+
+    /// 替えるのは、ボタンを押したままのキーボードの束の 7・4・8 だけ
+    #[test]
+    fn drag_keys_hint_only_touches_keyboard_mid_drag() {
+        let mouse = Target::Mouse { points: vec![] };
+        for surface in [Surface::Cli, Surface::Mcp] {
+            let of = |kind, mid_drag, target: &Target| {
+                drag_keys_hint(
+                    AppError::new(kind, "x").with_hint("元の文"),
+                    mid_drag,
+                    target,
+                    surface,
+                )
+                .hint
+                .unwrap()
+            };
+            for kind in [
+                ErrorKind::ForegroundGuard,
+                ErrorKind::PolicyDenied,
+                ErrorKind::OsError,
+            ] {
+                assert_eq!(
+                    of(kind, true, &Target::Keyboard),
+                    hint(Hint::DragKeysMidway, surface),
+                    "{kind:?}"
+                );
+                assert_eq!(of(kind, false, &Target::Keyboard), "元の文", "{kind:?}");
+                assert_eq!(of(kind, true, &mouse), "元の文", "{kind:?}");
+            }
+            assert_eq!(of(ErrorKind::Stopped, true, &Target::Keyboard), "元の文");
+        }
     }
 }
