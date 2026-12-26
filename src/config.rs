@@ -384,6 +384,13 @@ pub fn normalize_process(s: &str) -> String {
         .unwrap_or(base)
 }
 
+/// 窓を名指す process が空か。窓との照合と同じ正規化 (`normalize_process`) の後で見るので、`.exe` だけの名前と
+/// フォルダで終わるパスも空になる。名前を読めない窓はプロセス名が空として扱われ、空の名指しはその窓に合ってしまう
+/// (D-145) ので、名指しの口はこれで先に断る (D-235)
+pub fn process_name_is_empty(s: &str) -> bool {
+    normalize_process(s).is_empty()
+}
+
 pub fn normalize_class(s: &str) -> String {
     s.trim().to_lowercase()
 }
@@ -1837,6 +1844,26 @@ mod tests {
             normalize_class(" Chrome_WidgetWin_1 "),
             "chrome_widgetwin_1"
         );
+    }
+
+    /// 名指しの process が空かは、窓との照合と同じ正規化の後で見る (D-235)
+    #[test]
+    fn process_name_is_empty_matches_normalization() {
+        for s in [
+            "",
+            " ",
+            ".exe",
+            ".EXE",
+            " .exe ",
+            "C:\\x\\",
+            "C:/x/",
+            "C:\\x\\.exe",
+        ] {
+            assert!(process_name_is_empty(s), "{s:?}");
+        }
+        for s in ["a", "a.exe", "C:\\x\\a.exe", "C:/x/a", ".exe.exe"] {
+            assert!(!process_name_is_empty(s), "{s:?}");
+        }
     }
 
     #[test]

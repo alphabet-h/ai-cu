@@ -12819,30 +12819,24 @@ mod tests {
         assert!(crate::cli::window_allowed(&open, &w, &[]));
     }
 
-    /// 正規化で空になる process (`.exe`) の名指しは、deny.processes の設定では名前を読めない窓に解けず、
-    /// 窓が無いときと同じ 11 の not_found (D-145)。deny の無い設定では今までどおりその窓に解ける
+    /// 正規化で空になる process (`.exe`) の名指しは、deny.processes の有無によらず、窓を探す前に 3 で断る (D-235)。
+    /// 名前を読めない窓を前面にしない
     #[test]
-    fn focus_with_name_normalizing_to_empty_misses_unreadable_window_with_deny_list() {
+    fn focus_with_name_normalizing_to_empty_is_refused() {
         let s = script(r#"{"type":"focus","process":".exe"}"#);
-        let world_of = || {
+        for p in [
+            policy(&format!("{ENABLED}[deny]\nprocesses=[\"zed.exe\"]\n")),
+            policy(ENABLED),
+        ] {
             let mut w = World::new();
             w.foreground = Some(terminal());
             w.top = vec![top(0x30, "", "t")];
-            w.shared()
-        };
-        let deny = policy(&format!("{ENABLED}[deny]\nprocesses=[\"zed.exe\"]\n"));
-        let world = world_of();
-        let (r, _) = exec(&world, &deny, &mut StopSet::new(), &s);
-        let e = r.unwrap_err();
-        assert_eq!(e.kind, ErrorKind::FocusFailed, "{e}");
-        assert_eq!(e.reason, Some(reason::NOT_FOUND));
-        assert_eq!(e.hint.as_deref(), Some(FOCUS_NOT_FOUND_HINT));
-        assert!(world.borrow().focus_calls.is_empty(), "前面にしない");
-        // deny の無い設定では、同じ操作列がその窓に解ける (今の main の挙動)
-        let world = world_of();
-        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
-        assert!(r.is_ok(), "{r:?}");
-        assert_eq!(world.borrow().focus_calls, vec![0x30]);
+            let world = w.shared();
+            let (r, _) = exec(&world, &p, &mut StopSet::new(), &s);
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::InvalidScript, "{e}");
+            assert!(world.borrow().focus_calls.is_empty(), "前面にしない");
+        }
     }
 
     /// 前面がゴーストの窓なら、キーと文字も送らない (クラス名の大文字小文字は区別しない。D-119)

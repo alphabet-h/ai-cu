@@ -1751,6 +1751,36 @@ mod tests {
         );
     }
 
+    /// 正規化で空になる process の名指しは、許可の判定 (4) より前に形の誤り (3) で断る (D-235)。on_error の撮影の
+    /// window も同じ検査を通る
+    #[test]
+    fn validate_refuses_empty_process_name_before_policy() {
+        let p = policy(&format!(
+            "{ENABLED}[allow]\nprocesses = [\"notepad.exe\"]\n"
+        ));
+        let v = validate(&script(r#"{"type":"focus","process":".exe"}"#), &p, None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript));
+        assert!(
+            v.issues[0].message.contains("process が空"),
+            "{:?}",
+            v.issues
+        );
+        let v = validate(
+            &script_on_error(
+                r#"{"type":"wait","ms":1}"#,
+                r#"{"path":"a.png","window":{"process":".exe"}}"#,
+            ),
+            &p,
+            None,
+        );
+        assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript));
+        assert!(
+            only_on_error_issue(&v)
+                .message
+                .contains("window.process が空")
+        );
+    }
+
     /// on_error の撮影にも全画面の禁止 (D-049) が効く
     #[test]
     fn validate_on_error_full_screen_is_refused() {

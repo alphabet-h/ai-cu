@@ -10069,6 +10069,35 @@ mod tests {
         assert!(v.get("executed").is_none(), "何も送る前の失敗: {v}");
     }
 
+    /// 正規化で空になる window は、読み取りの道具では使い方の誤り (2)、一手の道具の shot オブジェクトでは操作列と
+    /// 同じ形の誤り (3) で断り、何も送らず、何も撮らない (D-235)
+    #[test]
+    fn mcp_window_that_normalizes_to_empty_is_refused() {
+        let dir = unique_temp_dir("mcp-empty-window");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        for (id, tool) in [(1, "find"), (2, "shot")] {
+            let r = reply(&mut s, &call(id, tool, json!({ "window": ".exe" })));
+            assert_usage(&r, "window が空");
+        }
+        let r = reply(
+            &mut s,
+            &call(
+                3,
+                "click",
+                json!({ "x": 10, "y": 10, "shot": { "window": ".exe" } }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert_eq!(exit_code(&r), 3, "{r}");
+        assert!(r.to_string().contains("window.process が空"), "{r}");
+        drop(s);
+        let w = world.borrow();
+        assert!(w.sent.is_empty() && w.capture_calls == 0 && w.ui_element_calls == 0);
+    }
+
     /// window_hwnd は window なしでは usage (shot の道具と、一手の道具の shot オブジェクト)。
     /// 比べる側として、window を足すと通る (D-180)
     #[test]

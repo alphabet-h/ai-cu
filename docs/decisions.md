@@ -2132,7 +2132,7 @@
 - 覆る条件: 普段使うアプリの窓で名前が読めずに断られる報告が来たとき (読み直しの手を足すか、断る範囲を見直す)。撮影の側でも同じ守りが要ると判断したとき (D-077 を覆す新しい判断)
 - 限界: 開けないプロセス (別の利用者のプロセス、保護されたプロセス、終わりかけのプロセス) は読み直しても読めない。名前の読みと判定の間にプロセスが終わる競合は防がない (読めなければ断る側に倒れる)。読めない窓は `deny.processes` のある設定では `windows` に出ず、名指しでも無いものとして扱う (D-139 の述語を通らない)。断った文に `fix` は付かず、床なしの設定でも床なしの文 (D-079) を出さない
 - 目標外: 撮影の矩形に見えている窓の判定 (D-077) は変えない。`windows` の `hidden_allowed` (名前の読めない持ち主は出さない) は変えない
-- 状態: 採用
+- 状態: 採用。目標外にした、正規化で空になる名指しは D-235 で断る形にした (2026-12-26)
 - 追記 (実装、ステップ 1、2026-11-15): 変えた所: src/policy.rs の `Policy::check_window` の層の繰り返しで、`window_deny` の後・`allow.processes` の前に、正規化した名前が空でその層の `deny.processes` が空でなければ `Denied { rule: Some("deny.processes"), fix: None }` を返す分岐を足した (`denied()` を通さない)。文は「プロセス名を読めないウィンドウ (pid=…, class=…) は、deny.processes に当たるかを確かめられないので通さない: <層の source>」で、題名は入れない。`check_window` に doc コメントを足した。テスト: src/policy.rs の `check_window_refuses_unreadable_name_when_a_layer_denies_processes` (deny だけの層で断る・fix なし・文に pid と class と source、deny なしとクラスの deny だけでは通る、同じ層のクラスの deny が先、2 層目にだけある deny.processes はその層の source、`check_window_deny` は通る、allow だけの層は `allow.processes`)、src/run.rs の `guards_refuse_unreadable_process_name_with_deny_list` (前面の type と座標の下の click が 7、`error.rule` が `deny.processes`、`error.fix` が無い、`error.detail.window` が付き、何も送らない。deny なしでは通る)、`named_window_admitted_refuses_unreadable_name_only_with_deny_list`、`focus_with_name_normalizing_to_empty_misses_unreadable_window_with_deny_list` (`.exe` の名指しが 11 の not_found、deny なしではその窓を前面にする)。既存のテストで直したのは、ゴーストのテスト (`mouse_guard_refuses_ghost_window_even_when_not_denied` と `keyboard_guard_refuses_ghost_foreground`) の土台 `ghost_under_point_world` の設定だけで、`deny.processes` を `deny.classes` に替えた (名前の空いたゴーストと対照の窓が D-145 で設定にも断られると、「deny に当たらなくてもゴーストには送らない」(D-119) を確かめられなくなるため)。他に落ちた既存のテストは無かった。対照: 作業領域のスクリプトで分岐の条件を `if false && …` に書き換えて `cargo test --lib -- unreadable` を打つと、足した 4 本がそろって落ち (exit 101、`4 failed`)、finally で書き戻して sha256 が前後で一致した (via: 対照のログ target/verify/s1-control.log、速い検査の `cargo test` の `test result: ok. 944 passed`、2026-11-15)
 - 追記 (実装、ステップ 2、2026-11-15): 変えた所: src/win32/window.rs の `image_name` を、unsafe の無い純関数 `image_name_from(query)` と、`QueryFullProcessImageNameW` を呼ぶクロージャに分けた。容量は定数 `IMAGE_NAME_CAP` (1024 文字) と `IMAGE_NAME_CAP_WIDE` (32768 文字)。クロージャは失敗の直後に `GetLastError` (`win32::last_error`) を読んで `Err` で返す (今は判定に使わず、テストで呼び出しの記録を見るためと将来の分け方のために残す)。名前は `\` 区切りの最後の要素で、今までの `Path::file_name` と違い `/` は区切りとして見ない (この関数の返すパスは `\` 区切り)。仕様で確かめたこと (microsoft-learn の QueryFullProcessImageNameW の頁、2026-11-15): 書かれているのは、`dwFlags` が 0 (Win32 の形) か `PROCESS_NAME_NATIVE` (1、native の形)、`lpdwSize` は入力で容量を文字数で、成功時に NUL を除いた書いた文字数を返す、失敗は 0 を返し `GetLastError` で詳細を読む、ハンドルは `PROCESS_QUERY_INFORMATION` か `PROCESS_QUERY_LIMITED_INFORMATION` で開く、の 4 つ。書かれていないのは、容量が足りないときの誤りの値 (122 とは限らない) と、失敗時に要る大きさが `lpdwSize` に返るか。だから誤りの値で絞らず、失敗なら 1 回だけ広げて読み直す。テスト: `win32::window::tests::image_name_from_widens_and_falls_back_to_native` (1 回で読める、122 で広げて読める、WIN32 が駄目で NATIVE、WIN32 の最後の要素が空で NATIVE、両方駄目で空と呼び出しの記録、NATIVE の末尾の `\` と空の文字列)。対照: 32768 の読み直し、NATIVE への落ち、最後の要素が空かの判定をそれぞれ消すと、2 つ目、3 つ目、4 つ目の断言で落ちることを確かめて戻した (via: 対照のログ target/verify/s2-control-no_widen.log、s2-control-no_native.log、s2-control-no_empty_check.log がそれぞれ window.rs の 868、872、875 行の断言で `test result: FAILED. 0 passed; 1 failed`。各回のあとファイルを書き戻し、書き戻した後の速い検査の `cargo test` で足したテストが通った。2026-11-15)
 - 追記 (実装、ステップ 3、2026-11-15): D-145 の実装のまとめ: 判定は src/policy.rs の `Policy::check_window` だけに置いた (ステップ 1)、名前の読み直しは src/win32/window.rs の `image_name_from` (ステップ 2)。文書は docs/reference/config.md (`deny.processes` と `deny.classes` が撮影にも効く項の後に、名前の読めない窓の扱いの 1 項)、docs/reference/safety.md (「設定の allow / deny」の項の末尾に、入力で断り一覧と名指しでは無いものとして扱う 1 文。撮影の側は D-077 のままなので書き足さない)、docs/reference/cli.md と docs/reference/exit-codes.md (`fix` の付かない場合に、名前の読めない窓の `deny.processes` を足した)、D-079 の状態の行に一部追記。テストの名前はステップ 1 と 2 の追記のとおり。MCP の道具の説明と guide.md は変えない (新しい道具や引数が無い)
@@ -3995,7 +3995,7 @@
 - 根拠: A は欄ひとつで操作列の入力をまとめて守り、先例 (`on_error`) と同じ置き方になる。複数のアプリをまたぐ操作列では使えないので、run を分ける。B はアプリをまたげるが、入力の操作の種類ごとに欄が増え、書き忘れがそのまま穴になる。C は書き忘れた場面 (focus が無い) に効かず、今の操作列の動きも変わる
 - 限界: 判定と送出の間の隙 (送る直前に前面が変わる) は今のガードと同じく残る。同じプロセスの中のどの要素に届くかは見ない。`target` を必須にする設定は足さない
 - 覆る条件: 細部のかっこの中のとおり。1 つの操作列でアプリをまたいで守りたいという要望が続けば B を考える
-- 状態: 採用 (2026-12-25)
+- 状態: 採用 (2026-12-25)。process の空の文は D-235 で共有にした
 - 追記 (2026-12-25、実装 1): 操作列の書式、検証、実行器、次の手、TUI の確認の画面を入れた。CLI のオプション、MCP の欄、文書は続きで足す。変えた所は src/script.rs (`InputTarget`。`ActionKind::is_input` は網羅の match に書き直した)、src/validate.rs (`check_target`)、src/run.rs (`target_admits`、`Executor::check_target`。撮影の隠れの判定から `same_thread_popup` と `same_or_owned` を切り出して共有する)、src/error.rs、src/hint.rs (`TargetMismatch`)、src/tui.rs (`confirm_lines`)
 - 追記 (2026-12-25、実装 1 のレビュー): ドラッグの途中の `target_mismatch` の次の手は、途中の文の target 版 (`DragTargetMidway`) にする。`DragGuardMidway` の「許可された窓が無かった」「許可された窓になる経路にする」は、窓が許可済みのこの場面では事実と違い、従うとまた断られる。target を書かない呼び出しの文を変えないため、`DragGuardMidway` の文には足さず種類を分けた
 - 追記 (2026-12-25、実装 2): CLI の `--target` / `--target-hwnd`、MCP の入力の道具と `run` の `target`、`schema` の最上位の項、`window` の類を取り違えた usage の hint を入れた。文書と手引きは続きで足す。変えた所は src/cli.rs (`TargetOpts`、`INPUT_WINDOW_HINT`。`--window` の類があっても、`--shot` があれば既定の hint のまま)、src/mcp.rs (`schema_target`、`SHOT_WINDOW_HINT_TARGET`。期待の一覧に `target` があるかで見分ける。clipboard は D-188 の文のまま)。CLI の入力の操作の名前の一覧 (`INPUT_WINDOW_TARGETS`) は、clap の定義で `--target` を持つサブコマンドと一致することをテストで見る
@@ -4225,3 +4225,23 @@
 - 実機テスト: `fixture_real_close_reports_not_responding_while_window_thread_sleeps` (tests/fixture_real.rs)。窓のスレッドを 4 秒眠らせたフィクスチャを `close` し、`responding: false` と `note` が返ることと、眠りが明けた後に閉じることを見る。`fixture_real_responding_is_false_for_hung_window` は、OS が固まったと見る窓 (約 5 秒汲まない) でも問い合わせが「応答しない」を返すことを見る (`SMTO_ABORTIFHUNG` を付けると落ちる)。`fixture_real_close_reports_note_for_dialog_without_cancel` (D-232) では、残る箱が `responding: true`、閉じる箱がキーなしであることも見る
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (2026-12-26。D-062、D-096、D-232 の状態に追記した)
+
+### D-235 正規化で空になる process の名指しを、窓を探す前に断る
+- 日付: 2026-12-26
+- 場面: 名前を読めない窓は、プロセス名が空として扱われる。形の検査は空白だけの process しか断らないので、`.exe` や `C:\x\` と書いた名指しは照合の正規化 (`normalize_process`) で空になり、`deny.processes` の無い設定では名前の読めない窓に解けていた (D-145 で目標外にした)。`wait_for` の `absent` では、合う窓が無いので最初の確認で「無くなった」と成功しうる。`target` (D-226) は正規化の後の空を断っていて、扱いが食い違っていた
+- 本人 (利用者) が決めたこと: 今は通る入力 (正規化で空になる process の名指し) を断る形に変えてよい
+- 選択肢: A 窓を process で名指す口のすべてで断る / B 操作列だけ断る / C 今のまま
+- 判断: A (◎)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - 範囲は、操作列の `focus`、`close`、`resize`、`minimize`、`restore`、`wait_for`、撮影と画面の待ちの `window` (`on_error` の撮影と、一手ずつの `shot` の中も同じ検査を通る) と、`find`、`tree`、`text`、`shot` の `--window` (MCP の `window`)
+  - 判定は `config::process_name_is_empty` (`normalize_process` の結果が空か) の 1 か所に置き、`target` も同じ関数と同じ文に寄せる。照合と同じ正規化で見るので、断る範囲が空の名前になる名指しと一致する (照合の正規化を変えるとき)
+  - 終了コードは、操作列 (一手ずつを含む) は今の形の誤りと同じ 3、`find`、`tree`、`text`、`shot` は使い方の誤りの 2。どちらも許可の判定と装置より前に断る。後者は空の `automation_id` (D-089) と空の `name_exact` (D-195) と同じ扱い
+  - `find` などの空や空白だけの `--window` も、同じ判定で 2 にする。分けると判定が 2 つになる
+  - 文は「process が空 (実行ファイル名を書く。例 notepad.exe。フォルダと .exe だけでは空とみなす)」で、頭に今と同じ主語を付ける。`find` などは引数の名前に合わせて「window が空 …」。`.exe` と書いた人に「空」だけでは理由が伝わらない (読み違えた報告が来たとき)
+  - 設定の `processes` の「空の名前」の誤り、許可の判定 (`check_process`、`check_window`)、窓の探し方、D-145 の守りは変えない。D-145 の守りは、名指しでない経路 (前面、点の下) に要る
+- 根拠: B では、読み取りの側に同じ穴が残る。C では、名前の読めない窓に解ける名指しと、`absent` の空振りの成功が残る。空の名前はどのアプリも指さないので、断って困る正しい呼び出しは無い
+- 限界:
+  - 正規化の後に空白だけが残る名前 (`C:\x\ .exe` は空白 1 字になる) は断らない。空の名前とは違うので名前の読めない窓には解けず、見つからないで終わる
+  - 名前の読めない窓を process で名指す手段は無くなる。`deny.processes` の無い設定では、`windows` には今までどおり空の名前で出て、前面にあれば入力も届く (`target` を書かないとき)
+- テスト: `process_name_is_empty_matches_normalization` (src/config.rs)、`shape_issue_refuses_process_that_normalizes_to_empty` (src/script.rs)、`validate_refuses_empty_process_name_before_policy` (src/validate.rs)、`focus_with_name_normalizing_to_empty_is_refused` (src/run.rs。D-145 の `focus_with_name_normalizing_to_empty_misses_unreadable_window_with_deny_list` を書き換えた。D-145 の守りは `named_window_admitted_refuses_unreadable_name_only_with_deny_list` が見る)、`window_that_normalizes_to_empty_is_usage_error_before_policy_and_devices` (src/cli.rs)、`mcp_window_that_normalizes_to_empty_is_refused` (src/mcp.rs)
+- 覆る条件: 細部のかっこの中のとおり。名前の読めない窓を名指したいという要望が来たとき (process ではなく hwnd だけの名指しを考える)
+- 状態: 採用 (2026-12-26。D-145 と D-226 の状態に追記した)
