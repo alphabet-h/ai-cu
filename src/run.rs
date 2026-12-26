@@ -58,6 +58,8 @@ pub const CLOSE_USER_ACTIVE_HINT: &str = "何も閉じていない。対象の�
 const DIALOG_CLASS: &str = "#32770";
 /// close: ダイアログが残ったときの `closed[].note` (理由と次の手。D-232)
 pub(crate) const CLOSE_DIALOG_NOTE: &str = "対象はダイアログで、WM_CLOSE を置いても残った。キャンセルに当たるボタンの無いダイアログ (はい/いいえ だけ、OK だけの TaskDialog など) は close では閉じない。close を繰り返さず、find でボタンと文を読み、focus で前面にしてから click で押す。どのボタンを押すか分からなければ人間に聞く";
+/// close: 残った窓がメッセージに応答しないときの `closed[].note`。`CLOSE_DIALOG_NOTE` より先に見る (D-234)
+pub(crate) const CLOSE_NOT_RESPONDING_NOTE: &str = "対象は WM_CLOSE を置いた後も残り、メッセージに応答していない。アプリがまだ WM_CLOSE を処理している途中 (保存など) か、固まっている。閉じるのを断ったとも、アプリの不具合とも決めず、close を繰り返さずに、数秒おいて windows で見直す";
 /// ai-cu を起動した側 (エージェント、シェル、端末。親プロセスの連鎖) のウィンドウ (D-055)
 pub const HOST_WINDOW_HINT: &str = "何も送っていない。届く先が ai-cu を起動した側 (エージェント、シェル、端末) のウィンドウなので、設定にかかわらず送らない。先に focus で対象のアプリを前面にしてから送る";
 /// 撮影と要素の読み取りの対象が、ai-cu を起動した側のウィンドウ (D-055)
@@ -1035,12 +1037,18 @@ pub struct CloseInfo {
     /// 窓の題名。撮影の許可が無ければ null (D-152。そのときは close そのものが 4 なので、今は None の経路は無い)
     pub title: Option<String>,
     /// 待つ上限 (`CLOSE_SETTLE_MS`) のうちに見える窓から消えたか (破棄とは限らない。`hidden` を見る)。
+    /// 応答の問い合わせ (`responding`) の間に壊れた窓も真 (D-234)。
     /// false なら保存の確認などが出ていることが多い
     pub gone: bool,
     /// `gone` が真で、窓が破棄されず同じプロセスのまま隠れただけ (トレイに入るアプリ。プロセスは動いている)。D-096
     pub hidden: bool,
-    /// `gone` が偽で、相手がダイアログ (`DIALOG_CLASS`) のときだけの、理由と次の手 (`CLOSE_DIALOG_NOTE`)。
-    /// 無ければキーごと省く (D-232)
+    /// `gone` が偽のとき、窓がメッセージに応答しているか (D-234)。偽なら WM_CLOSE の処理の途中か、固まっている。
+    /// 真は「メッセージを汲んでいる」だけで、閉じるのを断ったとは限らない。消えたか、確かめられなければキーごと省く。
+    /// resize・minimize・restore の `not_responding` (`IsHungAppWindow`。約 5 秒) とは別の、100 ミリ秒の問い合わせ
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub responding: Option<bool>,
+    /// `gone` が偽のときの、理由と次の手。応答しなければ `CLOSE_NOT_RESPONDING_NOTE` (D-234)、そうでなく相手が
+    /// ダイアログ (`DIALOG_CLASS`) なら `CLOSE_DIALOG_NOTE` (D-232)。無ければキーごと省く
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
 }
@@ -3656,6 +3664,8 @@ impl Executor<'_> {
     /// 破棄されず同じプロセスのまま隠れただけか (`hidden`。トレイに入るアプリ) を `closed` に残す (消えなくても成功。
     /// 保存の確認が出ていることが多い。残った相手がダイアログなら `note` に理由と次の手も入れる。D-232)。
     /// 壊れたら待たずに抜け、隠れている間は上限まで待ってから決める (D-096)。
+    /// 上限まで見えて残ったときだけ、応答しているかを 1 回問い合わせて (`responding`。応答しなければ `note` も)、状態を
+    /// 1 回読み直す。その間に壊れていれば `gone` は真、隠れただけなら残ったとする (D-234)。
     /// 同じ実行 (MCP では持ち越した前の呼び出しも。D-186) で自分の入力を送った後なら、置く前に送り終えてから
     /// `CLOSE_AFTER_OWN_INPUT_MS` を空ける (D-174)。
     fn close(
@@ -3742,10 +3752,34 @@ impl Executor<'_> {
             waited += STOP_POLL_MS;
             self.check_stop(state, ctx)?;
         };
-        let (gone, hidden) = match last {
-            WindowPresence::Destroyed => (true, false),
-            WindowPresence::Hidden => (true, true),
-            WindowPresence::Visible => (false, false),
+        let (gone, hidden, responding) = match last {
+            WindowPresence::Destroyed => (true, false, None),
+            WindowPresence::Hidden => (true, true, None),
+            WindowPresence::Visible => {
+                let responding = self
+                    .desktop
+                    .window_responding(w.info.hwnd)
+                    .map_err(backend_error)?;
+                // 問い合わせの間に処理が終わって閉じた窓を「残った」と返さない。隠れた瞬間では決めない (D-096、D-234)
+                match self
+                    .desktop
+                    .window_presence(w.info.hwnd, w.info.pid)
+                    .map_err(backend_error)?
+                {
+                    WindowPresence::Destroyed => (true, false, None),
+                    WindowPresence::Visible | WindowPresence::Hidden => (false, false, responding),
+                }
+            }
+        };
+        // 応答しないダイアログは、まだ WM_CLOSE を処理していない。「close では閉じない」とは言わない (D-234)
+        let note = if gone {
+            None
+        } else if responding == Some(false) {
+            Some(CLOSE_NOT_RESPONDING_NOTE)
+        } else if w.info.class == DIALOG_CLASS {
+            Some(CLOSE_DIALOG_NOTE)
+        } else {
+            None
         };
         ctx.closed.push(CloseInfo {
             action_index: i,
@@ -3754,7 +3788,8 @@ impl Executor<'_> {
             title: shown_title(self.policy, &w.info),
             gone,
             hidden,
-            note: (!gone && w.info.class == DIALOG_CLASS).then_some(CLOSE_DIALOG_NOTE),
+            responding,
+            note,
         });
         Ok(())
     }
@@ -6475,6 +6510,7 @@ mod tests {
                 title: Some("b.txt - メモ帳".into()),
                 gone: true,
                 hidden: false,
+                responding: None,
                 note: None,
             }]
         );
@@ -7569,6 +7605,115 @@ mod tests {
         let report = r.unwrap();
         assert!(!report.closed[0].gone);
         assert_eq!(report.closed[0].note, Some(CLOSE_DIALOG_NOTE));
+    }
+
+    /// `a.txt` の窓 (0x20) に close を打って、WM_CLOSE を置いても残る world (D-234 のテスト)
+    fn close_kept_world(class: &str, responding: Option<bool>) -> World {
+        let mut w = World::new();
+        w.foreground = Some(terminal());
+        w.top = vec![top(0x20, "notepad.exe", "a.txt")];
+        w.top[0].info.class = class.into();
+        w.close_kept = true;
+        w.close_responding = responding;
+        w
+    }
+
+    /// `a.txt` に close を打った結果と、その JSON
+    fn close_a_txt(world: &Rc<RefCell<World>>) -> (CloseInfo, serde_json::Value) {
+        let s = script(r#"{"type":"close","process":"notepad.exe","title":"a.txt"}"#);
+        let (r, _) = exec(world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap();
+        let json = serde_json::to_value(&report).unwrap()["closed"][0].clone();
+        (report.closed[0].clone(), json)
+    }
+
+    /// close (D-234): 残った窓は、応答しているかを 1 回だけ問い合わせて `responding` に出す。応答しなければ `note` も出し、
+    /// 確かめられなければどちらもキーごと省く
+    #[test]
+    fn close_left_open_reports_responding() {
+        for responding in [Some(true), Some(false), None] {
+            let world = close_kept_world("Notepad", responding).shared();
+            let (c, json) = close_a_txt(&world);
+            assert!(!c.gone, "{responding:?}");
+            assert_eq!(c.responding, responding);
+            assert_eq!(world.borrow().responding_calls, vec![0x20]);
+            match responding {
+                Some(true) => {
+                    assert_eq!(c.note, None);
+                    assert_eq!(json["responding"], true);
+                    assert_eq!(json.get("note"), None);
+                }
+                Some(false) => {
+                    assert_eq!(c.note, Some(CLOSE_NOT_RESPONDING_NOTE));
+                    assert_eq!(json["responding"], false);
+                    let note = json["note"].as_str().unwrap();
+                    for word in ["処理している途中", "windows"] {
+                        assert!(note.contains(word), "{word}: {note}");
+                    }
+                }
+                None => {
+                    assert_eq!(json.get("responding"), None);
+                    assert_eq!(json.get("note"), None);
+                }
+            }
+        }
+    }
+
+    /// close (D-234): 応答しないダイアログは、ダイアログの文 (D-232) ではなく応答しないほうの文だけを出す
+    #[test]
+    fn close_not_responding_dialog_prefers_not_responding_note() {
+        for (responding, note) in [
+            (Some(false), CLOSE_NOT_RESPONDING_NOTE),
+            (Some(true), CLOSE_DIALOG_NOTE),
+            (None, CLOSE_DIALOG_NOTE),
+        ] {
+            let (c, _) = close_a_txt(&close_kept_world("#32770", responding).shared());
+            assert_eq!(c.note, Some(note), "{responding:?}");
+        }
+    }
+
+    /// close (D-234): 問い合わせの間に壊れた窓は「残った」と返さない
+    #[test]
+    fn close_gone_during_probe_reports_gone() {
+        let mut w = close_kept_world("Notepad", Some(false));
+        w.close_gone_during_probe = true;
+        let world = w.shared();
+        let (c, json) = close_a_txt(&world);
+        assert_eq!(world.borrow().responding_calls, vec![0x20]);
+        assert!(c.gone);
+        assert!(!c.hidden);
+        assert_eq!(json.get("responding"), None);
+        assert_eq!(json.get("note"), None);
+    }
+
+    /// close (D-234): 問い合わせの間に隠れただけの窓は、隠れた瞬間では決めない (D-096) ので、残ったままとする
+    #[test]
+    fn close_hidden_during_probe_stays_not_gone() {
+        for (responding, note) in [(true, None), (false, Some(CLOSE_NOT_RESPONDING_NOTE))] {
+            let mut w = close_kept_world("Notepad", Some(responding));
+            w.close_hidden_during_probe = true;
+            let (c, _) = close_a_txt(&w.shared());
+            assert!(!c.gone, "{responding}");
+            assert!(!c.hidden, "{responding}");
+            assert_eq!(c.responding, Some(responding));
+            assert_eq!(c.note, note);
+        }
+    }
+
+    /// close (D-234): 消えた窓と隠れただけの窓には問い合わせを送らず、`responding` はキーごと省く
+    #[test]
+    fn close_does_not_probe_when_gone_or_hidden() {
+        for hides in [false, true] {
+            let mut w = close_kept_world("Notepad", Some(true));
+            w.close_kept = false;
+            w.close_hides = hides;
+            let world = w.shared();
+            let (c, json) = close_a_txt(&world);
+            assert!(c.gone, "hides={hides}");
+            assert_eq!(c.hidden, hides);
+            assert!(world.borrow().responding_calls.is_empty(), "hides={hides}");
+            assert_eq!(json.get("responding"), None, "hides={hides}");
+        }
     }
 
     // ---- resize (D-150) ----

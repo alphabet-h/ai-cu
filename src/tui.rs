@@ -7271,6 +7271,7 @@ mod tests {
             title: Some("a.txt - メモ帳".into()),
             gone,
             hidden,
+            responding: None,
             note: None,
         };
         let finish = |a: &mut App, c: crate::run::CloseInfo| {

@@ -1732,8 +1732,97 @@ fn fixture_real_close_reports_hidden_for_hide_on_close_fixture() {
     println!("FIXTURE close hidden elapsed_ms={elapsed_ms}");
 }
 
+/// 窓のスレッドが眠っている間に `close` すると、残った窓が応答しないこと (`responding: false`) と、処理の途中かもしれない
+/// ことを伝える `note` が返り、置いた WM_CLOSE は眠りが明けてから処理されて窓が閉じる (D-234)。眠りは `close` の待ち
+/// (約 1 秒) と問い合わせの上限 (100 ミリ秒) より十分に長くし、戻った時点でまだ眠っていること (明けていれば空振り) も
+/// 見る。閉じるのは B だけで、入力は送らず、前面 (A) も変えない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_close_reports_not_responding_while_window_thread_sleeps() {
+    let a = Fixture::open("close-stall-a");
+    a.activate();
+    let b = Fixture::open_at("close-stall-b", 700);
+    a.activate();
+    assert!(
+        a.is_foreground() && !b.is_foreground(),
+        "A が前面で B は前面でない"
+    );
+    b.win.clear_events();
+    let exe_name = test_exe_name();
+    assert!(
+        b.win.stall(Duration::from_millis(4000)),
+        "close の前に眠りの印が立たない"
+    );
+    let start = Instant::now();
+    let r = b.execute(&format!(
+        r#"{{"type":"close","process":"{exe_name}","title":"fixture close-stall-b"}}"#
+    ));
+    let elapsed_ms = start.elapsed().as_millis();
+    let stalled_after = b.win.is_stalled();
+    println!("FIXTURE close stalled elapsed_ms={elapsed_ms} stalled_after={stalled_after}");
+    let r = r.expect("眠っている窓への close も成功で返る");
+    assert!(
+        elapsed_ms < 3000,
+        "眠っている窓に待たされた: {elapsed_ms} ms"
+    );
+    assert!(
+        stalled_after,
+        "close の間に眠りが明けた (空振り): {elapsed_ms} ms"
+    );
+    assert_eq!(r.executed, 1);
+    assert_eq!(r.closed.len(), 1, "{:?}", r.closed);
+    let closed = &r.closed[0];
+    assert_eq!(closed.hwnd, b.win.hwnd());
+    assert!(!closed.gone, "眠っている間は残る: {closed:?}");
+    assert!(!closed.hidden, "{closed:?}");
+    assert_eq!(closed.responding, Some(false), "{closed:?}");
+    let note = closed.note.expect("応答しない窓には note が出る");
+    assert!(note.contains("処理している途中"), "{note}");
+    // 置いた WM_CLOSE は、眠りが明けた後で処理される
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            window::presence_of(b.win.hwnd(), std::process::id()) == WindowPresence::Destroyed
+        }),
+        "眠りが明けても B が閉じない"
+    );
+    assert!(a.is_foreground(), "前面は A のまま");
+    assert!(
+        b.win.events().is_empty(),
+        "入力は送らない: {:?}",
+        b.win.events()
+    );
+    println!("FIXTURE close responding: responding=false while stalled, closed after wake");
+}
+
+/// OS が固まったと見る窓 (`IsHungAppWindow` が真。約 5 秒汲まない) でも、応答の問い合わせは「分からない」ではなく
+/// 「応答しない」を返す (D-234)。`SMTO_ABORTIFHUNG` を付けると、待たずに失敗して `GetLastError` も 0 のままなので落ちる。
+/// 問い合わせは読むだけで、入力は送らない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_responding_is_false_for_hung_window() {
+    let f = Fixture::open("responding-hung");
+    let hwnd = f.win.hwnd();
+    assert_eq!(window::responding(hwnd), Some(true), "眠る前は応答する");
+    assert!(f.win.stall(Duration::from_secs(9)), "眠りの印が立たない");
+    assert!(
+        wait_until(Duration::from_secs(8), || f.win.is_hung()),
+        "8 秒待っても OS が固まったと見ない"
+    );
+    let answer = window::responding(hwnd);
+    let (hung_after, stalled_after) = (f.win.is_hung(), f.win.is_stalled());
+    println!(
+        "FIXTURE responding hung answer={answer:?} hung_after={hung_after} stalled_after={stalled_after}"
+    );
+    assert!(
+        hung_after && stalled_after,
+        "問い合わせの間に眠りが明けた (空振り)"
+    );
+    assert_eq!(answer, Some(false));
+}
+
 /// 本物の OS のダイアログ (自プロセスの MessageBox) を `close` する (D-232)。はい+いいえ の箱は残って `note` に理由と次の手が
-/// 出て、OK+キャンセル の箱は閉じて `note` が出ない。入力は送らないので `Watchdog::arm` は呼ばない
+/// 出て、OK+キャンセル の箱は閉じて `note` が出ない。残った箱はメッセージを汲んでいるので `responding` は真、閉じた箱には
+/// 出ない (D-234)。入力は送らないので `Watchdog::arm` は呼ばない
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_close_reports_note_for_dialog_without_cancel() {
@@ -1745,6 +1834,11 @@ fn fixture_real_close_reports_note_for_dialog_without_cancel() {
     let (mut yes_no, closed) = close_dialog("close-dialog-yesno", DialogButtons::YesNo);
     assert!(!closed.gone, "はい+いいえ は残る: {closed:?}");
     assert!(!closed.hidden, "{closed:?}");
+    assert_eq!(
+        closed.responding,
+        Some(true),
+        "開いたままの箱はメッセージを汲む: {closed:?}"
+    );
     let note = closed.note.expect("残ったダイアログには note が出る");
     assert!(note.contains("close では閉じない"), "{note}");
     assert_eq!(yes_no.wait_result(Duration::ZERO), None, "箱は開いたまま");
@@ -1759,6 +1853,7 @@ fn fixture_real_close_reports_note_for_dialog_without_cancel() {
     let (mut ok_cancel, closed) = close_dialog("close-dialog-okcancel", DialogButtons::OkCancel);
     assert!(closed.gone, "OK+キャンセル は閉じる: {closed:?}");
     assert_eq!(closed.note, None, "{closed:?}");
+    assert_eq!(closed.responding, None, "消えた箱には出ない: {closed:?}");
     assert_eq!(
         ok_cancel.wait_result(Duration::from_secs(2)),
         Some(2),

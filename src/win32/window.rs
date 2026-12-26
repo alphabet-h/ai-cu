@@ -5,7 +5,7 @@ use std::os::windows::ffi::OsStringExt;
 
 use windows_sys::Win32::Foundation::LPARAM;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HWND, POINT, RECT, SetLastError,
+    CloseHandle, ERROR_TIMEOUT, GetLastError, HANDLE, HWND, POINT, RECT, SetLastError,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -28,12 +28,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowDisplayAffinity,
     GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HTCAPTION,
     InternalGetWindowText, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    LWA_ALPHA, LWA_COLORKEY, PostMessageW, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
-    SetWindowPos, ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WM_CLOSE, WM_NCHITTEST,
-    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    LWA_ALPHA, LWA_COLORKEY, PostMessageW, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_MINIMIZE,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowPos, ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT,
+    WM_CLOSE, WM_NCHITTEST, WM_NULL, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 
 use crate::device::{
@@ -793,6 +793,49 @@ pub fn post_close(hwnd: usize) -> bool {
     unsafe { PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0) != 0 }
 }
 
+/// `responding` が返事を待つ上限 (ミリ秒。`is_caption` と同じ長さ。D-234)
+const RESPONDING_TIMEOUT_MS: u32 = 100;
+
+/// 窓のスレッドがメッセージに応答しているか (D-234)。何もしないメッセージ (`WM_NULL`) を 1 回送り、
+/// `RESPONDING_TIMEOUT_MS` まで返事を待つ。応答すれば `Some(true)`、時間切れなら `Some(false)`、ほかの失敗
+/// (壊れたハンドルなど) は確かめられないので `None`。窓の状態も入力も前面も変えない。
+/// `SMTO_ABORTIFHUNG` は使わない。約 5 秒以上メッセージを汲まない窓では待たずに 0 を返し、`GetLastError` も 0 の
+/// ままで、ほかの失敗と見分けられない。`SMTO_NORMAL` なら同じ窓でも上限まで待って `ERROR_TIMEOUT` になる。
+/// true は「メッセージを汲んでいる」だけで、閉じるのを断ったとは限らない (裏で保存を続けるアプリもある)。
+/// 呼ぶスレッドが持つ窓には使わない (窓の手続きが直に呼ばれ、上限が効かない。Microsoft Learn の Remarks)。実行器の
+/// スレッドは窓を持たない。
+pub fn responding(hwnd: usize) -> Option<bool> {
+    let mut result: usize = 0;
+    // SendMessageTimeoutW は失敗時に SetLastError を呼ばないことがあるので、前の API の値を消しておく
+    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    unsafe { SetLastError(0) };
+    // SAFETY: ハンドルの値と、引数を持たないメッセージ (wParam と lParam は 0) を渡すだけ。無効なハンドルなら 0 が
+    // 返る。result は呼び出しの間生きている書き込み可能な usize。
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd as HWND,
+            WM_NULL,
+            0,
+            0,
+            SMTO_NORMAL,
+            RESPONDING_TIMEOUT_MS,
+            &mut result,
+        )
+    } != 0;
+    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を読むだけ。
+    let err = unsafe { GetLastError() };
+    responding_from(ok, err)
+}
+
+/// `SendMessageTimeoutW` の成否と直後の `GetLastError` から、応答しているかを決める (D-234)
+fn responding_from(ok: bool, err: u32) -> Option<bool> {
+    match (ok, err) {
+        (true, _) => Some(true),
+        (false, ERROR_TIMEOUT) => Some(false),
+        (false, _) => None,
+    }
+}
+
 /// RECT (左上と右下) を `Rect` にする。右が左より小さいか下が上より小さければ (読みが壊れている) None。幅 0 は通す
 /// (中身の無い窓)。
 fn rect_of(r: &RECT) -> Option<Rect> {
@@ -1138,6 +1181,16 @@ mod tests {
                 .unwrap_or(Err(5))
         });
         (name, calls)
+    }
+
+    /// 応答の問い合わせの結果 (D-234)。0 が返っても、時間切れ (1460) だけを「応答しない」とし、理由の無い失敗 (0) と
+    /// 壊れたハンドル (1400) は「分からない」にする
+    #[test]
+    fn responding_from_tells_timeout_from_other_failures() {
+        assert_eq!(responding_from(true, 0), Some(true));
+        assert_eq!(responding_from(false, 1460), Some(false));
+        assert_eq!(responding_from(false, 0), None);
+        assert_eq!(responding_from(false, 1400), None);
     }
 
     /// 配置の読みの判定と換算 (D-229)。状態は `show_cmd` で決め、`flags` は最小化のときだけ見る (最大化を解いた窓に

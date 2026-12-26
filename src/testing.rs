@@ -123,6 +123,14 @@ pub struct World {
     pub hidden_then_destroyed_after_ms: Option<u64>,
     /// Some(d) なら、隠してから d ミリ秒を過ぎた後の `window_presence` の読みで `top` に戻す (隠れた後にまた見える)
     pub hidden_then_visible_after_ms: Option<u64>,
+    /// `window_responding` が返すもの (D-234)。既定は `Some(true)`
+    pub close_responding: Option<bool>,
+    /// `window_responding` の間に、その窓が壊れる (`top` から外す)
+    pub close_gone_during_probe: bool,
+    /// `window_responding` の間に、その窓が隠れる (`top` から `hidden` へ移す。`hidden_at_ms` は書かない)
+    pub close_hidden_during_probe: bool,
+    /// `window_responding` に渡されたハンドル (呼ばれた順)
+    pub responding_calls: Vec<usize>,
     /// 無効になっている (モーダルのダイアログを開いている) ウィンドウ
     pub disabled: Vec<usize>,
     /// `input_desktop` が返すもの (D-066)。既定は `Ok(Available)`
@@ -427,6 +435,10 @@ impl World {
             hidden_at_ms: None,
             hidden_then_destroyed_after_ms: None,
             hidden_then_visible_after_ms: None,
+            close_responding: Some(true),
+            close_gone_during_probe: false,
+            close_hidden_during_probe: false,
+            responding_calls: Vec::new(),
             disabled: Vec::new(),
             input_desktop: Ok(InputDesktop::Available),
             input_desktop_reads: 0,
@@ -1081,6 +1093,21 @@ impl Desktop for MockDesktop {
         } else {
             WindowPresence::Destroyed
         })
+    }
+
+    fn window_responding(&self, hwnd: usize) -> Result<Option<bool>, BackendError> {
+        let mut w = self.0.borrow_mut();
+        w.responding_calls.push(hwnd);
+        if w.close_gone_during_probe || w.close_hidden_during_probe {
+            let (out, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut w.top)
+                .into_iter()
+                .partition(|t| t.info.hwnd == hwnd);
+            w.top = kept;
+            if w.close_hidden_during_probe {
+                w.hidden.extend(out);
+            }
+        }
+        Ok(w.close_responding)
     }
 
     fn window_enabled(&self, hwnd: usize) -> Result<bool, BackendError> {

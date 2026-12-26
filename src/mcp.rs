@@ -973,7 +973,7 @@ pub fn tools() -> Vec<Value> {
             "close",
             "ウィンドウを閉じる",
             &format!(
-                "許可されたアプリのウィンドウに WM_CLOSE を 1 回置いて閉じる (× ボタンと同じ。Alt+F4 は使えない)。前面は変えず、前面でなくても届くので、あなたの端末が前面のままでよい。title は必須 (windows で題名を確かめる) で、撮影の許可 (general.capture_enabled と actions の screenshot) も要る (無いと policy_denied)。見つからなければ window_not_found。対象が前面で人が操作中なら user_active (前の呼び出しを含む ai-cu 自身の入力は人の操作に数えない)。閉じるか (保存の確認を出すか) はアプリが決める。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理される。run の操作列で自分の入力の後に置いた close は、送り終えてから 200 ms 空けて置き、前の呼び出し (type の直後のこの道具など) の自分の入力の後も同じく空ける (待つ間も停止を見る。dry_run の計画には出ない) が、前の呼び出しが人の入力を見たときや応答の遅いアプリでは、打った字が届く前に閉じうる。打った字が残るかを確かめるなら × の位置を click するか、前に wait を置く。結果の closed[].gone は見える窓から消えたか (破棄とは限らない)。closed[].hidden が true なら窓は隠れただけでプロセスは動いている (トレイに入るアプリ)。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら確認が出ていることが多いので撮って確かめ、保存するかは人間に聞く。残った相手がダイアログなら closed[].note に理由と次の手が出る。{STEP_NOTE}。{LEAD_NOTE}"
+                "許可されたアプリのウィンドウに WM_CLOSE を 1 回置いて閉じる (× ボタンと同じ。Alt+F4 は使えない)。前面は変えず、前面でなくても届くので、あなたの端末が前面のままでよい。title は必須 (windows で題名を確かめる) で、撮影の許可 (general.capture_enabled と actions の screenshot) も要る (無いと policy_denied)。見つからなければ window_not_found。対象が前面で人が操作中なら user_active (前の呼び出しを含む ai-cu 自身の入力は人の操作に数えない)。閉じるか (保存の確認を出すか) はアプリが決める。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理される。run の操作列で自分の入力の後に置いた close は、送り終えてから 200 ms 空けて置き、前の呼び出し (type の直後のこの道具など) の自分の入力の後も同じく空ける (待つ間も停止を見る。dry_run の計画には出ない) が、前の呼び出しが人の入力を見たときや応答の遅いアプリでは、打った字が届く前に閉じうる。打った字が残るかを確かめるなら × の位置を click するか、前に wait を置く。結果の closed[].gone は見える窓から消えたか (破棄とは限らない)。closed[].hidden が true なら窓は隠れただけでプロセスは動いている (トレイに入るアプリ)。hidden が false でもプロセスが終わったとは限らない (exe の入れ替えや再起動の前に確かめるか人間に聞く)。gone が false なら確認が出ていることが多いので撮って確かめ、保存するかは人間に聞く。残った窓には closed[].responding が付き、false なら処理の途中かもしれないので、数秒おいて windows で見直す (true でも閉じるのを断ったとは限らない)。残った相手がダイアログか、応答しないなら closed[].note に理由と次の手が出る。{STEP_NOTE}。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_close_title(), "hwnd": schema_hwnd() })), "required": ["process", "title"] }),
             input_tool(false),
@@ -1018,7 +1018,7 @@ pub fn tools() -> Vec<Value> {
             "run",
             "操作列を実行する",
             &format!(
-                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。gone が false なら撮って確かめる (残った相手がダイアログなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。{LEAD_NOTE}"
+                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "actions": { "type": "array", "minItems": 1, "items": schema_action() }, "on_error": schema_on_error(), "target": schema_target(), "dry_run": schema_dry_run(), "inline": schema_inline() }, "required": ["actions"] }),
             input_tool(false),
@@ -9379,7 +9379,8 @@ mod tests {
         assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 
-    /// close と run の道具の説明は、gone が破棄とは限らないことと hidden の意味 (D-096)、残ったダイアログの note (D-232) を書く
+    /// close と run の道具の説明は、gone が破棄とは限らないことと hidden の意味 (D-096)、残ったダイアログの note (D-232)、
+    /// 残った窓の responding (D-234) を書く
     #[test]
     fn close_and_run_tool_descriptions_explain_hidden() {
         let t = tools();
@@ -9389,14 +9390,20 @@ mod tests {
         assert!(d.contains("破棄とは限らない"), "{d}");
         assert!(d.contains("終わったとは限らない"), "{d}");
         assert!(d.contains("プロセスは動いている"), "{d}");
-        // 残ったダイアログの理由と次の手 (D-232)
-        assert!(d.contains("ダイアログなら closed[].note"), "{d}");
-        assert!(d.chars().count() <= 2048);
+        // 残ったダイアログと応答しない窓の、理由と次の手 (D-232、D-234)
+        assert!(
+            d.contains("ダイアログか、応答しないなら closed[].note"),
+            "{d}"
+        );
+        assert!(d.contains("closed[].responding"), "{d}");
+        assert!(d.contains("断ったとは限らない"), "{d}");
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
         let run = t.iter().find(|t| t["name"] == "run").unwrap();
         let d = run["description"].as_str().unwrap();
         assert!(d.contains("hidden"), "{d}");
         assert!(d.contains("破棄とは限らない"), "{d}");
-        assert!(d.contains("ダイアログなら note"), "{d}");
+        assert!(d.contains("ダイアログか、応答しないなら note"), "{d}");
+        assert!(d.contains("responding が false"), "{d}");
         // 失敗の結果の mcp:inline の画像は捨てるクライアントがある (D-136)
         assert!(d.contains("失敗の結果では image を捨てる"), "{d}");
         assert!(d.chars().count() <= 2048, "{}", d.chars().count());
