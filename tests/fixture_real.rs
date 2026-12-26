@@ -10,8 +10,8 @@
 //!   フィクスチャが SC_KEYMENU を出すかを測る対照のテストだけ)。Win+、Alt+F4、Ctrl+Alt+ 系は送らない (組み込みの拒否でも止まる)
 //! - 撮影はフィクスチャの領域だけ。画像は target/ の下に保存し、テストの中で画素を確かめる
 //! - 各テストにウォッチドッグを置き、期限を過ぎたらプロセスごと終わらせる
-//! - 予告の間 (D-093) のテストと、待ちだけの実行を人のマウスで止めるかのテスト (D-233) だけは、人の手の代わりに
-//!   別スレッドからフィクスチャの中へ入力を送る (D-095)
+//! - 予告の間 (D-093) のテスト、待ちだけの実行を人のマウスで止めるかのテスト (D-233)、マウスの束の戻しのテスト
+//!   (D-240) だけは、人の手の代わりに別スレッドからフィクスチャの中へ入力を送る (D-095)
 //! - 帯つきのフィクスチャの drag のテストとその帯なしの対照だけ、矩形をクライアント領域から上へ 120 px 広げる。動いた窓の上の点を送るため
 //!   で、座標の下がフィクスチャであることとプロセスの許可の確かめは残す (D-036 の追記、D-132)
 //! - カーソルの動く範囲 (`ClipCursor`) を掛けるのは、範囲の外の点を断るテストだけ。範囲はフィクスチャの左半分で、
@@ -6641,6 +6641,186 @@ fn fixture_real_wait_only_run_stops_on_mouse_only_with_frame() {
         own_overlays()
     );
     drop(ind);
+}
+
+// ---- 移動を含まないマウスの束の戻し (D-240) ----
+//
+// 実行の間に、人の手の代わりの別スレッドがフィクスチャの中でカーソルを動かす。閾値 (既定 50 px) の内の動きは
+// 束の頭で判定した点へ戻され、戻した分は人のマウスの見張りに足し込まれる
+
+/// 保つ click の間にカーソルをずらす量 (閾値の内)
+const ANCHOR_HOLD_SHIFT_PX: i32 = 30;
+/// 押下が見えてからずらすまで
+const ANCHOR_HOLD_MOVE_AFTER_MS: u64 = 100;
+/// ゆっくりずらし続ける scroll のノッチの数 (20 ms ごとなので約 1.2 秒)
+const ANCHOR_DRIFT_NOTCHES: usize = 60;
+/// 1 回にずらす量と間隔、ずらし続ける上限
+const ANCHOR_DRIFT_STEP_PX: i32 = 8;
+const ANCHOR_DRIFT_EVERY_MS: u64 = 20;
+const ANCHOR_DRIFT_FOR_MS: u64 = 1500;
+
+/// カーソルをフィクスチャの中の `p` に置き、記録を消す。実行の最初の移動の線分を 1 点に潰し、別スレッドの動きが
+/// 線分の上に乗って「自分の移動の途中」と読まれないようにする
+fn put_cursor(f: &Fixture, p: Point) {
+    RealSink::for_fixture(f.scope())
+        .send(&[InputEvent::move_to(p)])
+        .expect("カーソルをフィクスチャの中に置く");
+    std::thread::sleep(Duration::from_millis(100));
+    f.win.clear_events();
+}
+
+/// 押して保つ click の間に人がカーソルを閾値の内で動かしても、離しはガードが判定した点に届く (D-240)。
+/// 戻しをやめると、離しが 30 px 右に届いて落ちる (対照)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_click_hold_release_returns_to_guarded_point() {
+    let f = Fixture::open("anchor-hold");
+    let p = f.at(200, 150);
+    put_cursor(&f, p);
+    let action = format!(
+        r#"{{"type":"click","x":{},"y":{},"hold_ms":{CLICK_HOLD_MS}}}"#,
+        p.x, p.y
+    );
+    let scope = f.scope();
+    let win = &f.win;
+    let is_up = |e: &FixtureEvent| matches!(e, FixtureEvent::ButtonUp { .. });
+    let (r, moved) = std::thread::scope(|s| {
+        // 動かした後に読んだ隔たりと、その時点で離しがまだ届いていなかったかを返す
+        let mover = s.spawn(move || -> Result<(f64, bool), String> {
+            let down = wait_until(Duration::from_secs(5), || {
+                win.events()
+                    .iter()
+                    .any(|e| matches!(e, FixtureEvent::ButtonDown { .. }))
+            });
+            if !down {
+                return Err("5 秒のうちに押下が届かない".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(ANCHOR_HOLD_MOVE_AFTER_MS));
+            let before = input::cursor_pos().map_err(|e| format!("動かす前の読み: {e:?}"))?;
+            RealSink::for_fixture(scope)
+                .send(&[InputEvent::MoveTo {
+                    x: before.x + ANCHOR_HOLD_SHIFT_PX,
+                    y: before.y,
+                }])
+                .map_err(|e| format!("送信: {e:?}"))?;
+            std::thread::sleep(Duration::from_millis(30));
+            let after = input::cursor_pos().map_err(|e| format!("動かした後の読み: {e:?}"))?;
+            Ok((
+                after.distance_to_segment(before, before),
+                !win.events().iter().any(is_up),
+            ))
+        });
+        let r = f.execute(&action);
+        (r, mover.join().expect("カーソルを動かすスレッドが落ちた"))
+    });
+    let ev = f.events_until(|e| e.iter().any(is_up));
+    println!("events: {ev:?}");
+    let ups: Vec<&FixtureEvent> = ev.iter().filter(|e| is_up(e)).collect();
+    let (moved_px, still_held) = moved.expect("カーソルを動かせなかった");
+    let up = match ups.first() {
+        Some(FixtureEvent::ButtonUp { x, y, .. }) => format!("({x},{y})"),
+        _ => "none".to_string(),
+    };
+    println!(
+        "FIXTURE anchor_hold moved_px={} up={up}",
+        moved_px.round() as i32
+    );
+    // 動いていないか、離しの後に動いたなら、離しの点は自明に合う
+    assert_eq!(
+        moved_px.round() as i32,
+        ANCHOR_HOLD_SHIFT_PX,
+        "カーソルが {ANCHOR_HOLD_SHIFT_PX} px 動いていない"
+    );
+    assert!(still_held, "動かし終える前に離しが届いた");
+    assert_eq!(r.expect("閾値の内の動きでは止まらない").executed, 1);
+    assert_eq!(
+        ups,
+        vec![&FixtureEvent::ButtonUp {
+            button: Button::Left,
+            x: 200,
+            y: 150
+        }],
+        "{ev:?}"
+    );
+}
+
+/// 束ごとにカーソルを戻しても、人がゆっくり動かし続ければ、戻した分の足し込みで scroll が途中で止まる (D-240)。
+/// 足し込みをやめると、ずれが束ごとに 0 に戻り、最後まで送って落ちる (対照)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_scroll_stops_on_slow_mouse_drift() {
+    let f = Fixture::open("anchor-drift");
+    let c = f.client.center();
+    put_cursor(&f, c);
+    let action = format!(
+        r#"{{"type":"scroll","x":{},"y":{},"clicks":-{ANCHOR_DRIFT_NOTCHES}}}"#,
+        c.x, c.y
+    );
+    let scope = f.scope();
+    let win = &f.win;
+    let is_wheel = |e: &FixtureEvent| matches!(e, FixtureEvent::Wheel { .. });
+    let returned = AtomicBool::new(false);
+    let returned_ref = &returned;
+    let (r, moves) = std::thread::scope(|s| {
+        // 動かした回数を返す。実行が返るか上限の時間で必ず終わるので、実行の側が panic しても scope が合流する
+        let mover = s.spawn(move || -> Result<u32, String> {
+            if !wait_until(Duration::from_secs(5), || win.events().iter().any(is_wheel)) {
+                return Err("5 秒のうちに最初のホイールが届かない".to_string());
+            }
+            let mut sink = RealSink::for_fixture(scope);
+            let start = Instant::now();
+            let mut moves = 0;
+            while !returned_ref.load(Ordering::SeqCst)
+                && start.elapsed() < Duration::from_millis(ANCHOR_DRIFT_FOR_MS)
+            {
+                let now = input::cursor_pos().map_err(|e| format!("カーソルの読み: {e:?}"))?;
+                let next = Point::new(now.x + ANCHOR_DRIFT_STEP_PX, now.y);
+                // フィクスチャの外へ出る点は送らない
+                if scope.rect.contains(next) {
+                    sink.send(&[InputEvent::move_to(next)])
+                        .map_err(|e| format!("送信: {e:?}"))?;
+                    moves += 1;
+                }
+                std::thread::sleep(Duration::from_millis(ANCHOR_DRIFT_EVERY_MS));
+            }
+            Ok(moves)
+        });
+        let r = f.execute(&action);
+        returned.store(true, Ordering::SeqCst);
+        (r, mover.join().expect("カーソルを動かすスレッドが落ちた"))
+    });
+    // 送り終えたホイールが窓に届くのを待ってから数える
+    std::thread::sleep(Duration::from_millis(200));
+    let wheels = f.win.events().iter().filter(|e| is_wheel(e)).count();
+    let exit = match &r {
+        Ok(_) => 0,
+        Err(e) => e.kind.exit_code(),
+    };
+    let distance_px = r
+        .as_ref()
+        .err()
+        .and_then(|e| e.detail.as_deref())
+        .and_then(|d| d["distance_px"].as_i64());
+    println!(
+        "FIXTURE anchor_drift exit={exit} wheels={wheels} distance_px={}",
+        distance_px.map_or("none".to_string(), |d| d.to_string())
+    );
+    let moves = moves.expect("カーソルを動かせなかった");
+    assert!(moves > 0, "カーソルを 1 回も動かしていない");
+    let e = r.expect_err("ゆっくり動かし続けても止まらなかった");
+    assert_eq!(e.kind.exit_code(), 6, "{e}");
+    assert_eq!(e.reason, None, "{e}");
+    assert!(e.message.contains("利用者がマウスを動かした"), "{e}");
+    assert!(e.message.contains("束の頭で戻した分を含む"), "{e}");
+    let threshold = i64::from(f.policy.mouse_threshold_px());
+    assert!(
+        distance_px.is_some_and(|d| d > threshold),
+        "distance_px が閾値 {threshold} を超えていない: {distance_px:?}"
+    );
+    assert!(
+        (1..ANCHOR_DRIFT_NOTCHES).contains(&wheels),
+        "途中で止まっていない: wheels={wheels}"
+    );
 }
 
 // ---- 入力の錠 (D-113) ----
