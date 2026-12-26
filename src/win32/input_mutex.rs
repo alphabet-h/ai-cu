@@ -20,7 +20,8 @@ use windows_sys::Win32::System::Threading::{
 use super::wide;
 
 /// 既定の錠の名前 (D-113)。同じセッションの ai-cu はすべてこの名前の錠を取り合う。
-/// テストはこの名前を使わない (利用者が常駐させている ai-cu の錠を握らない)
+/// 単体テストは使わない (利用者が常駐させている ai-cu の錠を握らない)。実機テスト (tests/fixture_real.rs) のプロセス
+/// だけが、走っている間この錠を持つ (D-244)
 pub const INPUT_LOCK_NAME: &str = "Local\\ai-cu-input";
 
 /// 名前付きミューテックスのハンドル。`Drop` で閉じる。

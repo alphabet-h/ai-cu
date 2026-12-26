@@ -634,7 +634,8 @@ impl<T: InputLock + ?Sized> InputLock for &mut T {
 }
 
 /// 何もしない錠 (D-113)。`try_acquire` は常に真を返し、`release` は何もしない。
-/// 錠の装置を持たない経路 (フィクスチャ限定の実機テスト) と、錠を見ないテストに使う
+/// 実行器に錠を取らせない経路 (フィクスチャ限定の実機テスト。既定の名前の錠はプロセスとして別のスレッドが持って
+/// いる。D-244) と、錠を見ないテストに使う
 pub struct NoInputLock;
 
 impl InputLock for NoInputLock {

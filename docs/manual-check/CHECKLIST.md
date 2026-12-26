@@ -178,7 +178,7 @@ Hello, notepad! 日本語と絵文字 😀 も入ります。
 ```powershell
 & $cu run "$dir\sample-estop.json"; $LASTEXITCODE
 ```
-- [ ] 終了コード `6`、`"code":"stopped"`、メッセージに「利用者がマウスを動かした」
+- [ ] 終了コード `6`、`"code":"stopped"`、メッセージに「マウスが予定の位置から」
 - [ ] 「ここまで来たら停止できていない」が入っていない
 - [ ] キーが押しっぱなしになっていない
 - [ ] 最上位の `executed` が `action_index` と等しい (下の例では、待ちの途中で止まって 2)。`partial` は、待ちの途中で止まれば false、`type` の途中で止まれば true (D-065)
@@ -187,8 +187,8 @@ Hello, notepad! 日本語と絵文字 😀 も入ります。
 
 出力の例 (2026-10-15 に D-065 の形へ書き換えた。座標と `elapsed_ms` の値は推定。実施したら実測で置き換える)
 ```
-ai-cu: [stopped] actions[2]: 利用者がマウスを動かした (予定の位置から 100 px)
-{"elapsed_ms":6120,"error":{"action_index":2,"code":"stopped","detail":{"cursor":{"x":1100,"y":800},"distance_px":100,"expected":{"x":1000,"y":800},"from":{"x":1000,"y":800}},"exit_code":6,"hint":"actions[0]〜actions[1] は実行済み (executed=2)。操作ごと打ち直さない。残りは、以下の hint に従い、ai-cu windows や ai-cu shot で状態を見直してから送る。以下は失敗した actions[2] について: 人間か停止の仕組みが実行を止めた。勝手に再実行せず、人間に確かめる","message":"利用者がマウスを動かした (予定の位置から 100 px)"},"executed":2,"focused":[],"ok":false,"partial":false,"screenshots":[]}
+ai-cu: [stopped] actions[2]: マウスが予定の位置から 100 px 動いた (人の操作か、別のプログラムの入力。ai-cu には見分けられない)
+{"elapsed_ms":6120,"error":{"action_index":2,"code":"stopped","detail":{"cursor":{"x":1100,"y":800},"distance_px":100,"expected":{"x":1000,"y":800},"from":{"x":1000,"y":800}},"exit_code":6,"hint":"actions[0]〜actions[1] は実行済み (executed=2)。操作ごと打ち直さない。残りは、以下の hint に従い、ai-cu windows や ai-cu shot で状態を見直してから送る。以下は失敗した actions[2] について: 人間か停止の仕組みが実行を止めた (マウスの移動なら、別のプログラムの入力のこともある)。勝手に再実行せず、人間に確かめる","message":"マウスが予定の位置から 100 px 動いた (人の操作か、別のプログラムの入力。ai-cu には見分けられない)"},"executed":2,"focused":[],"ok":false,"partial":false,"screenshots":[]}
 6
 ```
 
@@ -305,7 +305,7 @@ Set-Location $dir
 
 緊急停止: `sample-estop.json` で同じ流れを行い、「緊急停止の確認 1」が入ったらマウスを大きく動かす。
 
-- [ ] 「実行に失敗」の画面に `[stopped] (終了コード 6)` と「マウスを動かした」が出る
+- [ ] 「実行に失敗」の画面に `[stopped] (終了コード 6)` と「マウスが予定の位置から」が出る
 
 未保存の変更があるとき。
 

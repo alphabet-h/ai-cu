@@ -943,7 +943,8 @@ impl Default for RealInputLock {
 }
 
 impl RealInputLock {
-    /// 錠の名前を差し替える (テスト用。テストは pid を入れた名前を使い、利用者の ai-cu の錠を握らない)
+    /// 錠の名前を指定する (テスト用)。単体テストと錠の待ちを見る実機テストは pid を入れた名前を使い、利用者の
+    /// ai-cu の錠を握らない。実機テストのプロセスだけが、走っている間、既定の名前の錠も持つ (D-244)
     pub fn with_name(name: &str) -> Self {
         Self {
             name: name.to_string(),
