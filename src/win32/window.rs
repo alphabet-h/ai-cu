@@ -802,6 +802,8 @@ const RESPONDING_TIMEOUT_MS: u32 = 100;
 /// `SMTO_ABORTIFHUNG` は使わない。約 5 秒以上メッセージを汲まない窓では待たずに 0 を返し、`GetLastError` も 0 の
 /// ままで、ほかの失敗と見分けられない。`SMTO_NORMAL` なら同じ窓でも上限まで待って `ERROR_TIMEOUT` になる。
 /// true は「メッセージを汲んでいる」だけで、閉じるのを断ったとは限らない (裏で保存を続けるアプリもある)。
+/// 呼ぶスレッドが持つ窓には使わない (窓の手続きが直に呼ばれ、上限が効かない。Microsoft Learn の Remarks)。実行器の
+/// スレッドは窓を持たない。
 pub fn responding(hwnd: usize) -> Option<bool> {
     let mut result: usize = 0;
     // SendMessageTimeoutW は失敗時に SetLastError を呼ばないことがあるので、前の API の値を消しておく

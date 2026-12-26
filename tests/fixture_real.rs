@@ -1762,8 +1762,12 @@ fn fixture_real_close_reports_not_responding_while_window_thread_sleeps() {
     println!("FIXTURE close stalled elapsed_ms={elapsed_ms} stalled_after={stalled_after}");
     let r = r.expect("眠っている窓への close も成功で返る");
     assert!(
+        elapsed_ms < 3000,
+        "眠っている窓に待たされた: {elapsed_ms} ms"
+    );
+    assert!(
         stalled_after,
-        "close の間に眠りが明けた (空振りか、眠っている窓に待たされた): {elapsed_ms} ms"
+        "close の間に眠りが明けた (空振り): {elapsed_ms} ms"
     );
     assert_eq!(r.executed, 1);
     assert_eq!(r.closed.len(), 1, "{:?}", r.closed);
@@ -1788,6 +1792,32 @@ fn fixture_real_close_reports_not_responding_while_window_thread_sleeps() {
         b.win.events()
     );
     println!("FIXTURE close responding: responding=false while stalled, closed after wake");
+}
+
+/// OS が固まったと見る窓 (`IsHungAppWindow` が真。約 5 秒汲まない) でも、応答の問い合わせは「分からない」ではなく
+/// 「応答しない」を返す (D-234)。`SMTO_ABORTIFHUNG` を付けると、待たずに失敗して `GetLastError` も 0 のままなので落ちる。
+/// 問い合わせは読むだけで、入力は送らない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_responding_is_false_for_hung_window() {
+    let f = Fixture::open("responding-hung");
+    let hwnd = f.win.hwnd();
+    assert_eq!(window::responding(hwnd), Some(true), "眠る前は応答する");
+    assert!(f.win.stall(Duration::from_secs(9)), "眠りの印が立たない");
+    assert!(
+        wait_until(Duration::from_secs(8), || f.win.is_hung()),
+        "8 秒待っても OS が固まったと見ない"
+    );
+    let answer = window::responding(hwnd);
+    let (hung_after, stalled_after) = (f.win.is_hung(), f.win.is_stalled());
+    println!(
+        "FIXTURE responding hung answer={answer:?} hung_after={hung_after} stalled_after={stalled_after}"
+    );
+    assert!(
+        hung_after && stalled_after,
+        "問い合わせの間に眠りが明けた (空振り)"
+    );
+    assert_eq!(answer, Some(false));
 }
 
 /// 本物の OS のダイアログ (自プロセスの MessageBox) を `close` する (D-232)。はい+いいえ の箱は残って `note` に理由と次の手が
