@@ -174,10 +174,14 @@ pub enum Hint {
     RestoreNotResponding,
     /// restore: 前面が起動した側でも対象と同じプロセスでもない (7。`reason: front_elsewhere`。D-182)
     RestoreFrontElsewhere,
+    /// watch_responding: 見張る窓が見つからない (12。D-245)。操作に入る前なので何も送っていない
+    WatchNotFound,
+    /// watch_responding: 見張る窓が、問い合わせてよい相手でない (7。D-245)
+    WatchDenied,
 }
 
 impl Hint {
-    pub const ALL: [Hint; 66] = [
+    pub const ALL: [Hint; 68] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -244,8 +248,17 @@ impl Hint {
         Hint::TargetMismatch,
         Hint::DragTargetMidway,
         Hint::DragKeysMidway,
+        Hint::WatchNotFound,
+        Hint::WatchDenied,
     ];
 }
+
+/// watch_responding: 見張る窓が無い (12。CLI。D-245)
+pub const WATCH_NOT_FOUND_HINT: &str = "何も送っていない。watch_responding で見張る窓が無いので、操作に入らなかった。`ai-cu windows` で実行ファイル名 (と hwnd) を確かめる。操作列の中でアプリの起動を待つつもりだったなら、起動を待つ run と測る run に分ける (窓は始めに在ること)";
+/// watch_responding: 見張る窓が無い (12。MCP。D-245)
+const MCP_WATCH_NOT_FOUND_HINT: &str = "何も送っていない。watch_responding で見張る窓が無いので、操作に入らなかった。windows の道具で実行ファイル名 (と hwnd) を確かめる。操作列の中でアプリの起動を待つつもりだったなら、起動を待つ run と測る run に分ける (窓は始めに在ること)";
+/// watch_responding: 見張る窓が、問い合わせてよい相手でない (7。D-245)。コマンドの書き方を含まないので CLI と MCP で同じ
+pub const WATCH_DENIED_HINT: &str = "何も送っていない。watch_responding で見張ろうとしたウィンドウは、応答を問い合わせてよい相手ではない (error.message に理由)。見張らずに操作するなら watch_responding を外す。何を許可してほしいかは人間に伝える";
 
 /// minimize: 応答しない窓 (7、`reason: not_responding`。CLI。D-182)。resize の文の型
 pub const MINIMIZE_NOT_RESPONDING_HINT: &str = "窓は最小化していない。対象のウィンドウが応答していない (メッセージを処理していない) ので、要求を置くと後から効いて重なりうるため送らなかった。数秒待って `ai-cu windows` と撮影で応答を確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
@@ -602,6 +615,9 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::RestoreNotResponding => RESTORE_NOT_RESPONDING_HINT,
         Hint::RestoreFrontElsewhere if mcp => MCP_RESTORE_FRONT_ELSEWHERE_HINT,
         Hint::RestoreFrontElsewhere => RESTORE_FRONT_ELSEWHERE_HINT,
+        Hint::WatchNotFound if mcp => MCP_WATCH_NOT_FOUND_HINT,
+        Hint::WatchNotFound => WATCH_NOT_FOUND_HINT,
+        Hint::WatchDenied => WATCH_DENIED_HINT,
     }
 }
 
@@ -1010,6 +1026,8 @@ mod tests {
                 Hint::TargetMismatch => 63,
                 Hint::DragTargetMidway => 64,
                 Hint::DragKeysMidway => 65,
+                Hint::WatchNotFound => 66,
+                Hint::WatchDenied => 67,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1076,6 +1094,7 @@ mod tests {
             Hint::RestoreUserActive,
             Hint::RestoreNotResponding,
             Hint::RestoreFrontElsewhere,
+            Hint::WatchNotFound,
         ] {
             assert_ne!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
@@ -1484,7 +1503,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 66);
+        assert_eq!(Hint::ALL.len(), 68);
     }
 
     /// close、resize、minimize、restore の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、

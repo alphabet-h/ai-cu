@@ -12,7 +12,7 @@ use crate::keys::{Key, KeyCombo, Modifier};
 use crate::plan::{self, Step, Target};
 use crate::policy::{Policy, RULE_SAVE_PATH};
 use crate::script::{
-    Action, INLINE_PATH, MAX_HELD_KEYS, Region, Script, WindowTarget, shape_issue,
+    Action, ActionKind, INLINE_PATH, MAX_HELD_KEYS, Region, Script, WindowTarget, shape_issue,
 };
 
 /// 待ちの合計に足す、実行の余裕 (送信、ガードの確認、撮影の時間)
@@ -216,6 +216,7 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
         issues.insert(at, issue);
     }
     check_target(script, policy, &mut issues);
+    check_watch(script, policy, &mut issues);
     // 失敗のとき撮る 1 枚 (D-158): 同じ 1 操作の検査に screenshot として通す。誤りは操作列全体の誤り
     // (action_index なし) にし、文の頭に ON_ERROR_PREFIX を付ける。次の操作は無いので settle_before_next は呼ばない
     let mut on_error = None;
@@ -275,6 +276,33 @@ fn check_target(script: &Script, policy: &Policy, issues: &mut Vec<Issue>) {
             ),
         ));
     }
+}
+
+/// watch_responding の誤りの文の頭 (D-245)
+pub const WATCH_PREFIX: &str = "watch_responding: ";
+
+/// 応答を見張る窓の指定 (`watch_responding`。D-245) の検査。形 (3) → 撮影の許可 (`windows` が返す `responding` と同じ
+/// 情報なので、許可も `windows` にそろえる。4) → 設定の process (4)。どれも操作列全体の誤り (action_index なし) で、
+/// 文の頭に `WATCH_PREFIX` を付ける
+fn check_watch(script: &Script, policy: &Policy, issues: &mut Vec<Issue>) {
+    let Some(w) = &script.watch_responding else {
+        return;
+    };
+    let mut issue = if let Some(m) = w.shape_issue() {
+        Issue::shape(None, m)
+    } else if let Err(mut d) = policy.check_action_kind(ActionKind::Screenshot) {
+        d.message = format!(
+            "窓の応答を見るには撮影 (screenshot) と同じ許可が要る: {}",
+            d.message
+        );
+        Issue::denied(None, d)
+    } else if let Err(d) = policy.check_process(&w.process) {
+        Issue::denied(None, d)
+    } else {
+        return;
+    };
+    issue.message = format!("{WATCH_PREFIX}{}", issue.message);
+    issues.push(issue);
 }
 
 /// on_error の誤りの文の頭 (D-158)
@@ -1718,6 +1746,87 @@ mod tests {
         ] {
             let v = check(target, &format!("{FOCUS},{CLICK}"), &p);
             assert!(v.ok(), "{target}: {:?}", v.issues);
+        }
+    }
+
+    /// watch_responding (D-245) の検査: 形の誤りは 3、撮影の許可が無いか許可の外のアプリは 4 (rule つき)。
+    /// どれも操作列全体の誤り (action_index なし) で、文の頭が WATCH_PREFIX。しきい値の両端は通る
+    #[test]
+    fn watch_shape_and_policy_issues_have_no_action_index() {
+        let check = |watch: &str, p: &Policy| {
+            let s = Script::from_json(&format!(
+                r#"{{"version":1,"actions":[{{"type":"wait","ms":1}}],"watch_responding":{watch}}}"#
+            ))
+            .unwrap();
+            validate(&s, p, None)
+        };
+        let only = |v: &Validation, kind: ErrorKind, why: &str| -> Issue {
+            assert_eq!(v.issues.len(), 1, "{why}: {:?}", v.issues);
+            assert_eq!(v.error_kind(), Some(kind), "{why}");
+            let issue = v.issues[0].clone();
+            assert_eq!(issue.action_index, None, "{why}");
+            assert!(
+                issue.message.starts_with(WATCH_PREFIX),
+                "{why}: {}",
+                issue.message
+            );
+            issue
+        };
+        let p = policy(&format!("{ENABLED}[allow]\nprocesses = [\"notepad\"]\n"));
+        for (watch, part) in [
+            (r#"{"process":"  "}"#, "process が空"),
+            (r#"{"process":".exe"}"#, "process が空"),
+            (r#"{"process":"notepad","hwnd":0}"#, "hwnd は 1 以上"),
+            (
+                r#"{"process":"notepad","threshold_ms":9}"#,
+                "10 以上 60000 以下",
+            ),
+            (
+                r#"{"process":"notepad","threshold_ms":60001}"#,
+                "10 以上 60000 以下",
+            ),
+        ] {
+            let issue = only(&check(watch, &p), ErrorKind::InvalidScript, watch);
+            assert!(issue.message.contains(part), "{watch}: {}", issue.message);
+        }
+        let issue = only(
+            &check(r#"{"process":"chrome"}"#, &p),
+            ErrorKind::PolicyDenied,
+            "許可の外",
+        );
+        assert_eq!(issue.rule, Some("allow.processes"));
+        // 撮影の許可 (windows と同じ軸) が無い
+        for (toml, rule) in [
+            (
+                "[general]\ninput_enabled = true\n".to_string(),
+                "general.capture_enabled",
+            ),
+            (
+                format!("{ENABLED}[deny]\nactions = [\"screenshot\"]\n"),
+                "deny.actions",
+            ),
+            (
+                format!("{ENABLED}[allow]\nactions = [\"wait\"]\n"),
+                "allow.actions",
+            ),
+        ] {
+            let issue = only(
+                &check(r#"{"process":"notepad"}"#, &policy(&toml)),
+                ErrorKind::PolicyDenied,
+                rule,
+            );
+            assert_eq!(issue.rule, Some(rule), "{issue:?}");
+            assert!(
+                issue.message.contains("撮影 (screenshot) と同じ許可"),
+                "{issue:?}"
+            );
+        }
+        for ms in [10, 60_000] {
+            let v = check(
+                &format!(r#"{{"process":"NOTEPAD.EXE","hwnd":32,"threshold_ms":{ms}}}"#),
+                &p,
+            );
+            assert!(v.ok(), "{ms}: {:?}", v.issues);
         }
     }
 

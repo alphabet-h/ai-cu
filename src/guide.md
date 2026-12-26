@@ -143,9 +143,9 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 - Ctrl / Shift / Alt を押したままクリックする (Ctrl での複数選択など) には、`click` / `double_click` に `modifiers` (例 `["ctrl"]`) を書く。修飾キーは前面の窓に届くので、座標の下の窓に加えて前面の窓も許可された窓であること (違えば 7。先に `focus`)
 - `click` は押してすぐ離す。押した後に描き直す UI では `hold_ms` (例 400) で押して保つ
 - 詳しい書式は `ai-cu schema`。未知のフィールドは拒否される (終了コード 3)
-- `validate` と `--dry-run` も画面の大きさを読み、画面の外の座標は終了コード 3 にする。出力の `screen` が null なら範囲は見ていない (`run` の実行の前に見る)
+- `validate` と `--dry-run` も画面の大きさを読み、画面の外の座標は 3 にする。出力の `screen` が null なら範囲は見ていない (`run` の実行の前に見る)
 - `type` は 1 文字ずつ 20 ミリ秒の間隔で送る (`interval_ms` で変えられる)。間隔を 0 にするとアプリが文字を落とすことがある。改行 (`\n`) は Enter、タブは Tab のキーとして送る
-- `type` の文字は Unicode として送る。IME がオンだと受け手によっては文字の順が乱れたり変換の窓が出たりする。先に `key` の `imeoff` で切ってから打ち、打った後に `text` か `shot` で確かめる。IME のキーは `key` の `kanji` (半角/全角)、`imeon`、`imeoff`、`convert` (変換)、`nonconvert` (無変換) で送る (反応は IME とアプリに依る)。IME がオンのとき、`key` で 1 字ずつ送った文字は未確定に入る。使えるキーの名前は、未知のキーの失敗の出力の最上位の `issues[].message` に出る
+- `type` の文字は Unicode として送る。IME がオンだと受け手によっては文字の順が乱れたり変換の窓が出たりする。先に `key` の `imeoff` で切ってから打ち、打った後に `text` か `shot` で確かめる。IME のキーは `key` の `kanji` (半角/全角)、`imeon`、`imeoff`、`convert` (変換)、`nonconvert` (無変換) で送る (反応は IME とアプリに依る)。IME がオンのとき、`key` で 1 字ずつ送った文字は未確定に入る。使えるキーの名前は、未知のキーの失敗の `issues[].message` に出る
 - 入力欄を `click` して続けて `type` / `key` / `key_down` / `key_up` を書くと、間に 200 ミリ秒待つ (最初の文字が落ちるのを避ける)。それでも先頭が欠けるアプリでは、間に `wait` (300〜500) を書く。`text` で値を読めない入力欄 (gpui など) は、撮って確かめる
 - `key` の例: `ctrl+s`、`alt+tab`、`enter`、`f5`、`shift+left`。`Win` を含む組み合わせ、`Alt+F4`、`Ctrl+Alt+` 系、`Ctrl+Shift+Esc`、`Ctrl+Esc`、`PrintScreen` (修飾キーにかかわらず。画面は `screenshot` か `shot` で撮る) は常に拒否される (設定でも許可できない。`modifiers` に `ctrl` と `alt` を両方書いたクリックも)
 - 同じキーを続けて押すなら `key` の `repeat` (100 まで) と `interval_ms` (回の間。既定 50)。止まると `keys_sent` が送った回数。操作と操作の間合いは保証しないので、詰めて送るならこれか `type` の文字列で
@@ -153,11 +153,12 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 - 引いている途中の Esc を試すなら `drag` に `keys_before_release: "esc"`。離す直前に前面の窓へ送る。断られるとボタンは終点で離れる (ドロップになりうる)
 - マウスの点がモニターの間の隙間なら 7 の `off_monitor`、別のアプリが絞ったカーソルの動く範囲 (ClipCursor) の外なら 7 の `cursor_clipped` で、送らずに断る (`error.detail.clip` が範囲。範囲の中の点を選び直す)。送った後に範囲へ寄せられて止まったときは 6 の `cursor_clipped` で、人の操作ではない
 - 1 回の操作列は短く保つ (数個から十数個)。長い手順は区切りごとに撮って確かめる
-- `screenshot`、`wait_stable`、`wait_change` の `region` は必ず書く (省略すると全画面になる)。`path` は絶対パスで書く (相対パスは ai-cu を起動した作業ディレクトリが基準)
+- `screenshot`、`wait_stable`、`wait_change` の `region` は必ず書く (省略すると全画面になる)。`path` は絶対パスで書く (相対は ai-cu の作業ディレクトリが基準)
 - `wait_stable` / `wait_change` は撮るたびに `screenshot` と同じ判定を通す (待つ間に deny の窓が現れたら 7)。動き続ける部分 (動画、スピナー、点滅) は `region` から外すか `threshold` を上げる。狭い `region` の `wait_change` はキャレットの点滅でも満たしうる
 - 最上位に `"target": {"process": "notepad.exe"}` (窓まで絞るなら `hwnd` も) を書くと、違う窓に届く入力は送らずに 7 (`target_mismatch`)。別のアプリも操作するなら run を分ける
-- 最上位に `"on_error": {"screenshot": {...}}` (`screenshot` と同じ項目) を書くと、操作に入った後の失敗で 1 枚撮り、失敗の結果の最上位の `error_shot` に入れる (撮れなければ `ok: false` と理由)。停止 (6)、人が操作中 (10)、ロック (14) と操作の前の失敗では撮らない。一手ずつは `shot` に `on_error: true` (CLI は `--shot-on-error`)
-- 失敗の結果の `mcp:inline` の画像 (`run` の途中までの撮影、`on_error`、一手ずつの `shot.on_error`) はクライアントに届かないことがある (Claude Code は失敗の結果の画像を捨てる)。撮り直せない画面は `path` (一手ずつなら `shot.path`) に保存先を書くか、失敗しうる操作の前で run を分ける
+- 最上位に `"watch_responding": {"process": "notepad.exe"}` (`hwnd` も書ける) を書くと、その窓が応答しなかった区間 (`threshold_ms` を超えたもの。既定 60 ms) を結果の `watch_responding` に返す (`probes` が 0 なら測れていない)。撮影の許可が要り、窓は始めに在ること (無ければ 12)。最後の操作の後の固まりまで測るなら後ろに `wait` を置く
+- 最上位に `"on_error": {"screenshot": {...}}` (`screenshot` と同じ項目) を書くと、操作に入った後の失敗で 1 枚撮り、結果の最上位の `error_shot` に入れる (撮れなければ `ok: false` と理由)。停止 (6)、人が操作中 (10)、ロック (14) では撮らない。一手ずつは `shot` に `on_error: true` (CLI は `--shot-on-error`)
+- 失敗の結果の `mcp:inline` の画像 (`run` の途中までの撮影、`on_error`、一手ずつの `shot.on_error`) はクライアントに届かないことがある (Claude Code は捨てる)。撮り直せない画面は `path` (一手ずつなら `shot.path`) に保存先を書くか、失敗しうる操作の前で run を分ける
 - JSON はファイルに書いて `ai-cu run <file>` で渡すのが確実 (シェルによっては複数行を標準入力に渡しにくい)
 
 ### キーを押したまま字を送る (key_down / key_up)

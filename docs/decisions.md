@@ -4235,7 +4235,7 @@
 - テスト: `close_left_open_reports_responding`、`close_not_responding_dialog_prefers_not_responding_note`、`close_gone_during_probe_reports_gone`、`close_hidden_during_probe_stays_not_gone`、`close_does_not_probe_when_gone_or_hidden` (src/run.rs)、`responding_from_tells_timeout_from_other_failures` (src/win32/window.rs)
 - 実機テスト: `fixture_real_close_reports_not_responding_while_window_thread_sleeps` (tests/fixture_real.rs)。窓のスレッドを 4 秒眠らせたフィクスチャを `close` し、`responding: false` と `note` が返ることと、眠りが明けた後に閉じることを見る。`fixture_real_responding_is_false_for_hung_window` は、OS が固まったと見る窓 (約 5 秒汲まない) でも問い合わせが「応答しない」を返すことを見る (`SMTO_ABORTIFHUNG` を付けると落ちる)。`fixture_real_close_reports_note_for_dialog_without_cancel` (D-232) では、残る箱が `responding: true`、閉じる箱がキーなしであることも見る
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (2026-12-26。D-062、D-096、D-232 の状態に追記した)
+- 状態: 採用 (2026-12-26。D-062、D-096、D-232 の状態に追記した。同じ問い合わせを、操作列のあいだの見張りにも使う。最下層の門は `close_allowed` から `responding_allowed` に分けた (範囲は同じ)。D-245)
 
 ### D-235 正規化で空になる process の名指しを、窓を探す前に断る
 - 日付: 2026-12-26
@@ -4444,3 +4444,35 @@
 - 限界: 錠を取らないものの入力 (人、別のソフト) は防げない。別の ai-cu の一続きの呼び出しの合間にテストが始まることも防げない。実機テストの間、別の ai-cu の画面を変える操作は 30 秒待って 16 になり、開いた TUI は Ctrl+C 以外のキーを受け付けない。待ちだけ、撮影だけの操作列は錠を取らないのでテストの間も走り、テストのマウスの動きで 6 になりうる (文は D-243)。始める直前まで動いていた別の ai-cu の枠は 30 秒残り、予告の間のテストだけを単独で打つと落ちることがある
 - 覆る条件: 実機テストの間、別の ai-cu が 16 になるのが困ると言われたとき (B に替える)。60 秒では足りない実行がよくあるとき
 - 状態: 採用 (D-094、D-113 に追記した)
+
+### D-245 操作列のあいだ、窓が応答しなかった区間を測る `watch_responding` を足す
+- 日付: 2026-12-27
+- 場面: 入力の操作は、OS に渡せた時点で成功になる。窓が 4 秒後に受け取っても結果は同じで、アプリがどれだけ固まったかは分からない。直す前と後を同じ操作で比べるには、ai-cu の外で別のスクリプトを裏で走らせるしかなかった
+- 本人 (利用者) が決めたこと: 操作列の最上位に、見張る窓としきい値を書く任意の欄を 1 つ足す。しきい値を超えて応答しなかった区間の始まりと長さを結果に返す。書かなければ今までと同じ動き
+- 選択肢: A 操作列の最上位の欄で、裏のスレッドが操作の間ずっと問い合わせる / B `wait_for` のような 1 つの操作にする / C 一手ずつのサブコマンドと道具にも付ける
+- 判断: A (◎)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - 欄は `process` (必須)、`hwnd` (省略可)、`threshold_ms` (省略すると 60、10〜60000)。窓の指し方は `target` (D-226) にそろえ、`title` は受けない (題名でしか分けられない場面の報告。既定では拾いすぎる・拾えない報告)
+  - 問い合わせは D-234 の `win32::window::responding` (`WM_NULL`、上限 100 ミリ秒) をそのまま使い、時間切れが続く間を 1 つの区間につなぐ。固まった窓でも 1 回の上限しか待たされず、約 5 秒を超えて固まっても「応答しない」と読める (覆る条件なし)
+  - 裏のスレッドが 15 ミリ秒おきに問い合わせる。実行器のスレッドは 1 本で、入力の間隔や待ちの最中を測れない (相手のアプリの負荷になると分かったとき)
+  - 時刻の起点は `elapsed_ms` と同じ (予告の間の後、最初の操作の直前)。終わりは、押したままのキーとボタンを離した後、枠を解く前。終わらせるのに掛かる時間 (問い合わせ 1 回の上限くらいまで) は `elapsed_ms` に含めない。`on_error` の 1 枚 (D-158) があるときは、撮った後に終わる。先に終えると、終わりを待つぶん失敗の直後の画面を撮るのが遅れるから。`watched_ms` と区間は、`elapsed_ms` と同じく撮影の時間を含む (覆る条件なし)
+  - 口は trait `Desktop` の `watch_responding` の 1 つ。返した見張りを捨てるとスレッドが終わるので、途中で抜けても残らない (覆る条件なし)
+  - 見張る窓は、枠を出す前に 1 回だけ探す。無ければ 12 (`window_not_found`) で、何も送らずに断る。測れていないのに成功で返ると「固まらなかった」と読み違える (起動を待つ操作列の中で測りたいという報告)
+  - 許可は `windows` と同じ撮影の許可に、`process` の allow / deny。応答しているかは `windows` が既に返す情報だから。無ければどちらも検証で 4。許可の外の窓と ai-cu を起動した側の窓は、他の名指しと同じく無いのと同じ 12。相手へメッセージを送るので、`close` の対象と同じ判定 (`judge_window`) も通し、管理者権限の窓は 7 (撮影を許していない利用者が測りたいと言ったとき)
+  - 見張りは入力ではない。これだけでは錠も枠も取らず、待ちだけの操作列は待ちだけのまま (D-233。覆る条件なし)
+  - 答えは「応答した」「時間切れ」「確かめられない」「消えた」の 4 つ。「消えた」は、ハンドルと持ち主を読んで壊れたと分かったときだけ。「確かめられない」は区間を開きも閉じもせず、`probes` にも数えない (覆る条件なし)
+  - 終わりで固まったままなら、その区間を `recovered: false` で返し、回復は待たない。窓が途中で消えたら `lost_at_ms` を付けて見張りをやめ、実行は失敗にしない (覆る条件なし)
+  - 見張りを始められない失敗 (8) は操作に入る前の失敗なので、枠を残さず、進み具合も `on_error` の 1 枚 (D-158) も付けない (覆る条件なし)
+  - 区間は古い順に 100 件まで返し、残りは数 (`omitted`)。最長 (`longest_ms`) は全体から取る (覆る条件なし)
+  - 一手ずつには付けない。一手は送ったら終わるので、後の固まりが測れない (一手ずつにも欲しいという報告)
+  - 最下層の門は、`close` と同じ範囲の `backend::responding_allowed` に分ける。`close` の後の 1 回の問い合わせ (D-234) もこれを通す。今までは断りの文が「閉じる」と言っていた (覆る条件なし)
+- 根拠: 操作の最中と直後の両方を、操作列を変えずに測れる。問い合わせの振る舞いは D-234 で測ってある
+- 却下した案: B は、操作が順に走るので、クリックの最中と直後を測れない。1 回の問い合わせの上限を長くしてつながない形は、実行の終わりでその長さだけ待たされる。`IsHungAppWindow` は約 5 秒固まるまで真にならない
+- 限界:
+  - 見ているのは、窓のスレッドがメッセージを受け取るかだけ。描画や計算を別のスレッドでするアプリの遅れや、メッセージを汲みながら進まない処理は、応答していると読む
+  - 始まりは、間隔 (約 15 ミリ秒) ぶん遅れうる。PC が重いと、ai-cu の側の遅れも長さに混じる
+  - 最後の操作の後に起きる固まりは、後ろに `wait` を置かないと測れない
+  - 要素を読む操作 (`wait_for` の element など) は、それ自身が相手の窓のスレッドに仕事をさせる
+- テスト: `tracker_*`、`answer_after_end_counts_as_unanswered`、`watcher_*` (src/response_watch.rs)、`script_watch_responding_defaults_and_is_omitted_when_absent` (src/script.rs)、`watch_shape_and_policy_issues_have_no_action_index` (src/validate.rs)、`watch_*` (src/run.rs)、`watch_dry_run_and_validate_do_not_watch` (src/cli.rs)、`forbid_real_input_responding_refused_in_dev_shell_and_limited_to_fixture`、`probe_answer_tells_gone_from_unknown_and_does_not_send_to_destroyed` (src/backend.rs)、`tui_confirm_shows_watched_window`、`tui_run_result_shows_watch_line` (src/tui.rs)、`mcp_run_watch_responding_reaches_runner_and_result`、`mcp_run_dry_run_does_not_watch`、`mcp_watch_responding_schema_matches_constants_and_only_on_run` (src/mcp.rs)、`schema_top_level_lists_on_error_target_and_watch_responding`、`guide_full_mentions_watch_responding` (src/cli.rs)。実機は `fixture_real_watch_responding_measures_stall`、`fixture_real_watch_responding_open_gap_and_quiet_window` (tests/fixture_real.rs)
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用 (D-234 に追記した)
+- 追記 (2026-12-27、実機): `python scripts/verify.py --ignored` (HEAD 091d628) の ignored の手順が `test result: ok. 102 passed; 0 failed`。`fixture_real_watch_responding_measures_stall` は、500 ms の眠りを `at_ms` 311、`duration_ms` 489、`recovered` 真の 1 つの区間で返し、`fixture_real_watch_responding_open_gap_and_quiet_window` は、眠ったまま終わる操作列で `recovered` 偽の区間 1 つを返した。対照: 答えをいつも「応答した」(掛かった時間 0) にすると、この 2 本とも区間 0 件で落ちた (exit 101。書き戻しは sha256 が前後で一致)

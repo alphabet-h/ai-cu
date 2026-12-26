@@ -14,6 +14,7 @@ use crate::device::{
     WindowPresence,
 };
 use crate::geometry::{Point, Rect};
+use crate::response_watch::{Answer, ResponseWatch, Watcher};
 use crate::win32;
 
 /// フィクスチャのウィンドウと、入力を許す矩形 (クライアント領域。帯つきの drag の実機テストとその帯なしの対照だけ上へ広げる。D-036 の追記、D-132)。
@@ -468,9 +469,26 @@ impl Desktop for Win32Desktop {
     }
 
     fn window_responding(&self, hwnd: usize) -> Result<Option<bool>, BackendError> {
-        // 相手へメッセージを送るので、post_close と同じ門を通す (D-234)
-        close_allowed(self.fixture_hwnd, hwnd, &ProcessEnv)?;
+        // 相手へメッセージを送るので門を通す。範囲は post_close と同じ (D-234、D-245)
+        responding_allowed(self.fixture_hwnd, hwnd, &ProcessEnv)?;
         Ok(win32::window::responding(hwnd))
+    }
+
+    fn watch_responding(
+        &self,
+        hwnd: usize,
+        pid: u32,
+        threshold_ms: u64,
+    ) -> Result<Box<dyn ResponseWatch>, BackendError> {
+        responding_allowed(self.fixture_hwnd, hwnd, &ProcessEnv)?;
+        let watcher = Watcher::spawn(threshold_ms, move || {
+            probe_answer(
+                || win32::window::presence_of(hwnd, pid),
+                || win32::window::responding(hwnd),
+            )
+        })
+        .map_err(|e| BackendError::Os(format!("窓の応答を見張るスレッドを立てられない: {e}")))?;
+        Ok(Box::new(watcher))
     }
 
     fn window_enabled(&self, hwnd: usize) -> Result<bool, BackendError> {
@@ -603,6 +621,44 @@ pub fn close_allowed(
             crate::config::ENV_DEV_FORBID
         ))),
         None => Ok(()),
+    }
+}
+
+/// 応答の問い合わせ (`WM_NULL`。D-234、D-245) の最下層の拒否。範囲は `close_allowed` と同じで、文だけが違う。
+/// 純粋な判定なので単体でテストする。
+pub fn responding_allowed(
+    fixture_hwnd: Option<usize>,
+    hwnd: usize,
+    env: &dyn EnvLookup,
+) -> Result<(), BackendError> {
+    match fixture_hwnd {
+        Some(f) if f == hwnd => Ok(()),
+        Some(f) => Err(BackendError::OutOfScope(format!(
+            "応答を問い合わせる対象 (hwnd {hwnd:#x}) がフィクスチャ (hwnd {f:#x}) ではない"
+        ))),
+        None if dev_forbid_active(env) => Err(BackendError::Forbidden(format!(
+            "開発シェル ({}) ではウィンドウに応答を問い合わせない。フィクスチャ限定のテストを使う",
+            crate::config::ENV_DEV_FORBID
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// 見張りの問い合わせ 1 回の答え (D-245)。送る前に窓の持ち主を確かめ、ハンドルの使い回しで別の窓へ送らない。
+/// 時間切れ以外の失敗は、窓が壊れたと読めたときだけ「消えた」とし、残っていれば「確かめられない」にする
+fn probe_answer(
+    presence: impl Fn() -> WindowPresence,
+    responding: impl FnOnce() -> Option<bool>,
+) -> Answer {
+    let gone = || presence() == WindowPresence::Destroyed;
+    if gone() {
+        return Answer::Gone;
+    }
+    match responding() {
+        Some(true) => Answer::Responded,
+        Some(false) => Answer::TimedOut,
+        None if gone() => Answer::Gone,
+        None => Answer::Unknown,
     }
 }
 
@@ -1612,11 +1668,62 @@ mod tests {
             desktop.post_close(0xDEAD),
             Err(BackendError::OutOfScope(_))
         ));
-        // 応答の問い合わせも同じ門 (D-234)
+    }
+
+    /// 応答の問い合わせの最下層 (D-234、D-245): 範囲は close と同じで、文は「閉じる」と言わない
+    #[test]
+    fn forbid_real_input_responding_refused_in_dev_shell_and_limited_to_fixture() {
+        let dev = MapEnv::new(&[(ENV_DEV_FORBID, "1")]);
+        assert!(matches!(
+            responding_allowed(None, 0x10, &dev),
+            Err(BackendError::Forbidden(m)) if m.contains("応答を問い合わせない")
+        ));
+        assert!(responding_allowed(None, 0x10, &MapEnv::default()).is_ok());
+        assert!(responding_allowed(Some(0x10), 0x10, &dev).is_ok());
+        assert!(matches!(
+            responding_allowed(Some(0x10), 0x20, &MapEnv::default()),
+            Err(BackendError::OutOfScope(m)) if m.contains("応答を問い合わせる対象")
+        ));
+        // フィクスチャ専用の装置は、フィクスチャ以外へ WM_NULL を送らず、見張りも始めない
+        let desktop = Win32Desktop::for_fixture(scope());
         assert!(matches!(
             desktop.window_responding(0xDEAD),
-            Err(BackendError::OutOfScope(_))
+            Err(BackendError::OutOfScope(m)) if m.contains("応答を問い合わせる対象")
         ));
+        assert!(matches!(
+            desktop.watch_responding(0xDEAD, 1, 60),
+            Err(BackendError::OutOfScope(m)) if m.contains("応答を問い合わせる対象")
+        ));
+    }
+
+    /// 見張りの 1 回の答え (D-245): 壊れていれば送らずに「消えた」、時間切れ以外の失敗は読み直して決める。
+    /// 隠れただけの窓は見張り続ける
+    #[test]
+    fn probe_answer_tells_gone_from_unknown_and_does_not_send_to_destroyed() {
+        use WindowPresence::{Destroyed, Hidden, Visible};
+        for (first, again, responding, want) in [
+            (Visible, Visible, Some(true), Answer::Responded),
+            (Hidden, Hidden, Some(true), Answer::Responded),
+            (Visible, Visible, Some(false), Answer::TimedOut),
+            (Visible, Destroyed, None, Answer::Gone),
+            (Visible, Visible, None, Answer::Unknown),
+            (Visible, Hidden, None, Answer::Unknown),
+        ] {
+            let reads = std::cell::Cell::new(0);
+            let presence = || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 { first } else { again }
+            };
+            assert_eq!(
+                probe_answer(presence, || responding),
+                want,
+                "{first:?} {again:?} {responding:?}"
+            );
+        }
+        assert_eq!(
+            probe_answer(|| Destroyed, || panic!("壊れた窓へ送らない")),
+            Answer::Gone
+        );
     }
 
     /// clipboard の最下層 (D-157): 開発シェルでは書き換えない。フィクスチャ専用の装置は通す。変数が無ければ通す。

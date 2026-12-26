@@ -1053,6 +1053,7 @@ fn script(actions: Vec<Action>) -> Script {
         actions,
         on_error: None,
         target: None,
+        watch_responding: None,
     }
 }
 

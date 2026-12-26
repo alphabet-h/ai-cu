@@ -43,9 +43,9 @@ use ai_cu::geometry::{Point, Rect};
 use ai_cu::hint::{Hint, LEAD_USER_ACTIVE_HINT, Surface, hint};
 use ai_cu::image::{PngFileWriter, decode_png, frame_diff, hex_color, thumb};
 use ai_cu::policy::Policy;
-use ai_cu::run::{self, CloseInfo, ExecOptions, Executor, RunReport};
+use ai_cu::run::{self, CloseInfo, ExecOptions, Executor, RunReport, WatchReport};
 use ai_cu::runner::{DeviceFactory, RealDevices};
-use ai_cu::script::{Button, InputTarget, Script};
+use ai_cu::script::{Button, InputTarget, Script, WatchResponding};
 use ai_cu::win32::fixture_dialog::{DialogButtons, FixtureDialog};
 use ai_cu::win32::fixture_window::{
     FIXTURE_BUTTON_ID, FIXTURE_BUTTON_TEXT, FIXTURE_CAPTION_HEIGHT, FIXTURE_CLIP_BOX_ID,
@@ -501,6 +501,14 @@ impl Fixture {
             .expect("操作列");
         script.target = Some(target);
         self.execute_script(self.scope(), policy, &script)
+    }
+
+    /// `execute` と同じ流れで、操作列の最上位に応答の見張り `watch` を付けて実行する (D-245)
+    fn execute_watch(&self, watch: WatchResponding, actions: &str) -> Result<RunReport, AppError> {
+        let mut script = Script::from_json(&format!("{{\"version\":1,\"actions\":[{actions}]}}"))
+            .expect("操作列");
+        script.watch_responding = Some(watch);
+        self.execute_script(self.scope(), &self.policy, &script)
     }
 
     /// 読んだ操作列を、矩形 `scope` に限った実バックエンドと方針 `policy` で実行する
@@ -1919,6 +1927,100 @@ fn fixture_real_responding_is_false_for_hung_window() {
         "問い合わせの間に眠りが明けた (空振り)"
     );
     assert_eq!(answer, Some(false));
+}
+
+/// 応答の見張りの実機テスト (D-245) のしきい値
+const WATCH_THRESHOLD_MS: u64 = 60;
+/// 眠りを測る操作列の `wait` の長さ
+const WATCH_WAIT_MS: u64 = 1500;
+/// 実行を始めてから窓のスレッドを眠らせるまで
+const WATCH_STALL_AFTER: Duration = Duration::from_millis(300);
+/// 眠らせる長さ
+const WATCH_STALL: Duration = Duration::from_millis(500);
+
+/// `f` の窓を見張りながら、`wait` を `wait_ms` だけ行う (D-245)。入力は送らない
+fn watch_while_waiting(f: &Fixture, wait_ms: u64) -> (RunReport, WatchReport) {
+    let mut report = f
+        .execute_watch(
+            WatchResponding {
+                process: test_exe_name(),
+                hwnd: Some(f.win.hwnd() as u64),
+                threshold_ms: WATCH_THRESHOLD_MS,
+            },
+            &format!(r#"{{"type":"wait","ms":{wait_ms}}}"#),
+        )
+        .expect("待ちだけの操作列");
+    let watch = report.watch_responding.take().expect("見張りの結果");
+    assert_eq!(watch.hwnd, f.win.hwnd());
+    assert_eq!(watch.threshold_ms, WATCH_THRESHOLD_MS);
+    (report, watch)
+}
+
+/// 操作列の途中で窓のスレッドが 500 ms 眠ると、`watch_responding` がその区間を 1 つにつないで返す (D-245)。
+/// 1 回の問い合わせの上限 (100 ms) より長い眠りなので、時間切れをつながなければ長さが足りない。入力は送らない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_watch_responding_measures_stall() {
+    let f = Fixture::open("watch-stall");
+    let s = f.win.staller();
+    let stalling = std::thread::spawn(move || {
+        std::thread::sleep(WATCH_STALL_AFTER);
+        s.stall(WATCH_STALL)
+    });
+    let (report, watch) = watch_while_waiting(&f, WATCH_WAIT_MS);
+    let stall_set = stalling.join().expect("眠らせるスレッド");
+    let o = &watch.outcome;
+    println!(
+        "FIXTURE watch stall stall_set={stall_set} elapsed_ms={} {o:?}",
+        report.elapsed_ms
+    );
+    assert!(stall_set, "眠りを置けなかった (空振り)");
+    let measured = o
+        .unresponsive
+        .iter()
+        .filter(|g| g.at_ms >= 200 && (400..=900).contains(&g.duration_ms) && g.recovered)
+        .count();
+    assert_eq!(measured, 1, "眠りの区間がちょうど 1 つ: {o:?}");
+    assert_eq!(o.lost_at_ms, None, "{o:?}");
+    assert!(o.probes >= 20, "{o:?}");
+}
+
+/// 眠らせなければ問い合わせに答えが返って最後まで見張り、眠ったまま操作列が終わると `recovered: false` の区間を返して
+/// 眠りの明けるのを待たない (D-245)。眠らせない側の区間の数は PC の負荷で揺れるので、印字だけする。入力は送らない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_watch_responding_open_gap_and_quiet_window() {
+    const WAIT_MS: u64 = 500;
+    let f = Fixture::open("watch-open");
+
+    // (a) 眠らせない
+    let (report, watch) = watch_while_waiting(&f, WAIT_MS);
+    let o = &watch.outcome;
+    println!(
+        "FIXTURE watch quiet gaps={} elapsed_ms={} {o:?}",
+        o.unresponsive.len(),
+        report.elapsed_ms
+    );
+    assert!(o.probes > 0, "測れていない: {o:?}");
+    assert!(o.watched_ms >= WAIT_MS, "{o:?}");
+    assert_eq!(o.lost_at_ms, None, "{o:?}");
+
+    // (b) 操作列の終わりより長く眠らせる
+    assert!(
+        f.win.stall(Duration::from_millis(2500)),
+        "実行の前に眠りの印が立たない"
+    );
+    let (report, watch) = watch_while_waiting(&f, WAIT_MS);
+    let stalled_after = f.win.is_stalled();
+    let o = &watch.outcome;
+    println!(
+        "FIXTURE watch open stalled_after={stalled_after} elapsed_ms={} {o:?}",
+        report.elapsed_ms
+    );
+    assert!(stalled_after, "眠りの明けるのを待って返った");
+    let open = o.unresponsive.iter().filter(|g| !g.recovered).count();
+    assert_eq!(open, 1, "返らないまま終わった区間が 1 つ: {o:?}");
+    assert_eq!(o.lost_at_ms, None, "{o:?}");
 }
 
 /// 本物の OS のダイアログ (自プロセスの MessageBox) を `close` する (D-232)。はい+いいえ の箱は残って `note` に理由と次の手が

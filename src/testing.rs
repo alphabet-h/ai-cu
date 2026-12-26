@@ -14,6 +14,7 @@ use crate::device::{
     WindowPresence,
 };
 use crate::geometry::{Point, Rect};
+use crate::response_watch::{ResponseWatch, WatchOutcome};
 use crate::run::ImageWriter;
 use crate::runner::DeviceFactory;
 
@@ -349,6 +350,20 @@ pub struct World {
     /// n 回目 (0 始まり) の send の後に、この関数を呼ぶ (送った後に外から何かが届くのを模す。
     /// 呼ぶときは World の借用を落としている。D-160)。既定は空
     pub hooks_after_sends: Vec<(usize, SendHook)>,
+    /// 見張り (`watch_responding`。D-245) の `finish` が返す結果。既定は空の結果
+    pub watch_outcome: WatchOutcome,
+    /// `watch_responding` で始めた見張りの (hwnd, pid, しきい値) (始めた順。失敗を返した呼びは積まない。D-245)
+    pub watch_started: Vec<(usize, u32, u64)>,
+    /// `finish` された見張りの数 (D-245)
+    pub watch_finished: usize,
+    /// `finish` されずに捨てられた見張りの数 (D-245)
+    pub watch_dropped: usize,
+    /// Some なら `watch_responding` がこのエラーを返す (D-245)。既定は None
+    pub watch_err: Option<BackendError>,
+    /// `finish` に掛かる時間 (`now_ms` を進める。D-245)。既定は 0
+    pub watch_finish_ms: u64,
+    /// 見張りを始めた時と終えた時の記録 (起きた順。D-245)
+    pub watch_events: Vec<WatchEvent>,
 }
 
 /// `World::hooks_after_sends` の関数 (D-160)。`World` の `Debug` が通るように包む
@@ -390,6 +405,22 @@ pub enum LockEvent {
         sent: usize,
         keys_held_calls: usize,
         indicator_calls: usize,
+    },
+}
+
+/// 見張りを始めた (`Start`) か終えた (`Finish`) 時点の、送った束の数 (`sent.len()`) と枠への呼び出しの数
+/// (`indicator_calls.len()`)。入力と枠との順を見る (D-245)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchEvent {
+    Start {
+        sent: usize,
+        indicator_calls: usize,
+    },
+    /// `captures` はそれまでに撮った数 (on_error の 1 枚との前後を見る)
+    Finish {
+        sent: usize,
+        indicator_calls: usize,
+        captures: usize,
     },
 }
 
@@ -538,6 +569,13 @@ impl World {
             clip_after_sends: Vec::new(),
             clip_after_reads: Vec::new(),
             hooks_after_sends: Vec::new(),
+            watch_outcome: WatchOutcome::default(),
+            watch_started: Vec::new(),
+            watch_finished: 0,
+            watch_dropped: 0,
+            watch_err: None,
+            watch_finish_ms: 0,
+            watch_events: Vec::new(),
         }
     }
 
@@ -1120,6 +1158,28 @@ impl Desktop for MockDesktop {
         Ok(w.close_responding)
     }
 
+    fn watch_responding(
+        &self,
+        hwnd: usize,
+        pid: u32,
+        threshold_ms: u64,
+    ) -> Result<Box<dyn ResponseWatch>, BackendError> {
+        let mut w = self.0.borrow_mut();
+        if let Some(e) = &w.watch_err {
+            return Err(e.clone());
+        }
+        w.watch_started.push((hwnd, pid, threshold_ms));
+        let event = WatchEvent::Start {
+            sent: w.sent.len(),
+            indicator_calls: w.indicator_calls.len(),
+        };
+        w.watch_events.push(event);
+        Ok(Box::new(MockWatch {
+            world: self.0.clone(),
+            finished: false,
+        }))
+    }
+
     fn window_enabled(&self, hwnd: usize) -> Result<bool, BackendError> {
         Ok(!self.0.borrow().disabled.contains(&hwnd))
     }
@@ -1317,6 +1377,36 @@ impl Desktop for MockDesktop {
     fn pause_ms(&self, ms: u64) {
         // 眠らずに時計だけを進める (D-185)
         self.0.borrow_mut().now_ms += ms;
+    }
+}
+
+/// モックの見張り (D-245)。`finish` は `World::watch_outcome` を返し、終えたか捨てられたかを World に残す
+struct MockWatch {
+    world: Rc<RefCell<World>>,
+    finished: bool,
+}
+
+impl ResponseWatch for MockWatch {
+    fn finish(mut self: Box<Self>) -> WatchOutcome {
+        self.finished = true;
+        let mut w = self.world.borrow_mut();
+        w.watch_finished += 1;
+        w.now_ms += w.watch_finish_ms;
+        let event = WatchEvent::Finish {
+            sent: w.sent.len(),
+            indicator_calls: w.indicator_calls.len(),
+            captures: w.capture_calls,
+        };
+        w.watch_events.push(event);
+        w.watch_outcome.clone()
+    }
+}
+
+impl Drop for MockWatch {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.world.borrow_mut().watch_dropped += 1;
+        }
     }
 }
 

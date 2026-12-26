@@ -23,8 +23,10 @@ use crate::plan::{
     WAIT_SCREEN_POLL_MS,
 };
 use crate::policy::Policy;
+use crate::response_watch::WatchOutcome;
 use crate::script::{
-    Button, ElementFilter, InputTarget, RESIZE_MAX, ResizeArea, Script, Settle, WindowTarget,
+    Button, ElementFilter, InputTarget, RESIZE_MAX, ResizeArea, Script, Settle, WatchResponding,
+    WindowTarget,
 };
 use crate::validate::validate;
 
@@ -1082,6 +1084,20 @@ pub struct RunReport {
     /// (6、10、14、同じ対象の撮影の失敗) ではキーごと無い。失敗の JSON では最上位に出る (D-065 の進み具合と同じ)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_shot: Option<ErrorShotOutcome>,
+    /// 操作列の `watch_responding` の結果 (D-245)。操作に入った後の失敗でも最上位に出る。欄が無ければキーごと無い
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_responding: Option<WatchReport>,
+}
+
+/// 操作列のあいだ、窓が応答しなかった区間 (D-245)。時刻の起点は `elapsed_ms` と同じ (予告の間の後、最初の操作の直前)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WatchReport {
+    /// 見張った窓
+    pub hwnd: usize,
+    pub process: String,
+    pub threshold_ms: u64,
+    #[serde(flatten)]
+    pub outcome: WatchOutcome,
 }
 
 /// `on_error` の 1 枚の結果 (D-158)。撮れたら `ok: true` と成功の `screenshots` の 1 要素と同じ項目、撮れなければ
@@ -2078,6 +2094,7 @@ impl Ctx<'_> {
             clipboard: std::mem::take(&mut self.clipboard),
             elapsed_ms: now_ms.saturating_sub(self.start_ms),
             error_shot: None,
+            watch_responding: None,
         }
     }
 }
@@ -2325,7 +2342,7 @@ impl Executor<'_> {
                     let r = self.execute_checked(
                         screen,
                         &v,
-                        script.target.as_ref(),
+                        script,
                         opts,
                         true,
                         waited,
@@ -2343,7 +2360,7 @@ impl Executor<'_> {
             self.execute_checked(
                 screen,
                 &v,
-                script.target.as_ref(),
+                script,
                 opts,
                 false,
                 false,
@@ -2398,7 +2415,8 @@ impl Executor<'_> {
     }
 
     /// `execute_on` の本体 (検証の後、錠を取った後): 操作の前の判定、枠と予告の間、操作の実行、押したままを離す、
-    /// 枠を解く。`target` は操作列の届く先の指定 (D-226)、`changes_screen` は画面を変える操作を含むか
+    /// 枠を解く。`script` から読むのは届く先の指定 (`target`。D-226) と見張る窓 (`watch_responding`。D-245) だけで、
+    /// 操作は検証の結果 `v` の計画から実行する。`changes_screen` は画面を変える操作を含むか
     /// (`execute_on` が検証の直後に決める)、`waited` は錠を待ったか (待った実行は予告の間を縮めない。D-113)。枠を出して自分で解いたら `cleanup.frame_released` を、
     /// 操作に入った後に止められて終わったら (on_error の 1 枚の撮影の停止を含む。D-158) `cleanup.stopped_after` を真にする。
     /// `state` は `execute_on` が持ち越しを取り込んで渡し、終わりに書き戻す (どの出口でも通すため。D-186)
@@ -2407,7 +2425,7 @@ impl Executor<'_> {
         &mut self,
         screen: Rect,
         v: &crate::validate::Validation,
-        target: Option<&InputTarget>,
+        script: &Script,
         opts: &ExecOptions<'_>,
         changes_screen: bool,
         waited: bool,
@@ -2456,6 +2474,11 @@ impl Executor<'_> {
             Err(BackendError::DesktopUnavailable(_)) if !needs_desktop => {}
             Err(e) => return Err(backend_error(e)),
         }
+        // 応答を見張る窓 (D-245) は、枠を出す前に 1 回だけ探す。無ければ何も送らずに断る
+        let watched = match &script.watch_responding {
+            Some(spec) => Some((spec, self.resolve_watched_window(spec, opts)?)),
+            None => None,
+        };
         // 枠と予告の間 (D-093)。画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard) があり、始めのカーソルが読めた
         // (マウスの監視がある) ときだけ。ロック中に監視なしで始まる close や resize や minimize や clipboard だけの操作列では出さない
         let shown = changes_screen && self.policy.indicator_enabled() && state.prev.is_some();
@@ -2504,7 +2527,7 @@ impl Executor<'_> {
         // 時間の上限 (`limits.max_duration_ms`) と結果の `elapsed_ms` は予告の間の後から数える (D-093)
         let mut ctx = Ctx {
             screen,
-            target,
+            target: script.target.as_ref(),
             start_ms: self.clock.now_ms(),
             self_elevated: self.desktop.self_elevated(),
             self_hwnd: self_window.map(|w| w.hwnd),
@@ -2524,6 +2547,26 @@ impl Executor<'_> {
             clipboard: Vec::new(),
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
+        };
+        // 窓の応答の見張りを始める (D-245)。起点は ctx の start_ms とそろえる。始められなければ操作に入る前の失敗なので、
+        // 予告の間の失敗と同じく、枠を残さず、進み具合 (D-065) も on_error の 1 枚 (D-158) も付けない
+        let watching = match watched {
+            Some((spec, w)) => {
+                match self
+                    .desktop
+                    .watch_responding(w.hwnd, w.pid, spec.threshold_ms)
+                {
+                    Ok(watch) => Some((spec, w, watch)),
+                    Err(e) => {
+                        if shown {
+                            self.indicator.release(0);
+                            cleanup.frame_released = true;
+                        }
+                        return Err(backend_error(e));
+                    }
+                }
+            }
+            None => None,
         };
         let result = self.run_plans(&v.plans, state, &mut ctx);
         // key_down で押したままの間に止まったら、後始末で離すキーの名前を控える (D-189)。押して保つ修飾クリック
@@ -2550,6 +2593,14 @@ impl Executor<'_> {
                 .is_some_and(|&(_, shot_stopped)| shot_stopped);
         let mut report = ctx.report(self.clock.now_ms());
         report.error_shot = error_shot.map(|(outcome, _)| outcome);
+        // 見張りを終える (D-245)。押したままを離した後 (離すのを遅らせない)、on_error の 1 枚の後 (失敗の直後の画面を
+        // 撮るのを遅らせない)、枠を解く前。終わりを待つ時間は、上で時刻を読んだ後なので `elapsed_ms` に入らない
+        report.watch_responding = watching.map(|(spec, w, watch)| WatchReport {
+            hwnd: w.hwnd,
+            process: w.process,
+            threshold_ms: spec.threshold_ms,
+            outcome: watch.finish(),
+        });
         // 枠は成否にかかわらず解く。人か停止要因に止められた実行の後は残さない (D-093)。on_error の 1 枚の撮影で
         // 止められたときも同じ (元の失敗が別のコードでも人の止める意思を尊重する。D-158)。
         // 枠を出していない実行の止められた後の後始末は `execute_on` が 1 か所で行う (`cleanup.stopped_after` を見る)
@@ -2570,6 +2621,46 @@ impl Executor<'_> {
                 surface,
             )),
         }
+    }
+
+    /// `watch_responding` の窓を 1 回だけ探す (D-245)。候補は他の名指しと同じ (`named_target_admitted`) で、無ければ 12。
+    /// 応答の問い合わせ (`WM_NULL`) を送ってよい相手かは `close` の対象と同じ `judge_window` で見る (権限とゴーストの
+    /// ほかは述語を通った窓には当たらない)。操作に入る前なので、進み具合 (D-065) は付けない
+    fn resolve_watched_window(
+        &self,
+        spec: &WatchResponding,
+        opts: &ExecOptions<'_>,
+    ) -> Result<WindowInfo, AppError> {
+        let guard = WindowGuard {
+            self_hwnd: opts.self_window.map(|w| w.hwnd),
+            host_pids: opts.host_pids,
+            self_elevated: self.desktop.self_elevated(),
+            surface: opts.surface,
+        };
+        let policy = self.policy;
+        let found = self
+            .desktop
+            .find_window(
+                &spec.process,
+                None,
+                &|w| named_target_admitted(policy, w, guard.host_pids, guard.self_hwnd, spec.hwnd),
+                false,
+            )
+            .map_err(backend_error)?;
+        let Some(w) = found.map(|t| t.info) else {
+            return Err(AppError::new(
+                ErrorKind::WindowNotFound,
+                format!(
+                    "応答を見張る対象が見つからない (process={:?}{})。{NAMED_WINDOW_SCOPE_NOTE}",
+                    spec.process,
+                    hwnd_shown(spec.hwnd)
+                ),
+            )
+            .with_hint(hint(Hint::WatchNotFound, opts.surface)));
+        };
+        judge_window(policy, &w, &guard, "応答を見張る対象", Hint::WatchDenied)
+            .map_err(|e| e.with_detail(serde_json::json!({ "window": window_detail(&w) })))?;
+        Ok(w)
     }
 
     /// 予告の間 (D-093、D-184)。`STOP_POLL_MS` ごとに、停止要因 (目印、取り消し。6) を見て、マウスの動きを
@@ -5361,7 +5452,7 @@ mod tests {
 
     use crate::testing::{
         LockEvent, MemoryImages, MockClock, MockDesktop, MockIndicator, MockInputLock, MockSink,
-        SendHook, World, window,
+        SendHook, WatchEvent, World, window,
     };
 
     const ENABLED: &str = "[general]\ninput_enabled = true\ncapture_enabled = true\n";
@@ -21496,7 +21587,7 @@ mod tests {
             .execute_checked(
                 screen,
                 &v,
-                None,
+                &s,
                 &opts(None, &[], Surface::Cli),
                 true,
                 false,
@@ -22762,5 +22853,356 @@ mod tests {
         assert_eq!(anchor_point(&at, &[InputEvent::move_to(p), up]), None);
         assert_eq!(anchor_point(&Target::Mouse { points: vec![] }, &[up]), None);
         assert_eq!(anchor_point(&Target::Keyboard, &[esc_event(true)]), None);
+    }
+
+    // ---- 操作列のあいだ、窓が応答しなかった時間を測る (watch_responding。D-245) ----
+
+    const WATCH_NOTEPAD: &str = r#"{"process":"notepad.exe","threshold_ms":80}"#;
+
+    /// 操作列に watch_responding を足した形。`extra` は最上位に足す残りの欄 (頭のコンマつき)
+    fn script_watch(watch: &str, actions: &str, extra: &str) -> Script {
+        Script::from_json(&format!(
+            "{{\"version\":1,\"actions\":[{actions}],\"watch_responding\":{watch}{extra}}}"
+        ))
+        .unwrap()
+    }
+
+    fn watch_outcome() -> WatchOutcome {
+        WatchOutcome {
+            watched_ms: 3020,
+            probes: 171,
+            longest_ms: 412,
+            unresponsive: vec![crate::response_watch::Gap {
+                at_ms: 18,
+                duration_ms: 412,
+                recovered: true,
+            }],
+            omitted: 0,
+            lost_at_ms: None,
+        }
+    }
+
+    /// `on_error_world` (メモ帳 0x20 がある) に、見張りの結果を決めたもの
+    fn watch_world() -> World {
+        let mut w = on_error_world();
+        w.watch_outcome = watch_outcome();
+        w
+    }
+
+    /// 合う窓の hwnd・pid・しきい値で 1 回だけ始まり、最初の入力より前に始まって最後の入力より後に終わり、結果に入る
+    #[test]
+    fn watch_reports_outcome_with_target_window() {
+        for (watch, hwnd, pid, process) in [
+            (WATCH_NOTEPAD, 0x21, 77, "NOTEPAD.EXE"),
+            (
+                r#"{"process":"notepad","hwnd":32,"threshold_ms":80}"#,
+                0x20,
+                4242,
+                "Notepad.exe",
+            ),
+        ] {
+            let mut w = watch_world();
+            // 同じ名前の手前の窓。hwnd の指定が無ければこちら、あれば 0x20 を見張る
+            let mut near = top(0x21, "NOTEPAD.EXE", "b.txt");
+            near.info.pid = 77;
+            w.top.insert(0, near);
+            let world = w.shared();
+            let s = script_watch(
+                watch,
+                r#"{"type":"click","x":10,"y":10},{"type":"click","x":20,"y":20}"#,
+                "",
+            );
+            let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+            let json = serde_json::to_value(r.unwrap()).unwrap();
+            assert_eq!(
+                json["watch_responding"],
+                serde_json::json!({
+                    "hwnd": hwnd,
+                    "process": process,
+                    "threshold_ms": 80,
+                    "watched_ms": 3020,
+                    "probes": 171,
+                    "longest_ms": 412,
+                    "unresponsive": [{ "at_ms": 18, "duration_ms": 412, "recovered": true }],
+                }),
+                "{watch}"
+            );
+            let w = world.borrow();
+            assert_eq!(w.watch_started, vec![(hwnd, pid, 80)], "{watch}");
+            assert_eq!((w.watch_finished, w.watch_dropped), (1, 0));
+            let sent = w.sent.len();
+            assert_eq!(sent, 2, "{:?}", w.sent);
+            assert_eq!(
+                w.watch_events,
+                vec![
+                    WatchEvent::Start {
+                        sent: 0,
+                        indicator_calls: 1
+                    },
+                    WatchEvent::Finish {
+                        sent,
+                        indicator_calls: 1,
+                        captures: 0
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn watch_absent_starts_nothing() {
+        let world = watch_world().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(CLICK),
+        );
+        let json = serde_json::to_value(r.unwrap()).unwrap();
+        assert!(json.get("watch_responding").is_none(), "{json}");
+        let w = world.borrow();
+        assert!(w.watch_started.is_empty() && w.watch_events.is_empty());
+        assert_eq!(w.find_window_calls, 0, "窓も探さない");
+    }
+
+    /// 操作に入る前の断り: 進み具合が無く、入力も枠も見張りも 0
+    fn assert_watch_refused(world: &Rc<RefCell<World>>, e: &AppError, why: &str) {
+        let json = e.to_json();
+        assert!(json.get("executed").is_none(), "{why}: {json}");
+        assert!(json.get("watch_responding").is_none(), "{why}: {json}");
+        assert_eq!(e.action_index, None, "{why}");
+        let w = world.borrow();
+        assert!(w.sent.is_empty(), "{why}: {:?}", w.sent);
+        assert!(w.shows.is_empty(), "{why}: 枠を出さない");
+        assert!(w.watch_started.is_empty(), "{why}: 見張らない");
+    }
+
+    /// 見張る窓が無ければ、測れないまま操作せずに 12
+    #[test]
+    fn watch_window_not_found_is_12_without_sending() {
+        for watch in [
+            r#"{"process":"absent.exe"}"#,
+            r#"{"process":"notepad.exe","hwnd":153}"#,
+        ] {
+            for surface in [Surface::Cli, Surface::Mcp] {
+                let world = watch_world().shared();
+                let r = exec_opts(
+                    &world,
+                    &policy(ENABLED),
+                    &mut StopSet::new(),
+                    &script_watch(watch, CLICK, ""),
+                    &opts(None, &[], surface),
+                );
+                let e = r.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::WindowNotFound, "{watch}: {e}");
+                assert_eq!(e.hint.as_deref(), Some(hint(Hint::WatchNotFound, surface)));
+                assert!(e.message.ends_with(NAMED_WINDOW_SCOPE_NOTE), "{e}");
+                assert_watch_refused(&world, &e, watch);
+            }
+        }
+    }
+
+    /// 起動した側、自分の端末、許可の外 (クラス) の窓は無いのと同じ 12、管理者権限と権限の読めない窓とゴーストは 7
+    #[test]
+    fn watch_refuses_host_and_elevated_windows() {
+        let run =
+            |world: &Rc<RefCell<World>>, p: &Policy, me: Option<&WindowInfo>, hosts: &[u32]| {
+                let s = script_watch(WATCH_NOTEPAD, CLICK, "");
+                exec_with(world, p, &mut StopSet::new(), &s, me, hosts)
+                    .0
+                    .unwrap_err()
+            };
+        let me = watch_world().top[0].info.clone();
+        let no_class = policy(&format!("{ENABLED}[deny]\nclasses=[\"TargetClass\"]\n"));
+        let open = policy(ENABLED);
+        for (why, p, me, hosts) in [
+            ("起動した側", &open, None, &[me.pid][..]),
+            ("自分の端末", &open, Some(&me), &[][..]),
+            ("許可の外", &no_class, None, &[][..]),
+        ] {
+            let world = watch_world().shared();
+            let e = run(&world, p, me, hosts);
+            assert_eq!(e.kind, ErrorKind::WindowNotFound, "{why}: {e}");
+            assert_watch_refused(&world, &e, why);
+        }
+        for elevated in [Some(true), None] {
+            let world = watch_world().shared();
+            world.borrow_mut().top[0].info.elevated = elevated;
+            let e = run(&world, &open, None, &[]);
+            assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{elevated:?}: {e}");
+            assert_eq!(e.hint.as_deref(), Some(ELEVATED_HINT));
+            assert!(e.message.starts_with("応答を見張る対象"), "{e}");
+            assert_eq!(detail(&e)["window"]["process"], "Notepad.exe");
+            assert_no_title(&e);
+            assert_watch_refused(&world, &e, "管理者権限");
+        }
+        let world = watch_world().shared();
+        world.borrow_mut().top[0].info.class = "Ghost".into();
+        let e = run(&world, &open, None, &[]);
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(hint(Hint::WatchDenied, Surface::Cli))
+        );
+        assert_watch_refused(&world, &e, "ゴースト");
+    }
+
+    /// 途中の失敗 (7) と停止 (6) でも、進み具合と並べて結果が出て、見張りは 1 回だけ終わる
+    #[test]
+    fn watch_outcome_is_kept_on_failure_and_stop() {
+        let check = |world: &Rc<RefCell<World>>, e: &AppError| {
+            let json = e.to_json();
+            assert!(json.get("executed").is_some(), "{json}");
+            assert_eq!(json["watch_responding"]["hwnd"], 0x20, "{json}");
+            assert_eq!(json["watch_responding"]["longest_ms"], 412, "{json}");
+            let w = world.borrow();
+            assert_eq!((w.watch_finished, w.watch_dropped), (1, 0), "{json}");
+        };
+        let world = watch_world().shared();
+        let s = script_watch(WATCH_NOTEPAD, CLICK_THEN_GUARDED, "");
+        let (r, _) = exec(&world, &notepad_only(), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        check(&world, &e);
+
+        let world = watch_world().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterPolls(1)));
+        let s = script_watch(
+            WATCH_NOTEPAD,
+            r#"{"type":"click","x":10,"y":10},{"type":"wait","ms":5000}"#,
+            "",
+        );
+        let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        check(&world, &e);
+    }
+
+    /// 見張りを始められなければ、操作に入る前の失敗 (8)。枠は残さずに解き、on_error があっても撮らない
+    #[test]
+    fn watch_start_failure_sends_nothing_and_releases_frame() {
+        let mut w = watch_world();
+        w.watch_err = Some(BackendError::Os("スレッド".into()));
+        let world = w.shared();
+        let s = script_watch(
+            WATCH_NOTEPAD,
+            CLICK,
+            &format!(",\"on_error\":{{\"screenshot\":{ERR_REGION}}}"),
+        );
+        let r = exec_opts(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &s,
+            &lead_opts(5000, false),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::OsError, "{e}");
+        let json = e.to_json();
+        for key in ["executed", "error_shot", "watch_responding"] {
+            assert!(json.get(key).is_none(), "{key}: {json}");
+        }
+        let w = world.borrow();
+        assert!(w.sent.is_empty(), "{:?}", w.sent);
+        assert_eq!(w.capture_calls, 0);
+        assert_eq!((w.shows.len(), w.releases.clone()), (1, vec![0]));
+    }
+
+    /// 見張りを終わらせるのに掛かった時間は `elapsed_ms` に入らない
+    #[test]
+    fn watch_finish_time_is_not_in_elapsed_ms() {
+        let elapsed = |finish_ms: u64| {
+            let mut w = watch_world();
+            w.watch_finish_ms = finish_ms;
+            let world = w.shared();
+            let s = script_watch(WATCH_NOTEPAD, r#"{"type":"wait","ms":300}"#, "");
+            let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+            (r.unwrap().elapsed_ms, world.borrow().now_ms)
+        };
+        let (plain, plain_end) = elapsed(0);
+        let (slow, slow_end) = elapsed(100);
+        assert_eq!(plain, slow);
+        assert_eq!(slow_end, plain_end + 100, "モックの時計は進んでいる");
+    }
+
+    /// ボタンを押したまま止まった操作列でも、離す束 → 見張りの終わり → 枠を解く、の順
+    #[test]
+    fn watch_finishes_after_release_and_before_frame_release() {
+        let mut w = watch_world();
+        w.user_moves.push((1, Point::new(2000, 1500)));
+        let world = w.shared();
+        let s = script_watch(
+            WATCH_NOTEPAD,
+            r#"{"type":"drag","from":{"x":10,"y":10},"to":{"x":200,"y":10},"steps":4,"duration_ms":40}"#,
+            "",
+        );
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        assert_eq!(r.unwrap_err().kind, ErrorKind::Stopped);
+        let w = world.borrow();
+        assert!(
+            matches!(
+                w.sent.last().unwrap()[..],
+                [InputEvent::Button { down: false, .. }]
+            ),
+            "{:?}",
+            w.sent
+        );
+        assert_eq!(w.indicator_calls, vec!["show", "release"]);
+        assert_eq!(
+            w.watch_events.last(),
+            Some(&WatchEvent::Finish {
+                sent: w.sent.len(),
+                indicator_calls: 1,
+                captures: 0,
+            }),
+            "{:?}",
+            w.watch_events
+        );
+    }
+
+    /// on_error の 1 枚があれば、撮ってから見張りを終える。結果には error_shot と並んで出る
+    #[test]
+    fn watch_finishes_after_on_error_shot() {
+        let world = watch_world().shared();
+        let s = script_watch(
+            WATCH_NOTEPAD,
+            CLICK_THEN_GUARDED,
+            &format!(",\"on_error\":{{\"screenshot\":{ERR_NOTEPAD}}}"),
+        );
+        let (r, _) = exec(&world, &notepad_only(), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        let json = e.to_json();
+        assert_eq!(json["error_shot"]["ok"], true, "{json}");
+        assert_eq!(json["watch_responding"]["longest_ms"], 412, "{json}");
+        let w = world.borrow();
+        assert_eq!(w.capture_calls, 1);
+        assert_eq!(
+            w.watch_events.last(),
+            Some(&WatchEvent::Finish {
+                sent: w.sent.len(),
+                indicator_calls: 1,
+                captures: 1,
+            }),
+            "{:?}",
+            w.watch_events
+        );
+    }
+
+    /// 見張りは入力ではない: 待ちだけの操作列に付けても、錠も枠も取らず、枠が見えなければ人のマウスで止まらない (D-233)
+    #[test]
+    fn watch_does_not_take_input_lock_or_frame() {
+        let mut w = watch_world();
+        w.indicator_shown_for = None;
+        w.cursor_moves_after_reads = vec![(2, Point::new(2000, 1500))];
+        let world = w.shared();
+        let s = script_watch(WATCH_NOTEPAD, r#"{"type":"wait","ms":500}"#, "");
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        assert!(r.unwrap().watch_responding.is_some());
+        let w = world.borrow();
+        assert_eq!(w.lock_try_calls, 0);
+        assert!(w.lock_events.is_empty() && w.indicator_calls.is_empty());
+        assert_eq!(w.watch_finished, 1);
     }
 }
