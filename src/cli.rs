@@ -7,7 +7,8 @@ use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use crate::config::{
-    ConfigPaths, DefaultLocator, EnvLookup, FloorSource, Layer, load_layers, resolve_paths,
+    ConfigPaths, DefaultLocator, EnvLookup, FloorSource, Layer, load_layers, process_name_is_empty,
+    resolve_paths,
 };
 use crate::device::{BackendError, Desktop, HiddenWindow, TopWindow, WindowInfo, WindowOwner};
 use crate::elements::{
@@ -35,8 +36,8 @@ use crate::script::{
     DEFAULT_DRAG_STEPS, DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE,
     DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, ElementFilter,
     ErrorShot, InputTarget, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT,
-    MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MIN_STABLE_MS, OnError, Pos, RESIZE_MAX, Region, ResizeArea,
-    SCRIPT_VERSION, Script, Settle, WindowTarget,
+    MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MIN_STABLE_MS, OnError, PROCESS_EMPTY_ISSUE, Pos,
+    RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION, Script, Settle, WindowTarget,
 };
 use crate::validate::{Validation, validate};
 
@@ -1950,6 +1951,10 @@ pub(crate) fn shot(
     max_edge: Option<u32>,
     ctx: &mut Context,
 ) -> Result<Outcome, AppError> {
+    // 空の window は find などと同じく使い方の誤り (D-235)。許可の判定と装置より前
+    if let Some(t) = &window {
+        check_window_name(t)?;
+    }
     policy
         .check_action_kind(ActionKind::Screenshot)
         .map_err(|d| d.into_error(ErrorKind::PolicyDenied))?;
@@ -2145,6 +2150,19 @@ fn require_ui_permission(policy: &Policy) -> Result<(), AppError> {
         })
 }
 
+/// `find`、`tree`、`text`、`shot` の window が、正規化で空になる名前 (`.exe`、フォルダだけなど) なら使い方の誤り (D-235)。
+/// 空の名前は名前を読めない窓に合ってしまう。判定と文は操作列の形の検査と同じもの。CLI と MCP はこの 1 か所を通り、
+/// 許可の判定と装置より前に呼ぶ
+fn check_window_name(target: &WindowTarget) -> Result<(), AppError> {
+    if process_name_is_empty(&target.process) {
+        return Err(AppError::new(
+            ErrorKind::Usage,
+            format!("window が{PROCESS_EMPTY_ISSUE}"),
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_ui_window(
     policy: &Policy,
     desktop: &dyn Desktop,
@@ -2233,6 +2251,7 @@ pub(crate) fn find_cmd(
     if name_exact_is_empty(query.name_exact.as_deref()) {
         return Err(AppError::new(ErrorKind::Usage, "name_exact は空にできない"));
     }
+    check_window_name(target)?;
     // 許可の判定は装置に触れる前に行う
     require_ui_permission(policy)?;
     let desktop = ctx.devices.desktop();
@@ -2272,6 +2291,7 @@ pub(crate) fn tree_cmd(
     all: bool,
     ctx: &mut Context,
 ) -> Result<Outcome, AppError> {
+    check_window_name(target)?;
     // 許可の判定は装置に触れる前に行う
     require_ui_permission(policy)?;
     let desktop = ctx.devices.desktop();
@@ -2322,6 +2342,7 @@ pub(crate) fn text_cmd(
     }
     // 範囲を確かめた後なので usize に収まる
     let max_chars = max_chars as usize;
+    check_window_name(target)?;
     require_ui_permission(policy)?;
     let desktop = ctx.devices.desktop();
     let w = resolve_ui_window(policy, desktop.as_ref(), target, &ctx.host_pids)?;
@@ -4447,6 +4468,52 @@ mod tests {
             (false, false),
         );
         assert_eq!(o.code(), Some(4));
+    }
+
+    /// find / tree / text / shot の `--window` が正規化で空になれば、許可の判定 (4) と装置より前に使い方の誤り (2) で
+    /// 断る (D-235)。フォルダつきの正しい名前は素通りして、許可の判定まで進む
+    #[test]
+    fn window_that_normalizes_to_empty_is_usage_error_before_policy_and_devices() {
+        let dir = unique_temp_dir("cli-empty-window");
+        let png = dir.join("x.png").to_string_lossy().into_owned();
+        let commands = [
+            vec!["find"],
+            vec!["tree"],
+            vec!["text"],
+            vec!["shot", "--out", png.as_str()],
+        ];
+        // 許可の無い設定を先に回す (検査が抜けると、装置の panic でなく道具の名前つきの断言で落ちる)
+        for (body, allowed) in [
+            (
+                "[general]\ninput_enabled = true\ncapture_enabled = false\n",
+                false,
+            ),
+            (ENABLED, true),
+        ] {
+            let floor = floor_file(&dir, body);
+            let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+            for command in &commands {
+                let run = |window: &str| {
+                    let mut args = command.clone();
+                    args.extend(["--window", window]);
+                    match go(&args, &env, "", &mut NoDevices, (false, false)) {
+                        Outcome::Json { code, value, .. } => (code, value),
+                        other => panic!("{args:?}: {other:?}"),
+                    }
+                };
+                for window in ["", ".exe", r"C:\x\"] {
+                    let (code, value) = run(window);
+                    assert_eq!(code, 2, "{command:?} {window:?} allowed={allowed}: {value}");
+                    let m = value["error"]["message"].as_str().unwrap();
+                    assert!(m.contains("window が空"), "{command:?} {window:?}: {m}");
+                    assert!(m.contains("notepad.exe"), "{command:?} {window:?}: {m}");
+                }
+                if !allowed {
+                    let (code, value) = run(r"C:\x\notepad.exe");
+                    assert_eq!(code, 4, "{command:?}: {value}");
+                }
+            }
+        }
     }
 
     /// 全画面の shot (D-049): region を省略すると、capture.full_screen が無い床では 4 で断る

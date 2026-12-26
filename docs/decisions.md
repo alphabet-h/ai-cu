@@ -4242,6 +4242,6 @@
 - 限界:
   - 正規化の後に空白だけが残る名前 (`C:\x\ .exe` は空白 1 字になる) は断らない。空の名前とは違うので名前の読めない窓には解けず、見つからないで終わる
   - 名前の読めない窓を process で名指す手段は無くなる。`deny.processes` の無い設定では、`windows` には今までどおり空の名前で出て、前面にあれば入力も届く (`target` を書かないとき)
-- テスト: `process_name_is_empty_matches_normalization` (src/config.rs)、`shape_issue_refuses_process_that_normalizes_to_empty` (src/script.rs)、`validate_refuses_empty_process_name_before_policy` (src/validate.rs)、`focus_with_name_normalizing_to_empty_is_refused` (src/run.rs。D-145 の `focus_with_name_normalizing_to_empty_misses_unreadable_window_with_deny_list` を書き換えた。D-145 の守りは `named_window_admitted_refuses_unreadable_name_only_with_deny_list` が見る)
+- テスト: `process_name_is_empty_matches_normalization` (src/config.rs)、`shape_issue_refuses_process_that_normalizes_to_empty` (src/script.rs)、`validate_refuses_empty_process_name_before_policy` (src/validate.rs)、`focus_with_name_normalizing_to_empty_is_refused` (src/run.rs。D-145 の `focus_with_name_normalizing_to_empty_misses_unreadable_window_with_deny_list` を書き換えた。D-145 の守りは `named_window_admitted_refuses_unreadable_name_only_with_deny_list` が見る)、`window_that_normalizes_to_empty_is_usage_error_before_policy_and_devices` (src/cli.rs)、`mcp_window_that_normalizes_to_empty_is_refused` (src/mcp.rs)
 - 覆る条件: 細部のかっこの中のとおり。名前の読めない窓を名指したいという要望が来たとき (process ではなく hwnd だけの名指しを考える)
 - 状態: 採用 (2026-12-26。D-145 と D-226 の状態に追記した)
