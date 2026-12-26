@@ -16865,6 +16865,52 @@ mod tests {
         assert_eq!(calls, 3);
     }
 
+    /// `waited[].elapsed_ms` は判定までの時間で、その後の trace の読みと数える読みの時間を含まない (D-195)。
+    /// 読みごとに時間を持たせ、時計は全部の読みの分だけ進んでいることも見る (数える読みが失敗しても同じ)
+    #[test]
+    fn wait_for_elapsed_excludes_trace_and_count_reads() {
+        const WITH_TRACE: &str =
+            r#","element":{"name":"取り込み","type":"button"},"trace":["取り込み"]"#;
+        let run = |extra: &str, read_ms: &[(usize, u64)], fail_at: Option<usize>| {
+            let mut w = wait_world();
+            w.elements = import_buttons();
+            w.ui_element_read_ms = read_ms.to_vec();
+            w.ui_elements_fail_at = fail_at.map(|n| (n, BackendError::Os("読めない".into())));
+            let world = w.shared();
+            let before = world.borrow().now_ms;
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&wait_json(extra, 0)),
+            );
+            let report = r.unwrap_or_else(|e| panic!("{extra}: {e}"));
+            let v = serde_json::to_value(&report).unwrap();
+            let w = world.borrow();
+            (
+                v["waited"][0].clone(),
+                w.now_ms - before,
+                w.ui_element_calls,
+            )
+        };
+        // 判定 40、数える読み 700
+        let (wi, spent, calls) = run(IMPORT_BY_NAME, &[(0, 40), (1, 700)], None);
+        assert_eq!(wi["elapsed_ms"], 40, "数える読みの時間を含まない: {wi}");
+        assert_eq!(wi["matches"], 2, "{wi}");
+        assert_eq!((spent, calls), (740, 2));
+        // 判定 40、trace 90、数える読み 700
+        let (wi, spent, calls) = run(WITH_TRACE, &[(0, 40), (1, 90), (2, 700)], None);
+        assert_eq!(wi["elapsed_ms"], 40, "trace の読みの時間も含まない: {wi}");
+        assert_eq!(wi["trace"][0]["elapsed_ms"], 40, "{wi}");
+        assert_eq!(wi["matches"], 2, "{wi}");
+        assert_eq!((spent, calls), (830, 3));
+        // 数える読みが時間をかけて失敗した
+        let (wi, spent, calls) = run(IMPORT_BY_NAME, &[(0, 40), (1, 700)], Some(1));
+        assert_eq!(wi["elapsed_ms"], 40, "{wi}");
+        assert!(wi.get("matches").is_none(), "{wi}");
+        assert_eq!((spent, calls), (740, 2));
+    }
+
     /// 読めずに飛ばした要素 (`skipped`) があった回は数を言い切らない (D-195): (a) 判定の読みが立てたら、合う要素が
     /// 複数でも数える読みを打たない (b) 数える読みが立てたら出さない
     #[test]
