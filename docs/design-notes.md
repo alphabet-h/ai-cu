@@ -101,7 +101,7 @@
   (via: 2026-12-11 に `cargo test --test fixture_real fixture_real_capture_window_region_judges_only_region -- --ignored --nocapture --test-threads=1 --exact` を打ち、exit 0 と `FIXTURE window_region a=ok left=981,561,200,200 b=exit=7 reason=None right=1300,561,100,100 ... c=exit=12 reason=Some("region_outside_window") outside=1549,561,100,100 window_a=961,541,638,398` を読んだ。対照は作業領域の control_real5.py で、src/run.rs の `occlusion_sample(&rect, region.as_ref())` を `occlusion_sample(&rect, None)` に替えて同じテストを打ち、exit 101 (`a=exit=7`、tests\fixture_real.rs:2606 で panicked)。finally で書き戻した)
 - UI Automation の `CurrentBoundingRectangle` は、Per-Monitor V2 を宣言したプロセスでは物理ピクセルで、`DwmGetWindowAttribute` の枠の矩形と一致した。枠の無いポップアップ (フィクスチャ) の種類は `window` ではなく `pane`
   (via: `cargo test -- --ignored --nocapture --test-threads=1` の `fixture_real_uia_finds_fixture_window_element_in_physical_pixels` が、`FIXTURE uia element name="ai-cu fixture uia ..." type=pane rect=960,540,640,400` を出した。2026-10-09)。
-  `windows` クレート 0.62.2 の `GetCurrentPatternAs` は、パターンを持たない要素 (COM では S_OK と null) では Err を返す (windows-core の `from_abi` が null を `Error::empty()` にする。win32 レビューが生成コードで確認) 前提で `text` を組んでいる (find の状態の読み取り `read_states` (D-089) も同じ前提)。UIA のクライアントの呼び出しは、窓を持たない MTA のスレッドで行う (Microsoft Learn「Understanding Threading Issues」)。D-054
+  `windows` クレート 0.62.2 の `GetCurrentPatternAs` は、パターンを持たない要素 (COM では S_OK と null) では Err を返す (windows-core の `from_abi` が null を `Error::empty()` にする。win32 レビューが生成コードで確認。0.101.0 でも同じで、`from_abi` の置き場が `windows_core::imp` に移っただけ。ソースで確認、2026-12-26) 前提で `text` を組んでいる (find の状態の読み取り `read_states` (D-089) も同じ前提)。UIA のクライアントの呼び出しは、窓を持たない MTA のスレッドで行う (Microsoft Learn「Understanding Threading Issues」)。D-054
   `wait_for` の 1 回の判定 (`find_window` と、名前で絞った `ui_elements` 1 回) は、要素が 1 つのフィクスチャで 8 ms だった。250 ms の間隔 (D-068) に対して十分に軽く、要素の多いウィンドウで `FindAll` が重くなる分は、この数には含まれない。メモ帳の本文の要素では 1 回 89〜176 ms だった (via: 手順 21 の `wait-for notepad.exe --name テキスト` と `--text 一手ずつ --type document` の `waited[0].elapsed_ms`、2026-10-16)。間隔は読み取りの後に固定で 250 ms 待つ作りなので、要素の条件の周期は読み取りの分だけ 250 より長い。要素の条件 (`text` 無し) が「ある」で満たされ、判定の読み (`limit` 1) が打ち切りを立てた回 (合う要素が複数) にだけ、同じ窓に同じ問い合わせの `limit` を 10 にした読みが 1 回足される (`waited[].matches` を数える読み。木の終わりか上限の次の要素まで読むので、判定の読みより長くなりうる。測った時間は次の項)。待っている間の判定と、合う要素が単独の待ち、`text`・`absent`・`foreground`・窓だけの待ちでは読みは増えない (D-195)
   (via: `cargo test -- --ignored --nocapture --test-threads=1` の `fixture_real_wait_for_sees_fixture_window_and_element_and_times_out_on_absence` が `FIXTURE wait_for checks=1 elapsed_ms=14 one_check_ms=8` を出した。2026-10-15)
 - `wait_for` の数える読み (`waited[].matches`。D-195) の長さを、判定の読みと並べて測った。別プロセスの自前の窓に Win32 の BUTTON を N 個置いた木で、表は中央値 (ms)
@@ -236,7 +236,7 @@
 - ratatui 0.30.2、crossterm 0.29.0 (ratatui の再エクスポートを使う)
 - serde 1.0.229、serde_json 1.0.151、toml 1.1.6 (と、コメントを残す編集のための `toml_edit`)
 - png 0.18.1、dirs 7.0.0
-- windows-sys 0.61.2。feature の候補は `Win32_Foundation`、`Win32_Security`、`Win32_System_Threading`、`Win32_UI_Input_KeyboardAndMouse`、`Win32_UI_WindowsAndMessaging`、`Win32_UI_HiDpi`、`Win32_Graphics_Gdi`、`Win32_System_Console`
+- windows-sys 0.61.2 (今は windows-sys 0.101 と windows 0.101。D-236)。feature の候補は `Win32_Foundation`、`Win32_Security`、`Win32_System_Threading`、`Win32_UI_Input_KeyboardAndMouse`、`Win32_UI_WindowsAndMessaging`、`Win32_UI_HiDpi`、`Win32_Graphics_Gdi`、`Win32_System_Console`
 
 ## クレートの足場
 

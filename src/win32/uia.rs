@@ -25,7 +25,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_E_TIMEOUT, UIA_ExpandCollapsePatternId, UIA_NativeWindowHandlePropertyId,
     UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
-use windows::core::HRESULT;
+use windows::core::{BSTR, HRESULT};
 
 use crate::elements::{
     CLIP_ANCESTORS_MAX, ElementQuery, Elements, ReadError, TreeSource, UiElement, UiTree, WalkStep,
@@ -278,7 +278,7 @@ fn focus_bounds() -> Bounds {
 /// 返りうるかは測っていない (推定。`put_ConnectionTimeout` の頁は切れたときの HRESULT を書いていない。win32-reviewer
 /// の指摘) ので、外さずに含める
 fn is_uia_timeout(code: HRESULT) -> bool {
-    code == HRESULT(UIA_E_TIMEOUT as i32) || code == HRESULT::from_win32(ERROR_TIMEOUT.0)
+    code == HRESULT(UIA_E_TIMEOUT as i32) || code == ERROR_TIMEOUT.to_hresult()
 }
 
 /// 要素と木の読みの UIA の呼び出し `what` の Err を振り分ける純関数 (D-110)。UIA の時間切れ (`is_uia_timeout`) は
@@ -807,7 +807,7 @@ impl TreeSource for UiaTreeSource {
     }
 }
 
-/// 子や兄弟の取得 (UIA の呼び出し `what`) の結果を、終わりと失敗と時間切れに分ける (D-084、D-110)。windows 0.62 の
+/// 子や兄弟の取得 (UIA の呼び出し `what`) の結果を、終わりと失敗と時間切れに分ける (D-084、D-110)。windows 0.101 の
 /// 生成コードは、S_OK と null を windows-core の `from_abi` で `Error::empty()` (`code()` が S_OK) にする。それは
 /// 「無い」(`End`)。UIA の時間切れ (`is_uia_timeout`) は `TimedOut` (文は `read_error`)、それ以外の Err は取得の失敗 (`Failed`)
 fn walker_step(
@@ -1176,10 +1176,10 @@ fn describe(el: &IUIAutomationElement) -> Result<UiElement, ReadError> {
     // SAFETY: 上のとおり (画面外か。BOOL を値で返す)。
     let off = attr("CurrentIsOffscreen", unsafe { el.CurrentIsOffscreen() })?;
     Ok(UiElement {
-        name: name.map(|b| b.to_string()).unwrap_or_default(),
+        name: name.map(|b| bstr_text(&b)).unwrap_or_default(),
         control_type: control_type_name(ty.0),
-        automation_id: aid.map(|b| b.to_string()).unwrap_or_default(),
-        class: class.map(|b| b.to_string()).unwrap_or_default(),
+        automation_id: aid.map(|b| bstr_text(&b)).unwrap_or_default(),
+        class: class.map(|b| bstr_text(&b)).unwrap_or_default(),
         rect: rect.and_then(rect_from),
         // 分からなければ安全側 (押しても効かないかもしれない)
         enabled: enabled.is_some_and(|b| b.as_bool()),
@@ -1193,6 +1193,12 @@ fn describe(el: &IUIAutomationElement) -> Result<UiElement, ReadError> {
         expanded: None,
         text: None,
     })
+}
+
+/// BSTR を文字列にする。不正な UTF-16 (片割れのサロゲート) は U+FFFD に置き換え、落ちない (D-236)。
+/// `String::try_from` は不正な UTF-16 が 1 つでもあると Err になり、読めた分まで失うので使わない
+fn bstr_text(b: &BSTR) -> String {
+    b.display().to_string()
 }
 
 fn rect_from(r: RECT) -> Option<Rect> {
@@ -1214,7 +1220,7 @@ fn read_text(el: &IUIAutomationElement) -> Result<Option<String>, ReadError> {
             // SAFETY: r は有効な範囲。-1 は長さの上限なし。
             let s = unsafe { r.GetText(-1) };
             if let Some(s) = attr("GetText", s)? {
-                return Ok(Some(s.to_string()));
+                return Ok(Some(bstr_text(&s)));
             }
         }
     }
@@ -1225,7 +1231,7 @@ fn read_text(el: &IUIAutomationElement) -> Result<Option<String>, ReadError> {
         // SAFETY: vp は有効な ValuePattern。
         let s = unsafe { vp.CurrentValue() };
         if let Some(s) = attr("CurrentValue", s)? {
-            return Ok(Some(s.to_string()));
+            return Ok(Some(bstr_text(&s)));
         }
     }
     Ok(None)
@@ -1239,10 +1245,7 @@ mod tests {
 
     /// UIA の時間切れの 2 つの HRESULT (`is_uia_timeout` が真のもの。D-104、D-110)
     fn timeout_codes() -> [HRESULT; 2] {
-        [
-            HRESULT(UIA_E_TIMEOUT as i32),
-            HRESULT::from_win32(ERROR_TIMEOUT.0),
-        ]
+        [HRESULT(UIA_E_TIMEOUT as i32), ERROR_TIMEOUT.to_hresult()]
     }
 
     fn err(code: HRESULT) -> windows::core::Error {
@@ -1433,11 +1436,25 @@ mod tests {
         assert!(std::ptr::eq(b.inflight, &UIA_READ_INFLIGHT));
     }
 
+    /// 不正な UTF-16 を含む BSTR は、落ちずに読めた分と U+FFFD になる (D-236)
+    #[test]
+    fn bstr_text_replaces_invalid_utf16() {
+        assert_eq!(
+            bstr_text(&BSTR::from_wide(&[0x41, 0xD800, 0x42])),
+            "A\u{FFFD}B"
+        );
+        assert_eq!(bstr_text(&BSTR::from("日本語")), "日本語");
+        assert_eq!(bstr_text(&BSTR::new()), "");
+    }
+
     /// UIA 自身の時間切れの HRESULT だけを時間切れと見る (D-104)
     #[test]
     fn is_uia_timeout_matches_only_uia_timeout() {
         assert!(is_uia_timeout(HRESULT(UIA_E_TIMEOUT as i32)));
-        assert!(is_uia_timeout(HRESULT::from_win32(ERROR_TIMEOUT.0)));
+        assert!(is_uia_timeout(ERROR_TIMEOUT.to_hresult()));
+        // 字面の値でも見る (定数や変換が変わっても、時間切れとみなす値は変えない。D-236)
+        assert!(is_uia_timeout(HRESULT(0x8013_1505_u32 as i32)));
+        assert!(is_uia_timeout(HRESULT(0x8007_05B4_u32 as i32)));
         assert!(!is_uia_timeout(E_FAIL));
         assert!(!is_uia_timeout(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)));
         assert!(!is_uia_timeout(S_OK));
@@ -1473,10 +1490,7 @@ mod tests {
     /// Failed。要素があれば IsPassword の値を返し、時間切れは TimedOut、他の Err と読みの無い形は通す
     #[test]
     fn classify_focus_matches_current_behavior() {
-        let timeouts = [
-            HRESULT(UIA_E_TIMEOUT as i32),
-            HRESULT::from_win32(ERROR_TIMEOUT.0),
-        ];
+        let timeouts = [HRESULT(UIA_E_TIMEOUT as i32), ERROR_TIMEOUT.to_hresult()];
         assert_eq!(
             classify_focus(&raw(Some(S_OK), None), GET_FOCUSED_ELEMENT),
             Ok(None)

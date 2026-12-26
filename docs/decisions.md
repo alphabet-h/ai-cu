@@ -338,7 +338,7 @@
   - 純粋な論理 (操作列、キー、設定、ポリシー、計画、実行、TUI の更新) はすべて trait 越しにモックでテストできる形にする
 - 根拠: clap は `--help` と usage を正しく出せて、サブコマンドの後ろのオプションも扱える。手書きは誤りやすい。toml_edit は toml 1.1 と同じ TOML 1.1 の系列にそろえる
 - 覆る条件: バイナリの大きさや起動時間が問題になったとき (clap を外す)
-- 状態: 採用
+- 状態: 採用 (windows-sys の版は D-236 で 0.101 に上げた)
 
 ### D-028 allow / deny の対象と優先順位 (D-018 の具体化)
 - 日付: 2026-10-07
@@ -737,7 +737,7 @@
 - 覆る条件: `FindAll` で全部なめるのが遅いアプリ (ブラウザなど) が出たとき (`CreatePropertyCondition` に替える)。UIA の矩形が論理ピクセルで返ると分かったとき (換算を足す)。`find` の結果から直接クリックしたい声が出たとき (`click --element NAME` を足す)
 - 追記 (2026-10-09、win32 レビュー): 高は無し。中 1 件「取得の後に消えた要素 (UIA_E_ELEMENTNOTAVAILABLE) 1 つで全体が失敗する」を、ウィンドウ自身以外は飛ばして `skipped` に数える形で直した。低 5 件のうち、`FindAll` の条件を `ControlViewCondition` (レイアウト用の要素を除く) に替える、`enabled` が読めなければ false (安全側)、`CoUninitialize` を Drop のガードで対にする、`hwnd` が 0 なら入口で拒否する、`text` は文字列を持つ最初の要素で読み取りを打ち切る、の 5 つを反映した。残り: UIA の応答待ち (TransactionTimeout、既定 20 秒) を短くするには `CUIAutomation8` で `IUIAutomation2` を作る必要がある (応答の遅いアプリで止まって見えたら足す。覆る条件に加える)。確認済み: `CoInitializeEx` の S_FALSE の対、`GetCurrentPatternAs` の null は windows-core が Err にする、`CurrentBoundingRectangle` は物理座標 (Learn「Understanding Screen Scaling Issues」)、`FindAll` は木の順、スレッド設計、SAFETY の根拠、control type の表 41 件。反映後の再確認も問題なし (Drop の順序、skipped の数え方)。表記の指摘 (null の変換先は `E_POINTER` ではなく windows-core の `Error::empty`) と、ガードを `!Send` にする補強を反映した
 - 追記 (2026-10-09): 利用者の承認で、ガード hook の READ_ONLY に `find` と `text` を足した (D-048 の `guide` と同じ手順: hook のテストに 3 件を足して落ちることを見てから追加)。どちらも UI Automation で読むだけで入力は送らない。要素の名前と文字列は画面上の情報だが、`windows` の題名と同じ扱いにし、開発シェルでは最下層の `uia_allowed` (D-022) が拒否する。これで debug ビルドや `cargo run` からも `find` / `text` の動作を確かめられる (実際の要素はフィクスチャ限定のテストでしか読めない)
-- 状態: 採用 (UIA の門と `capture_enabled` の例外を D-090 で足した。本文と要素の名前の長さの上限を D-102 で足した。待ちの上限を D-104 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12、実行ファイル名が許可の外なら探す前に 4。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。点の下の要素の IsPassword を D-149 で足した)
+- 状態: 採用 (UIA の門と `capture_enabled` の例外を D-090 で足した。本文と要素の名前の長さの上限を D-102 で足した。待ちの上限を D-104 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12、実行ファイル名が許可の外なら探す前に 4。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。点の下の要素の IsPassword を D-149 で足した。`windows` の版は D-236 で 0.101 に上げた)
 - 追記 (2026-10-28、D-089): 絞り込みの判定 `ElementQuery::matches` (名前と種類) は、D-089 で `matches_except_focus` (名前・種類・automation_id) と、それに focused を足した `matches_element` になった。要素の出力には `focused` と、パターンを持つ要素だけ `toggle` / `selected` / `expanded` が増えた
 - 追記 (2026-10-28、D-090): フォーカスの要素の IsPassword の読み取り (`focused_is_password`) は、フィクスチャ専用の装置では hwnd で絞らずに読む例外にした (`GetFocusedElement` は hwnd を取らず、読むのは真偽 1 つ)。開発シェルでは今までどおり断る (門は `focused_password_allowed`)。type / key の前のこの読み取りは入力の判定の一部で画面の情報を返さないので、`capture_enabled` も見ない。`text` と `wait_for` の文字列の条件は IsPassword が真の要素を読まずに飛ばし、要素の出力に `password` が増えた
 - 追記 (2026-11-03、D-101): `regions` (D-028) は座標の規則で、UIA の読み取り (`find`、`tree`、`text`、`wait_for`) には掛けない。読めるのは許可したプロセスの文書全体 (画面外と、deny の領域に重なる部分を含む)。中身を隠したいアプリは `deny.processes` か `deny.classes` に書く。`text` の本文と `find` の `name` には長さの上限が無い (後の課題で `max_chars` を検討)
@@ -4255,3 +4255,27 @@
 - テスト: `process_name_is_empty_matches_normalization` (src/config.rs)、`shape_issue_refuses_process_that_normalizes_to_empty` (src/script.rs)、`validate_refuses_empty_process_name_before_policy` (src/validate.rs)、`focus_with_name_normalizing_to_empty_is_refused` (src/run.rs。D-145 の `focus_with_name_normalizing_to_empty_misses_unreadable_window_with_deny_list` を書き換えた。D-145 の守りは `named_window_admitted_refuses_unreadable_name_only_with_deny_list` が見る)、`window_that_normalizes_to_empty_is_usage_error_before_policy_and_devices` (src/cli.rs)、`mcp_window_that_normalizes_to_empty_is_refused` (src/mcp.rs)
 - 覆る条件: 細部のかっこの中のとおり。名前の読めない窓を名指したいという要望が来たとき (process ではなく hwnd だけの名指しを考える)
 - 状態: 採用 (2026-12-26。D-145 と D-226 の状態に追記した)
+
+### D-236 windows と windows-sys を 0.101 に、toml_edit を 0.25.22 に上げる
+- 日付: 2026-12-26
+- 場面: dependabot の更新 PR が 3 件ある (#119 toml_edit 0.25.22、#120 windows-sys 0.101.0、#121 windows 0.101.0)。windows 0.101 は `BSTR` の `Display` と `HRESULT::from_win32` を外したので、#121 はコードを直さないとビルドが通らない
+- 本人 (利用者) が決めたこと: 3 件を取り込む
+- 選択肢: A 3 件を 1 つのブランチで取り込み、壊れた API だけを同じ意味のものに置き換える / B dependabot の PR を 1 件ずつマージする / C windows だけ見送る
+- 判断: A (◎)。細部は次のとおり (かっこの中は覆る条件)
+  - 挙動は変えない。features も変えない (覆る条件なし)
+  - BSTR の文字列化は `uia::bstr_text` の 1 か所に置き、中は `display().to_string()` にする。0.62 の `Display` と 0.101 の `display()` は、どちらも `decode_utf16` で読み、不正な符号単位を U+FFFD に置く同じ変換。`String::try_from` は不正な UTF-16 が 1 つでもあると Err になり、読めた分を返す今の挙動が変わるので使わない (windows-strings が変換を変えたとき。下のテストが落ちる)
+  - `HRESULT::from_win32(ERROR_TIMEOUT.0)` は `ERROR_TIMEOUT.to_hresult()` にする。式は同じで、置き場が `WIN32_ERROR` に移った。UIA の時間切れとみなす値は 0x80131505 と 0x800705B4 のまま (覆る条件なし)
+  - dependabot の設定 (グループ分け) は変えない (windows と windows-sys の片方だけの PR が続けて CI で落ちたとき)
+- 根拠: B は、3 件とも `Cargo.lock` を触るので衝突の解き直しが挟まり、windows の PR は単独では通らない。C は、版の差が開いて後の更新が大きくなるだけ。両版のソースを読み比べた結果は次のとおり
+  - `windows-sys`: このリポジトリが取り込む名前の定義は、`cfg` の属性と定数の接尾辞 (`4u8` と `4`) を除いて同じ。必要な feature はすべて有効にしてある
+  - `windows`: 使っている UIA のインターフェースの IID と vtable のメソッドの並びは同じ。null を `Error::empty()` にする変換も同じ (置き場が `windows_core::imp::from_abi` に移っただけ)。`HRESULT` の表示の形も同じ
+  - 新しい版の `rust-version` は 1.85 で、このリポジトリの 1.95 より低い
+  - `windows` の `Error` から `std::io::Error` への変換は、Win32 のエラーを解くように変わったが、このリポジトリでは使っていない (`src/` を grep して確かめた)
+- 限界:
+  - 両版の比較はソースの読みで、実機の確かめはフィクスチャ限定の `--ignored` のテストによる
+  - clipboard の FFI は、既定の `--ignored` では走らない (D-157) ので、宣言の比較とレビューの読みだけで見ていて、実機では確かめていない
+  - 他の依存が使う windows-sys 0.61.2 と windows-link 0.2.1 は `Cargo.lock` に並んで残る
+- レビュー: win32-reviewer の指摘は無し (2026-12-26)。`src/` が取り込む windows-sys のモジュールを丸ごと新旧で比べ、差はこのリポジトリが使わない名前 (`Rtl*` の関数の `bool` など) だけだった。BSTR の所有と解放、null の変換、`SetWinEventHook` の宣言も同じ
+- テスト: `bstr_text_replaces_invalid_utf16`、`is_uia_timeout_matches_only_uia_timeout` (字面の値の断言を足した) (src/win32/uia.rs)
+- 覆る条件: 細部のかっこの中のとおり。どれか 1 つに不具合が見つかり、切り離して戻す必要が出たとき
+- 状態: 採用 (2026-12-26。D-027 と D-054 の状態に追記した)
