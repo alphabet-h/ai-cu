@@ -3262,7 +3262,8 @@ impl Executor<'_> {
     /// 上限も同じ定数。待つ間は何も送らず、待ちは `sleep` (停止要因と期限を見る。時間の予算には数えない)。
     /// 解き直しが断るたびに前面を読み直して判定し直し、過渡でなくなる (前面が focus の窓でなくなった、別の枝の
     /// 7 になった) か使い切ったら、最後の失敗を返す。待ったなら message の末尾に待った時間を足す (hint・kind・
-    /// detail・reason は変えない)。前面が読めなければ待たずに返す。D-082 は撮影で「ホストの窓の 7」を待たないが、
+    /// detail・reason は変えない)。待った時間は最初に断られた時刻から数え、判定にかかった時間だけでは待ちに
+    /// 数えない (1 度も待たずに返す失敗には文を足さない)。前面が読めなければ待たずに返す。D-082 は撮影で「ホストの窓の 7」を待たないが、
     /// ここでは点の下の窓の 7 の種類を分けない (前の前面が AI の端末である形がいちばん多い。D-175)
     fn batch_guard_after_focus(
         &mut self,
@@ -3272,13 +3273,15 @@ impl Executor<'_> {
         state: &mut State,
         ctx: &Ctx<'_>,
     ) -> Result<Option<WindowInfo>, AppError> {
-        let start = self.clock.now_ms();
+        // 最初に断られた時刻 (猶予の起点。D-175)
+        let mut refused_since: Option<u64> = None;
         loop {
             let e = match self.batch_guard(target, events, mid_drag, ctx) {
                 Ok(fg) => return Ok(fg),
                 Err(e) => e,
             };
-            let waited = self.clock.now_ms().saturating_sub(start);
+            let now = self.clock.now_ms();
+            let waited = now.saturating_sub(*refused_since.get_or_insert(now));
             let transient = waited < OCCLUDED_GRACE_MS
                 && self
                     .desktop
@@ -10836,6 +10839,88 @@ mod tests {
         let w = world.borrow();
         assert!(w.sent.is_empty(), "{:?}", w.sent);
         assert!(w.now_ms - base >= OCCLUDED_GRACE_MS, "{}", w.now_ms);
+    }
+
+    /// 判定に時間がかかっても、1 度も待たずに返す失敗の message に「待って」と書かない
+    #[test]
+    fn refusal_without_waiting_has_no_waited_note() {
+        let mut no_focus = covered_notepad_world();
+        no_focus.foreground = Some(no_focus.top[0].info.clone());
+        let mut no_window = focus_cover_world();
+        no_window.windows_at.clear();
+        no_window.default_window = None;
+        let both = policy(&format!(
+            "{ENABLED}[allow]\nprocesses=[\"notepad\", \"chrome\"]\n"
+        ));
+        for (why, mut w, p, s, reason) in [
+            (
+                "focus の後の type の target 違い",
+                focus_cover_world(),
+                both,
+                script_to(
+                    r#"{"process":"chrome.exe"}"#,
+                    r#"{"type":"focus","process":"notepad.exe"},{"type":"type","text":"abc"}"#,
+                ),
+                Some(reason::TARGET_MISMATCH),
+            ),
+            (
+                "focus の無いクリック",
+                no_focus,
+                notepad_policy(),
+                script(r#"{"type":"click","x":300,"y":300}"#),
+                None,
+            ),
+            (
+                "点の下に窓が無い",
+                no_window,
+                notepad_policy(),
+                script(FOCUS_CLICK),
+                None,
+            ),
+        ] {
+            w.window_read_ms = 2;
+            let world = w.shared();
+            let (r, _) = exec(&world, &p, &mut StopSet::new(), &s);
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{why}: {e}");
+            assert_eq!(e.reason, reason, "{why}: {e}");
+            assert!(!e.message.contains("ms 待って"), "{why}: {}", e.message);
+            let w = world.borrow();
+            assert!(w.now_ms > 0, "{why}: 時計が進んでいない");
+            assert!(w.sent.is_empty(), "{why}: {:?}", w.sent);
+        }
+    }
+
+    /// 使い切った 7 の文の時間は、最初に断られてから最後に断られるまで (最初の判定の時間を含めない)
+    #[test]
+    fn waited_note_counts_from_first_refusal() {
+        const READ_MS: u64 = 2;
+        let slow = || {
+            let mut w = focus_cover_world();
+            w.window_read_ms = READ_MS;
+            w
+        };
+        let base = after_focus_ms(slow());
+        let world = slow().shared();
+        let (r, _) = exec(
+            &world,
+            &notepad_policy(),
+            &mut StopSet::new(),
+            &script(FOCUS_CLICK),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        // 引くのは、最初に断られるまでの窓の読み (点の下の窓の 1 回) の分
+        let waited = world.borrow().now_ms - base - READ_MS;
+        assert!(waited >= OCCLUDED_GRACE_MS, "{waited}");
+        assert!(
+            e.message.ends_with(&format!(
+                "のため {waited} ms 待って点の下の窓を確かめ直した"
+            )),
+            "{waited}: {}",
+            e.message
+        );
+        assert!(world.borrow().sent.is_empty());
     }
 
     /// focus の無い操作列 (人が前に置いた窓の上をクリック) の 7 は待たない
