@@ -49,6 +49,9 @@ pub struct World {
     pub windows_at_from_ms: Option<u64>,
     /// `windows_at_from_ms` と組の、範囲の終わり (この時刻から重なりが消える。D-082)。None は制限なし
     pub windows_at_until_ms: Option<u64>,
+    /// 窓の読み 1 回にかかる時間 (D-175)。`foreground_window` と `window_at` が呼ばれるたびに `now_ms` をこの分
+    /// だけ進める (失敗を返す読みでも進む)。既定は 0 (時計は進まない)
+    pub window_read_ms: u64,
     pub default_window: Option<WindowInfo>,
     pub self_elevated: bool,
     /// send がこのエラーを返す (送られた記録は残らない)
@@ -401,6 +404,7 @@ impl World {
             windows_at: Vec::new(),
             windows_at_from_ms: None,
             windows_at_until_ms: None,
+            window_read_ms: 0,
             default_window: Some(window("target.exe", "TargetClass")),
             self_elevated: false,
             refuse: None,
@@ -696,6 +700,7 @@ impl Desktop for MockDesktop {
 
     fn foreground_window(&self) -> Result<Option<WindowInfo>, BackendError> {
         let mut w = self.0.borrow_mut();
+        w.now_ms += w.window_read_ms;
         let n = w.foreground_calls;
         w.foreground_calls += 1;
         if w.foreground_after_reads
@@ -720,10 +725,11 @@ impl Desktop for MockDesktop {
     }
 
     fn window_at(&self, p: Point) -> Result<Option<WindowInfo>, BackendError> {
-        let w = self.0.borrow();
-        // 時刻の範囲 [from, until) の外では重なりが無い (D-082)
+        let mut w = self.0.borrow_mut();
+        // 時刻の範囲 [from, until) の外では重なりが無い (D-082)。読みの始まりの時刻で見る
         let active = w.windows_at_from_ms.is_none_or(|from| w.now_ms >= from)
             && w.windows_at_until_ms.is_none_or(|until| w.now_ms < until);
+        w.now_ms += w.window_read_ms;
         Ok(w.windows_at
             .iter()
             .filter(|_| active)
