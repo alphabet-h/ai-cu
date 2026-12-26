@@ -4222,5 +4222,6 @@
   - true は「メッセージを汲んでいる」だけ。裏のスレッドや非同期で保存を続けるアプリも、確認の箱を出しているアプリも true になる。閉じるのを断ったとは言い切れない
   - false は、WM_CLOSE の処理の途中、別の重い処理、固まっている、のどれか。見分けない
 - テスト: `close_left_open_reports_responding`、`close_not_responding_dialog_prefers_not_responding_note`、`close_gone_during_probe_reports_gone`、`close_hidden_during_probe_stays_not_gone`、`close_does_not_probe_when_gone_or_hidden` (src/run.rs)、`responding_from_tells_timeout_from_other_failures` (src/win32/window.rs)
+- 実機テスト: `fixture_real_close_reports_not_responding_while_window_thread_sleeps` (tests/fixture_real.rs)。窓のスレッドを 4 秒眠らせたフィクスチャを `close` し、`responding: false` と `note` が返ることと、眠りが明けた後に閉じることを見る。`fixture_real_close_reports_note_for_dialog_without_cancel` (D-232) では、残る箱が `responding: true`、閉じる箱がキーなしであることも見る
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (2026-12-26。D-062、D-096、D-232 の状態に追記した)
