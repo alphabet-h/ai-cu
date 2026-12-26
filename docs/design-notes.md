@@ -186,7 +186,7 @@
 - ホイールの届く先は OS の設定 `SPI_GETMOUSEWHEELROUTING` で変わる。0 はフォーカスのあるアプリ、1 はデスクトップのアプリならフォーカスのあるアプリ (ストアアプリならポインターの下)、2 はポインターの下のアプリ。`scroll` のガードは座標の下の窓だけを見るので、0 か 1 では判定した窓と届く窓がずれうる。ai-cu はこの設定を読まない。実機では確かめていない。限界は [安全機能](reference/safety.md) のフォアグラウンドガードに書いた (D-212)
   (via: Microsoft Learn の SystemParametersInfoA と SystemParametersInfoW の `SPI_GETMOUSEWHEELROUTING` を読んだ。2 の説明と「Windows 10 からの既定は 2」は SystemParametersInfoA のページだけにあり、SystemParametersInfoW のページは 1 を既定と書いている)
 - 移動を含まないボタンとホイールのイベントは、判定した点ではなく、その時の実際のカーソルの位置に届く。束の頭に絶対座標の移動を足して 1 回の `SendInput` で送れば、間に他の入力が割り込まず、判定した点に届く。ただし、束ごとに戻すだけだと、人のマウスの見張りが見るずれも束の間隔 (`scroll` は 20 ms) ごとに 0 に戻り、ゆっくり動かし続ける人では止まらなくなる。戻す前のずれを向きつきで足し込み、「読んだカーソル + 足し込み」で距離を測る (D-240)
-  (via: Microsoft Learn の `SendInput` の Remarks「not interspersed with other keyboard or mouse input events」。見張りの側は `src/run.rs` のモックのテスト `anchor_nudges_add_up_to_user_mouse_stop`。実機では確かめていない)
+  (via: Microsoft Learn の `SendInput` の Remarks「not interspersed with other keyboard or mouse input events」。見張りの側は `src/run.rs` のモックのテスト `anchor_nudges_add_up_to_user_mouse_stop`。実機では `fixture_real_click_hold_release_returns_to_guarded_point` と `fixture_real_scroll_stops_on_slow_mouse_drift` が通り、戻しをやめた版では離しが 30 px ずれて届き、足し込みをやめた版では止まらずに最後まで送った)
 
 ## 実装して分かったこと (2026-10-07)
 
