@@ -29,7 +29,8 @@ use crate::plan::Step;
 use crate::policy::Policy;
 use crate::response_watch::MAX_GAPS;
 use crate::run::{
-    ImageWriter, backend_error, check_ui_window, input_desktop_error, resolve_capture_window,
+    ImageWriter, MAX_RETRY_FOR_MS, backend_error, check_ui_window, foreground_wait_round,
+    input_desktop_error, resolve_capture_window,
 };
 pub use crate::runner::{DeviceFactory, RealDevices};
 use crate::runner::{RunOptions, read_script_file, require_dpi};
@@ -477,7 +478,7 @@ pub enum Command {
         /// 無くなるまで待つ
         #[arg(long)]
         absent: bool,
-        /// 対象の窓が前面になるまで待つ (--absent なら前面でなくなるまで)。--name / --name-exact / --type / --text と一緒に使えない。待つ間は人のマウスで止めない
+        /// 対象の窓が前面になるまで待つ (--absent なら前面でなくなるまで)。--name / --name-exact / --type / --text と一緒に使えない。待つ間は人のマウスで止めない。長く待つなら --retry-for-ms
         #[arg(long)]
         foreground: bool,
         /// --foreground と一緒に使う。ai-cu を起動した側の端末が前面でも満たす (結果の waited[].front が target / host)
@@ -494,6 +495,11 @@ pub enum Command {
         /// 待つ上限 (--observe なら記録する長さ。ミリ秒。既定 10000、最大 600000。ただし待ちの合計は limits.max_duration_ms − 1000 までで、既定の設定では 599000)。0 は 1 回だけ確かめる。超えたら終了コード 15
         #[arg(long, value_name = "MS")]
         timeout_ms: Option<u64>,
+        /// --foreground の待ちを、時間切れになっても合計この長さまで ai-cu の中で待ち直す (ミリ秒。最大 86400000 = 24 時間)。
+        /// 人がいつ戻るか分からないときに、シェルの裏で回す。1 回分の長さは設定から決まるので --timeout-ms は書かない。
+        /// 区切りの時点で対象の窓が無いか最小化なら、待ち直さず 15 (unmet は window)。--trace / --observe / --shot と一緒に使えない
+        #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u64).range(1..=MAX_RETRY_FOR_MS), requires = "foreground", conflicts_with_all = ["timeout_ms", "trace", "observe", "shot"])]
+        retry_for_ms: Option<u64>,
         #[command(flatten)]
         step: StepOpts,
     },
@@ -1514,8 +1520,13 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
         // 一手ずつの操作 (D-052): 1 操作の操作列に組み立てて、run と同じ経路を通す
         Some(cmd) => with_policy(&paths, |policy| {
             let dry_run = step_opts(&cmd).is_some_and(|o| o.dry_run);
+            // 前面の待ちを打ち直す合計の長さは、操作列の外で運ぶ (操作列の書式には無い。D-248)
+            let retry_for_ms = match &cmd {
+                Command::WaitFor { retry_for_ms, .. } => *retry_for_ms,
+                _ => None,
+            };
             let s = step_script(&cmd, ctx.stdin)?;
-            run_script(&s, dry_run, policy, ctx)
+            run_script_retrying(&s, dry_run, retry_for_ms, policy, ctx)
         }),
     }
 }
@@ -1527,14 +1538,31 @@ pub(crate) fn run_script(
     policy: &Policy,
     ctx: &mut Context,
 ) -> Result<Outcome, AppError> {
+    run_script_retrying(s, dry_run, None, policy, ctx)
+}
+
+/// `run_script` の本体。`retry_for_ms` は前面の待ちを打ち直す合計の長さで、CLI の `wait-for --retry-for-ms` だけが
+/// Some を渡す (D-248)。Some なら `s` を 1 回目の分の操作列に替え、ドライランと実行の前の検証はそれを見る
+fn run_script_retrying(
+    s: &Script,
+    dry_run: bool,
+    retry_for_ms: Option<u64>,
+    policy: &Policy,
+    ctx: &mut Context,
+) -> Result<Outcome, AppError> {
+    let round = retry_for_ms
+        .map(|total_ms| foreground_wait_round(s, policy, total_ms))
+        .transpose()?;
+    let s = round.as_ref().unwrap_or(s);
     if dry_run {
         // ドライランは装置を作らない。画面の大きさだけ読み取り、範囲を実行の前と同じに見る (D-058)
         let screen = screen_for_check(ctx);
-        return Ok(validation_outcome(
-            &validate(s, policy, screen),
-            screen,
-            true,
-        ));
+        let mut out = validation_outcome(&validate(s, policy, screen), screen, true);
+        // 計画は 1 回分なので、合計の長さも出す (無ければキーごと出さない。D-248)
+        if let (Some(total_ms), Outcome::Json { value, .. }) = (retry_for_ms, &mut out) {
+            value["retry_for_ms"] = json!(total_ms);
+        }
+        return Ok(out);
     }
     require_dpi(&ctx.dpi)?;
     // 実行の前の検証は、画面の大きさ (読み取りだけ) を使って、実行器と同じ判定にする
@@ -1544,7 +1572,7 @@ pub(crate) fn run_script(
     if !v.ok() {
         return Ok(validation_outcome(&v, screen, false));
     }
-    run_real(s, policy, desktop, ctx)
+    run_real(s, retry_for_ms, policy, desktop, ctx)
 }
 
 pub(crate) fn with_policy(
@@ -1634,6 +1662,7 @@ fn validation_outcome(v: &Validation, screen: Option<Rect>, dry_run: bool) -> Ou
 
 fn run_real(
     script: &Script,
+    retry_for_ms: Option<u64>,
     policy: &Policy,
     desktop: Box<dyn Desktop>,
     ctx: &mut Context,
@@ -1659,6 +1688,7 @@ fn run_real(
             skip_lead: false,
             // MCP の常駐は自分の入力の時刻を呼び出しをまたいで持ち越す。CLI は None (D-186)
             session: ctx.session.as_deref_mut(),
+            retry_for_ms,
         },
         ctx.env,
         ctx.devices,
@@ -2580,30 +2610,84 @@ mod tests {
         );
     }
 
-    /// 全文の wait_for の foreground の行は、MCP の呼び出しの制限時間を越えて人を待つ書き方 (シェルから CLI の
-    /// wait-for を裏で回す) を、既定の設定で通る最大の待ち (上限と max_duration_ms から余裕を引いた値の小さい方)、
-    /// 重ねた設定の渡し方、15 の読み方つきで書く。MCP の前面の待ちの 15 の hint がこの行を指す。要点版には
-    /// 入れない (D-190。文の字を書き換えたら、ここもそろえる)
+    /// 全文の wait_for の foreground の行は、人がいつ戻るか分からないとき (MCP の呼び出しの制限時間を越えて待つときも)
+    /// の書き方 (シェルから CLI の wait-for を、合計の長さまで待ち直す `--retry-for-ms` つきで裏で回す) を、重ねた設定の
+    /// 渡し方と 15 の読み方つきで書く。CLI と MCP の前面の待ちの 15 の hint がこの行を指す。手引きと CLI の hint の
+    /// コマンドは、`<…>` に値を入れれば CLI が受け付ける形で、手引きの長さは 1 回の待ちより長く上限以下。
+    /// 要点版には入れない (D-190、D-248。文の字を書き換えたら、ここもそろえる)
     #[test]
     fn guide_full_says_how_to_wait_foreground_beyond_call_limit() {
-        let n = crate::script::MAX_SINGLE_WAIT_MS.min(
-            crate::config::Limits::default().max_duration_ms - crate::validate::DEADLINE_MARGIN_MS,
-        );
         let line = GUIDE
             .lines()
             .find(|l| l.contains("`foreground: true`") && l.contains("前面になるまで待つ"))
             .expect("wait_for の foreground の行がある");
+        // バッククォートの中の、`ai-cu <head>` で始まるコマンドを、`<…>` に値を入れて読む
+        let command = |text: &str, head: &str, values: &[(&str, &str)]| {
+            let written = text
+                .split('`')
+                .find(|s| s.starts_with(head))
+                .unwrap_or_else(|| panic!("{head}: {text}"));
+            let filled = values.iter().fold(written.to_string(), |s, (name, value)| {
+                assert!(s.contains(name), "{name}: {s}");
+                s.replace(name, value)
+            });
+            Cli::try_parse_from(filled.split_whitespace())
+                .unwrap_or_else(|e| panic!("{filled}: {e}"))
+                .command
+        };
+        let retry_for = |cmd: Option<Command>| match cmd {
+            Some(Command::WaitFor {
+                foreground: true,
+                timeout_ms: None,
+                retry_for_ms: Some(ms),
+                ..
+            }) => ms,
+            other => panic!("{other:?}"),
+        };
+        let total_ms = retry_for(command(
+            line,
+            "ai-cu wait-for ",
+            &[("<exe>", "notepad.exe"), ("<n>", "48")],
+        ));
+        assert!(
+            (crate::script::MAX_SINGLE_WAIT_MS + 1..=MAX_RETRY_FOR_MS).contains(&total_ms),
+            "{total_ms}"
+        );
         for needle in [
-            format!("--foreground --timeout-ms {n}`"),
-            "裏で回す".to_string(),
+            format!("--foreground --retry-for-ms {total_ms}` で裏で回す"),
+            format!(
+                "例は {} 時間。最大 {} 時間",
+                total_ms / 3_600_000,
+                MAX_RETRY_FOR_MS / 3_600_000
+            ),
             "`AI_CU_CONFIG`".to_string(),
             "`paths.cli_overlay`".to_string(),
-            "`unmet` が `foreground` なら打ち直し".to_string(),
+            "`unmet` が `foreground` なら長さを使い切った".to_string(),
+            "打ち直し".to_string(),
             "最小化".to_string(),
         ] {
             assert!(line.contains(&needle), "{needle}: {line}");
         }
-        assert!(!guide_summary().contains(&format!("--timeout-ms {n}")));
+        assert!(!GUIDE.contains("--timeout-ms 599000"));
+        assert!(!guide_summary().contains("--retry-for-ms"));
+
+        let hint = crate::hint::FOREGROUND_WAIT_HINT;
+        let hinted = retry_for(command(
+            hint,
+            "ai-cu wait-for ",
+            &[("<process>", "notepad.exe"), ("<合計のミリ秒>", "7200000")],
+        ));
+        assert_eq!(hinted, 7_200_000);
+        match command(hint, "ai-cu guide ", &[]) {
+            Some(Command::Guide {
+                section: Some(name),
+                ..
+            }) => {
+                let body = guide_section(&name).expect("読める節");
+                assert!(body.contains(line), "{name}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// 全文の wait_for の foreground の行は、起動した側の端末が前面でも満たす `or_host: true` と、
@@ -6676,6 +6760,191 @@ mod tests {
             .unwrap()
             .to_string();
         check("--timeout-ms", &help);
+    }
+
+    /// `wait-for --retry-for-ms` は --foreground が要り、--timeout-ms / --trace / --observe / --shot とは組めず、
+    /// 範囲は 1 以上 24 時間以下 (どれも 2)。組めない組の文は、2 つのオプションの名前を言う。
+    /// --absent、--or-host、--hwnd とは組める (D-248)
+    #[test]
+    fn cli_retry_for_ms_needs_foreground_and_excludes_others() {
+        use clap::error::ErrorKind as Clap;
+        let args = |extra: &[&'static str]| {
+            let mut a = vec!["wait-for", "notepad.exe"];
+            a.extend_from_slice(extra);
+            a
+        };
+        let kind = |a: &[&str]| {
+            Cli::try_parse_from(std::iter::once("ai-cu").chain(a.iter().copied()))
+                .map(|_| ())
+                .map_err(|e| e.kind())
+        };
+        for (extra, want) in [
+            (
+                &["--retry-for-ms", "5000"][..],
+                Clap::MissingRequiredArgument,
+            ),
+            (
+                &["--foreground", "--retry-for-ms", "0"],
+                Clap::ValueValidation,
+            ),
+            (
+                &["--foreground", "--retry-for-ms", "86400001"],
+                Clap::ValueValidation,
+            ),
+        ] {
+            let a = args(extra);
+            assert_eq!(kind(&a), Err(want), "{a:?}");
+            assert_eq!(usage_error_for(&a).kind.exit_code(), 2, "{a:?}");
+        }
+        for (other, name) in [
+            (&["--timeout-ms", "5000"][..], "--timeout-ms"),
+            (&["--trace", "a"], "--trace"),
+            (&["--trace", "a", "--observe"], "--trace"),
+            (&["--observe"], "--observe"),
+            (&["--shot", "a.png"], "--shot"),
+        ] {
+            let mut a = args(&["--foreground", "--retry-for-ms", "5000"]);
+            a.extend_from_slice(other);
+            assert_eq!(kind(&a), Err(Clap::ArgumentConflict), "{a:?}");
+            let e = usage_error_for(&a);
+            assert_eq!(e.kind.exit_code(), 2, "{a:?}");
+            for n in [name, "--retry-for-ms"] {
+                assert!(e.message.contains(n), "{n}: {}", e.message);
+            }
+        }
+        for extra in [
+            &["--retry-for-ms", "1"][..],
+            &["--retry-for-ms", "86400000"],
+            &["--retry-for-ms", "5000", "--absent"],
+            &["--retry-for-ms", "5000", "--or-host"],
+            &["--retry-for-ms", "5000", "--hwnd", "48"],
+        ] {
+            let mut a = args(&["--foreground"]);
+            a.extend_from_slice(extra);
+            assert_eq!(kind(&a), Ok(()), "{a:?}");
+        }
+    }
+
+    /// `--retry-for-ms` の dry-run は、1 回分の計画 (既定の設定では 599000) と合計の長さを出す。付けなければ
+    /// `retry_for_ms` のキーは無い。設定の上限が小さくて 1 回分が確かめる間隔より短いなら 4 (D-248)
+    #[test]
+    fn cli_retry_for_ms_dry_run_shows_one_round_and_total() {
+        let dry = |name: &str, body: &str, extra: &[&'static str]| {
+            let env = pixel_env(name, body);
+            let mut args = vec!["wait-for", "notepad.exe", "--foreground", "--dry-run"];
+            args.extend_from_slice(extra);
+            match go(&args, &env, "", &mut NoDevices, (false, false)) {
+                Outcome::Json { code, value, .. } => (code, value),
+                other => panic!("{other:?}"),
+            }
+        };
+        let retry = ["--retry-for-ms", "7200000"];
+        let (code, value) = dry("cli-retry-dry", ENABLED, &retry);
+        assert_eq!(code, 0, "{value}");
+        assert_eq!(value["dry_run"], true, "{value}");
+        assert_eq!(value["retry_for_ms"], 7_200_000, "{value}");
+        let step = &value["plan"][0]["steps"][0];
+        assert_eq!(step["foreground"], true, "{value}");
+        assert_eq!(step["timeout_ms"], 599_000, "{value}");
+
+        let (code, value) = dry("cli-retry-dry-none", ENABLED, &[]);
+        assert_eq!(code, 0, "{value}");
+        assert!(value.get("retry_for_ms").is_none(), "{value}");
+
+        let small = format!("{ENABLED}[limits]\nmax_duration_ms = 1100\n");
+        let (code, value) = dry("cli-retry-dry-small", &small, &retry);
+        assert_eq!(code, 4, "{value}");
+        assert_eq!(value["error"]["rule"], "limits.max_duration_ms", "{value}");
+    }
+
+    /// `--retry-for-ms` は dispatch から実行器の打ち直しまで届く (D-248): 1 回分 300 ms の設定で、1 回分を越えて
+    /// 合計まで待ち、後の回で前面になれば 0。実の時計なので、回数でなく長さの下限を見る (D-085)
+    #[test]
+    fn cli_retry_for_ms_runs_rounds_through_dispatch() {
+        let dir = unique_temp_dir("cli-retry-dispatch");
+        let floor = floor_file(
+            &dir,
+            &format!("{ENABLED}[limits]\nmax_duration_ms = 1300\n"),
+        );
+        let np = top(0x20, "Notepad.exe", Rect::new(100, 50, 640, 480));
+        let chrome = top(0x30, "chrome.exe", Rect::new(0, 0, 500, 400));
+        let run = |total_ms: &str, front_after_reads: Option<usize>| {
+            let mut w = World::new();
+            w.top = vec![chrome.clone(), np.clone()];
+            w.foreground = Some(chrome.info.clone());
+            w.foreground_after_reads = front_after_reads.map(|n| (n, Some(np.info.clone())));
+            let world = w.shared();
+            let args = [
+                "wait-for",
+                "notepad.exe",
+                "--foreground",
+                "--retry-for-ms",
+                total_ms,
+            ];
+            let mut input: &[u8] = b"";
+            let mut ctx = Context {
+                env: &MapEnv::default(),
+                locator: &crate::config::FixedLocator(PathBuf::from(&floor)),
+                stdin: &mut input,
+                stdin_tty: false,
+                stdout_tty: false,
+                devices: &mut MockDevices(world.clone()),
+                images: &mut MemoryImages::default(),
+                dpi: Ok(()),
+                host_pids: vec![],
+                surface: Surface::Cli,
+                stops: vec![],
+                session: None,
+            };
+            let out = dispatch(parse(&args), &mut ctx);
+            assert!(world.borrow().sent.is_empty(), "何も送らない");
+            match out {
+                Outcome::Json { code, value, .. } => (code, value),
+                other => panic!("{other:?}"),
+            }
+        };
+
+        let (code, value) = run("700", None);
+        assert_eq!(code, 15, "{value}");
+        let d = &value["error"]["detail"];
+        assert_eq!(d["unmet"], "foreground", "{value}");
+        assert!(
+            d["timeout_ms"].as_u64().is_some_and(|ms| ms >= 700),
+            "{value}"
+        );
+
+        // 5 回目の読みで前面になる。1 回分の確かめは多くて 3 回なので、必ず後の回
+        let (code, value) = run("60000", Some(4));
+        assert_eq!(code, 0, "{value}");
+        let waited = &value["waited"][0];
+        assert_eq!(waited["window"]["hwnd"], 0x20, "{value}");
+        assert!(
+            waited["elapsed_ms"].as_u64().is_some_and(|ms| ms >= 300),
+            "{value}"
+        );
+    }
+
+    /// `--retry-for-ms` の help の上限は定数と合い、--foreground の help がこのオプションを案内する。
+    /// 操作列の書式 (`schema()`) には出さない (D-248)
+    #[test]
+    fn cli_retry_for_ms_help_matches_limit() {
+        let cmd = Cli::command();
+        let wf = cmd.find_subcommand("wait-for").unwrap();
+        let help = |id: &str| {
+            wf.get_arguments()
+                .find(|a| a.get_id() == id)
+                .and_then(|a| a.get_help())
+                .unwrap()
+                .to_string()
+        };
+        let retry = help("retry_for_ms");
+        let max = format!(
+            "最大 {MAX_RETRY_FOR_MS} = {} 時間",
+            MAX_RETRY_FOR_MS / 3_600_000
+        );
+        assert!(retry.contains(&max), "{max}: {retry}");
+        assert!(help("foreground").contains("--retry-for-ms"));
+        assert!(!schema().to_string().contains("retry_for"));
     }
 
     /// `wait-for --name-exact` は Action の element.name_exact に写る (対象は位置引数の PROCESS)。--name-exact だけでも

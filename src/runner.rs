@@ -166,6 +166,9 @@ pub struct RunOptions<'a> {
     /// 実行をまたいで自分の入力の時刻を持ち越すセッション (D-186)。MCP の常駐だけが Some を渡す。
     /// CLI と TUI は None (実行ごとに 0 から数える時計で、持ち越さない)
     pub session: Option<&'a mut InputSession>,
+    /// 前面の待ちだけの操作列を、合計この長さ (ミリ秒) まで打ち直す (`Executor::execute_foreground_wait`。D-248)。
+    /// CLI の `wait-for --retry-for-ms` だけが Some を渡す
+    pub retry_for_ms: Option<u64>,
 }
 
 impl RunOptions<'_> {
@@ -178,6 +181,7 @@ impl RunOptions<'_> {
             linger_ms: 0,
             skip_lead: false,
             session: None,
+            retry_for_ms: None,
         }
     }
 }
@@ -214,6 +218,7 @@ impl Default for InputSession {
 
 /// 画面つきで検証し、通ったときだけ入力の装置を作り (開発シェルならここで拒否される)、停止要因を束ねて、
 /// 実行器で走らせる (実行器は冒頭でもう一度検証する)。許可の無い設定では、入力の装置を作らない。
+/// `opts.retry_for_ms` があれば、前面の待ちを合計の長さまで打ち直す (D-248)
 pub fn execute(
     script: &Script,
     policy: &Policy,
@@ -243,7 +248,7 @@ pub fn execute(
     for s in opts.extra_stops {
         stops.push(s);
     }
-    Executor {
+    let mut executor = Executor {
         policy,
         sink: sink.as_mut(),
         desktop,
@@ -253,17 +258,18 @@ pub fn execute(
         indicator: indicator.as_mut(),
         input_lock: input_lock.as_mut(),
         carry,
+    };
+    let exec = ExecOptions {
+        self_window: opts.self_window,
+        host_pids: opts.host_pids,
+        surface: opts.surface,
+        linger_ms: opts.linger_ms,
+        skip_lead: opts.skip_lead,
+    };
+    match opts.retry_for_ms {
+        Some(total_ms) => executor.execute_foreground_wait(script, &exec, total_ms),
+        None => executor.execute_on(script, &exec),
     }
-    .execute_on(
-        script,
-        &ExecOptions {
-            self_window: opts.self_window,
-            host_pids: opts.host_pids,
-            surface: opts.surface,
-            linger_ms: opts.linger_ms,
-            skip_lead: opts.skip_lead,
-        },
-    )
 }
 
 /// 最初のバッチの届く先 (確認の画面で、前面の注意を出し分ける)。
@@ -471,6 +477,8 @@ impl ScriptRunner for RealRunner<'_> {
                 skip_lead: true,
                 // TUI は人が操作する道具で、自分の入力の時刻を持ち越さない (D-186)
                 session: None,
+                // 打ち直しは CLI の wait-for だけの口 (D-248)
+                retry_for_ms: None,
             },
             self.env,
             self.devices,
@@ -752,6 +760,12 @@ mod tests {
     #[test]
     fn run_options_none_has_no_session() {
         assert!(RunOptions::none().session.is_none());
+    }
+
+    /// 前面の待ちの打ち直しは、頼まれたときだけ (D-248)
+    #[test]
+    fn run_options_none_has_no_retry() {
+        assert_eq!(RunOptions::none().retry_for_ms, None);
     }
 
     /// TUI からの実行は枠を出すが予告の間を省く (カウントダウン D-043 がある)。枠の見え方を読まず、音も鳴らさず、

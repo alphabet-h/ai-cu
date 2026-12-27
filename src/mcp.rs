@@ -5654,8 +5654,8 @@ mod tests {
         assert_eq!(v["ok"], true, "{v}");
         assert_eq!(v["waited"][0]["window"]["hwnd"], 0x20, "{v}");
         assert!(v["waited"][0].get("element").is_none(), "{v}");
-        // 前面が別の窓: 15 で unmet は foreground、hint は待ち直しの文の MCP の形 (CLI の文の後ろに、呼び出しの
-        // 制限時間を越えて待つ道を足す。D-190)
+        // 前面が別の窓: 15 で unmet は foreground、hint は待ち直しの文の MCP の形 (CLI の文と同じ始まりの後ろに、
+        // 呼び出しの制限時間を越えて待つ道を足す。CLI は別の 1 文を足す。D-190、D-248)
         world.borrow_mut().foreground = Some(crate::testing::window("other.exe", "OtherClass"));
         let r = reply(
             &mut s,

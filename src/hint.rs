@@ -1,6 +1,7 @@
 //! 失敗のとき (と `windows` の空の結果。D-074) の次の手 (hint) を、呼ばれ方 (CLI か MCP か) に合わせて選ぶ (D-056)。
 //!
-//! 既存の CLI の文 (`run` の `*_HINT` 定数と `ErrorKind::hint`) は一字一句変えない。MCP の文は道具の名前で書き、
+//! 既存の CLI の文 (`run` の `*_HINT` 定数と `ErrorKind::hint`) は一字一句変えない。変えた例外は docs/decisions.md にある
+//! (最小化の次の手は D-182、前面の待ちの時間切れは D-248 など)。MCP の文は道具の名前で書き、
 //! CLI の書き方 (`ai-cu ...`、`--shot`) を出さない。抜けを検査できるよう、文字列の対応表ではなく enum の総当たりで選ぶ。
 
 use crate::error::ErrorKind;
@@ -141,8 +142,8 @@ pub enum Hint {
     ClipboardBusy,
     /// clipboard: 空にした後に置けず、空にして閉じた (8、partial。D-157)。人の元の中身は失われた。CLI と MCP で同じ文
     ClipboardEmptied,
-    /// wait_for の foreground: 時間切れ (15。D-167)。人に前面にしてもらう待ちの待ち直しを許す。CLI の文は D-167 のまま
-    /// で、MCP は呼び出しの制限時間を越えて待つ道 (guide の節 wait_for) を後ろに足す (D-190)
+    /// wait_for の foreground: 時間切れ (15。D-167)。人に前面にしてもらう待ちの待ち直しを許す。同じ始まりの後ろに、
+    /// 長く待つ道を面ごとに 1 文足す: MCP は guide の節 wait_for (D-190)、CLI は `--retry-for-ms` (D-248)
     ForegroundWait,
     /// 撮影の window と一緒の region が窓の矩形に収まらない (12、`reason: region_outside_window`。D-178)。
     /// CLI と MCP で同じ文
@@ -314,13 +315,14 @@ const MCP_RESTORE_FRONT_ELSEWHERE_HINT: &str = "窓は戻していない。前�
 /// D-178)。道具やサブコマンドの名前の書き方を含まない文なので、CLI と MCP で同じ
 pub const REGION_OUTSIDE_WINDOW_HINT: &str = "何も撮っていない。region は画面の座標で、対象の窓の中に収まる必要がある (窓が動いたか大きさが変わった)。今の窓の矩形 (error.detail.window.rect) の中に region を作り直す (要素の位置は find で取り直す)";
 
-/// wait_for の foreground の時間切れ (15。D-167)。CLI の文 (MCP は `MCP_FOREGROUND_WAIT_HINT` が後ろに 1 文足す。
-/// D-190)。人の操作の待ちだけ、同じ条件での待ち直しを許す
-pub const FOREGROUND_WAIT_HINT: &str = "対象の窓が時間内に前面にならなかった (absent なら前面のままだった)。何も送っていない。人に対象の窓を前面にしてもらうのを待っているなら、同じ条件で待ち直してよい (人の操作の待ちは「同じ条件で繰り返し待たない」の例外)。待ち直す前に、人に頼んだかと、windows の foreground で今の前面を確かめる (対象が開いたダイアログが前面なら、windows ではダイアログが foreground になるが、この待ちは前面と数える)。前面にしようとして click、Alt+Tab、他のツールを使わない";
-/// wait_for の foreground の時間切れ (15。MCP。D-190)。`FOREGROUND_WAIT_HINT` の全文 (`concat!` は const を参照
-/// できないので写して書き、始まりが同じことをテストで確かめる) の後ろに、呼び出しの制限時間を越えて待つ道を足す。
-/// コマンドの書き方は出さず、guide の節 wait_for を指す (D-056、D-247)。absent の時間切れと run の wait_for にも付くので、
-/// 「前面になるのを待っているなら」の条件と「この待ちだけを」の言い方にする (済んだ操作を打ち直させない)
+/// wait_for の foreground の時間切れ (15。CLI。D-167)。人の操作の待ちだけ、同じ条件での待ち直しを許す。
+/// `MCP_FOREGROUND_WAIT_HINT` と同じ始まり (D-167 の文) の後ろに、`--retry-for-ms` で裏で待つ 1 文を足す (D-248。
+/// 既存の CLI の文を変えない決まりの例外で、利用者の決定)。absent の時間切れと `run` の wait_for、TUI の結果の画面にも
+/// 付くので、「前面になるのを待っていて」の条件と「この待ちだけを」の言い方にする (済んだ操作を打ち直させない)
+pub const FOREGROUND_WAIT_HINT: &str = "対象の窓が時間内に前面にならなかった (absent なら前面のままだった)。何も送っていない。人に対象の窓を前面にしてもらうのを待っているなら、同じ条件で待ち直してよい (人の操作の待ちは「同じ条件で繰り返し待たない」の例外)。待ち直す前に、人に頼んだかと、windows の foreground で今の前面を確かめる (対象が開いたダイアログが前面なら、windows ではダイアログが foreground になるが、この待ちは前面と数える)。前面にしようとして click、Alt+Tab、他のツールを使わない。前面になるのを待っていて、人がいつ戻るか分からないなら、この待ちだけを `ai-cu wait-for <process> --foreground --retry-for-ms <合計のミリ秒>` に替えて、シェルの裏で待つ (時間切れのたびに打ち直す輪は書かない。書き方は `ai-cu guide --section wait_for`)";
+/// wait_for の foreground の時間切れ (15。MCP。D-190)。`FOREGROUND_WAIT_HINT` と同じ始まり (`concat!` は const を参照
+/// できないので写して書き、同じことをテストで確かめる) の後ろに、呼び出しの制限時間を越えて待つ道を足す。
+/// コマンドの書き方は出さず、guide の節 wait_for を指す (D-056、D-247)。条件と「この待ちだけを」の言い方は CLI の文と同じ
 const MCP_FOREGROUND_WAIT_HINT: &str = "対象の窓が時間内に前面にならなかった (absent なら前面のままだった)。何も送っていない。人に対象の窓を前面にしてもらうのを待っているなら、同じ条件で待ち直してよい (人の操作の待ちは「同じ条件で繰り返し待たない」の例外)。待ち直す前に、人に頼んだかと、windows の foreground で今の前面を確かめる (対象が開いたダイアログが前面なら、windows ではダイアログが foreground になるが、この待ちは前面と数える)。前面にしようとして click、Alt+Tab、他のツールを使わない。前面になるのを待っていて、人がいつ戻るか分からず呼び出しの制限時間を越えて待つなら、この待ちだけを、guide の section: \"wait_for\" の foreground の項にある、シェルから裏で待つ書き方に替える (windows の出力を読み続ける輪は書かない)";
 /// clipboard: 人が操作中 (CLI。D-157)。D-172 の前の close の言い方にそろえた (clipboard は同じ操作列の自分の入力も
 /// 人の操作に数えるまま。D-172 の範囲の外)
@@ -584,7 +586,7 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         // 道具やサブコマンドの名前を含まない文なので、CLI と MCP で同じ (D-157)
         Hint::ClipboardBusy => CLIPBOARD_BUSY_HINT,
         Hint::ClipboardEmptied => CLIPBOARD_EMPTIED_HINT,
-        // CLI の文は D-167 のまま。MCP だけ、呼び出しの制限時間を越えて待つ道 (guide の節 wait_for) を足す (D-190)
+        // 始まりは同じで、長く待つ道の 1 文だけが違う: MCP は guide の節 wait_for (D-190)、CLI は `--retry-for-ms` (D-248)
         Hint::ForegroundWait if mcp => MCP_FOREGROUND_WAIT_HINT,
         Hint::ForegroundWait => FOREGROUND_WAIT_HINT,
         // 道具やサブコマンドの名前の書き方を含まない文なので、CLI と MCP で同じ (D-178)
@@ -1762,21 +1764,19 @@ mod tests {
         }
     }
 
-    /// 前面の待ちの 15 の文 (D-167、D-190): どちらの面もコマンド名を含まない。15 の既定の文とは違い、
+    /// 前面の待ちの 15 の文 (D-167、D-190、D-248): 2 つの面は同じ始まり (D-167 の文) を持つ。15 の既定の文とは違い、
     /// 人の操作の待ちに限って待ち直しを許し、windows で前面を確かめることと、前面にする回り道をしないことを書く。
-    /// CLI の文は D-167 のまま。MCP は CLI の文で始まり、前面になるのを待っているときに限って、呼び出しの制限時間を
-    /// 越えて待つ道 (guide の節 wait_for の、シェルから裏で待つ書き方) を足す
+    /// 後ろの 1 文は、前面になるのを待っているときに限って、この待ちだけを裏で長く待つ道を面ごとの書き方で言う:
+    /// CLI は `--retry-for-ms`、MCP は guide の節 wait_for (コマンドの書き方は出さない)
     #[test]
-    fn foreground_wait_hint_mcp_adds_how_to_wait_long() {
+    fn foreground_wait_hint_says_how_to_wait_long_per_surface() {
+        // D-167 の文の全文。後ろの 1 文を直しても、ここは変えない
+        const COMMON: &str = "対象の窓が時間内に前面にならなかった (absent なら前面のままだった)。何も送っていない。人に対象の窓を前面にしてもらうのを待っているなら、同じ条件で待ち直してよい (人の操作の待ちは「同じ条件で繰り返し待たない」の例外)。待ち直す前に、人に頼んだかと、windows の foreground で今の前面を確かめる (対象が開いたダイアログが前面なら、windows ではダイアログが foreground になるが、この待ちは前面と数える)。前面にしようとして click、Alt+Tab、他のツールを使わない";
         let cli = hint(Hint::ForegroundWait, Surface::Cli);
         let mcp = hint(Hint::ForegroundWait, Surface::Mcp);
         assert_eq!(cli, FOREGROUND_WAIT_HINT);
-        assert_ne!(mcp, cli);
-        assert!(mcp.starts_with(FOREGROUND_WAIT_HINT), "{mcp}");
-        for h in [cli, mcp] {
+        let added = |h: &'static str| {
             assert_ne!(h, ErrorKind::WaitTimeout.hint());
-            assert!(!h.contains("ai-cu"), "{h}");
-            assert!(!h.contains("--"), "{h}");
             for word in [
                 "何も送っていない",
                 "待ち直してよい",
@@ -1786,16 +1786,23 @@ mod tests {
             ] {
                 assert!(h.contains(word), "{word}: {h}");
             }
+            let added = h.strip_prefix(COMMON).unwrap_or_else(|| panic!("{h}"));
+            for word in ["前面になるのを待って", "この待ちだけ", "裏"] {
+                assert!(added.contains(word), "{word}: {h}");
+            }
+            added
+        };
+        let (cli, mcp) = (added(cli), added(mcp));
+        for word in ["--retry-for-ms", "`ai-cu guide --section wait_for`"] {
+            assert!(cli.contains(word), "{word}: {cli}");
+            assert!(!mcp.contains(word), "{word}: {mcp}");
         }
-        for word in [
-            "前面になるのを待って",
-            "この待ちだけ",
-            "guide",
-            "section: \"wait_for\"",
-            "裏",
-        ] {
+        for word in ["section: \"wait_for\"", "呼び出しの制限時間"] {
             assert!(mcp.contains(word), "{word}: {mcp}");
             assert!(!cli.contains(word), "{word}: {cli}");
+        }
+        for word in ["ai-cu", "--"] {
+            assert!(!mcp.contains(word), "{word}: {mcp}");
         }
     }
 
