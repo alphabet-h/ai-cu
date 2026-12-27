@@ -2610,30 +2610,84 @@ mod tests {
         );
     }
 
-    /// 全文の wait_for の foreground の行は、MCP の呼び出しの制限時間を越えて人を待つ書き方 (シェルから CLI の
-    /// wait-for を裏で回す) を、既定の設定で通る最大の待ち (上限と max_duration_ms から余裕を引いた値の小さい方)、
-    /// 重ねた設定の渡し方、15 の読み方つきで書く。MCP の前面の待ちの 15 の hint がこの行を指す。要点版には
-    /// 入れない (D-190。文の字を書き換えたら、ここもそろえる)
+    /// 全文の wait_for の foreground の行は、人がいつ戻るか分からないとき (MCP の呼び出しの制限時間を越えて待つときも)
+    /// の書き方 (シェルから CLI の wait-for を、合計の長さまで待ち直す `--retry-for-ms` つきで裏で回す) を、重ねた設定の
+    /// 渡し方と 15 の読み方つきで書く。CLI と MCP の前面の待ちの 15 の hint がこの行を指す。手引きと CLI の hint の
+    /// コマンドは、`<…>` に値を入れれば CLI が受け付ける形で、手引きの長さは 1 回の待ちより長く上限以下。
+    /// 要点版には入れない (D-190、D-248。文の字を書き換えたら、ここもそろえる)
     #[test]
     fn guide_full_says_how_to_wait_foreground_beyond_call_limit() {
-        let n = crate::script::MAX_SINGLE_WAIT_MS.min(
-            crate::config::Limits::default().max_duration_ms - crate::validate::DEADLINE_MARGIN_MS,
-        );
         let line = GUIDE
             .lines()
             .find(|l| l.contains("`foreground: true`") && l.contains("前面になるまで待つ"))
             .expect("wait_for の foreground の行がある");
+        // バッククォートの中の、`ai-cu <head>` で始まるコマンドを、`<…>` に値を入れて読む
+        let command = |text: &str, head: &str, values: &[(&str, &str)]| {
+            let written = text
+                .split('`')
+                .find(|s| s.starts_with(head))
+                .unwrap_or_else(|| panic!("{head}: {text}"));
+            let filled = values.iter().fold(written.to_string(), |s, (name, value)| {
+                assert!(s.contains(name), "{name}: {s}");
+                s.replace(name, value)
+            });
+            Cli::try_parse_from(filled.split_whitespace())
+                .unwrap_or_else(|e| panic!("{filled}: {e}"))
+                .command
+        };
+        let retry_for = |cmd: Option<Command>| match cmd {
+            Some(Command::WaitFor {
+                foreground: true,
+                timeout_ms: None,
+                retry_for_ms: Some(ms),
+                ..
+            }) => ms,
+            other => panic!("{other:?}"),
+        };
+        let total_ms = retry_for(command(
+            line,
+            "ai-cu wait-for ",
+            &[("<exe>", "notepad.exe"), ("<n>", "48")],
+        ));
+        assert!(
+            (crate::script::MAX_SINGLE_WAIT_MS + 1..=MAX_RETRY_FOR_MS).contains(&total_ms),
+            "{total_ms}"
+        );
         for needle in [
-            format!("--foreground --timeout-ms {n}`"),
-            "裏で回す".to_string(),
+            format!("--foreground --retry-for-ms {total_ms}` で裏で回す"),
+            format!(
+                "例は {} 時間。最大 {} 時間",
+                total_ms / 3_600_000,
+                MAX_RETRY_FOR_MS / 3_600_000
+            ),
             "`AI_CU_CONFIG`".to_string(),
             "`paths.cli_overlay`".to_string(),
-            "`unmet` が `foreground` なら打ち直し".to_string(),
+            "`unmet` が `foreground` なら長さを使い切った".to_string(),
+            "打ち直し".to_string(),
             "最小化".to_string(),
         ] {
             assert!(line.contains(&needle), "{needle}: {line}");
         }
-        assert!(!guide_summary().contains(&format!("--timeout-ms {n}")));
+        assert!(!GUIDE.contains("--timeout-ms 599000"));
+        assert!(!guide_summary().contains("--retry-for-ms"));
+
+        let hint = crate::hint::FOREGROUND_WAIT_HINT;
+        let hinted = retry_for(command(
+            hint,
+            "ai-cu wait-for ",
+            &[("<process>", "notepad.exe"), ("<合計のミリ秒>", "7200000")],
+        ));
+        assert_eq!(hinted, 7_200_000);
+        match command(hint, "ai-cu guide ", &[]) {
+            Some(Command::Guide {
+                section: Some(name),
+                ..
+            }) => {
+                let body = guide_section(&name).expect("読める節");
+                assert!(body.contains(line), "{name}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// 全文の wait_for の foreground の行は、起動した側の端末が前面でも満たす `or_host: true` と、

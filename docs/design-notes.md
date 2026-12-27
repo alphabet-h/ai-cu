@@ -202,6 +202,8 @@
 - rust-analyzer が `target/` のロックを持っていると、cargo のビルドが「Blocking waiting for file lock」で長く待たされる。Bash ツールの 600 秒を超えたら背景に回るので、終わるまで待つ
 - ratatui の `TestBackend` のバッファでは、全角文字の後ろのセルが空白として読める。描画のテストは空白を除いて照合する
 - clippy 1.98 は `chunks_exact(4)` を `as_chunks::<4>()` に、入れ子の `if let` を let チェーンに直すよう求める (edition 2024)
+- 実行器の時計 (`SystemClock`。中身は `std::time::Instant` で、Windows では `QueryPerformanceCounter`) は、PC のスリープの間も進む。だからスリープを挟んだ実行は、起きた後の最初の停止の確認で時間の上限 (`limits.max_duration_ms`) を超えていて 6 になる (上限の残りより長く眠ったとき)。人が止めたのとは違うので、CLI の `wait-for --retry-for-ms` だけは続きを待つ (D-248)。実機のスリープでは確かめていない (時計を飛ばすモックのテスト `foreground_wait_continues_after_clock_jump` で見ている)
+  (via: Microsoft Learn の「Acquiring high-resolution time stamps」の「including the time when the machine was in a sleep state such as standby, hibernate, or connected standby」と、rust-src の library/std/src/sys/time/windows.rs の `Instant::now` を読んだ。Rust 1.100.0、2026-12-27)
 
 ## 実装して分かったこと (2026-10-08、TUI からの実行)
 

@@ -1433,14 +1433,18 @@ mod tests {
         );
     }
 
-    /// 人の前面化を長く待つときに案内する待ちの値 (D-190): 既定の設定 ([limits] を書かない) で、前面の待ちだけの
-    /// 操作列は、上限 (`MAX_SINGLE_WAIT_MS`) と max_duration_ms から余裕を引いた値の小さい方なら通り、その + 1 なら 4。
-    /// guide と docs/reference は 599000 と書くので、値が変わったら文書を直す合図に 599000 も確かめる
+    /// 1 回の待ちで通る一番長い値 (D-190、D-210。`wait-for --retry-for-ms` の 1 回分の長さでもある。D-248): 既定の設定
+    /// ([limits] を書かない) で、前面の待ちだけの操作列は、上限 (`MAX_SINGLE_WAIT_MS`) と max_duration_ms から余裕を
+    /// 引いた値の小さい方なら通り、その + 1 なら 4。docs/reference と `--timeout-ms` の help は 599000 と書くので、
+    /// 値が変わったら直す合図に 599000 も確かめる
     #[test]
     fn validate_long_foreground_wait_value_fits_default_limits() {
         let n = crate::script::MAX_SINGLE_WAIT_MS
             .min(crate::config::Limits::default().max_duration_ms - DEADLINE_MARGIN_MS);
-        assert_eq!(n, 599_000, "guide と docs/reference の 599000 を直す");
+        assert_eq!(
+            n, 599_000,
+            "docs/reference と --timeout-ms の help の 599000 を直す"
+        );
         let wait = |ms: u64| {
             script(&format!(
                 r#"{{"type":"wait_for","process":"notepad.exe","foreground":true,"timeout_ms":{ms}}}"#
