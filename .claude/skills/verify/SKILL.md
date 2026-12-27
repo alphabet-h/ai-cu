@@ -30,8 +30,24 @@ description: ai-cu の変更が完了と言えるかを検証する。fmt、clip
 出力には、手順ごとのコマンド、`exit=`、ログの該当行 (`test result:` の行は全部)、判定と、最後のまとめが入る。これが「報告」の中身になる。
 終了コードは 0 (全部通った) / 1 (どれかが失敗か時間切れ) / 2 (引数の誤り)。1 なら、NG の手順のログを読んで原因を直し、最初からやり直す (手順 7)。
 配置 (手順 8) は verify.py に入っていないので、通った後に別に打つ。
+`--ignored` を付けると、最初の手順の前に画面の縁に枠を出して 3 秒待ち、終わるまで出し続ける (D-111)。枠を出せないときは `枠: 出せない (<理由>)。枠なしで続ける` の行を出して続ける。検査の失敗ではない。
+`--jobs N` (N は 1 以上) は verify.py のどの呼び出しにも足せて (下の打ち直しも)、cargo の手順の子に `CARGO_BUILD_JOBS=N` を渡す。空から作り直すときや、他のプロセスでメモリが詰まっているときの逃げ道 (D-083)。付けなければ環境のまま (`CARGO_BUILD_JOBS` があればその値、無ければ cargo の既定) で、どれが効いたかは出力の頭の `jobs=` の行に出る。
 
-`scripts/verify.py` かこのファイルを変えたら、`python scripts/test_verify.py` も走らせる。このファイルの「手順」が正で、verify.py は写し。test_verify.py が、コマンド、ログの名前、抜き出しの字面のずれを両向きで見張る。
+`scripts/verify.py`、`scripts/verify_frame.py`、このファイルのどれかを変えたら、`python scripts/test_verify.py` と `python scripts/test_verify_frame.py` も走らせる。`src/win32/overlay.rs` の枠の定数を変えたときも `python scripts/test_verify_frame.py` を走らせる (写しと読み比べる。D-111)。`scripts/install.py` を変えたときも `python scripts/test_verify.py` を走らせる (verify.py が clean の判定を import している。D-083)。このファイルの「手順」が正で、verify.py は写し。test_verify.py が、コマンド、ログの名前、抜き出しの字面のずれを両向きで見張り、この節の呼び出しの引数を verify.py が受け付けることも確かめる。
+
+### 外から止められたときの打ち直し (D-083)
+
+メモリ不足などで verify.py ごと止められ、`target/verify-summary.log` に `== まとめ ==` の行が無いときだけ使う。exit 1 (失敗か時間切れ) で終わったあとには使わず、手順 7 のとおり直して、`--continue` なしで最初からやり直す。
+
+1. 打ち直す前に、止められた実行の出力を会話に出す
+   `cat target/verify-summary.log`
+   最後の見出しが `== ignored ==` なら、テストの後始末 (押したキーとボタンを離す) が走っていないことがある。`tasklist | grep -i fixture_real` に前のテストのプロセスが出ないこと (残っていれば終わるのを待つ。入力の錠を持ち続けるので、打ち直しが失敗する) を確かめ、続けて MCP の道具 `status` の `keys_held` に押されたままのものが無いことを確かめる
+2. 止められた実行と同じ範囲 (`--ignored`、`--quick`、引数なしのどれか) のまま `--continue` を足し、別のログに書いて、`run_in_background` で起動する。メモリ不足で止められたなら `--jobs N` も足してよい (引き継ぎは変わらない)。`--ignored` の実行が止められたときの形:
+   `python scripts/verify.py --ignored --continue > target/verify-summary-continue.log 2>&1; echo "exit=$?"`
+3. 終わりの通知を待ってから、`cat target/verify-summary-continue.log` で全文を会話に出す。打ち直しも止められたら、このログについて 1 をもう一度行ってから (会話に出し、最後の見出しが `== ignored ==` なら確かめる)、2 を打つ
+
+通った手順を引き継ぐのは、HEAD が同じで作業ツリーが clean なときだけ。引き継げなければ `引き継がない: <理由>` の行を出して最初から走らせる。
+引き継いだ手順を完成に数えられるのは、引き継ぎの見出しの時刻と同じ `記録:` の行が、同じ会話の前の出力にあるときだけ (CLAUDE.md の「完成の定義」。別のセッションで走らせた分は、`cat` で会話に出しても数えない)。1 を飛ばすと、その行が会話に残らない。
 
 ## 手順 (手で打つとき: verify.py が動かないとき、1 つの手順だけを打ち直すとき)
 
