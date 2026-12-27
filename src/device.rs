@@ -387,8 +387,13 @@ pub trait Desktop {
     /// トップレベルのウィンドウ (見えないもの、ツールウィンドウ、cloaked を含む) の持ち主。pid ごとに 1 つ。読み取りだけ (D-074)
     fn window_owners(&self) -> Result<Vec<WindowOwner>, BackendError>;
     /// 見えていて cloaked でなく最小化していないトップレベルの窓すべて (題名の無いもの、ツールウィンドウを含む)。
-    /// 前面から奥へ。題名は読まない (`info.title` は空)。撮影の判定 (D-077) に使う。読み取りだけ
+    /// 前面から奥へ。題名は読まない (`info.title` は空)。撮影の判定 (D-077) に使う。読み取りだけ。
+    /// OS の窓の一覧 (`EnumWindows`) に出ない窓 (IME の候補の窓など。D-250) は入らない
     fn stack_windows(&self) -> Result<Vec<StackWindow>, BackendError>;
+    /// 窓 1 つを、`stack_windows` の要素と同じ形で直接読む (D-250)。`EnumWindows` に出ないが点の下には当たる窓
+    /// (IME の候補の窓) が撮影の対象を覆ったとき、隠れの 7 の `error.detail` に使う。Z 順は分からない。
+    /// 見えない、最小化、閉じた窓は `Ok(None)`。読み取りだけ
+    fn stack_window(&self, hwnd: usize) -> Result<Option<StackWindow>, BackendError>;
     /// 見えないトップレベルの窓 (`IsWindowVisible` が偽か、見えるが cloaked)。前面から奥へ (Z 順)。許可で絞らない
     /// (絞るのは呼ぶ側)。読み取りだけ (D-099)
     fn hidden_windows(&self) -> Result<Vec<HiddenWindow>, BackendError>;

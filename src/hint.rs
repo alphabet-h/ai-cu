@@ -38,6 +38,8 @@ pub enum Hint {
     HostCapture,
     /// 撮る対象が別のウィンドウに隠れている (7)
     CaptureOccluded,
+    /// 撮る対象が、日本語入力の予測や変換の候補の窓とみられる窓に隠れている (7。D-250)
+    CaptureOccludedIme,
     /// 撮る矩形に、設定で拒否されたウィンドウが見えている (7。D-077)
     CaptureSensitive,
     /// 起動した側を特定できないので実入力をすべて断る (7。`reason: host_unknown`)
@@ -182,7 +184,7 @@ pub enum Hint {
 }
 
 impl Hint {
-    pub const ALL: [Hint; 68] = [
+    pub const ALL: [Hint; 69] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -190,6 +192,7 @@ impl Hint {
         Hint::HostWindow,
         Hint::HostCapture,
         Hint::CaptureOccluded,
+        Hint::CaptureOccludedIme,
         Hint::CaptureSensitive,
         Hint::HostUnknown,
         Hint::FocusNotFound,
@@ -464,6 +467,10 @@ const MCP_MOUSE_GUARD_HINT: &str = "何も送っていない。クリックす�
 const MCP_KEYBOARD_GUARD_HINT: &str = "何も送っていない。キーと文字は前面のウィンドウに届くが、前面が許可されたウィンドウではない。先に focus の道具で対象を前面にしてから送る (run なら先頭に focus)。focus が focus_failed なら、繰り返さず人間に前面に出してもらう";
 const MCP_HOST_WINDOW_HINT: &str = "何も送っていない。届く先が ai-cu を起動した側 (エージェント、シェル、端末) のウィンドウなので、設定にかかわらず送らない。focus の道具で対象を前面にするのを 1 回だけ試し、focus_failed なら繰り返さず人間に前面に出してもらう";
 const MCP_CAPTURE_OCCLUDED_HINT: &str = "何も撮っていない。対象のウィンドウの一部が別のウィンドウ (error.detail の window。見えている部分は visible) に隠れていて、矩形で撮るとそのウィンドウの中身が写り込む。中身を読むだけなら find と text の道具で足りる (隠れていても読める)。画像が要るなら focus の道具を 1 回試し、focus_failed なら人間に前面に出してもらう。focus が通っても同じ foreground_guard が続くなら、繰り返さず find と text で読み、画像が要るならその窓を片付けてもらうよう人間に頼む";
+/// 覆う窓が、日本語入力の予測や変換の候補の窓とみられる (MCP。D-250)。見分け (`run::is_ime_candidate_window`) は
+/// 名前とクラスだけの推定なので断定しない。`region` は同じ `window` の指定に足すものだけを勧める (region の中の
+/// 隠れを見る。D-178)。`enter` と `esc` は前面の窓に届くので、自分が対象に打った変換のときだけ勧める
+const MCP_CAPTURE_OCCLUDED_IME_HINT: &str = "何も撮っていない。対象のウィンドウに、日本語入力 (IME) の予測や変換の候補の窓とみられる窓 (error.detail の window。見えている部分は visible) が重なっている。変換を続けたまま撮るなら、同じ window の指定に、visible にかからない region (画面の座標。窓の中に収める) を足して撮る。中身を読むだけなら find と text の道具で足りる。窓の全体が要るときの手は、だれの変換かで違う。自分が対象に打った変換なら、key の enter で確定するか esc で取り消し、候補が消えてから撮る (入力欄の中身が変わる。対象が前面なら focus では消えない)。自分が打った変換でなければ、enter も esc も送らない (人の打ちかけの文字を確定するか消してしまう)。対象が前面でなければ focus の道具を 1 回試し、それでも続くなら、繰り返さず、その窓を片付けてもらうよう人間に頼む";
 /// 撮る矩形に、設定で拒否されたウィンドウが見えている (MCP。D-077)
 const MCP_CAPTURE_SENSITIVE_HINT: &str = "何も撮っていない。撮る矩形に、設定で拒否されたウィンドウ (error.detail の window。見えている部分は visible) が見えている。region (と全画面) なら、そのウィンドウにかからないよう region を狭めるか、window で対象のウィンドウだけを撮る。window で撮っていて対象の手前に重なっているなら、先に focus の道具で対象を前面にしてから撮る (focus は 1 回だけ。focus_failed なら繰り返さない)。中身を読むだけなら find と text の道具で足りる。そのウィンドウを閉じる・動かすのは人間に頼む。設定を緩めるよう頼まない";
 const MCP_HOST_UNKNOWN_HINT: &str = "何も送っていない。ai-cu を起動した側のプロセスを特定できないので、実入力をすべて止めている。focus や再試行では変わらない。読むだけの道具 (windows、shot、pixel、find、tree、text、status) は使える。人間に ai-cu の起動のしかたを確かめてもらう";
@@ -501,6 +508,9 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::HostCapture => HOST_CAPTURE_HINT,
         Hint::CaptureOccluded if mcp => MCP_CAPTURE_OCCLUDED_HINT,
         Hint::CaptureOccluded => CAPTURE_OCCLUDED_HINT,
+        Hint::CaptureOccludedIme if mcp => MCP_CAPTURE_OCCLUDED_IME_HINT,
+        // CLI の隠れの文は変えない (D-135)。IME の回の手は手引きと docs/reference/ で伝える (D-250)
+        Hint::CaptureOccludedIme => CAPTURE_OCCLUDED_HINT,
         Hint::CaptureSensitive if mcp => MCP_CAPTURE_SENSITIVE_HINT,
         Hint::CaptureSensitive => CAPTURE_SENSITIVE_HINT,
         Hint::HostUnknown if mcp => MCP_HOST_UNKNOWN_HINT,
@@ -857,6 +867,7 @@ mod tests {
             (Hint::HostWindow, HOST_WINDOW_HINT),
             (Hint::HostCapture, HOST_CAPTURE_HINT),
             (Hint::CaptureOccluded, CAPTURE_OCCLUDED_HINT),
+            (Hint::CaptureOccludedIme, CAPTURE_OCCLUDED_HINT),
             (Hint::FocusNotFound, FOCUS_NOT_FOUND_HINT),
             (Hint::FocusMinimized, FOCUS_MINIMIZED_HINT),
             (Hint::FocusRefused, FOCUS_REFUSED_HINT),
@@ -935,7 +946,8 @@ mod tests {
 
     /// 撮影の隠れの MCP の文は、覆う窓を error.detail で読めることと、focus が通っても foreground_guard が続くときの次の手を書く。
     /// 他の MCP の文と同じく失敗は code の名前で書く (終了コードの数は CLI の書き方)。
-    /// 写り込みの守りの迂回になる region は勧めず、原因が未確認の IME の名は書かない。CLI の文は D-056 の固定のまま (D-135)
+    /// 写り込みの守りの迂回になる region は勧めず、普通の隠れの文なので IME の名は書かない (IME の回は
+    /// `CaptureOccludedIme`。D-250)。CLI の文は D-056 の固定のまま (D-135)
     #[test]
     fn mcp_occluded_hint_says_what_to_do_when_focus_does_not_help() {
         let mcp = hint(Hint::CaptureOccluded, Surface::Mcp);
@@ -954,6 +966,46 @@ mod tests {
         }
         let cli = hint(Hint::CaptureOccluded, Surface::Cli);
         assert!(!cli.contains("focus が通っても"), "{cli}");
+    }
+
+    /// 覆う窓が IME の候補の窓とみられるときの MCP の文は、変換を続けたまま撮る手 (同じ window に region を足す) を書く。
+    /// enter と esc は、自分が対象に打った変換のときだけ勧め、それ以外は送らないと書いて focus と人間に頼む手を残す
+    /// (キーは前面の窓に届くので、人の打ちかけの文字を確定するか消しうる)。CLI の文は普通の隠れと同じ (D-135、D-250)
+    #[test]
+    fn mcp_occluded_ime_hint_says_how_to_shoot_while_composing() {
+        let mcp = hint(Hint::CaptureOccludedIme, Surface::Mcp);
+        for s in [
+            "error.detail",
+            "visible",
+            "同じ window の指定に",
+            "region",
+            "find",
+            "人間",
+        ] {
+            assert!(mcp.contains(s), "{s}: {mcp}");
+        }
+        // enter と esc の名は「自分が対象に打った変換なら」より前に出ない
+        let (before, after) = mcp
+            .split_once("自分が対象に打った変換なら")
+            .unwrap_or_else(|| panic!("自分が対象に打った変換なら: {mcp}"));
+        for s in ["enter", "esc"] {
+            assert!(!before.contains(s), "{s}: {before}");
+        }
+        // 自分の変換の手 (確定か取り消し) の後ろに、そうでないときの手が続く
+        let (own, others) = after
+            .split_once("自分が打った変換でなければ、enter も esc も送らない")
+            .unwrap_or_else(|| panic!("自分が打った変換でなければ: {after}"));
+        for s in ["enter で確定", "esc で取り消し"] {
+            assert!(own.contains(s), "{s}: {own}");
+            assert!(!others.contains(s), "{s}: {others}");
+        }
+        for s in ["focus の道具を 1 回試し", "繰り返さず", "人間"] {
+            assert!(others.contains(s), "{s}: {others}");
+        }
+        assert_eq!(
+            hint(Hint::CaptureOccludedIme, Surface::Cli),
+            CAPTURE_OCCLUDED_HINT
+        );
     }
 
     /// `Hint::ALL` が全ての種類を 1 回ずつ並べている (総当たりの検査はこの一覧を回るので、足し忘れを捕まえる)。
@@ -1030,6 +1082,7 @@ mod tests {
                 Hint::DragKeysMidway => 65,
                 Hint::WatchNotFound => 66,
                 Hint::WatchDenied => 67,
+                Hint::CaptureOccludedIme => 68,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1053,6 +1106,7 @@ mod tests {
             Hint::KeyboardGuard,
             Hint::HostWindow,
             Hint::CaptureOccluded,
+            Hint::CaptureOccludedIme,
             Hint::CaptureSensitive,
             Hint::HostUnknown,
             Hint::FocusNotFound,
@@ -1505,7 +1559,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 68);
+        assert_eq!(Hint::ALL.len(), 69);
     }
 
     /// close、resize、minimize、restore の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、

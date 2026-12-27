@@ -35,7 +35,7 @@ use ai_cu::backend::{FixtureScope, RealIndicator, RealInputLock, RealSink, Win32
 use ai_cu::config::{Config, IndicatorConfig, Layer};
 use ai_cu::device::{
     BackendError, Desktop, HeldInputs, Indicator, InputDesktop, InputEvent, InputLock, InputSink,
-    NoIndicator, NoInputLock, StackWindow, SystemClock, WindowPresence,
+    NoIndicator, NoInputLock, StackWindow, SystemClock, WindowInfo, WindowPresence,
 };
 use ai_cu::elements::{
     ElementQuery, Elements, ReadError, TREE_DEPTH_DEFAULT, TREE_LIMIT_DEFAULT, TREE_MAX_NODES,
@@ -1327,6 +1327,182 @@ fn fixture_real_type_with_ime_on_measures_composition() {
         "{off:?}"
     );
     println!("FIXTURE ime off chars=\"{IME_MEASURE_TEXT}\" in_order=true start=0");
+}
+
+/// 変換中の撮影の隠れの 7 (D-250): IME を外さないフィクスチャに `a`・`i`・`u` を打って変換中にし、予測の候補の窓に
+/// 覆われたまま同じ窓を撮る。候補の窓は `EnumWindows` に出ないが、7 の detail に `visible` (覆う窓の枠と撮る矩形の重なり)
+/// と `see_through` が付くこと、`visible` の右を `region` にすれば変換を続けたまま撮れること、変換を消せば窓の全体が
+/// 撮れることを見る。撮影はフィクスチャ専用の装置なので、本番の装置の直接の読み (`stack_window`) も同じ窓で撃つ
+/// (読むだけ)。IME の無い環境と、候補の窓が重ならない環境では `FIXTURE ime_shot skipped` を出して通す
+/// (D-133 と同じ扱い。候補の窓は確かめていない)。hint の文は CLI の面なので見ない (run のモックのテストが見る)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_shot_during_ime_composition_reports_visible_and_region_works() {
+    /// 撮り直す `region` を `visible` の右端から離す幅
+    const GAP: i32 = 8;
+    /// 撮り直す `region` の最小の幅。これより狭ければ撮り直さない
+    const MIN_WIDTH: i32 = 64;
+
+    /// 変換中の撮影を断らせた窓について、候補の窓が消える前に読んだもの
+    struct Cover {
+        /// `error.detail.window` の値 (題名は無い)
+        info: WindowInfo,
+        visible: Option<Rect>,
+        see_through: Option<bool>,
+        /// `window::describe` の枠の矩形
+        frame: Option<Rect>,
+        /// `window::top_level_hwnds` に含まれるか
+        top_level: bool,
+        /// 本番の装置の `stack_window`
+        direct: Result<Option<StackWindow>, BackendError>,
+        /// 本番の装置の `stack_windows` に含まれるか
+        listed: Result<bool, BackendError>,
+        /// `visible` の右を撮り直した範囲と結果。幅が足りなければ None
+        beside: Option<(Rect, Result<RunReport, AppError>)>,
+    }
+
+    // キャレットの無い窓では、候補の窓が画面の左上 (測ったときは 0,10) に出るので、そこに重ねる
+    let f = Fixture::open_rect(
+        "ime-shot",
+        |primary| Rect::new(primary.x, primary.y, 1000, 600),
+        Kids::Ime,
+        Frame::Show,
+    );
+    f.activate();
+    if f.win.set_ime_open(true) != Some(true) {
+        println!("FIXTURE ime_shot skipped no_context");
+        return;
+    }
+    let shot =
+        |region: Rect, tag: &str| f.execute(&window_region_shot("fixture ime-shot", region, tag));
+    shot(f.client, "before").expect("変換の前は撮れる");
+
+    f.execute(
+        r#"{"type":"key","keys":"a"},{"type":"key","keys":"i"},{"type":"key","keys":"u"},{"type":"wait","ms":400}"#,
+    )
+    .expect("変換を始めるキー");
+    if !f.win.events().contains(&FixtureEvent::ImeStart) {
+        let _ = f.win.set_ime_open(false);
+        println!("FIXTURE ime_shot skipped composition=false");
+        return;
+    }
+
+    let composing = shot(f.client, "composing");
+    let cover = composing.as_ref().err().and_then(|e| {
+        let d = e.detail.as_deref()?;
+        let w = &d["window"];
+        let hwnd = w["hwnd"].as_u64()? as usize;
+        let text = |key: &str| w[key].as_str().unwrap_or_default().to_string();
+        let visible: Option<Rect> = serde_json::from_value(d["visible"].clone()).ok();
+        let frame = window::describe(hwnd).and_then(|t| t.rect);
+        let top_level = window::top_level_hwnds().contains(&hwnd);
+        let real = Win32Desktop::new();
+        let direct = real.stack_window(hwnd);
+        let listed = real
+            .stack_windows()
+            .map(|s| s.iter().any(|w| w.info.hwnd == hwnd));
+        // 許可の領域も撮影の範囲もクライアント領域なので、region はその中で作る (窓の枠まで広げると 4 で断られる)
+        let beside = visible
+            .and_then(|v| {
+                let x = v.x + v.w as i32 + GAP;
+                let width = f.client.x + f.client.w as i32 - x;
+                (width >= MIN_WIDTH).then(|| Rect::new(x, f.client.y, width as u32, f.client.h))
+            })
+            .map(|r| (r, shot(r, "beside")));
+        Some(Cover {
+            info: WindowInfo {
+                hwnd,
+                pid: w["pid"].as_u64().unwrap_or_default() as u32,
+                process: text("process"),
+                class: text("class"),
+                title: String::new(),
+                elevated: None,
+            },
+            visible,
+            see_through: d["see_through"].as_bool(),
+            frame,
+            top_level,
+            direct,
+            listed,
+            beside,
+        })
+    });
+    // 撮り直した時点で変換が続いているか。変換が終わって候補の窓が消えていても、撮り直しは成功してしまう
+    let still_composing = f
+        .win
+        .events()
+        .iter()
+        .rev()
+        .find(|e| matches!(e, FixtureEvent::ImeStart | FixtureEvent::ImeEnd))
+        == Some(&FixtureEvent::ImeStart);
+
+    // 断言より前に、変換を消して IME を閉じる
+    let esc = f.execute(
+        r#"{"type":"key","keys":"esc"},{"type":"key","keys":"esc"},{"type":"key","keys":"esc"},{"type":"wait","ms":300}"#,
+    );
+    let _ = f.win.set_ime_open(false);
+    let after = shot(f.client, "after");
+    esc.expect("変換を消すキー");
+
+    let Err(e) = &composing else {
+        println!("FIXTURE ime_shot skipped not_covered");
+        return;
+    };
+    // 7 以外の失敗を skip で隠さない
+    assert_eq!(
+        e.kind,
+        ErrorKind::ForegroundGuard,
+        "変換中の撮影の失敗は隠れの 7: {e}"
+    );
+    let c = cover.unwrap_or_else(|| panic!("覆う窓の hwnd が detail にある: {:?}", e.detail));
+    let (process, class) = (&c.info.process, &c.info.class);
+    if !run::is_ime_candidate_window(&c.info) {
+        println!("FIXTURE ime_shot skipped other_cover process={process} class={class}");
+        return;
+    }
+    let beside = match &c.beside {
+        None => "none".to_string(),
+        Some((r, Ok(_))) => format!("{r}:ok"),
+        Some((r, Err(e))) => format!("{r}:exit={}", e.kind.exit_code()),
+    };
+    println!(
+        "FIXTURE ime_shot process={process} class={class} listed={:?} top_level={} visible={:?} see_through={:?} frame={:?} region={beside} composing={still_composing}",
+        c.listed, c.top_level, c.visible, c.see_through, c.frame
+    );
+
+    let visible = c
+        .visible
+        .unwrap_or_else(|| panic!("一覧に出ない覆う窓でも visible がある: {:?}", e.detail));
+    assert!(
+        c.see_through.is_some(),
+        "一覧に出ない覆う窓でも see_through がある: {:?}",
+        e.detail
+    );
+    let frame = c.frame.expect("覆う窓の枠の矩形");
+    match &c.direct {
+        Ok(Some(w)) => assert_eq!(
+            w.rect, frame,
+            "本番の装置で直接読んだ矩形が describe と一致する"
+        ),
+        other => panic!("本番の装置で覆う窓を直接読める: {other:?}"),
+    }
+    // 候補の窓は、打たなければ大きさが変わらない
+    assert_eq!(
+        Some(visible),
+        frame.intersection(&f.client),
+        "visible は覆う窓の枠と撮る矩形の重なり: frame={frame} client={}",
+        f.client
+    );
+    if let Some((r, result)) = &c.beside {
+        if let Err(e) = result {
+            panic!("visible を避けた region {r} は、変換を続けたまま撮れる: {e}");
+        }
+        assert!(
+            still_composing,
+            "region {r} を撮り直した時点で変換が続いている"
+        );
+    }
+    after.expect("変換を消した後は、窓の全体が撮れる");
 }
 
 /// focus (D-050): 前面のプロセス (このテスト) が持つ、前面でないフィクスチャ B を `focus` で前面にしてからキーを送る。

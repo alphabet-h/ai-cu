@@ -210,6 +210,25 @@ pub fn capture_allowed(
     }
 }
 
+/// 窓の一覧と持ち主を出してよいか (`Win32Desktop::listing_allowed` の中身)。`what` は断るときの文に入れる対象の名前
+/// (例 `ウィンドウの一覧`)。純粋な判定なので単体でテストする。
+fn listing_permitted(
+    mode: &CaptureMode,
+    what: &str,
+    env: &dyn EnvLookup,
+) -> Result<(), BackendError> {
+    match mode {
+        CaptureMode::General if dev_forbid_active(env) => Err(BackendError::Forbidden(format!(
+            "開発シェル ({}) では{what}を出さない",
+            crate::config::ENV_DEV_FORBID
+        ))),
+        CaptureMode::General => Ok(()),
+        CaptureMode::Fixture(_) => Err(BackendError::OutOfScope(format!(
+            "フィクスチャ専用の装置では{what}を出さない"
+        ))),
+    }
+}
+
 /// 実際の画面とウィンドウの観測。
 pub struct Win32Desktop {
     capture: CaptureMode,
@@ -236,20 +255,9 @@ impl Win32Desktop {
 
     /// 窓の一覧と持ち主 (`top_windows`、`window_owners`、`hidden_windows` (D-099)、`window_placement` (D-229)) の共通の門。題名やプロセス名は画面上の情報に近いので、
     /// 撮影と同じく開発シェルでは出さず、フィクスチャ専用の装置では範囲を絞って出さない (D-074)。
-    /// `what` は断るときの文に入れる対象の名前 (例 `ウィンドウの一覧`)。
+    /// 判定は `listing_permitted`。
     fn listing_allowed(&self, what: &str) -> Result<(), BackendError> {
-        match self.capture {
-            CaptureMode::General if dev_forbid_active(&ProcessEnv) => {
-                Err(BackendError::Forbidden(format!(
-                    "開発シェル ({}) では{what}を出さない",
-                    crate::config::ENV_DEV_FORBID
-                )))
-            }
-            CaptureMode::General => Ok(()),
-            CaptureMode::Fixture(_) => Err(BackendError::OutOfScope(format!(
-                "フィクスチャ専用の装置では{what}を出さない"
-            ))),
-        }
+        listing_permitted(&self.capture, what, &ProcessEnv)
     }
 }
 
@@ -326,6 +334,17 @@ impl Desktop for Win32Desktop {
                 Ok(win32::window::stack_windows())
             }
         }
+    }
+
+    fn stack_window(&self, hwnd: usize) -> Result<Option<StackWindow>, BackendError> {
+        match self.capture {
+            // フィクスチャ専用の装置では門を通さず、渡された窓をそのまま読む。点の下の窓 (`window_at`) も範囲を
+            // 絞らずに読んでいて、これも読むだけ。実機テストが、フィクスチャを覆う窓の矩形を確かめるのに要る (D-250)
+            CaptureMode::Fixture(_) => {}
+            // 重なりの一覧 (`stack_windows`) と同じ門。一覧を断る所で、1 つずつ読む形で抜けない
+            CaptureMode::General => self.listing_allowed("重なりの一覧")?,
+        }
+        Ok(win32::window::stack_window(hwnd))
     }
 
     fn is_caption(&self, hwnd: usize, p: Point) -> bool {
@@ -1643,6 +1662,32 @@ mod tests {
             capture_allowed(&fixture, Rect::new(60, 60, 50, 50), &dev),
             Err(BackendError::OutOfScope(_))
         ));
+    }
+
+    /// 窓の一覧の門 (D-074): 開発シェルでは出さず、フィクスチャ専用の装置では変数によらず出さない。文に対象の名前が入る
+    #[test]
+    fn listing_permitted_refuses_dev_shell_and_fixture() {
+        let dev = MapEnv::new(&[(ENV_DEV_FORBID, "1")]);
+        let what = "重なりの一覧";
+        assert!(matches!(
+            listing_permitted(&CaptureMode::General, what, &dev),
+            Err(BackendError::Forbidden(m)) if m.contains(ENV_DEV_FORBID) && m.contains("重なりの一覧を出さない")
+        ));
+        assert!(listing_permitted(&CaptureMode::General, what, &MapEnv::default()).is_ok());
+        let fixture = CaptureMode::Fixture(Rect::new(0, 0, 100, 100));
+        for env in [&dev, &MapEnv::default()] {
+            assert!(matches!(
+                listing_permitted(&fixture, what, env),
+                Err(BackendError::OutOfScope(m)) if m.contains("重なりの一覧を出さない")
+            ));
+        }
+    }
+
+    /// 窓 1 つの直接の読み (D-250) は、フィクスチャ専用の装置では一覧の門 (OutOfScope) で断らない。0 は無効な窓
+    #[test]
+    fn fixture_desktop_reads_single_window_without_listing_gate() {
+        let desktop = Win32Desktop::for_fixture(scope());
+        assert_eq!(desktop.stack_window(0), Ok(None));
     }
 
     /// フォーカスの要素を読む最下層 (D-090): 開発シェルでは読まない。フィクスチャ専用は hwnd で絞らずに通す。

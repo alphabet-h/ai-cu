@@ -214,8 +214,15 @@ pub struct World {
     /// `stack_windows` が呼ばれた回数 (失敗した読みも数える)。撮れたときの deny の無い設定では列挙しない (D-077)。
     /// 隠れの 7 では deny によらず 1 回 (D-135)
     pub stack_calls: usize,
-    /// 真なら `stack_windows` が `Err(BackendError::Os(..))` を返す (D-135)。既定は偽
+    /// 真なら `stack_windows` が `Err(BackendError::Os(..))` を返す (D-135)。既定は偽。`stack_window` には効かない
     pub stack_err: bool,
+    /// `stack_windows` には出ないが、`stack_window` で読める窓 (`EnumWindows` に出ない IME の候補の窓を模す。D-250)。
+    /// 既定は空
+    pub unlisted: Vec<StackWindow>,
+    /// 真なら `stack_window` が `Err(BackendError::Os(..))` を返す (D-250)。既定は偽
+    pub stack_window_err: bool,
+    /// `stack_window` が呼ばれた回数 (失敗した読みも数える。D-250)
+    pub stack_window_calls: usize,
     /// n 回目 (0 始まり) の `capture` は、先頭から `frames[n]` 点 (4 バイト単位) を 0x00、残りを 0x7f にした画像
     /// (n が範囲外なら最後の値、空なら全点 0x7f。画面の待ちを模す。D-081)
     pub frames: Vec<usize>,
@@ -526,6 +533,9 @@ impl World {
             stack: Vec::new(),
             stack_calls: 0,
             stack_err: false,
+            unlisted: Vec::new(),
+            stack_window_err: false,
+            stack_window_calls: 0,
             frames: Vec::new(),
             capture_rects: Vec::new(),
             pixel_colors: Vec::new(),
@@ -845,6 +855,19 @@ impl Desktop for MockDesktop {
             return Err(BackendError::Os("EnumWindows".into()));
         }
         Ok(w.stack.clone())
+    }
+
+    fn stack_window(&self, hwnd: usize) -> Result<Option<StackWindow>, BackendError> {
+        let mut w = self.0.borrow_mut();
+        w.stack_window_calls += 1;
+        if w.stack_window_err {
+            return Err(BackendError::Os("stack_window".into()));
+        }
+        Ok(w.stack
+            .iter()
+            .chain(&w.unlisted)
+            .find(|s| s.info.hwnd == hwnd)
+            .cloned())
     }
 
     fn is_caption(&self, hwnd: usize, p: Point) -> bool {

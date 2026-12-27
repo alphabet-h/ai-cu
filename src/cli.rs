@@ -3118,7 +3118,8 @@ mod tests {
         assert!(s.contains("成功なら `image`"), "{s}");
     }
 
-    /// 全文の撮影の節は、`focus` が通っても隠れの 7 が続くときの次の手を書き、`region` を勧めない (D-135)
+    /// 全文の撮影の節は、`focus` が通っても隠れの 7 が続くときの次の手を書く。普通の隠れの項は `region` を勧めない
+    /// (D-135。IME の回の項は `window` と一緒の `region` を勧める。D-250)
     #[test]
     fn guide_says_what_to_do_when_focus_does_not_clear_occlusion() {
         let lines: Vec<&str> = GUIDE
@@ -3135,6 +3136,49 @@ mod tests {
         for word in ["繰り返さず", "`find`", "片付け", "人間"] {
             assert!(next.contains(word), "{word}: {next}");
         }
+    }
+
+    /// 全文の撮影の節は、日本語の変換中に候補の窓が重なった隠れの 7 の次の手を 1 項目で書く: 変換を続けたまま撮るなら
+    /// `visible` を避けた `--region` を足し、`enter` と `esc` は自分が対象に打った変換のときだけ勧める。要点版には
+    /// 入れない (D-250)
+    #[test]
+    fn guide_full_says_how_to_shoot_while_composing() {
+        let lines: Vec<&str> = GUIDE
+            .lines()
+            .filter(|l| l.contains("`ApplicationFrameWindow`"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = lines[0];
+        for word in ["`explorer.exe`", "`focus` では消えない"] {
+            assert!(line.contains(word), "{word}: {line}");
+        }
+        let (keep, whole) = line
+            .split_once("自分が対象に打った変換に限り")
+            .expect("enter と esc を勧める条件がある");
+        for word in [
+            "変換を続けたまま",
+            "同じ `--window`",
+            "`visible`",
+            "`--region`",
+        ] {
+            assert!(keep.contains(word), "{word}: {keep}");
+        }
+        for word in ["`enter`", "`esc`"] {
+            assert!(!keep.contains(word), "条件より前に {word}: {keep}");
+            assert!(whole.contains(word), "{word}: {whole}");
+        }
+        let (_, not_mine) = whole
+            .split_once("自分が打った変換でなければ、`enter` も `esc` も送らない")
+            .expect("人の変換には送らない句がある");
+        assert!(not_mine.contains("人間に頼む"), "{not_mine}");
+        assert!(
+            guide_section("steps").is_some_and(|s| s.lines().any(|l| l == line)),
+            "撮影の節に無い: {line}"
+        );
+        assert!(
+            !guide_summary().contains("ApplicationFrameWindow"),
+            "要点版に入っている: {line}"
+        );
     }
 
     /// 全文の撮影の節は、対象と同じアプリの付属の窓 (ツールチップ、メニュー) を透けなければ隠れに数えないことと、

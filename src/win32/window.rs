@@ -389,6 +389,7 @@ pub fn describe(hwnd: usize) -> Option<TopWindow> {
 
 /// トップレベルのウィンドウのハンドルすべて (`EnumWindows`。見えるか、ツールウィンドウか、cloaked かで絞らない)。
 /// Z 順 (前面から奥へ)。読み取りだけ (D-074)。戻り値の成否は見ない (途中で止まっても、集めた分を返す)。
+/// `EnumWindows` に出ない窓 (IME の候補の窓など。`WindowFromPoint` には当たる。D-250) は入らない。
 pub fn top_level_hwnds() -> Vec<usize> {
     let mut hwnds: Vec<usize> = Vec::new();
     // SAFETY: コールバックは上の collect_hwnd で、lparam は呼び出しの間だけ生きている hwnds を指す。
@@ -686,6 +687,7 @@ pub fn stack_window(hwnd: usize) -> Option<StackWindow> {
 
 /// 撮影の判定 (D-077) のための、見えていて cloaked でなく最小化していないトップレベルの窓すべて (題名の無いもの、
 /// ツールウィンドウを含む)。順は `EnumWindows` の順 (Z 順。前面から奥へ。design-notes)。題名は読まない。読み取りだけ。
+/// `EnumWindows` に出ない窓 (IME の候補の窓など。D-250) は入らない。hwnd が分かっていれば `stack_window` で読める。
 pub fn stack_windows() -> Vec<StackWindow> {
     top_level_hwnds()
         .into_iter()

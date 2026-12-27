@@ -707,7 +707,11 @@ fn target_shown(process: &str, title: Option<&str>, hwnd: Option<u64>) -> String
 /// (`stack_windows`) をこの失敗のときだけ 1 回読み (deny の有無によらない)、覆う窓が一覧にあれば `see_through`
 /// (deny の窓の判定で覆いに数えない窓か。隠れの判定は、真なら 7 のまま。同じアプリの付属の窓を数えない
 /// 例外 (D-142) は偽のときだけ) を、見えている部分が残れば
-/// その外接矩形の `visible` (機密の 7 と同じ定義) を足す。読めなければ省き、7 のまま (D-135)
+/// その外接矩形の `visible` (機密の 7 と同じ定義) を足す。読めなければ省き、7 のまま (D-135)。
+/// 一覧は読めたが覆う窓が無いとき (`EnumWindows` に出ない IME の候補の窓など) だけ、その窓を `stack_window` で
+/// 1 回直接読んで同じ 2 つを足す。Z 順が分からず手前の窓を引けないので、`visible` は枠と撮る矩形の重なりになり、
+/// 広めに出ることがある。一覧が読めない (門で断られた) ときは直接も読まない (D-250)。
+/// 覆う窓が IME の候補の窓とみられる (`is_ime_candidate_window`) なら、hint だけを専用の種類にする (D-250)
 fn occluded_error(
     desktop: &dyn Desktop,
     target: &WindowTarget,
@@ -721,14 +725,29 @@ fn occluded_error(
         .map(|ms| format!(" ({ms} ms 待っても隠れたまま)"))
         .unwrap_or_default();
     let mut detail = serde_json::json!({ "window": window_detail(cover), "point": point });
-    if let Ok(stack) = desktop.stack_windows()
-        && let Some(i) = stack.iter().position(|s| s.info.hwnd == cover.hwnd)
-    {
-        detail["see_through"] = serde_json::json!(stack[i].see_through);
-        if let Some(visible) = visible_in_stack(&stack, i, rect) {
-            detail["visible"] = serde_json::json!(visible);
+    if let Ok(stack) = desktop.stack_windows() {
+        let read = match stack.iter().position(|s| s.info.hwnd == cover.hwnd) {
+            Some(i) => Some((stack[i].see_through, visible_in_stack(&stack, i, rect))),
+            // 一覧に無い窓は、その窓だけの一覧にして同じ計算に渡す (D-250)
+            None => desktop.stack_window(cover.hwnd).ok().flatten().map(|w| {
+                (
+                    w.see_through,
+                    visible_in_stack(std::slice::from_ref(&w), 0, rect),
+                )
+            }),
+        };
+        if let Some((see_through, visible)) = read {
+            detail["see_through"] = serde_json::json!(see_through);
+            if let Some(visible) = visible {
+                detail["visible"] = serde_json::json!(visible);
+            }
         }
     }
+    let kind = if is_ime_candidate_window(cover) {
+        Hint::CaptureOccludedIme
+    } else {
+        Hint::CaptureOccluded
+    };
     AppError::new(
         ErrorKind::ForegroundGuard,
         format!(
@@ -737,7 +756,7 @@ fn occluded_error(
             cover.process
         ),
     )
-    .with_hint(hint(Hint::CaptureOccluded, surface))
+    .with_hint(hint(kind, surface))
     .with_detail(detail)
 }
 
@@ -876,6 +895,16 @@ pub fn is_ghost_window(info: &WindowInfo) -> bool {
     info.class.eq_ignore_ascii_case("Ghost")
 }
 
+/// 日本語入力 (IME) の予測や変換の候補の窓とみられるか (D-250)。実行ファイル名が `explorer.exe` で、クラス名が
+/// `ApplicationFrameWindow` (大文字小文字を区別しない)。測った候補の窓 (Windows 11、MS-IME) は題名が無く、
+/// `EnumWindows` に出ず、変換していない間は見えなかった。ストアアプリの枠は同じクラスだが、持ち主が
+/// `ApplicationFrameHost.exe` なので当たらない。名前とクラスだけの推定なので、隠れの判定 (7 にするか) には使わず、
+/// hint の文を選ぶだけにする
+pub fn is_ime_candidate_window(info: &WindowInfo) -> bool {
+    normalize_process(&info.process) == "explorer"
+        && info.class.eq_ignore_ascii_case("ApplicationFrameWindow")
+}
+
 /// `sensitive_window_hit` が当てた窓
 struct SensitiveHit {
     window: WindowInfo,
@@ -927,7 +956,8 @@ fn sensitive_window_hit(
 
 /// `stack[index]` の窓の、撮る矩形 `rect` に見えている部分の外接矩形 (D-077、D-135)。枠と `rect` の重なりから、
 /// それより前面の窓のうち覆いとみなすもの (`see_through` でない) の矩形を引く。重ならない、または残らなければ None。
-/// 機密の 7 (`sensitive_window_hit`) と隠れの 7 (`occluded_error`) の `visible` が共有する
+/// 機密の 7 (`sensitive_window_hit`) と隠れの 7 (`occluded_error`) の `visible` が共有する。隠れの 7 で覆う窓が
+/// 重なりの一覧に無いときは、その窓だけの一覧を渡す。手前の窓を引かないので、枠と `rect` の重なりになる (D-250)
 fn visible_in_stack(stack: &[StackWindow], index: usize, rect: &Rect) -> Option<Rect> {
     let overlap = stack.get(index)?.rect.intersection(rect)?;
     let covers: Vec<Rect> = stack[..index]
@@ -12132,6 +12162,11 @@ mod tests {
         );
         assert_eq!(d["see_through"], true);
         assert_eq!(world.borrow().stack_calls, 1);
+        assert_eq!(
+            world.borrow().stack_window_calls,
+            0,
+            "一覧にあれば直接は読まない"
+        );
     }
 
     /// 覆う窓の手前の不透明な窓は visible から引く (機密の 7 と同じ定義)。see_through は偽で入る
@@ -12151,7 +12186,60 @@ mod tests {
         assert_eq!(d["see_through"], false);
     }
 
-    /// 覆う窓が一覧に無ければ visible と see_through を省く (window と point はある。7 のまま)
+    /// 覆う窓が一覧に無ければ、その窓だけを 1 回直接読む (D-250。`EnumWindows` に出ない IME の候補の窓など)。
+    /// visible は枠と撮る矩形の重なり (はみ出した分は切る)
+    #[test]
+    fn occluded_detail_reads_unlisted_cover_directly() {
+        let mut w = occluded_world(vec![elsewhere(Rect::new(2000, 2000, 100, 100))]);
+        w.unlisted = vec![stacked(chrome(), OCC_COVER, false)];
+        let world = w.shared();
+        let e = resolve_occluded(&world);
+        let d = detail(&e);
+        assert_eq!(d["window"]["hwnd"], 0x11);
+        assert_eq!(d["point"], serde_json::json!({ "x": 556, "y": 314 }));
+        assert_eq!(
+            d["visible"],
+            serde_json::json!({ "x": 500, "y": 300, "w": 240, "h": 230 })
+        );
+        assert_eq!(d["see_through"], false);
+        assert_eq!(world.borrow().stack_calls, 1);
+        assert_eq!(world.borrow().stack_window_calls, 1);
+    }
+
+    /// 一覧に無い窓は Z 順が分からないので、手前かもしれない窓があっても visible から引かない (広めに出る。D-250)。
+    /// see_through は、直接読んだ窓の値がそのまま入る
+    #[test]
+    fn occluded_detail_does_not_subtract_front_windows_from_unlisted_cover() {
+        let mut w = occluded_world(vec![elsewhere(Rect::new(700, 300, 200, 400))]);
+        w.unlisted = vec![stacked(chrome(), OCC_COVER, true)];
+        let world = w.shared();
+        let e = resolve_occluded(&world);
+        let d = detail(&e);
+        assert_eq!(
+            d["visible"],
+            serde_json::json!({ "x": 500, "y": 300, "w": 240, "h": 230 })
+        );
+        assert_eq!(d["see_through"], true);
+    }
+
+    /// 直接の読みが失敗しても 7 のまま (8 にしない)。visible と see_through を省く (D-250)
+    #[test]
+    fn occluded_detail_omits_visible_when_direct_read_fails() {
+        let mut w = occluded_world(vec![elsewhere(Rect::new(2000, 2000, 100, 100))]);
+        w.unlisted = vec![stacked(chrome(), OCC_COVER, false)];
+        w.stack_window_err = true;
+        let world = w.shared();
+        let e = resolve_occluded(&world);
+        let d = detail(&e);
+        assert_eq!(d["window"]["hwnd"], 0x11);
+        assert_eq!(d["point"], serde_json::json!({ "x": 556, "y": 314 }));
+        assert!(d.get("visible").is_none(), "{d}");
+        assert!(d.get("see_through").is_none(), "{d}");
+        assert_eq!(world.borrow().stack_window_calls, 1);
+    }
+
+    /// 覆う窓が一覧に無く、直接読んでも無ければ (もう消えている) visible と see_through を省く (window と point は
+    /// ある。7 のまま)
     #[test]
     fn occluded_detail_omits_visible_when_cover_is_not_in_stack() {
         let world = occluded_world(vec![elsewhere(OCC_COVER)]).shared();
@@ -12161,9 +12249,11 @@ mod tests {
         assert_eq!(d["point"], serde_json::json!({ "x": 556, "y": 314 }));
         assert!(d.get("visible").is_none(), "{d}");
         assert!(d.get("see_through").is_none(), "{d}");
+        assert_eq!(world.borrow().stack_window_calls, 1);
     }
 
-    /// 一覧が読めなくても 7 のまま (8 にしない)。visible と see_through を省く
+    /// 一覧が読めなくても 7 のまま (8 にしない)。visible と see_through を省く。一覧の門を別の口で抜けないよう、
+    /// 直接の読みにも行かない (D-250)
     #[test]
     fn occluded_detail_omits_visible_when_stack_read_fails() {
         let mut w = occluded_world(vec![stacked(chrome(), OCC_COVER, false)]);
@@ -12176,6 +12266,7 @@ mod tests {
         assert!(d.get("visible").is_none(), "{d}");
         assert!(d.get("see_through").is_none(), "{d}");
         assert_eq!(world.borrow().stack_calls, 1);
+        assert_eq!(world.borrow().stack_window_calls, 0);
     }
 
     /// 覆う窓の枠が撮る矩形と交わらなければ visible だけを省く (see_through はある)
@@ -12191,6 +12282,104 @@ mod tests {
         let d = detail(&e);
         assert!(d.get("visible").is_none(), "{d}");
         assert_eq!(d["see_through"], false);
+    }
+
+    // --- 覆う窓が IME の候補の窓とみられるときの hint (D-250) ---
+
+    /// 名前とクラスの両方がそろった窓だけが当たる。ストアアプリの枠 (同じクラスで持ち主が違う)、explorer の
+    /// フォルダの窓 (クラスが違う)、名前を読めない窓は当たらない
+    #[test]
+    fn is_ime_candidate_window_needs_explorer_and_frame_class() {
+        for (process, class, want) in [
+            ("explorer.exe", "ApplicationFrameWindow", true),
+            ("Explorer.EXE", "applicationframewindow", true),
+            ("ApplicationFrameHost.exe", "ApplicationFrameWindow", false),
+            ("explorer.exe", "CabinetWClass", false),
+            ("", "ApplicationFrameWindow", false),
+        ] {
+            assert_eq!(
+                is_ime_candidate_window(&window(process, class)),
+                want,
+                "{process:?} {class:?}"
+            );
+        }
+    }
+
+    /// `occluded_world` の覆いを `process` / `class` の窓 (0x11) にし、一覧には出さず直接の読みだけで見せる世界
+    fn unlisted_cover_world(process: &str, class: &str) -> World {
+        let mut cover = other(process, 0x11, 2);
+        cover.class = class.into();
+        let mut w = occluded_world(vec![elsewhere(Rect::new(2000, 2000, 100, 100))]);
+        w.windows_at = vec![(OCC_COVER, cover.clone())];
+        w.unlisted = vec![stacked(cover, OCC_COVER, false)];
+        w
+    }
+
+    /// 覆いが `process` / `class` の窓のとき、(a) `resolve_capture_window` の 7 と (b) 操作列の screenshot の猶予の後の 7 が、
+    /// どちらの面でも種類 `want` の hint と `detail.visible` を持つ。何も撮らない
+    fn assert_occluded_hint(process: &str, class: &str, want: Hint) {
+        for surface in [Surface::Cli, Surface::Mcp] {
+            let shown = format!("{process} {class} {surface:?}");
+            let world = unlisted_cover_world(process, class).shared();
+            let direct =
+                resolve_capture_on(&world, &notepad_policy(), "notepad.exe", None, &[], surface)
+                    .unwrap_err();
+            assert_eq!(world.borrow().now_ms, 0, "{shown}: 猶予なし");
+            let run = exec_on_with(
+                &world,
+                &notepad_policy(),
+                &mut StopSet::new(),
+                &script(NOTEPAD_SHOT),
+                &[],
+                surface,
+            )
+            .unwrap_err();
+            assert!(
+                run.message.contains("ms 待っても隠れたまま"),
+                "{shown}: {}",
+                run.message
+            );
+            for e in [&direct, &run] {
+                assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{shown}: {e}");
+                assert_eq!(e.hint.as_deref(), Some(hint(want, surface)), "{shown}");
+                assert_eq!(
+                    detail(e)["visible"],
+                    serde_json::json!({ "x": 500, "y": 300, "w": 240, "h": 230 }),
+                    "{shown}"
+                );
+            }
+            assert_eq!(world.borrow().capture_calls, 0, "{shown}");
+        }
+    }
+
+    /// 覆う窓が IME の候補の窓とみられれば、7 のまま MCP の hint だけが専用の文になる。CLI の hint は普通の隠れと同じ
+    #[test]
+    fn occluded_by_ime_candidates_gets_its_own_mcp_hint() {
+        assert_occluded_hint(
+            "explorer.exe",
+            "ApplicationFrameWindow",
+            Hint::CaptureOccludedIme,
+        );
+        // 2 つの種類は MCP でだけ文が違う (上の断言が、どちらの種類でも通る形になっていないことの確かめ)
+        assert_ne!(
+            hint(Hint::CaptureOccludedIme, Surface::Mcp),
+            hint(Hint::CaptureOccluded, Surface::Mcp)
+        );
+        assert_eq!(
+            hint(Hint::CaptureOccludedIme, Surface::Cli),
+            CAPTURE_OCCLUDED_HINT
+        );
+    }
+
+    /// ストアアプリの枠と explorer のフォルダの窓が覆う 7 は、普通の隠れの文のまま
+    #[test]
+    fn occluded_by_store_app_or_folder_window_keeps_plain_hint() {
+        for (process, class) in [
+            ("ApplicationFrameHost.exe", "ApplicationFrameWindow"),
+            ("explorer.exe", "CabinetWClass"),
+        ] {
+            assert_occluded_hint(process, class, Hint::CaptureOccluded);
+        }
     }
 
     // --- 対象と同じアプリの付属の窓を隠れに数えない (D-142) ---
@@ -12356,6 +12545,18 @@ mod tests {
         region: Option<Rect>,
         host_pids: &[u32],
     ) -> Result<(Rect, ShotWindow), AppError> {
+        resolve_capture_on(world, policy, process, region, host_pids, Surface::Cli)
+    }
+
+    /// `resolve_capture_in` の面を渡せる形 (hint の文は面で変わる。D-056)
+    fn resolve_capture_on(
+        world: &Rc<RefCell<World>>,
+        policy: &Policy,
+        process: &str,
+        region: Option<Rect>,
+        host_pids: &[u32],
+        surface: Surface,
+    ) -> Result<(Rect, ShotWindow), AppError> {
         let desktop = MockDesktop(world.clone());
         let screen = world.borrow().screen;
         let target = WindowTarget {
@@ -12364,14 +12565,7 @@ mod tests {
             hwnd: None,
         };
         resolve_capture_window(
-            &desktop,
-            policy,
-            screen,
-            &target,
-            region,
-            host_pids,
-            None,
-            Surface::Cli,
+            &desktop, policy, screen, &target, region, host_pids, None, surface,
         )
     }
 
