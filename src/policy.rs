@@ -256,7 +256,8 @@ impl Policy {
     }
 
     /// 窓の題名を読ませてよいか (D-152)。撮影の許可 (`check_action_kind(Screenshot)`) と同じ判定で、
-    /// `windows` が 4 になる設定では focus / close / resize の題名も伏せる
+    /// `windows` が 4 になる設定では focus / close / resize の題名も伏せる。type / key の結果に出すフォーカスの要素の
+    /// 名前 (`typed_into`) も、題名と同じ画面の情報なのでここで見る (D-246)
     pub fn titles_readable(&self) -> bool {
         self.check_action_kind(ActionKind::Screenshot).is_ok()
     }

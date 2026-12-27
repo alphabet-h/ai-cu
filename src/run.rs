@@ -10,7 +10,7 @@ use crate::device::{
     WindowPresence,
 };
 use crate::elements::{
-    ElementQuery, Elements, UiElement, WAIT_MATCHES_CAP, element_json, first_text,
+    ElementQuery, Elements, FocusedElement, UiElement, WAIT_MATCHES_CAP, element_json, first_text,
     normalize_newlines, parse_control_type, short_name, textless_note,
 };
 use crate::error::{AppError, ErrorKind, reason};
@@ -1055,12 +1055,25 @@ pub struct CloseInfo {
     pub note: Option<&'static str>,
 }
 
+/// `type`、`key`、`key_down` の最初の押下の束を送る直前に、フォーカスがあった要素 (D-246)。束を OS に渡せた操作
+/// だけ、1 つの操作に 1 件。`type` の途中の Tab や改行の後の要素は入れない
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TypedInto {
+    pub action_index: usize,
+    /// 読めなければ None。「読もうとしたが分からなかった」と分かるよう、キーは省かず `null` を出す
+    pub element: Option<FocusedElement>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunReport {
     pub executed: usize,
     pub screenshots: Vec<ShotInfo>,
     /// `focus` で前面にしたウィンドウ (操作の順)
     pub focused: Vec<FocusInfo>,
+    /// キーと文字の打ち始めにフォーカスがあった要素 (操作の順。D-246)。無ければ出力に出さない (撮影の許可が無い
+    /// 設定では読まないので、いつも無い)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub typed_into: Vec<TypedInto>,
     /// `close` で閉じようとしたウィンドウ (操作の順)。無ければ出力に出さない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub closed: Vec<CloseInfo>,
@@ -2066,6 +2079,7 @@ struct Ctx<'h> {
     hold_click: bool,
     shots: Vec<ShotInfo>,
     focused: Vec<FocusInfo>,
+    typed_into: Vec<TypedInto>,
     closed: Vec<CloseInfo>,
     waited: Vec<WaitInfo>,
     resized: Vec<ResizeInfo>,
@@ -2086,6 +2100,7 @@ impl Ctx<'_> {
             executed: self.executed,
             screenshots: std::mem::take(&mut self.shots),
             focused: std::mem::take(&mut self.focused),
+            typed_into: std::mem::take(&mut self.typed_into),
             closed: std::mem::take(&mut self.closed),
             waited: std::mem::take(&mut self.waited),
             resized: std::mem::take(&mut self.resized),
@@ -2097,6 +2112,23 @@ impl Ctx<'_> {
             watch_responding: None,
         }
     }
+}
+
+/// キーの束を送る前のフォーカスの確かめ (`recheck_after_password_read`) が、要素の種類・名前・automation_id を
+/// 読んだか (D-246)
+enum FocusCheck {
+    /// 頼まなかった (結果に件を作らない)
+    NotAsked,
+    /// 読んだ。None は分からなかった (件の `element` を `null` にする)
+    Read(Option<FocusedElement>),
+}
+
+/// パスワード欄で断るときの次の手と補足、時間切れで断るときの文の差し込み (`check_password`)
+struct PasswordRefusal<'a> {
+    hint: Hint,
+    detail: serde_json::Value,
+    /// 時間切れの文の「…断った」の前 (キーは「ここから先を送らずに」、マウスは「押さずに」)
+    refused: &'a str,
 }
 
 /// `resize` の指定 (`Step::Resize` のフィールドの借用。D-150)
@@ -2539,6 +2571,7 @@ impl Executor<'_> {
             hold_click: false,
             shots: Vec::new(),
             focused: Vec::new(),
+            typed_into: Vec::new(),
             closed: Vec::new(),
             waited: Vec::new(),
             resized: Vec::new(),
@@ -2817,6 +2850,9 @@ impl Executor<'_> {
             // パスワード欄の判定は、操作ごとに最初のキーの束と、フォーカスを動かしうるキー (Tab と Enter) を
             // 送った後の次のキーの束で行う (D-090)
             let mut password_checked = false;
+            // 結果に出す要素 (`typed_into`) は、操作の最初の判定でだけ読む。Tab や Enter の後の読み直しでは読まない
+            // (D-246)。読んだ要素は、その束を OS に渡せるまで持つ
+            let mut focus_described = false;
             // キーの束の届く先は、操作の中では最初の束の前面のプロセスに固定する (D-100)。key_down で押したままの
             // 間は、押した束の前面のプロセスから始める (操作をまたいで固定を延ばす。D-189)
             let mut pinned_pid: Option<u32> = state.hold_pid;
@@ -2844,12 +2880,19 @@ impl Executor<'_> {
                         // 押下を含まないキーボードの束 (key_up の離しだけ) は字を入れないので、パスワード欄の
                         // 判定を掛けない (D-189)。判定は次の押下を含む束に回す
                         let presses = events.iter().any(|e| !e.is_release());
+                        let mut focus = FocusCheck::NotAsked;
                         if let Some(fg) = fg
                             && presses
                             && !password_checked
                         {
                             password_checked = true;
-                            self.recheck_after_password_read(&fg, target, state, ctx)
+                            // drag の離す直前のキーの行き先はマウスの点で決まるので、要素は出さない。名前は
+                            // 画面の情報なので、撮影の許可が無ければ読まない (D-246)
+                            let describe =
+                                !focus_described && !mid_drag && self.policy.titles_readable();
+                            focus_described = true;
+                            focus = self
+                                .recheck_after_password_read(&fg, target, describe, state, ctx)
                                 .map_err(|e| {
                                     drag_keys_hint(e, mid_drag, target, ctx.surface).at(i)
                                 })?;
@@ -2894,6 +2937,13 @@ impl Executor<'_> {
                         state.sent_own_batch = true;
                         ctx.partial = true;
                         ctx.batches_sent += 1;
+                        // 名前が「打った先」なので、渡せなかった束の件は作らない (D-246)
+                        if let FocusCheck::Read(element) = focus {
+                            ctx.typed_into.push(TypedInto {
+                                action_index: i,
+                                element,
+                            });
+                        }
                         state.apply(sending);
                         if anchor.is_some() {
                             // 戻す前のずれを足し込む (前の足し込みを含む値なので、足さずに置き換える。D-240)
@@ -3238,24 +3288,35 @@ impl Executor<'_> {
 
     /// パスワード欄への入力の判定 (D-090)。最初のガードが通った後に呼ぶ。読んで通すときは、読む間に止まりうるので
     /// 停止の確認とガードを取り直し、前面の窓が変わっていれば読み直さずに 7 で断る (新しい前面は許可された窓でも
-    /// ありうるので、古い判定で送らない)
+    /// ありうるので、古い判定で送らない)。`describe` なら、同じ 1 回の読みで要素の種類・名前・automation_id も取って
+    /// 返す (D-246)。そのときは `general.password_input` を許す設定でも読む (読みの結果では断らない)
     fn recheck_after_password_read(
         &mut self,
         fg: &WindowInfo,
         target: &Target,
+        describe: bool,
         state: &mut State,
         ctx: &Ctx<'_>,
-    ) -> Result<(), AppError> {
+    ) -> Result<FocusCheck, AppError> {
+        let mut element = None;
         let read = self.check_password(
-            |me| Some(me.desktop.focused_element(false).map(|r| r.password)),
-            Hint::PasswordField,
-            serde_json::json!({ "window": window_detail(fg) }),
-            "ここから先を送らずに",
+            |me| {
+                Some(me.desktop.focused_element(describe).map(|r| {
+                    element = r.element;
+                    r.password
+                }))
+            },
+            describe,
+            PasswordRefusal {
+                hint: Hint::PasswordField,
+                detail: serde_json::json!({ "window": window_detail(fg) }),
+                refused: "ここから先を送らずに",
+            },
             state,
             ctx,
         )?;
         if !read {
-            return Ok(());
+            return Ok(FocusCheck::NotAsked);
         }
         if let Some(now) = self.guard(target, ctx)?
             && now.hwnd != fg.hwnd
@@ -3263,14 +3324,18 @@ impl Executor<'_> {
             return Err(AppError::new(
                 ErrorKind::ForegroundGuard,
                 format!(
-                    "パスワード欄かを確かめる間に前面のウィンドウが変わった (process={:?}, class={:?}, pid={})。古い判定では送らない",
+                    "フォーカスの要素を確かめる間に前面のウィンドウが変わった (process={:?}, class={:?}, pid={})。古い判定では送らない",
                     now.process, now.class, now.pid
                 ),
             )
             .with_hint(hint(Hint::ForegroundChanged, ctx.surface))
             .with_detail(serde_json::json!({ "window": window_detail(&now) })));
         }
-        Ok(())
+        Ok(if describe {
+            FocusCheck::Read(element)
+        } else {
+            FocusCheck::NotAsked
+        })
     }
 
     /// 入力の束を送る直前に、人の入力を見たかを記録する (D-172)。`GetLastInputInfo` は最新の入力だけを返し、
@@ -3341,9 +3406,12 @@ impl Executor<'_> {
                 }
                 Some(me.desktop.point_is_password(point))
             },
-            Hint::PasswordFieldMouse,
-            serde_json::json!({ "point": { "x": point.x, "y": point.y } }),
-            "押さずに",
+            false,
+            PasswordRefusal {
+                hint: Hint::PasswordFieldMouse,
+                detail: serde_json::json!({ "point": { "x": point.x, "y": point.y } }),
+                refused: "押さずに",
+            },
             state,
             ctx,
         )?;
@@ -3359,40 +3427,43 @@ impl Executor<'_> {
     const PASSWORD_CHECK_TIMEOUT_NEXT: &'static str = "UIA の時間切れ (HRESULT つき) なら、開いた直後のダイアログなど前面のアプリが忙しいと起きる。1 秒ほど待ってから、hint のとおり 1 回だけ再試行する (上の文が ai-cu の起動し直しを言っていれば、再試行せずにそれに従う)。続けて同じ文なら再試行を重ねない";
 
     /// パスワード欄の判定の振り分け (D-090、D-149。キーの経路とマウスの経路が共有する)。戻り値は UIA を読んだか。
-    /// 全層が `general.password_input` を許していれば読まない (`read` も呼ばない)。`read` が `None` を返せば読まずに
-    /// 飛ばす (ドロップの点が許可の外。D-149)。パスワードの要素なら 4 (`refuse_hint` と `detail`)。時間切れ
+    /// 全層が `general.password_input` を許していれば読まない (`read` も呼ばない)。ただし `read_when_allowed` なら、
+    /// 結果に出す要素のために読み、読みの結果 (パスワードの要素、時間切れ、失敗) では断らない (D-246)。`read` が
+    /// `None` を返せば読まずに飛ばす (ドロップの点が許可の外。D-149)。許していなければ次のとおり。
+    /// パスワードの要素なら 4 (`refusal` の `hint` と `detail`)。時間切れ
     /// (`TimedOut`。UIA 自身の時間切れ、上限の待ち、返らない判定の上限) は送らずに 8 で断る (D-104、本人の決定)。
     /// 他の読めないとき (`Ok(None)` と他の `Err`) は通す (fail-open)。読んで通すときは、読む間に止まりうるので
     /// 停止を確かめ直す。ガードの取り直しは呼び手が行う (キーは前面の窓の比較、マウスは束のガードの組)
     fn check_password(
         &mut self,
         read: impl FnOnce(&Self) -> Option<Result<Option<bool>, BackendError>>,
-        refuse_hint: Hint,
-        detail: serde_json::Value,
-        refused: &str,
+        read_when_allowed: bool,
+        refusal: PasswordRefusal<'_>,
         state: &mut State,
         ctx: &Ctx<'_>,
     ) -> Result<bool, AppError> {
-        let Err(denied) = self.policy.password_input_allowed() else {
+        let denied = self.policy.password_input_allowed().err();
+        if denied.is_none() && !read_when_allowed {
             return Ok(false);
-        };
+        }
         let Some(result) = read(self) else {
             return Ok(false);
         };
-        match result {
-            Ok(Some(true)) => {
+        match (denied, result) {
+            (Some(denied), Ok(Some(true))) => {
                 return Err(denied
                     .into_error(ErrorKind::PolicyDenied)
-                    .with_hint(hint(refuse_hint, ctx.surface))
-                    .with_detail(detail));
+                    .with_hint(hint(refusal.hint, ctx.surface))
+                    .with_detail(refusal.detail));
             }
             // 読み取りを頼んでいない呼び手にも、入力を断った理由が分かる文にする。Tab や Enter の後の 2 回目の
             // 判定では前の束を送り済みなので、「何も送らずに」とは書かない (進み具合は error の partial で分かる)
-            Err(e @ BackendError::TimedOut(_)) => {
+            (Some(_), Err(e @ BackendError::TimedOut(_))) => {
                 return Err(AppError::new(
                     ErrorKind::OsError,
                     format!(
-                        "パスワード欄かの判定 (UIA) が時間切れのため、{refused}断った: {e}。{}",
+                        "パスワード欄かの判定 (UIA) が時間切れのため、{}断った: {e}。{}",
+                        refusal.refused,
                         Self::PASSWORD_CHECK_TIMEOUT_NEXT
                     ),
                 ));
@@ -11324,6 +11395,7 @@ mod tests {
                 hold_click: false,
                 shots: Vec::new(),
                 focused: focused.to_vec(),
+                typed_into: Vec::new(),
                 closed: Vec::new(),
                 waited: Vec::new(),
                 resized: Vec::new(),
@@ -13667,7 +13739,7 @@ mod tests {
         }
     }
 
-    /// 全層が password_input 真なら、フォーカスの要素を読まずに送る
+    /// 全層が password_input 真で、撮影の許可も無ければ、フォーカスの要素を読まずに送る
     #[test]
     fn password_focus_allowed_by_config_does_not_read_uia() {
         let world = pw_world(Ok(Some(true)));
@@ -13739,7 +13811,7 @@ mod tests {
         }
     }
 
-    /// 全層が password_input 真なら読まないので、判定が時間切れになる状況でも送る (D-104)
+    /// 全層が password_input 真で、撮影の許可も無ければ読まないので、判定が時間切れになる状況でも送る (D-104)
     #[test]
     fn password_focus_allowed_by_config_sends_even_if_timeout() {
         let world = pw_world(Err(BackendError::TimedOut("時間切れ".into())));
@@ -14613,6 +14685,7 @@ mod tests {
             hold_click: false,
             shots: Vec::new(),
             focused: Vec::new(),
+            typed_into: Vec::new(),
             closed: Vec::new(),
             waited: Vec::new(),
             resized: Vec::new(),
@@ -15020,6 +15093,261 @@ mod tests {
         let w = world.borrow();
         assert!(w.sent.is_empty(), "{:?}", w.sent);
         assert_eq!(w.focused_password_calls, 1);
+    }
+
+    // --- 打ち始めにフォーカスがあった要素 (typed_into。D-246) ---
+
+    /// 撮影の許可と password_input がどちらも真 (パスワード欄では断らないが、結果に出す要素のために読む)
+    const PASSWORD_ALLOWED: &str =
+        "[general]\ninput_enabled = true\ncapture_enabled = true\npassword_input = true\n";
+
+    /// フォーカスの要素が読める world (パスワード欄ではない)
+    fn typed_world() -> Rc<RefCell<World>> {
+        let world = pw_world(Ok(Some(false)));
+        world.borrow_mut().focused_element =
+            Some(FocusedElement::new("edit".into(), "検索", "box"));
+        world
+    }
+
+    fn typed_json(r: &RunReport) -> serde_json::Value {
+        serde_json::to_value(r).unwrap()["typed_into"].take()
+    }
+
+    /// 失敗の進み具合に出た `typed_into` (無ければ None)
+    fn typed_in_progress(e: &AppError) -> Option<&serde_json::Value> {
+        progress(e).get("typed_into")
+    }
+
+    fn search_box() -> serde_json::Value {
+        serde_json::json!({"type": "edit", "name": "検索", "automation_id": "box"})
+    }
+
+    /// type、key、key_down は操作ごとに 1 件。key_up は件を作らない
+    #[test]
+    fn typed_into_records_focus_for_type_key_and_key_down() {
+        let world = typed_world();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(
+                r#"{"type":"type","text":"ab"},{"type":"key","keys":"enter"},{"type":"key_down","keys":"a"},{"type":"key_up","keys":"a"}"#,
+            ),
+        );
+        let r = r.unwrap();
+        assert_eq!(r.executed, 4);
+        assert_eq!(
+            typed_json(&r),
+            serde_json::json!([
+                {"action_index": 0, "element": search_box()},
+                {"action_index": 1, "element": search_box()},
+                {"action_index": 2, "element": search_box()},
+            ])
+        );
+        assert_eq!(world.borrow().focused_describe, [true, true, true]);
+    }
+
+    /// 読めなければ `element` は `null` (キーは省かない)。入力は送る
+    #[test]
+    fn typed_into_null_when_focus_unknown() {
+        for focused in [Ok(None), Err(BackendError::Os("UIA の失敗".into()))] {
+            let world = pw_world(focused.clone());
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(r#"{"type":"type","text":"ab"}"#),
+            );
+            let r = r.unwrap_or_else(|e| panic!("{focused:?}: {e}"));
+            assert_eq!(
+                typed_json(&r),
+                serde_json::json!([{"action_index": 0, "element": null}]),
+                "{focused:?}"
+            );
+            assert_eq!(world.borrow().sent.len(), 2, "{focused:?}");
+        }
+    }
+
+    /// 撮影の許可が無ければ、名前を読まず、欄ごと出さない。パスワード欄の判定は今までどおり効く
+    #[test]
+    fn typed_into_absent_without_capture_permission() {
+        for toml in [
+            "[general]\ninput_enabled = true\ncapture_enabled = false\n".to_string(),
+            format!("{ENABLED}[deny]\nactions = [\"screenshot\"]\n"),
+        ] {
+            let p = policy(&toml);
+            let s = script(r#"{"type":"type","text":"a\tb"},{"type":"key","keys":"enter"}"#);
+            let world = typed_world();
+            let (r, _) = exec(&world, &p, &mut StopSet::new(), &s);
+            let v = serde_json::to_value(r.unwrap()).unwrap();
+            assert!(v.get("typed_into").is_none(), "{toml}: {v}");
+            assert_eq!(world.borrow().focused_describe, [false; 3], "{toml}");
+
+            let world = typed_world();
+            world.borrow_mut().focused_password = Ok(Some(true));
+            let (r, _) = exec(&world, &p, &mut StopSet::new(), &s);
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::PolicyDenied, "{toml}: {e}");
+            assert!(world.borrow().sent.is_empty(), "{toml}");
+            assert_eq!(world.borrow().focused_describe, [false], "{toml}");
+        }
+    }
+
+    /// password_input を許す設定でも読むが、パスワードの要素でも時間切れでも断らない
+    #[test]
+    fn typed_into_read_when_password_input_allowed_but_never_refuses() {
+        let s = script(r#"{"type":"type","text":"ab"}"#);
+        for (focused, element) in [
+            (Ok(Some(true)), search_box()),
+            (
+                Err(BackendError::TimedOut("時間切れ".into())),
+                serde_json::Value::Null,
+            ),
+        ] {
+            let world = typed_world();
+            world.borrow_mut().focused_password = focused.clone();
+            let (r, _) = exec(&world, &policy(PASSWORD_ALLOWED), &mut StopSet::new(), &s);
+            let r = r.unwrap_or_else(|e| panic!("{focused:?}: {e}"));
+            assert_eq!(
+                typed_json(&r),
+                serde_json::json!([{"action_index": 0, "element": element}]),
+                "{focused:?}"
+            );
+            assert_eq!(world.borrow().sent.len(), 2, "{focused:?}");
+        }
+    }
+
+    /// 許す設定で読んだときも、読んだ後に停止を確かめ直す
+    #[test]
+    fn typed_into_password_allowed_still_rechecks_stop() {
+        let world = typed_world();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterPolls(1)));
+        let (r, _) = exec(
+            &world,
+            &policy(PASSWORD_ALLOWED),
+            &mut stops,
+            &script(r#"{"type":"key","keys":"a"}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(typed_in_progress(&e), None);
+        let w = world.borrow();
+        assert!(w.sent.is_empty(), "{:?}", w.sent);
+        assert_eq!(w.focused_password_calls, 1);
+    }
+
+    /// 許す設定で読んだときも、読む間に前面が変われば 7。文は判定の設定によらず正しい言い方にする
+    #[test]
+    fn typed_into_password_allowed_still_rechecks_foreground() {
+        for surface in [Surface::Cli, Surface::Mcp] {
+            let h = hint(Hint::ForegroundChanged, surface);
+            assert!(h.contains("フォーカスの要素を確かめる間に"), "{h}");
+            assert!(!h.contains("パスワード欄かを"), "{h}");
+        }
+        let world = typed_world();
+        let mut moved = window("target.exe", "TargetClass");
+        moved.hwnd = 0x2000;
+        world.borrow_mut().foreground_after_password_read = Some(moved);
+        let (r, _) = exec(
+            &world,
+            &policy(PASSWORD_ALLOWED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"type","text":"ab"}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert!(
+            e.message.contains("フォーカスの要素を確かめる間に"),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains("パスワード欄かを"), "{}", e.message);
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(hint(Hint::ForegroundChanged, Surface::Cli))
+        );
+        assert_eq!(typed_in_progress(&e), None);
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// type の途中の Tab や改行の後の読み直しでは、名前を読まず、件も増やさない
+    #[test]
+    fn typed_into_only_first_batch_of_type() {
+        let world = typed_world();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"type","text":"a\tb\nc"}"#),
+        );
+        assert_eq!(r.unwrap().typed_into.len(), 1);
+        assert_eq!(world.borrow().focused_describe, [true, false, false]);
+    }
+
+    /// 打っていない操作の件は作らない: パスワード欄の 4、読んだ後のガードの 7、最初の束の送信の失敗。
+    /// 前の操作の件は、後の操作が断られても失敗の進み具合に出る
+    #[test]
+    fn typed_into_not_recorded_when_nothing_sent() {
+        let one = script(r#"{"type":"type","text":"ab"}"#);
+        let p = policy(&format!("{ENABLED}{ALLOW_TARGET}"));
+
+        let password = typed_world();
+        password.borrow_mut().focused_password = Ok(Some(true));
+        let guarded = typed_world();
+        guarded.borrow_mut().foreground_after_password_read = Some(chrome());
+        let failed = typed_world();
+        failed.borrow_mut().refuse = Some(BackendError::Os("SendInput".into()));
+        for (world, kind) in [
+            (password, ErrorKind::PolicyDenied),
+            (guarded, ErrorKind::ForegroundGuard),
+            (failed, ErrorKind::OsError),
+        ] {
+            let (r, _) = exec(&world, &p, &mut StopSet::new(), &one);
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, kind, "{e}");
+            assert_eq!(typed_in_progress(&e), None, "{e}");
+            assert_eq!(world.borrow().focused_describe, [true], "読んではいる: {e}");
+        }
+
+        let world = typed_world();
+        world.borrow_mut().password_after_calls = Some((1, Ok(Some(true))));
+        let (r, _) = exec(
+            &world,
+            &p,
+            &mut StopSet::new(),
+            &script(r#"{"type":"type","text":"ab"},{"type":"key","keys":"enter"}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PolicyDenied, "{e}");
+        assert_eq!(
+            typed_in_progress(&e),
+            Some(&serde_json::json!([{"action_index": 0, "element": search_box()}]))
+        );
+    }
+
+    /// 行き先がマウスの点で決まる操作 (クリック、修飾キーつきのクリック、drag の離す直前のキー) は件を作らない
+    #[test]
+    fn typed_into_skips_mouse_and_drag_keys() {
+        for toml in [ENABLED, PASSWORD_ALLOWED] {
+            let world = typed_world();
+            let (r, _) = exec(
+                &world,
+                &policy(toml),
+                &mut StopSet::new(),
+                &script(
+                    r#"{"type":"click","x":10,"y":10},{"type":"click","x":10,"y":10,"modifiers":["ctrl"]},{"type":"drag","from":{"x":10,"y":10},"to":{"x":200,"y":10},"steps":4,"duration_ms":40,"keys_before_release":"esc"}"#,
+                ),
+            );
+            let r = r.unwrap_or_else(|e| panic!("{toml}: {e}"));
+            assert_eq!(r.executed, 3, "{toml}");
+            assert_eq!(r.typed_into, [], "{toml}");
+            assert!(
+                world.borrow().focused_describe.iter().all(|d| !d),
+                "{toml}: {:?}",
+                world.borrow().focused_describe
+            );
+        }
     }
 
     // --- 右クリックとドロップの点のパスワード欄 (D-149) ---
@@ -17686,6 +18014,7 @@ mod tests {
             hold_click: false,
             shots: Vec::new(),
             focused: Vec::new(),
+            typed_into: Vec::new(),
             closed: Vec::new(),
             waited: Vec::new(),
             resized: Vec::new(),

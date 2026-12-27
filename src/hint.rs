@@ -79,7 +79,7 @@ pub enum Hint {
     ScreenWait,
     /// キーと文字の届く先のフォーカスがパスワード欄で、`general.password_input` が許していない (4。D-090)
     PasswordField,
-    /// パスワード欄かを確かめる間に前面のウィンドウが変わった (7。D-090)。新しい前面は許可された窓でもありうるので、
+    /// フォーカスの要素を確かめる間に前面のウィンドウが変わった (7。D-090)。新しい前面は許可された窓でもありうるので、
     /// 「許可されていない」と言う `KeyboardGuard` の文は使わない
     ForegroundChanged,
     /// 右クリックかドロップの点の下の要素がパスワード欄で、`general.password_input` が許していない (4。D-149)。
@@ -428,14 +428,14 @@ const MCP_LEAD_USER_ACTIVE_HINT: &str = "何も送っていない。予告の間
 
 /// フォーカスがパスワード欄 (CLI。D-090)
 pub const PASSWORD_FIELD_HINT: &str = "何も送っていない。キーと文字の届く先 (フォーカス) がパスワード欄なので断った。パスワードは AI が打たず、人間に打ってもらう。Enter や Tab などのキーもこの欄では断るので、送信やフォーカスの移動はボタンや別の要素をクリックして行う (位置は `ai-cu find` で確かめる)。打たせてよいなら、人間が設定の general.password_input を true にする (error.fix の文をそのまま人間に伝える。設定は自分で書き換えない)";
-/// パスワード欄かを確かめる間に前面のウィンドウが変わった (CLI。D-090)
-pub const FOREGROUND_CHANGED_HINT: &str = "何も送っていない。パスワード欄かを確かめる間に前面のウィンドウが変わった (変わった後の窓は error.detail)。`ai-cu windows` や `ai-cu find` で前面とフォーカスを確かめ、必要なら `ai-cu focus` で対象を前面にしてから送り直す";
+/// フォーカスの要素を確かめる間に前面のウィンドウが変わった (CLI。D-090)
+pub const FOREGROUND_CHANGED_HINT: &str = "何も送っていない。フォーカスの要素を確かめる間に前面のウィンドウが変わった (変わった後の窓は error.detail)。`ai-cu windows` や `ai-cu find` で前面とフォーカスを確かめ、必要なら `ai-cu focus` で対象を前面にしてから送り直す";
 const MCP_PASSWORD_FIELD_HINT: &str = "何も送っていない。キーと文字の届く先 (フォーカス) がパスワード欄なので断った。パスワードは AI が打たず、人間に打ってもらう。Enter や Tab などのキーもこの欄では断るので、送信やフォーカスの移動はボタンや別の要素を click して行う (位置は find の道具で確かめる)。打たせてよいなら、人間が設定の general.password_input を true にする (error.fix の文をそのまま人間に伝える。設定は自分で書き換えない)";
 /// 右クリックかドロップの点がパスワード欄 (CLI。D-149)
 pub const PASSWORD_FIELD_MOUSE_HINT: &str = "何も押していない (この操作のボタンの押下から先は何も送っていない)。右クリックかドロップの点 (error.detail.point) の下がパスワードの要素なので断った (右クリックの貼り付けやドロップで、パスワード欄に文字が入りうる)。パスワードは AI が入れず、人間に入れてもらう。左クリックは断らないので、フォーカスの移動や送信のボタンは左クリックで行う (位置は `ai-cu find` で確かめる)。入れさせてよいなら、人間が設定の general.password_input を true にする (error.fix の文をそのまま人間に伝える。設定は自分で書き換えない)";
 /// 右クリックかドロップの点がパスワード欄 (MCP。D-149)
 const MCP_PASSWORD_FIELD_MOUSE_HINT: &str = "何も押していない (この操作のボタンの押下から先は何も送っていない)。右クリックかドロップの点 (error.detail.point) の下がパスワードの要素なので断った (右クリックの貼り付けやドロップで、パスワード欄に文字が入りうる)。パスワードは AI が入れず、人間に入れてもらう。左クリックは断らないので、フォーカスの移動や送信のボタンは左クリックの click で行う (位置は find の道具で確かめる)。入れさせてよいなら、人間が設定の general.password_input を true にする (error.fix の文をそのまま人間に伝える。設定は自分で書き換えない)";
-const MCP_FOREGROUND_CHANGED_HINT: &str = "何も送っていない。パスワード欄かを確かめる間に前面のウィンドウが変わった (変わった後の窓は error.detail)。windows や find の道具で前面とフォーカスを確かめ、必要なら focus の道具で対象を前面にしてから送り直す (run なら先頭に focus)";
+const MCP_FOREGROUND_CHANGED_HINT: &str = "何も送っていない。フォーカスの要素を確かめる間に前面のウィンドウが変わった (変わった後の窓は error.detail)。windows や find の道具で前面とフォーカスを確かめ、必要なら focus の道具で対象を前面にしてから送り直す (run なら先頭に focus)";
 
 /// 押されたままのキーとボタン (D-066)。CLI の文。MCP は再試行の前に `status` を読む文 (`MCP_KEYS_HELD_HINT`。D-073)
 pub const KEYS_HELD_HINT: &str = "何も送っていない。キー (Shift、Ctrl、Alt、Win) かマウスのボタンが押されたままなので、入力に混ざらないよう断った (どれかは error.detail)。人が操作中なら数秒待って 1 回だけ再試行する。続くなら、キーが押されたままになっていないか人間に確かめてもらう。代わりに離す操作を送らない";
