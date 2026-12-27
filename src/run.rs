@@ -25,10 +25,10 @@ use crate::plan::{
 use crate::policy::Policy;
 use crate::response_watch::WatchOutcome;
 use crate::script::{
-    Button, ElementFilter, InputTarget, RESIZE_MAX, ResizeArea, Script, Settle, WatchResponding,
-    WindowTarget,
+    Action, Button, ElementFilter, InputTarget, MAX_SINGLE_WAIT_MS, RESIZE_MAX, ResizeArea, Script,
+    Settle, WatchResponding, WindowTarget,
 };
-use crate::validate::validate;
+use crate::validate::{validate, wait_cap_ms};
 
 /// フォアグラウンドガードの次の手 (マウス): 何も送っていない
 pub const MOUSE_GUARD_HINT: &str = "何も送っていない。クリックする点の下に、許可されていないウィンドウ (タスクバーや別のアプリ) がある。先に focus で対象を前面にし (一手ずつなら `ai-cu focus`、操作列なら先頭に focus)、`ai-cu windows` の rect の中の点を使う。focus が 11 なら、人間に前面に出してもらう";
@@ -207,6 +207,9 @@ pub const OVERLAY_DEADLINE_MARGIN_MS: u64 = 2000;
 /// 入力の錠 (別の ai-cu との排他) を待つ上限 (ミリ秒。D-113)。これを過ぎても取れなければ、何も送らずに 16 (`input_busy`)。
 /// MCP の呼び出しがクライアントの制限時間に収まるよう固定にし、設定のキーは足さない
 pub const INPUT_LOCK_WAIT_MS: u64 = 30_000;
+
+/// 前面の待ちを打ち直す合計の長さの上限 (ミリ秒。24 時間。D-248)。桁の打ち間違いで何日も残るプロセスを作らない
+pub const MAX_RETRY_FOR_MS: u64 = 86_400_000;
 
 /// 撮影した画像の保存先。テストではメモリに溜める。
 pub trait ImageWriter {
@@ -1445,7 +1448,7 @@ pub struct OwnInputCarry {
 }
 
 /// 実行の終わり (成功も失敗も) に持ち越しを書き戻す (D-186)。`stopped` は人か停止の仕組みに止められた実行
-/// (`execute_on` の判定)。止められた実行は、送ったかによらず人の入力を見たとして書く (送っていれば時刻も今の
+/// (`execute_after` の判定)。止められた実行は、送ったかによらず人の入力を見たとして書く (送っていれば時刻も今の
 /// 実行の値にする)。止められず束を送った実行は、時刻と人の入力を見たかを書く。どちらでもなければこの 2 つは変えない
 /// (入力の無い実行が持ち越しを消さない)。自分の minimize の記録 (D-230) は、送ったかによらず毎回今の値を書き、
 /// 止められた実行なら消す
@@ -2028,7 +2031,7 @@ pub struct Executor<'a> {
     pub input_lock: &'a mut dyn InputLock,
     /// 実行をまたいで持ち越す自分の入力の記録 (D-186) と自分の minimize で前面が移った記録 (D-230)。
     /// MCP の常駐だけが Some を渡す。CLI と TUI は None
-    /// (同じ実行の中だけで見る。D-172)。実行の始めに取り込み、終わりに書き戻す (`execute_on`)
+    /// (同じ実行の中だけで見る。D-172)。実行の始めに取り込み、終わりに書き戻す (`execute_after`)
     pub carry: Option<&'a mut OwnInputCarry>,
 }
 
@@ -2047,7 +2050,7 @@ pub struct ExecOptions<'w> {
     pub skip_lead: bool,
 }
 
-/// `execute_checked` から `execute_on` へ返す枠の後始末の印 (D-093、D-158)
+/// `execute_checked` から `execute_after` へ返す枠の後始末の印 (D-093、D-158)
 #[derive(Debug, Default)]
 struct Cleanup {
     /// 枠を出して自分で解いた (外で解き直さない)
@@ -2056,11 +2059,21 @@ struct Cleanup {
     stopped_after: bool,
 }
 
+/// 前面の待ちの打ち直し (`Executor::execute_foreground_wait`。D-248) で、前の回までに待った長さと、確かめた回数。
+/// 打ち直しでない実行では 0
+#[derive(Debug, Clone, Copy, Default)]
+struct WaitBefore {
+    elapsed_ms: u64,
+    checks: usize,
+}
+
 struct Ctx<'h> {
     screen: Rect,
     /// 入力の届く先の指定 (操作列の `target`。D-226)。None なら見ない
     target: Option<&'h InputTarget>,
     start_ms: u64,
+    /// 打ち直しの前の回までの分 (D-248)。結果の長さと回数に足す (時間の上限には足さない)
+    before: WaitBefore,
     self_elevated: bool,
     /// 届く先がこのハンドルのウィンドウなら送らない (ai-cu 自身の端末。D-045)
     self_hwnd: Option<usize>,
@@ -2107,7 +2120,7 @@ impl Ctx<'_> {
             minimized: std::mem::take(&mut self.minimized),
             restored: std::mem::take(&mut self.restored),
             clipboard: std::mem::take(&mut self.clipboard),
-            elapsed_ms: now_ms.saturating_sub(self.start_ms),
+            elapsed_ms: self.before.elapsed_ms + now_ms.saturating_sub(self.start_ms),
             error_shot: None,
             watch_responding: None,
         }
@@ -2291,6 +2304,61 @@ struct WaitObservation {
     front: Option<WaitFront>,
 }
 
+/// 前面の待ちの 1 回分の操作列を作る (D-248)。返す操作列は `timeout_ms` だけが `script` と違い、値は
+/// `foreground_round_ms`。`script` は、操作が `foreground: true` の `wait_for` 1 つだけで、`trace` と `observe` と
+/// 最上位の `on_error`・`target`・`watch_responding` を使わないもの。違えば `Internal` (1 回分ごとに切れる記録や、
+/// 時間切れのたびの撮影を持つ操作列は打ち直せない)
+pub fn foreground_wait_round(
+    script: &Script,
+    policy: &Policy,
+    left_ms: u64,
+) -> Result<Script, AppError> {
+    let mut round = script.clone();
+    if let Script {
+        version: _,
+        actions,
+        on_error: None,
+        target: None,
+        watch_responding: None,
+    } = &mut round
+        && let [
+            Action::WaitFor {
+                foreground: true,
+                trace: None,
+                observe: false,
+                timeout_ms,
+                ..
+            },
+        ] = actions.as_mut_slice()
+    {
+        *timeout_ms = foreground_round_ms(policy, left_ms);
+        return Ok(round);
+    }
+    Err(AppError::new(
+        ErrorKind::Internal,
+        "打ち直せるのは、foreground の wait_for 1 つだけの操作列 (trace、observe、on_error、target、watch_responding は無し)",
+    ))
+}
+
+/// 前面の待ちの 1 回分の長さ (D-248): 1 つの待ちの上限と、設定の上限から実行の余裕を引いた値の小さい方で、
+/// 残り `left_ms` を超えない。設定の上限が確かめる間隔 (`WAIT_FOR_POLL_MS`) より短いときは間隔まで上げる。
+/// 休まずに打ち直す輪にせず、検証に 4 で断らせるため
+fn foreground_round_ms(policy: &Policy, left_ms: u64) -> u64 {
+    MAX_SINGLE_WAIT_MS
+        .min(wait_cap_ms(policy.max_duration_ms()))
+        .max(WAIT_FOR_POLL_MS)
+        .min(left_ms)
+}
+
+/// 前面の段の時間切れ (15 で `unmet` が `foreground`) なら、確かめた回数 (`detail.checks`)。ほかの失敗は None (D-248)
+fn foreground_timeout_checks(e: &AppError) -> Option<usize> {
+    let detail = e.detail.as_deref()?;
+    if e.kind != ErrorKind::WaitTimeout || detail["unmet"] != "foreground" {
+        return None;
+    }
+    usize::try_from(detail["checks"].as_u64()?).ok()
+}
+
 impl Executor<'_> {
     pub fn execute(&mut self, script: &Script) -> Result<RunReport, AppError> {
         self.execute_excluding(script, None)
@@ -2336,6 +2404,57 @@ impl Executor<'_> {
         script: &Script,
         opts: &ExecOptions<'_>,
     ) -> Result<RunReport, AppError> {
+        self.execute_after(script, opts, WaitBefore::default())
+    }
+
+    /// 前面の待ちだけの操作列を、時間切れになっても合計 `total_ms` まで打ち直し、1 つの長い待ちとして返す (D-248)。
+    /// 受ける `script` は `foreground_wait_round` と同じで、その `timeout_ms` は使わない。
+    /// 1 回分は `execute_on` と同じ検証と時間の上限 (`limits.max_duration_ms`) を通る。打ち直すのは前面の段の
+    /// 時間切れだけで、窓が無い・最小化の 15、拒否、読みの失敗、停止の要求はその場で返す。
+    /// 例外は、1 回分の時間の上限を超えただけの 6 (`AppError::past_deadline`)。時計は PC のスリープの間も進むので、
+    /// スリープを挟むと起きた直後に超える。上限は 1 回分を区切るためのもので、読むだけの待ちでは人が止めたという
+    /// 意味を持たないので、合計まで続きを待つ (利用者の決定)。その回に確かめた回数は残らず、`checks` に入らない。
+    /// 停止の要求 (目印のファイルなど) はここでは見ない。次の回の頭の `check_stop` が時間の上限より先に見て 6 にする。
+    /// 区切った回の終わりが遅れて合計を過ぎていたら、待たずに 1 回だけ確かめて返す
+    pub fn execute_foreground_wait(
+        &mut self,
+        script: &Script,
+        opts: &ExecOptions<'_>,
+        total_ms: u64,
+    ) -> Result<RunReport, AppError> {
+        let start = self.clock.now_ms();
+        let mut before = WaitBefore::default();
+        loop {
+            let left = total_ms.saturating_sub(before.elapsed_ms);
+            let round_ms = foreground_round_ms(self.policy, left);
+            let round = foreground_wait_round(script, self.policy, left)?;
+            let e = match self.execute_after(&round, opts, before) {
+                Ok(report) => return Ok(report),
+                Err(e) => e,
+            };
+            // 残りをまるごと待つ回の時間切れだけが、合計の時間切れ。設定の上限で区切った回の終わりが遅れて合計を
+            // 越えたときは、残り 0 の回で 1 回だけ確かめて返す (指定より短い長さを報告しない)
+            let checks = match foreground_timeout_checks(&e) {
+                Some(n) if round_ms < left => n,
+                // 1 回分の時間の上限を超えただけ (PC のスリープ)。その回の回数は残らない
+                None if e.past_deadline && left > 0 => before.checks,
+                _ => return Err(e),
+            };
+            before = WaitBefore {
+                elapsed_ms: self.clock.now_ms().saturating_sub(start),
+                checks,
+            };
+        }
+    }
+
+    /// `execute_on` の本体。`before` は前面の待ちの打ち直しで前の回までに待った分 (D-248。ほかの実行では 0) で、
+    /// 結果の長さと回数に足す
+    fn execute_after(
+        &mut self,
+        script: &Script,
+        opts: &ExecOptions<'_>,
+        before: WaitBefore,
+    ) -> Result<RunReport, AppError> {
         let screen = self.desktop.virtual_screen().map_err(backend_error)?;
         let v = validate(script, self.policy, Some(screen));
         if let Some(e) = validation_error(&v) {
@@ -2376,6 +2495,7 @@ impl Executor<'_> {
                         &v,
                         script,
                         opts,
+                        before,
                         true,
                         waited,
                         &mut state,
@@ -2394,6 +2514,7 @@ impl Executor<'_> {
                 &v,
                 script,
                 opts,
+                before,
                 false,
                 false,
                 &mut state,
@@ -2446,12 +2567,13 @@ impl Executor<'_> {
         }
     }
 
-    /// `execute_on` の本体 (検証の後、錠を取った後): 操作の前の判定、枠と予告の間、操作の実行、押したままを離す、
+    /// `execute_after` の本体 (検証の後、錠を取った後): 操作の前の判定、枠と予告の間、操作の実行、押したままを離す、
     /// 枠を解く。`script` から読むのは届く先の指定 (`target`。D-226) と見張る窓 (`watch_responding`。D-245) だけで、
     /// 操作は検証の結果 `v` の計画から実行する。`changes_screen` は画面を変える操作を含むか
-    /// (`execute_on` が検証の直後に決める)、`waited` は錠を待ったか (待った実行は予告の間を縮めない。D-113)。枠を出して自分で解いたら `cleanup.frame_released` を、
+    /// (`execute_after` が検証の直後に決める)、`waited` は錠を待ったか (待った実行は予告の間を縮めない。D-113)。枠を出して自分で解いたら `cleanup.frame_released` を、
     /// 操作に入った後に止められて終わったら (on_error の 1 枚の撮影の停止を含む。D-158) `cleanup.stopped_after` を真にする。
-    /// `state` は `execute_on` が持ち越しを取り込んで渡し、終わりに書き戻す (どの出口でも通すため。D-186)
+    /// `state` は `execute_after` が持ち越しを取り込んで渡し、終わりに書き戻す (どの出口でも通すため。D-186)。
+    /// `before` は打ち直しの前の回までの分 (`Ctx::before`。D-248)
     #[allow(clippy::too_many_arguments)]
     fn execute_checked(
         &mut self,
@@ -2459,6 +2581,7 @@ impl Executor<'_> {
         v: &crate::validate::Validation,
         script: &Script,
         opts: &ExecOptions<'_>,
+        before: WaitBefore,
         changes_screen: bool,
         waited: bool,
         state: &mut State,
@@ -2561,6 +2684,7 @@ impl Executor<'_> {
             screen,
             target: script.target.as_ref(),
             start_ms: self.clock.now_ms(),
+            before,
             self_elevated: self.desktop.self_elevated(),
             self_hwnd: self_window.map(|w| w.hwnd),
             host_pids,
@@ -2636,7 +2760,7 @@ impl Executor<'_> {
         });
         // 枠は成否にかかわらず解く。人か停止要因に止められた実行の後は残さない (D-093)。on_error の 1 枚の撮影で
         // 止められたときも同じ (元の失敗が別のコードでも人の止める意思を尊重する。D-158)。
-        // 枠を出していない実行の止められた後の後始末は `execute_on` が 1 か所で行う (`cleanup.stopped_after` を見る)
+        // 枠を出していない実行の止められた後の後始末は `execute_after` が 1 か所で行う (`cleanup.stopped_after` を見る)
         cleanup.stopped_after = stopped;
         if shown {
             self.indicator.release(if stopped { 0 } else { linger_ms });
@@ -3114,7 +3238,10 @@ impl Executor<'_> {
     }
 
     fn stopped(reason: StopReason) -> AppError {
-        AppError::new(ErrorKind::Stopped, reason.to_string())
+        let mut e = AppError::new(ErrorKind::Stopped, reason.to_string());
+        // 前面の待ちの打ち直しだけが見る印 (D-248)
+        e.past_deadline = matches!(reason, StopReason::Deadline { .. });
+        e
     }
 
     /// 入力デスクトップが使えなければ 14 (D-066、D-067)。読み取りの失敗は `backend_error` (多くは 8)。
@@ -4724,7 +4851,8 @@ impl Executor<'_> {
 
     /// 条件がそろうまで待つ (D-068)。読むだけで何も送らない。最初の判定は待たずに行い、満たされなければ
     /// `WAIT_FOR_POLL_MS` (残りが短ければ残り) だけ `sleep` (50 ms ごとに停止要因と期限) して確かめ直す。
-    /// 経過が `timeout_ms` 以上なら 15 (期限の時点で最後に 1 回確かめる)。窓の名指しは `windows` に出る窓 (TUI の
+    /// 経過が `timeout_ms` 以上なら 15 (期限の時点で最後に 1 回確かめる)。打ち直しの回 (D-248) は、経過、回数、期限を
+    /// 始めの回から数える。窓の名指しは `windows` に出る窓 (TUI の
     /// 端末も除く) だけから探すので、許可の外と起動した側の窓は「無い」と数える (`present: true` なら時間切れまで
     /// 待って 15、`absent` なら満たされる。D-139)。名前だけの判定 (4) は検証 (validate) が先に掛ける。
     /// `foreground` の待ちは人のマウスを見ずに待ち (`sleep_unwatched`)、どの出口 (満たされた、15、判定の失敗、停止) でも
@@ -4757,7 +4885,12 @@ impl Executor<'_> {
         ctx: &mut Ctx<'_>,
     ) -> Result<(), AppError> {
         let start = self.clock.now_ms();
-        let mut checks = 0usize;
+        // 打ち直しの回 (D-248) では、長さも回数も前の回までの分から数える。期限も始めからの長さ
+        let WaitBefore {
+            elapsed_ms: waited_before,
+            mut checks,
+        } = ctx.before;
+        let deadline_ms = waited_before.saturating_add(spec.timeout_ms);
         // trace の記録 (D-169)。上限は run の残り (前の wait_for が使った分を引いた残り) を超えない
         let mut trace = spec.trace.map(|_| {
             NameTrace::new(
@@ -4769,7 +4902,7 @@ impl Executor<'_> {
             let obs = self.observe_wait(spec, ctx)?;
             checks += 1;
             let now = self.clock.now_ms();
-            let elapsed = now.saturating_sub(start);
+            let elapsed = waited_before + now.saturating_sub(start);
             // 条件の判定の後に、同じ窓を名前だけ 1 回読む (条件の読みとは別の読み。D-169)
             if let (Some(names), Some(t)) = (spec.trace, trace.as_mut()) {
                 let mut e = self.trace_read(names, spec, &obs, ctx)?;
@@ -4779,7 +4912,7 @@ impl Executor<'_> {
             // observe は終わりの条件を持たず、時間が来たときに窓を 1 度でも読めていれば満たす。1 度も読めなければ
             // 下の 15 に落ちる (実行ファイル名の書き間違いを「変化なしの成功」にしない。D-211)
             let met = if spec.observe {
-                elapsed >= spec.timeout_ms && trace.as_ref().is_some_and(|t| t.read_once)
+                elapsed >= deadline_ms && trace.as_ref().is_some_and(|t| t.read_once)
             } else {
                 obs.present != spec.absent
             };
@@ -4814,14 +4947,15 @@ impl Executor<'_> {
                         None
                     },
                     // 「最初から無い」は待つ意味が無かったか、条件がアプリに見えていない合図 (D-070)。
-                    // timeout_ms 0 は「1 回だけ確かめる」と明示した使い方なので付けない。
+                    // timeout_ms 0 は「1 回だけ確かめる」と明示した使い方なので付けない。打ち直しの後の回の確認も
+                    // 最初ではない (時間の上限を超えた回は回数が残らないので、checks だけでは分からない。D-248)。
                     // or_host が起動した側の前面で満たされたら、対象は前面でないことと次の手 (D-199。absent とは組めない)
                     note: if obs.front == Some(WaitFront::Host) {
                         Some(HOST_FRONT_NOTE)
                     } else if nameless {
                         Some(OBSERVE_NO_NAMES_NOTE)
                     } else {
-                        (spec.absent && checks == 1 && spec.timeout_ms > 0)
+                        (spec.absent && checks == 1 && waited_before == 0 && spec.timeout_ms > 0)
                             .then(|| absent_note(obs.unmet, obs.textless))
                     },
                     trace,
@@ -4833,7 +4967,7 @@ impl Executor<'_> {
                 });
                 return Ok(());
             }
-            if elapsed >= spec.timeout_ms {
+            if elapsed >= deadline_ms {
                 let last = if obs.unmet == "foreground" {
                     // 窓はあって前面の段で満たされなかった (D-167)
                     if spec.absent {
@@ -4853,9 +4987,8 @@ impl Executor<'_> {
                     format!("{} が{state_word}", obs.unmet)
                 };
                 let mut message = format!(
-                    "条件 ({}) が {} ms のうちに満たされなかった (確かめた回数 {checks}。最後の判定で {last})",
+                    "条件 ({}) が {deadline_ms} ms のうちに満たされなかった (確かめた回数 {checks}。最後の判定で {last})",
                     spec.describe(),
-                    spec.timeout_ms,
                 );
                 // 窓の段で満たされなかったときだけ、名指しの範囲を足す (15 の hint は画面の待ちと共有なので変えない。D-139)
                 if obs.unmet == "window" {
@@ -4877,7 +5010,7 @@ impl Executor<'_> {
                     ));
                 }
                 let mut detail = serde_json::json!({
-                    "timeout_ms": spec.timeout_ms,
+                    "timeout_ms": deadline_ms,
                     "checks": checks,
                     "unmet": obs.unmet,
                     "window": obs.window.as_ref().map(|w| window_detail(&w.info)),
@@ -4898,7 +5031,7 @@ impl Executor<'_> {
                     err
                 });
             }
-            let ms = WAIT_FOR_POLL_MS.min(spec.timeout_ms - elapsed);
+            let ms = WAIT_FOR_POLL_MS.min(deadline_ms - elapsed);
             if spec.foreground {
                 self.sleep_unwatched(ms, ctx)?;
             } else {
@@ -11385,6 +11518,7 @@ mod tests {
                 screen: world.borrow().screen,
                 target: input_target,
                 start_ms: 0,
+                before: WaitBefore::default(),
                 self_elevated: false,
                 self_hwnd: None,
                 host_pids,
@@ -14675,6 +14809,7 @@ mod tests {
             screen: world.borrow().screen,
             target: None,
             start_ms: 0,
+            before: WaitBefore::default(),
             self_elevated: false,
             self_hwnd: None,
             host_pids: &[],
@@ -18004,6 +18139,7 @@ mod tests {
             screen: world.borrow().screen,
             target: None,
             start_ms: 0,
+            before: WaitBefore::default(),
             self_elevated: false,
             self_hwnd: None,
             host_pids: &[],
@@ -19522,6 +19658,443 @@ mod tests {
         assert_eq!(report.waited[0].checks, 3);
         assert_eq!(report.waited[0].front, Some(WaitFront::Host));
         assert_eq!(world.borrow().cursor_reads, 2, "待つ間はカーソルを読まない");
+    }
+
+    // --- 前面の待ちを合計の長さまで打ち直す execute_foreground_wait (D-248) ---
+
+    /// 1 回分の待ちが 1000 ms (2000 から実行の余裕 1000 を引いた値) になる設定
+    fn retry_policy() -> Policy {
+        policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 2000\n"))
+    }
+
+    /// 設定の上限 (1 時間) が 1 つの待ちの上限 `MAX_SINGLE_WAIT_MS` より長い設定
+    fn widened_policy() -> Policy {
+        policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 3600000\n"))
+    }
+
+    /// 前面の待ち `s` を合計 `total_ms` まで打ち直す。起動した側は端末
+    fn exec_retry(
+        world: &Rc<RefCell<World>>,
+        p: &Policy,
+        stops: &mut StopSet,
+        s: &Script,
+        total_ms: u64,
+    ) -> Result<RunReport, AppError> {
+        let mut sink = MockSink(world.clone());
+        let desktop = MockDesktop(world.clone());
+        let mut clock = MockClock(world.clone());
+        let mut images = MemoryImages::default();
+        Executor {
+            policy: p,
+            sink: &mut sink,
+            desktop: &desktop,
+            clock: &mut clock,
+            stops,
+            images: &mut images,
+            indicator: &mut MockIndicator(world.clone()),
+            input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
+        }
+        .execute_foreground_wait(s, &opts(None, &[TERMINAL_PID], Surface::Cli), total_ms)
+    }
+
+    /// 打ち直す前面の待ち。`timeout_ms` は 1 回分の長さに置き換わるので、使われない値を書く
+    fn retry_wait() -> Script {
+        script(&fg_wait(1))
+    }
+
+    /// poll のたびに world を見て変え、理由を返せば止める停止要因 (待ちの途中の出来事を時計の時刻で起こす)
+    struct OnPoll<F: FnMut(&mut World) -> Option<StopReason>>(Rc<RefCell<World>>, F);
+
+    impl<F: FnMut(&mut World) -> Option<StopReason>> StopSource for OnPoll<F> {
+        fn poll(&mut self) -> Option<StopReason> {
+            (self.1)(&mut self.0.borrow_mut())
+        }
+    }
+
+    /// 時計が `at` 以上になった最初の poll で、1 回だけ時計を `ms` 進める停止要因 (PC のスリープを模す)
+    fn jump_once(world: &Rc<RefCell<World>>, at: u64, ms: u64) -> StopSet {
+        let mut jumped = false;
+        let mut stops = StopSet::new();
+        stops.push(Box::new(OnPoll(world.clone(), move |w: &mut World| {
+            if !jumped && w.now_ms >= at {
+                jumped = true;
+                w.now_ms += ms;
+            }
+            None
+        })));
+        stops
+    }
+
+    /// 合計 3500 を 1000 ずつ区切って待ち切ると、1 つの長い待ちの時間切れとして返す: 長さも回数も始めからの合計。
+    /// 何も送らず、枠も入力の錠も使わない
+    #[test]
+    fn foreground_wait_retries_until_total_then_times_out() {
+        let world = wait_world().shared();
+        let e = exec_retry(
+            &world,
+            &retry_policy(),
+            &mut StopSet::new(),
+            &retry_wait(),
+            3500,
+        )
+        .unwrap_err();
+        let d = wait_timeout(&e);
+        assert_eq!(d["unmet"], "foreground", "{d}");
+        assert_eq!(d["timeout_ms"], 3500, "{d}");
+        assert_eq!(d["checks"], 18, "5 + 5 + 5 + 3: {d}");
+        assert!(e.message.contains("3500 ms のうちに"), "{}", e.message);
+        assert!(e.message.contains("確かめた回数 18"), "{}", e.message);
+        assert_eq!(e.hint.as_deref(), Some(crate::hint::FOREGROUND_WAIT_HINT));
+        assert_eq!(progress(&e)["elapsed_ms"], 3500);
+        let w = world.borrow();
+        assert_eq!(w.now_ms, 3500);
+        assert!(w.sent.is_empty());
+        assert!(w.focus_calls.is_empty());
+        assert!(w.shows.is_empty() && w.releases.is_empty());
+        assert_eq!(w.beeps, 0);
+        assert_eq!(w.lock_try_calls, 0);
+    }
+
+    /// 既定の [limits] で 2 時間待てる。同じ長さを 1 回の待ちとして渡すと、待ちに入らずに断られる
+    #[test]
+    fn foreground_wait_covers_hours_with_default_limits() {
+        const TWO_HOURS: u64 = 7_200_000;
+        let world = wait_world().shared();
+        let e = exec_retry(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &retry_wait(),
+            TWO_HOURS,
+        )
+        .unwrap_err();
+        let d = wait_timeout(&e);
+        assert_eq!(d["timeout_ms"], TWO_HOURS, "{d}");
+        // 599000 の回が 12 (1 回に 2397) と、残り 12000 の回が 1 (49)
+        assert_eq!(d["checks"], 12 * 2397 + 49, "{d}");
+        assert_eq!(world.borrow().now_ms, TWO_HOURS);
+
+        let world = wait_world().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&fg_wait(TWO_HOURS)),
+        );
+        assert_eq!(r.unwrap_err().kind, ErrorKind::InvalidScript);
+        let w = world.borrow();
+        assert_eq!((w.now_ms, w.foreground_calls), (0, 0));
+    }
+
+    /// `max_duration_ms` を 1 つの待ちの上限 (600000) より広げた設定でも、1 回分は 600000 を超えない
+    /// (超えると形の検査の 3 で始めから待てない)
+    #[test]
+    fn foreground_wait_covers_hours_with_widened_limit() {
+        const TWO_HOURS: u64 = 7_200_000;
+        let world = wait_world().shared();
+        let e = exec_retry(
+            &world,
+            &widened_policy(),
+            &mut StopSet::new(),
+            &retry_wait(),
+            TWO_HOURS,
+        )
+        .unwrap_err();
+        let d = wait_timeout(&e);
+        assert_eq!(d["timeout_ms"], TWO_HOURS, "{d}");
+        // 600000 の回が 12 (1 回に 2401)
+        assert_eq!(d["checks"], 12 * 2401, "{d}");
+        assert_eq!(world.borrow().now_ms, TWO_HOURS);
+    }
+
+    /// 後の回で前面になったら成功で、`waited` は 1 件。長さも回数も始めからの合計
+    #[test]
+    fn foreground_wait_met_in_later_round_reports_totals() {
+        let mut w = wait_world();
+        w.foreground_after_reads = Some((7, Some(notepad_front())));
+        let world = w.shared();
+        let report = exec_retry(
+            &world,
+            &retry_policy(),
+            &mut StopSet::new(),
+            &retry_wait(),
+            3500,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.executed, 1);
+        assert_eq!(waited_at(&report), (1500, 8));
+        assert_eq!(report.elapsed_ms, 1500);
+        assert_eq!(world.borrow().now_ms, 1500);
+    }
+
+    /// or_host と absent も後の回で満たせる。absent の後の回の確認は最初の確認ではないので、note は付かない
+    #[test]
+    fn foreground_wait_or_host_and_absent_work_in_later_rounds() {
+        let mut w = wait_world();
+        w.foreground = Some(chrome());
+        w.foreground_after_reads = Some((7, Some(terminal())));
+        let report = exec_retry(
+            &w.shared(),
+            &retry_policy(),
+            &mut StopSet::new(),
+            &script(&or_host_wait(1)),
+            3500,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_at(&report), (1500, 8));
+        assert_eq!(report.waited[0].front, Some(WaitFront::Host));
+
+        let mut w = wait_world();
+        w.foreground = Some(notepad_front());
+        w.foreground_after_reads = Some((7, Some(terminal())));
+        let report = exec_retry(
+            &w.shared(),
+            &retry_policy(),
+            &mut StopSet::new(),
+            &script(&wait_json(r#","foreground":true,"absent":true"#, 1)),
+            3500,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_at(&report), (1500, 8));
+        assert_eq!(report.waited[0].note, None);
+    }
+
+    /// 窓が無い時間切れは打ち直さず、その回の終わりで返す。`timeout_ms` はそこまでに待った長さ
+    #[test]
+    fn foreground_wait_returns_window_unmet_at_round_end() {
+        let mut gone = World::new();
+        gone.foreground = Some(terminal());
+        let world = gone.shared();
+        let e = exec_retry(
+            &world,
+            &retry_policy(),
+            &mut StopSet::new(),
+            &retry_wait(),
+            3500,
+        )
+        .unwrap_err();
+        let d = wait_timeout(&e);
+        assert_eq!(d["unmet"], "window", "{d}");
+        assert_eq!(d["timeout_ms"], 1000, "{d}");
+        assert_eq!(e.hint, None);
+        assert_eq!(world.borrow().now_ms, 1000);
+
+        // 2 回目の回の途中で窓が消える
+        let world = wait_world().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(OnPoll(world.clone(), |w: &mut World| {
+            if w.now_ms >= 1200 {
+                w.top.clear();
+            }
+            None
+        })));
+        let e = exec_retry(&world, &retry_policy(), &mut stops, &retry_wait(), 3500).unwrap_err();
+        let d = wait_timeout(&e);
+        assert_eq!(d["unmet"], "window", "{d}");
+        assert_eq!(d["timeout_ms"], 2000, "{d}");
+        assert_eq!(world.borrow().now_ms, 2000);
+    }
+
+    /// 停止の要求は後の回の途中でもすぐ効き、打ち直さない
+    #[test]
+    fn foreground_wait_is_not_retried_after_stop_request() {
+        let world = wait_world().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopWhen(world.clone(), |w| w.now_ms >= 1200)));
+        let e = exec_retry(&world, &retry_policy(), &mut stops, &retry_wait(), 3500).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert!(!e.past_deadline);
+        assert_eq!(progress(&e)["elapsed_ms"], 1200);
+        assert_eq!(world.borrow().now_ms, 1200);
+    }
+
+    /// 時計が飛んで 1 回分の時間の上限を超えただけなら、続きを待つ。飛んだ回に確かめた 2 回は `checks` に入らない
+    #[test]
+    fn foreground_wait_continues_after_clock_jump() {
+        let mut w = wait_world();
+        w.foreground_after_reads = Some((5, Some(notepad_front())));
+        let world = w.shared();
+        let mut stops = jump_once(&world, 500, 600_000);
+        let report = exec_retry(
+            &world,
+            &retry_policy(),
+            &mut stops,
+            &retry_wait(),
+            3_600_000,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_at(&report), (601_250, 4));
+        assert_eq!(report.elapsed_ms, 601_250);
+    }
+
+    /// 時計が合計より先まで飛んだら、待たずに 1 回だけ確かめて返す (前面でなければ 15、前面なら成功)
+    #[test]
+    fn foreground_wait_checks_once_after_jump_past_total() {
+        let world = wait_world().shared();
+        let mut stops = jump_once(&world, 500, 600_000);
+        let e = exec_retry(&world, &retry_policy(), &mut stops, &retry_wait(), 5000).unwrap_err();
+        let d = wait_timeout(&e);
+        assert_eq!(d["unmet"], "foreground", "{d}");
+        assert_eq!(d["timeout_ms"], 600_500, "{d}");
+        {
+            let w = world.borrow();
+            assert_eq!(w.now_ms, 600_500, "飛んだ後は待たない");
+            assert_eq!(w.foreground_calls, 3, "飛ぶ前の 2 回と、飛んだ後の 1 回");
+        }
+
+        let mut w = wait_world();
+        w.foreground_after_reads = Some((2, Some(notepad_front())));
+        let world = w.shared();
+        let mut stops = jump_once(&world, 500, 600_000);
+        let report = exec_retry(&world, &retry_policy(), &mut stops, &retry_wait(), 5000)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_at(&report), (600_500, 1));
+    }
+
+    /// 時計が飛んだ間に停止の要求も出ていたら、続きを待たずに停止の要求の 6 を返す (時間の上限の文にしない)。
+    /// 飛んだ後に前面を読まない
+    #[test]
+    fn foreground_wait_stops_when_jump_and_stop_request_coincide() {
+        let world = wait_world().shared();
+        let mut stops = StopSet::new();
+        // 時計を飛ばした poll は時間の上限で終わり、次の poll で停止の要求が見える
+        stops.push(Box::new(OnPoll(world.clone(), |w: &mut World| {
+            if w.now_ms >= 600_000 {
+                return Some(StopReason::External {
+                    message: "test".into(),
+                });
+            }
+            if w.now_ms >= 500 {
+                w.now_ms += 600_000;
+            }
+            None
+        })));
+        let e = exec_retry(
+            &world,
+            &retry_policy(),
+            &mut stops,
+            &retry_wait(),
+            3_600_000,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert!(e.message.contains("停止: "), "{}", e.message);
+        assert!(!e.message.contains("最大実行時間"), "{}", e.message);
+        assert_eq!(world.borrow().foreground_calls, 2, "飛ぶ前のまま");
+    }
+
+    /// 時計が飛んだ回の回数は残らないので `checks` は 1 だが、始めの確認ではないので absent の note を付けない
+    #[test]
+    fn foreground_wait_absent_after_clock_jump_has_no_first_check_note() {
+        let mut w = wait_world();
+        w.foreground = Some(notepad_front());
+        w.foreground_after_reads = Some((2, Some(terminal())));
+        let world = w.shared();
+        let mut stops = jump_once(&world, 500, 600_000);
+        let report = exec_retry(
+            &world,
+            &retry_policy(),
+            &mut stops,
+            &script(&wait_json(r#","foreground":true,"absent":true"#, 1)),
+            3_600_000,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(waited_at(&report), (600_500, 1));
+        assert_eq!(report.waited[0].note, None);
+    }
+
+    /// 区切った回の終わりが遅れて合計を越えたら、1 回だけ確かめ直し、実際に待った長さを返す (指定より短い
+    /// 3000 と書かない)
+    #[test]
+    fn foreground_wait_late_round_end_reports_full_length() {
+        let world = wait_world().shared();
+        let mut stops = jump_once(&world, 2950, 800);
+        let e = exec_retry(&world, &retry_policy(), &mut stops, &retry_wait(), 3500).unwrap_err();
+        let d = wait_timeout(&e);
+        assert_eq!(d["unmet"], "foreground", "{d}");
+        // 飛んだ後に、眠りの残り 50 がある
+        assert_eq!(d["timeout_ms"], 3800, "{d}");
+        assert_eq!(d["checks"], 5 + 5 + 5 + 1, "{d}");
+        assert_eq!(world.borrow().now_ms, 3800);
+    }
+
+    /// 時計が飛び続けても終わる: 合計を過ぎた後の回も時間の上限を超えたら、6 をそのまま返す
+    #[test]
+    fn foreground_wait_ends_when_clock_keeps_jumping() {
+        let world = wait_world().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(OnPoll(world.clone(), |w: &mut World| {
+            w.now_ms += 600_000;
+            None
+        })));
+        let e = exec_retry(&world, &retry_policy(), &mut stops, &retry_wait(), 5000).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert!(e.message.contains("最大実行時間"), "{}", e.message);
+        assert_eq!(world.borrow().now_ms, 1_200_000, "2 回で終わる");
+    }
+
+    /// 設定の上限が小さく、1 回分が確かめる間隔より短くなるなら、待たずに 4 (休まず打ち直す輪にしない)。
+    /// 合計が 1 回に収まれば通る
+    #[test]
+    fn foreground_wait_too_small_limit_is_denied() {
+        let p = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 1100\n"));
+        let world = wait_world().shared();
+        let e = exec_retry(&world, &p, &mut StopSet::new(), &retry_wait(), 5000).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PolicyDenied, "{e}");
+        assert_eq!(deny_rule(&e), Some("limits.max_duration_ms"));
+        {
+            let w = world.borrow();
+            assert_eq!((w.now_ms, w.foreground_calls), (0, 0));
+        }
+        let e = exec_retry(&world, &p, &mut StopSet::new(), &retry_wait(), 100).unwrap_err();
+        assert_eq!(wait_timeout(&e)["timeout_ms"], 100);
+        assert_eq!(world.borrow().now_ms, 100);
+    }
+
+    /// 1 回分の操作列: `timeout_ms` だけを替える。前面の待ち 1 つだけの操作列でなければ Internal
+    #[test]
+    fn foreground_wait_round_accepts_only_single_foreground_wait() {
+        let p = policy(ENABLED);
+        for (left, want) in [(0, 0), (12_000, 12_000), (7_200_000, 599_000)] {
+            let round = foreground_wait_round(&retry_wait(), &p, left).unwrap();
+            assert_eq!(round, script(&fg_wait(want)), "{left}");
+        }
+        // 設定の上限を広げても、1 つの待ちの上限で頭打ち
+        let round = foreground_wait_round(&retry_wait(), &widened_policy(), 7_200_000).unwrap();
+        assert_eq!(round, script(&fg_wait(MAX_SINGLE_WAIT_MS)));
+        let top_level = |field: &str| {
+            Script::from_json(&format!(
+                r#"{{"version":1,"actions":[{}],{field}}}"#,
+                fg_wait(1)
+            ))
+            .unwrap()
+        };
+        let cases = [
+            ("foreground 無し", script(&wait_json("", 1))),
+            (
+                "操作 2 つ",
+                script(&format!("{},{}", fg_wait(1), fg_wait(1))),
+            ),
+            (
+                "trace",
+                script(&wait_json(r#","foreground":true,"trace":["a"]"#, 1)),
+            ),
+            (
+                "observe",
+                script(&wait_json(r#","foreground":true,"observe":true"#, 1)),
+            ),
+            ("on_error", script_on_error(&fg_wait(1), ERR_REGION)),
+            ("target", top_level(r#""target":{"process":"notepad.exe"}"#)),
+            (
+                "watch_responding",
+                top_level(r#""watch_responding":{"process":"notepad.exe"}"#),
+            ),
+        ];
+        for (label, s) in cases {
+            let e = foreground_wait_round(&s, &p, 1000).expect_err(label);
+            assert_eq!(e.kind, ErrorKind::Internal, "{label}: {e}");
+        }
     }
 
     // --- 画面の待ち (wait_stable / wait_change。D-081) ---
@@ -21918,6 +22491,7 @@ mod tests {
                 &v,
                 &s,
                 &opts(None, &[], Surface::Cli),
+                WaitBefore::default(),
                 true,
                 false,
                 &mut State::default(),

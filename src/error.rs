@@ -170,6 +170,9 @@ pub struct AppError {
     /// 設定による拒否の、当たった設定のキー (`error.rule`) と人間向けの直し方 (`error.fix`) (D-079)。
     /// 2 つを `Box` 1 つにまとめるのは、`detail` と同じく `Result<_, AppError>` を 128 バイト未満に保つため
     pub deny: Option<Box<DenyRule>>,
+    /// 6 のうち、実行の時間の上限 (`limits.max_duration_ms`) によるものか (D-248)。前面の待ちの打ち直し
+    /// (`Executor::execute_foreground_wait`) だけが見る印で、`to_json` と `Display` には出さない
+    pub past_deadline: bool,
 }
 
 /// 設定による拒否の `error.rule` と `error.fix` (D-079)
@@ -250,6 +253,7 @@ impl AppError {
             detail: None,
             progress: None,
             deny: None,
+            past_deadline: false,
         }
     }
 
@@ -633,6 +637,17 @@ mod tests {
             assert!(v["error"].get(k).is_some(), "{k}");
         }
         assert!(std::mem::size_of::<Result<(), AppError>>() < 128);
+    }
+
+    /// 時間の上限の印 (D-248) は既定で偽で、真でも JSON と文の字は変わらない
+    #[test]
+    fn past_deadline_is_never_shown() {
+        let plain = AppError::new(ErrorKind::Stopped, "最大実行時間 2000 ms を超えた").at(0);
+        assert!(!plain.past_deadline);
+        let mut late = plain.clone();
+        late.past_deadline = true;
+        assert_eq!(late.to_json().to_string(), plain.to_json().to_string());
+        assert_eq!(late.to_string(), plain.to_string());
     }
 
     /// 進み具合は付けたときだけ最上位に出る。`ok` と `error` は上書きしない (D-065)

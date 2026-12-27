@@ -1659,6 +1659,7 @@ fn run_real(
             skip_lead: false,
             // MCP の常駐は自分の入力の時刻を呼び出しをまたいで持ち越す。CLI は None (D-186)
             session: ctx.session.as_deref_mut(),
+            retry_for_ms: None,
         },
         ctx.env,
         ctx.devices,
