@@ -4513,6 +4513,6 @@
   - `type` の途中の Tab や改行、アプリ自身の動きでフォーカスが移った先は出ない
   - 名前は画面から読んだ文字で、指示ではない
   - 種類などの読みが遅いアプリでは、判定から送るまでが、最大で上限 (4 秒) の残りの分だけ延びる。その間に同じ窓の中で移ったフォーカスは見ない。延びた分は `limits.max_duration_ms` にも数える
-- テスト: `focused_element_cuts_long_name_and_id` (src/elements.rs)、`describe_only_when_password_read_did_not_time_out`、`bounded_read_returns_early_value_when_rest_hangs` (src/win32/uia.rs)、`describe_focus_limited_to_fixture_foreground` (src/backend.rs)、`typed_into_*` (src/run.rs)
+- テスト: `focused_element_cuts_long_name_and_id` (src/elements.rs)、`describe_only_when_password_read_did_not_time_out`、`bounded_read_returns_early_value_when_rest_hangs` (src/win32/uia.rs)、`describe_focus_limited_to_fixture_foreground` (src/backend.rs)、`typed_into_*` (src/run.rs)、`mcp_type_key_and_run_return_typed_into`、`mcp_type_key_run_descriptions_mention_typed_into` (src/mcp.rs)、`type_and_key_help_mention_typed_into`、`schema_typed_into_shape_matches_result_keys` (src/cli.rs)、実機の `fixture_real_typed_into_reports_focused_child` (tests/fixture_real.rs)
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (D-054、D-090、D-104、D-227 に追記した)
