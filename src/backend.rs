@@ -617,7 +617,8 @@ pub fn focused_password_allowed(
 
 /// 頼まれたフォーカスの要素の種類・名前・automation_id を読むか (D-246)。普通の装置は読む (`foreground` を呼ばない)。
 /// フィクスチャ専用の装置は、前面の窓 `foreground` に門 `uia_allowed` を当てて通るとき (前面がフィクスチャ) だけ読み、
-/// 前面を読めなければ読まない (名前は画面の情報なので、真偽 1 つだけの例外 (D-090) を広げない)
+/// 前面を読めなければ読まない (名前は画面の情報なので、真偽 1 つだけの例外 (D-090) を広げない)。確かめるのは読む直前で、
+/// 確かめてから読むまでに前面が替わる隙間は残る (実行器の経路では、読んだ後のガードの取り直しが 7 で断る)
 fn describes_focus(
     fixture_hwnd: Option<usize>,
     foreground: impl FnOnce() -> Option<usize>,

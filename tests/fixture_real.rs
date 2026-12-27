@@ -2976,6 +2976,8 @@ fn fixture_real_uia_focus_check_on_stalled_fixture() {
     let start = Instant::now();
     let r = focused_element(false).map(|r| r.password);
     let ms = start.elapsed().as_millis();
+    // 種類などを頼んでも結論は同じ (D-246)。眠りは 6 秒で、2 回の読みの待ちの和より長い
+    let described = focused_element(true);
     let stalled_after = f.win.is_stalled();
     let woke = wait_focus_stall_end(&f);
     println!(
@@ -2989,6 +2991,10 @@ fn fixture_real_uia_focus_check_on_stalled_fixture() {
     assert!(
         matches!(r, Err(UiaError::TimedOut(_))),
         "固まった窓で本番の判定が断らない (fail-closed でない): {r:?}"
+    );
+    assert!(
+        matches!(described, Err(UiaError::TimedOut(_))),
+        "種類などを頼むと、固まった窓で判定が断らない: {described:?}"
     );
 }
 
@@ -4890,7 +4896,7 @@ fn fixture_real_typed_into_reports_focused_child() {
     let automation_id = |r: &RunReport| {
         serde_json::to_value(r).unwrap()["typed_into"][0]["element"]["automation_id"]
             .as_str()
-            .expect("打った先の要素")
+            .unwrap_or_else(|| panic!("打った先の要素が無い: {r:?}"))
             .to_string()
     };
     f.activate();

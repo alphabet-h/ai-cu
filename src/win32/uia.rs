@@ -524,6 +524,12 @@ fn describe_focused(
     // SAFETY: 有効な automation オブジェクトのメソッド。新しいキャッシュの要求を返すだけ。既定の TreeScope は Element
     //         (要素自身だけをキャッシュする。clip_reader と同じ)。
     let request = unsafe { automation.CreateCacheRequest() }.ok()?;
+    // 既定の TreeFilter はコントロールビューで、そこに出ない要素はキャッシュされない (Microsoft Learn「Caching UI
+    // Automation Properties and Control Patterns」)。フォーカスの要素はどのビューの要素でもありうるので、全要素にする
+    // SAFETY: 有効な automation オブジェクトのメソッド。全要素に合う条件を返すだけ。
+    let raw_view = unsafe { automation.RawViewCondition() }.ok()?;
+    // SAFETY: request と raw_view は同じスレッドで得た有効なオブジェクト。条件を要求に設定するだけ。
+    unsafe { request.SetTreeFilter(&raw_view) }.ok()?;
     for id in [
         UIA_ControlTypePropertyId,
         UIA_NamePropertyId,

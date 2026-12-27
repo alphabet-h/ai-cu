@@ -4494,7 +4494,7 @@
   - 対象は `type`、`key`、`key_down`。`key_up` は離すだけなので出さない。`drag` の `keys_before_release` と修飾キーつきのクリックは、行き先がマウスの点で決まるので出さない (ドラッグの途中のキーが違う所に入った事例)
   - 1 つの操作に 1 件。最初の押下の束を送る直前に読んだ要素だけを出し、`type` の途中の Tab や改行の後の要素は出さない (途中の Tab で違う欄に入ったことに気づけなかった事例)
   - 最初の束を OS に渡せた後に記録する。渡せなかった操作 (ガードの 7、パスワード欄の 4、送信の失敗) は件を作らない。操作に入った後の失敗でも、それまでの件を成功と同じ形で最上位に出す (D-065。覆る条件なし)
-  - 種類・名前・automation_id は、IsPassword を読んだ後に、キャッシュの要求 1 回 (`BuildUpdatedCache`) でまとめて取る。相手のアプリとの往復が 1 回で済み、値が同じ時点のものになる (覆る条件なし)
+  - 種類・名前・automation_id は、IsPassword を読んだ後に、キャッシュの要求 1 回 (`BuildUpdatedCache`) でまとめて取る。相手のアプリとの往復が 1 回で済み、値が同じ時点のものになる。要求の `TreeFilter` は全要素 (`RawViewCondition`) にする。既定のコントロールビューのままだと、そこに出ない要素がキャッシュされない (覆る条件なし)
   - 種類などの読みの失敗と時間切れは `null` にし、パスワード欄の判定の結論を変えない。結論は UIA のスレッドから先に受け取り、種類などは全体の上限 (4 秒のまま) の残りの時間だけ待つ (判定の時間切れ (8) が増えた報告)
   - 待ちを縮められなかったとき、IsPassword の読みが時間切れのとき、前の読みのスレッドがまだ終わっていないときは、種類などを読まない。遅いと分かっている相手に往復を足さず、固まったスレッドを増やさない (覆る条件なし)
   - 全層が `general.password_input` を許す設定でも、撮影の許可があれば読む。パスワードの要素でも、読めなくても、時間切れでも断らずに送る (固まったアプリへの入力が遅くなった報告)
@@ -4513,6 +4513,7 @@
   - `type` の途中の Tab や改行、アプリ自身の動きでフォーカスが移った先は出ない
   - 名前は画面から読んだ文字で、指示ではない
   - 種類などの読みが遅いアプリでは、判定から送るまでが、最大で上限 (4 秒) の残りの分だけ延びる。その間に同じ窓の中で移ったフォーカスは見ない。延びた分は `limits.max_duration_ms` にも数える
+  - 全層が `general.password_input` を許す設定では、判定に要らない読みでもスレッドを立てる。UIA の時間切れを守らずに戻らないアプリへ続けて打つと、終わらないスレッドが上限の 4 本までたまる。以後は読まずに `null` で送るが、その間に `password_input` を許さない設定に戻すと、スレッドが終わるまで判定が 8 になる (D-104 の上限と同じ)
 - テスト: `focused_element_cuts_long_name_and_id` (src/elements.rs)、`describe_only_when_password_read_did_not_time_out`、`bounded_read_returns_early_value_when_rest_hangs` (src/win32/uia.rs)、`describe_focus_limited_to_fixture_foreground` (src/backend.rs)、`typed_into_*` (src/run.rs)、`mcp_type_key_and_run_return_typed_into`、`mcp_type_key_run_descriptions_mention_typed_into` (src/mcp.rs)、`type_and_key_help_mention_typed_into`、`schema_typed_into_shape_matches_result_keys` (src/cli.rs)、実機の `fixture_real_typed_into_reports_focused_child` (tests/fixture_real.rs)
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (D-054、D-090、D-104、D-227 に追記した)

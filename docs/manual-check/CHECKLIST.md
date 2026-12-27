@@ -1800,7 +1800,7 @@ target/release/ai-cu.exe run target/manual-check/s48.json --config=target/manual
 
 記録する値: 使った release の版 (`target/release/ai-cu.exe --version`)、各コマンドの終了コードと出力の JSON ((a) の `typed_into` の全部)。「実施の記録」の節のとおり、手元に日付つきで書く。
 
-結果が違ったときは、D-246 の実装を疑う: (a) で `typed_into` が無いなら撮影の許可が足りない (`Policy::titles_readable`。実装の誤りではない)。(a) の `element` が null なら、種類や名前の読み (`win32::uia::focused_element`) が失敗している。(a) の種類が本文の欄でなければ、前面化の直後で移る前の要素を読んだ可能性がある (限界。`focus` の後に `wait` を置いて打ち直し、変わるかを記録する)。(b) で `typed_into` が出たら、撮影の許可を見ていない (`Executor::run_plans`)。
+結果が違ったときは、D-246 の実装を疑う: (a) で `typed_into` が無いなら撮影の許可が足りない (`Policy::titles_readable`。実装の誤りではない)。`config show` で許可があるのに無いなら、`Executor::run_plans` の記録を疑う。(a) の `element` が null なら、種類や名前の読み (`win32::uia::focused_element`) が失敗している。(a) の種類が本文の欄でなければ、前面化の直後で移る前の要素を読んだ可能性がある (限界。`focus` の後に `wait` を置いて打ち直し、変わるかを記録する)。(b) で `typed_into` が出たら、撮影の許可を見ていない (`Executor::run_plans`)。
 
 ## 結果が違ったとき
 
