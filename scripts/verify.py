@@ -11,8 +11,8 @@
              (test result|FAILED|panicked|NOT_FOREGROUND|NO_INPUT_DESKTOP の全行)
 既定は 0〜5。--quick は 0〜3 (速い検査)、--ignored は 6 を足す (実入力に触れる。主エージェントだけが、
 直列で走らせる)。--quick と --ignored は同時に渡せない。配置 (SKILL.md の手順 8、scripts/install.py) は入れない。
-SKILL.md が正で、この script は写し (`--jobs` と `--continue` と --ignored の枠は SKILL.md にまだ無い (D-083、
-D-111。利用者が SKILL.md を変えてよいと言うまでの間))。どちらかを変えたら python scripts/test_verify.py を走らせる。
+SKILL.md が正で、この script は写し。どちらかを変えたら python scripts/test_verify.py と
+python scripts/test_verify_frame.py を走らせる。
 
 並列数 (D-083): --jobs N (1 以上) を渡すと、cargo の手順 (fmt、clippy、test、release、ignored) の子の環境に
 CARGO_BUILD_JOBS=N を足す (hook には渡さない。コマンドの字面は変えない)。渡さなければ環境は今のまま

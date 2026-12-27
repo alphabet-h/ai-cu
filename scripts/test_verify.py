@@ -618,6 +618,54 @@ class MainTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 2)
         self.assertIn("--jobs は 1 以上", err.getvalue())
 
+    def test_skill_md_verify_calls_are_accepted(self):
+        """SKILL.md に書いた verify.py の呼び出しを main が受け付ける (どれにも --jobs を足せる)。
+        打ち直しは、前の実行の出力を消さない別のログに書く"""
+        skill = SKILL_MD.read_text(encoding="utf-8")
+        found = re.findall(
+            r'^\s*`python scripts/verify\.py(.*?) > (\S+) 2>&1; echo "exit=\$\?"`$', skill, re.M
+        )
+        calls = [(args.split(), log) for args, log in found]
+        self.assertEqual(
+            [argv for argv, _ in calls],
+            [["--ignored"], [], ["--quick"], ["--ignored", "--continue"]],
+        )
+        with_value = set(re.findall(r"`(--\S+) N`", skill))
+        self.assertEqual(len(with_value), 1, with_value)
+        jobs_opt = with_value.pop()
+        for argv, _ in calls:
+            for extra, jobs in (([], None), ([jobs_opt, "2"], 2)):
+                with (
+                    self.subTest(argv=argv + extra),
+                    mock.patch.object(verify, "make_frame_session"),
+                    mock.patch.object(verify, "run_all", return_value=0) as run_all,
+                ):
+                    self.assertEqual(verify.main(argv + extra), 0)
+                    self.assertEqual(run_all.call_args.kwargs["jobs"], jobs)
+                    self.assertIs(run_all.call_args.kwargs["resume"], "--continue" in argv)
+        first = {log for argv, log in calls if "--continue" not in argv}
+        again = {log for argv, log in calls if "--continue" in argv}
+        self.assertEqual(first & again, set())
+
+    def test_skill_md_output_lines_exist_in_verify(self):
+        """SKILL.md が判断の手がかりに引く出力の行を、verify.py のコードが出す (先頭の説明は除いて見る)"""
+        skill = SKILL_MD.read_text(encoding="utf-8")
+        code = Path(verify.__file__).read_text(encoding="utf-8").split('"""', 2)[2]
+        for in_skill, in_code in (
+            ("`枠: 出せない (", '"枠: 出せない ('),
+            ("`== まとめ ==`", '"== まとめ =="'),
+            ("`== ignored ==`", '"== {step.name} =="'),
+            ("`引き継がない: ", '"引き継がない: '),
+            ("`記録:`", '"記録: '),
+        ):
+            with self.subTest(line=in_skill):
+                self.assertIn(in_skill, skill)
+                self.assertIn(in_code, code)
+        self.assertIn("`jobs=`", skill)
+        # jobs= はキーワード引数の字としてもコードに出るので、行を作る関数の出力で見る
+        for line in (verify.jobs_line(2, {}), verify.jobs_line(None, {})):
+            self.assertTrue(line.startswith("jobs="), line)
+
 
 # --- 重い検査の枠 (D-111、plan 2026-11-05-verify-frame のステップ 2) ---
 # どのテストも本物の verify_frame.py を起動しない (窓を作らない)。偽の子は一時ディレクトリの小さな Python
