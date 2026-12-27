@@ -10,16 +10,24 @@
 //! 旧来のコンソール (conhost.exe、OpenConsole.exe) はシェルの子で祖先には無いので、祖先を親に持つものを足す。
 //! 届かない構成 (設定の deny が床): 既定の端末が Windows Terminal で COM のハンドオフを経た WT の
 //! ウィンドウ、WSL からの起動 (端末が祖先に無い)。
+//!
+//! `close` の後に、窓を持っていたプロセスが終わったかと、その終了コードも読む (`ExitHandle`。D-249)。これも
+//! 読み取りだけで、終わらせる権限は求めない。
 
 use std::collections::HashMap;
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
+
+use crate::device::{ExitState, ExitWatch};
 
 /// 連鎖をたどる深さの上限 (通常は数段)
 const MAX_DEPTH: usize = 32;
@@ -176,6 +184,58 @@ fn creation_time(pid: u32) -> Option<u64> {
     }
 }
 
+/// 終わりを見るために開いておくプロセスのハンドル (D-249)。持っている間はプロセスのオブジェクトが残るので、終わった
+/// 後でも終了コードを読め、pid も別のプロセスに使い回されない。
+pub struct ExitHandle(OwnedHandle);
+
+impl ExitHandle {
+    /// 情報の読み取り (`PROCESS_QUERY_LIMITED_INFORMATION`) と待ち (`PROCESS_SYNCHRONIZE`) の権限だけで開く。開けなければ None
+    pub fn open(pid: u32) -> Option<ExitHandle> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: 権限の定数と pid を渡すだけ。返り値は所有するハンドルか null で、null なら下で None にする。
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if h.is_null() {
+            None
+        } else {
+            Some(ExitHandle(OwnedHandle(h)))
+        }
+    }
+}
+
+impl ExitWatch for ExitHandle {
+    fn poll(&self) -> ExitState {
+        // SAFETY: self.0 は open が PROCESS_SYNCHRONIZE つきで開いた有効なハンドルで、self が生きている間は閉じない。
+        // 待ち時間 0 ですぐ戻る。
+        let wait = unsafe { WaitForSingleObject(self.0.0, 0) };
+        exit_state_from(wait, || {
+            let mut code = 0u32;
+            // SAFETY: ハンドルは同上で、PROCESS_QUERY_LIMITED_INFORMATION を持つ。code は書き込み可能な u32 で、
+            // 呼び出しの間だけ使われる。失敗すれば 0 が返る。
+            let ok = unsafe { GetExitCodeProcess(self.0.0, &mut code) };
+            (ok != 0).then_some(code)
+        })
+    }
+}
+
+/// 待ち時間 0 の `WaitForSingleObject` の値 `wait` から状態を決める (純関数。D-249)。終了コードは、終わったと分かった
+/// ときだけ `code` で読む。`GetExitCodeProcess` は動いている間 259 (`STILL_ACTIVE`) を返し、259 で終わったのと
+/// 見分けられないので、値では判定しない (Microsoft Learn の GetExitCodeProcess の Remarks)
+fn exit_state_from(wait: u32, code: impl FnOnce() -> Option<u32>) -> ExitState {
+    match wait {
+        WAIT_OBJECT_0 => ExitState::Exited(code()),
+        WAIT_TIMEOUT => ExitState::Running,
+        _ => ExitState::Unknown,
+    }
+}
+
 /// このプロセスを起動した側の連鎖 (直接の親から順に) とコンソール。プロセスの一覧が取れなければ誤り
 /// (呼び出し側が記録し、MCP では実入力を断る)。
 pub fn host_chain() -> Result<Vec<HostProcess>, String> {
@@ -186,7 +246,81 @@ pub fn host_chain() -> Result<Vec<HostProcess>, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+
+    use windows_sys::Win32::Foundation::WAIT_FAILED;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
     use super::*;
+
+    /// 窓を出さない `cmd.exe` の子 (`cmd /d /c <args>`)
+    fn cmd(args: &[&str], stdin: Stdio) -> Child {
+        Command::new("cmd.exe")
+            .args(["/d", "/c"])
+            .args(args)
+            .stdin(stdin)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("cmd.exe を起こせる")
+    }
+
+    /// D-249: 終了コードは、終わったと分かったときだけ読む
+    #[test]
+    fn exit_state_from_reads_code_only_when_ended() {
+        assert_eq!(
+            exit_state_from(WAIT_OBJECT_0, || Some(5)),
+            ExitState::Exited(Some(5))
+        );
+        assert_eq!(
+            exit_state_from(WAIT_OBJECT_0, || None),
+            ExitState::Exited(None)
+        );
+        for (wait, want) in [
+            (WAIT_TIMEOUT, ExitState::Running),
+            (WAIT_FAILED, ExitState::Unknown),
+        ] {
+            let got = exit_state_from(wait, || panic!("終わっていないのに終了コードを読んだ"));
+            assert_eq!(got, want, "{wait:#x}");
+        }
+    }
+
+    /// D-249: 終わったプロセスの終了コードを符号なしで読む。259 (`STILL_ACTIVE` と同じ値) で終わっても「動いている」と
+    /// 言わない。`Child` がハンドルを持っているので、先に終わっていても開ける
+    #[test]
+    fn exit_handle_reads_code_of_ended_process() {
+        for (arg, want) in [
+            ("0", 0),
+            ("7", 7),
+            ("259", 259),
+            ("-1073741819", 3_221_225_477),
+        ] {
+            let mut child = cmd(&["exit", arg], Stdio::null());
+            let handle = ExitHandle::open(child.id()).expect("子を開ける");
+            child.wait().expect("子の終わりを待てる");
+            assert_eq!(handle.poll(), ExitState::Exited(Some(want)), "exit {arg}");
+        }
+    }
+
+    /// D-249: 動いている間は `Running`、終わった後は同じハンドルで `Exited`
+    #[test]
+    fn exit_handle_says_running_until_process_ends() {
+        // 標準入力が閉じるまで終わらない
+        let mut child = cmd(&["pause"], Stdio::piped());
+        let handle = ExitHandle::open(child.id()).expect("子を開ける");
+        assert_eq!(handle.poll(), ExitState::Running);
+        drop(child.stdin.take());
+        child.wait().expect("子の終わりを待てる");
+        let ended = handle.poll();
+        assert!(matches!(ended, ExitState::Exited(Some(_))), "{ended:?}");
+    }
+
+    #[test]
+    fn exit_handle_open_refuses_pid_zero() {
+        assert!(ExitHandle::open(0).is_none());
+    }
 
     fn table(rows: &[(u32, u32, &str)]) -> HashMap<u32, (u32, String)> {
         rows.iter()

@@ -8,10 +8,10 @@ use std::rc::Rc;
 
 use crate::config::EnvLookup;
 use crate::device::{
-    BackendError, ClipboardSet, Clock, CoverTraits, Desktop, FrameState, HeldInputs, HelperOutcome,
-    HiddenWindow, Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink, ShowCmd,
-    StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPlacement,
-    WindowPresence,
+    BackendError, ClipboardSet, Clock, CoverTraits, Desktop, ExitState, ExitWatch, FrameState,
+    HeldInputs, HelperOutcome, HiddenWindow, Image, Indicator, InputDesktop, InputEvent, InputLock,
+    InputSink, ShowCmd, StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner,
+    WindowPlacement, WindowPresence,
 };
 use crate::geometry::{Point, Rect};
 use crate::response_watch::{ResponseWatch, WatchOutcome};
@@ -121,6 +121,16 @@ pub struct World {
     /// Some(t) なら、模擬の時計が t 以上のときの `post_close` は、対象を `top` に残したまま置けなかった (false) と
     /// 返す (置く前に対象が閉じられたことを模す。D-174)。`close_calls` と `close_at_ms` には積む。既定は None
     pub close_post_fails_from_ms: Option<u64>,
+    /// 最後の `post_close` から何ミリ秒で、窓の持ち主のプロセスが終わるか (D-249)。None は終わらない。既定は `Some(0)`
+    pub close_exit_after_ms: Option<u64>,
+    /// 終わったプロセスの終了コード。None は「終わったが読めなかった」。既定は `Some(0)`
+    pub close_exit_code: Option<u32>,
+    /// `watch_exit` がプロセスを開けない (`Ok(None)`)
+    pub close_exit_unopened: bool,
+    /// `watch_exit` の口が、終わったかを確かめられない (`ExitState::Unknown`)
+    pub close_exit_unknown: bool,
+    /// `watch_exit` に渡されたハンドルと pid と、そのときまでの `post_close` の回数 (呼ばれた順)
+    pub exit_watches: Vec<(usize, u32, usize)>,
     /// `close_hides` で最後に窓を隠した時刻 (モックの時計。`post_close` が書く)
     pub hidden_at_ms: Option<u64>,
     /// Some(d) なら、隠してから d ミリ秒を過ぎた後の `window_presence` の読みで `hidden` から外す (隠れた後に壊れる)
@@ -473,6 +483,11 @@ impl World {
             close_hides: false,
             close_at_ms: Vec::new(),
             close_post_fails_from_ms: None,
+            close_exit_after_ms: Some(0),
+            close_exit_code: Some(0),
+            close_exit_unopened: false,
+            close_exit_unknown: false,
+            exit_watches: Vec::new(),
             hidden: Vec::new(),
             hidden_at_ms: None,
             hidden_then_destroyed_after_ms: None,
@@ -963,6 +978,20 @@ impl Desktop for MockDesktop {
         Ok(outcome)
     }
 
+    fn watch_exit(
+        &self,
+        hwnd: usize,
+        pid: u32,
+    ) -> Result<Option<Box<dyn ExitWatch>>, BackendError> {
+        let mut w = self.0.borrow_mut();
+        let posted = w.close_calls.len();
+        w.exit_watches.push((hwnd, pid, posted));
+        if w.close_exit_unopened {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(MockExitWatch(self.0.clone()))))
+    }
+
     fn post_close(&self, hwnd: usize) -> Result<bool, BackendError> {
         let mut w = self.0.borrow_mut();
         w.close_calls.push(hwnd);
@@ -1391,6 +1420,27 @@ impl Desktop for MockDesktop {
     fn pause_ms(&self, ms: u64) {
         // 眠らずに時計だけを進める (D-185)
         self.0.borrow_mut().now_ms += ms;
+    }
+}
+
+/// `watch_exit` が返す口。終わったかは、最後の `post_close` の時刻と模擬の時計から決める (D-249)
+struct MockExitWatch(Rc<RefCell<World>>);
+
+impl ExitWatch for MockExitWatch {
+    fn poll(&self) -> ExitState {
+        let w = self.0.borrow();
+        if w.close_exit_unknown {
+            return ExitState::Unknown;
+        }
+        let ended = w
+            .close_exit_after_ms
+            .zip(w.close_at_ms.last())
+            .is_some_and(|(after, at)| w.now_ms >= at + after);
+        if ended {
+            ExitState::Exited(w.close_exit_code)
+        } else {
+            ExitState::Running
+        }
     }
 }
 

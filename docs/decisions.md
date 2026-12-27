@@ -407,7 +407,7 @@
   - 環境変数は停止要因を足すことしかできない
 - 根拠: 低レベルフックは、メッセージポンプの維持と、時間内に返さないと黙って解除される性質があり、ウイルス対策ソフトの誤検知の恐れもある (docs/design-notes.md)。マウスを動かせば止まる方式は、利用者に分かりやすい
 - 覆る条件: ポーリングの間隔の間に起きる誤爆が問題になったとき (低レベルフックを足す)
-- 状態: 採用。一部置換 (枠の見えていない、待ちだけの実行では人のマウスで止めない形に D-233 で変えた)。人のマウスの距離には、束の頭でカーソルを戻した分も足す (D-240)。CLI の `wait-for --retry-for-ms` の待ちは、最大実行時間を 1 回分ごとに数え、PC のスリープなどで超えただけなら止めずに待ち続ける (D-248)
+- 状態: 採用。一部置換 (枠の見えていない、待ちだけの実行では人のマウスで止めない形に D-233 で変えた)。人のマウスの距離には、束の頭でカーソルを戻した分も足す (D-240)。CLI の `wait-for --retry-for-ms` の待ちは、最大実行時間を 1 回分ごとに数え、PC のスリープなどで超えただけなら止めずに待ち続ける (D-248)。`close` で窓が壊れた後、プロセスの終わりを待つ間も、人のマウスを見ない (D-249)
 
 ### D-033 フォアグラウンドガードの判定対象
 - 日付: 2026-10-07
@@ -869,7 +869,7 @@
   - 画面領域 (`allow.regions` / `deny.regions`) は `close` に掛けない。`focus` と同じく領域はマウスの点と撮影の矩形の規則 (D-028) なので。領域で絞った設定で閉じさせたくなければ `deny.actions = ["close"]` (README に書いた)
   - `PostMessageW` の失敗はすべて 12 にしている (閉じられた場合と、置けない相手の場合を分けない)。見つけた直後の失敗はまれなので、分けるのは報告が来てから
   - ガード hook (`.claude/hooks/guard_real_input.py`) の `ACTIONS` に `close` が無い。未知の語は実入力として扱う (fail-safe) ので通常の経路では止まるが、実行ファイルを変数で渡す経路などは `ACTIONS` の語だけを見る。`.claude/` は AI が編集しないので、利用者が足した (同じコミット)
-- 状態: 採用 (ロック中の close だけの操作列のマウスの監視は D-066 で外した。隠れただけの窓を見分ける `hidden` は D-096 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。close で title がポップアップと本体の両方に当たると、今までのポップアップではなく本体に WM_CLOSE が届く (title は一意に当たるものにし、結果の closed で確かめる)。D-152 で、撮影の許可が無ければ close は 4 (title が必須のため、題名を見ずに閉じる手は足さない)。D-172 で、同じ実行の自分の入力の直後は断らない (実装レビューの追記の「判定は緩めず」を置き換えた。送り終えた後に人の入力があれば今までどおり 10)。D-174 で、同じ実行の自分の入力の後の close は、送り終えてから 200 ms 空けて WM_CLOSE を置く (Alt+F4 を入力として送る案は、この判断に拠って採らなかった)。同じ題名の窓の選び分けは D-180 で hwnd の任意の欄を足した (覆る条件の後半を採った)。覆る条件の後半「WM_CLOSE を無視するアプリで困る報告 (別の手段は足さない。人に閉じてもらう)」は、ダイアログ (クラス `#32770`) に限り D-232 で置き換えた: close に別の手段は足さないまま、次の手を「ボタンを読んで click、分からなければ人に聞く」にし、`closed[].note` に出す。D-234 で、上限まで見えて残った窓に応答の問い合わせ (`WM_NULL`) を 1 回送り、`closed[].responding` を返す)
+- 状態: 採用 (ロック中の close だけの操作列のマウスの監視は D-066 で外した。隠れただけの窓を見分ける `hidden` は D-096 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。close で title がポップアップと本体の両方に当たると、今までのポップアップではなく本体に WM_CLOSE が届く (title は一意に当たるものにし、結果の closed で確かめる)。D-152 で、撮影の許可が無ければ close は 4 (title が必須のため、題名を見ずに閉じる手は足さない)。D-172 で、同じ実行の自分の入力の直後は断らない (実装レビューの追記の「判定は緩めず」を置き換えた。送り終えた後に人の入力があれば今までどおり 10)。D-174 で、同じ実行の自分の入力の後の close は、送り終えてから 200 ms 空けて WM_CLOSE を置く (Alt+F4 を入力として送る案は、この判断に拠って採らなかった)。同じ題名の窓の選び分けは D-180 で hwnd の任意の欄を足した (覆る条件の後半を採った)。覆る条件の後半「WM_CLOSE を無視するアプリで困る報告 (別の手段は足さない。人に閉じてもらう)」は、ダイアログ (クラス `#32770`) に限り D-232 で置き換えた: close に別の手段は足さないまま、次の手を「ボタンを読んで click、分からなければ人に聞く」にし、`closed[].note` に出す。D-234 で、上限まで見えて残った窓に応答の問い合わせ (`WM_NULL`) を 1 回送り、`closed[].responding` を返す。D-249 で、窓が消えるのを待つ 1 秒の残りで持ち主のプロセスが終わるのも待ち、`closed[].exited` と `exit_code` を返す。ほかの窓が残るアプリでは、窓が消えても 1 秒まで待って返る)
 
 ### D-063 `scroll` は 1 ノッチずつ、間に 20 ミリ秒を空けて送る
 - 日付: 2026-10-10
@@ -1288,7 +1288,7 @@
 - 判断: A (○。利用者が /autopilot の ② で選んだ)。装置の trait の `window_alive` (bool) を `window_presence` (`Visible` / `Hidden` / `Destroyed`) に置き換え、close は `Destroyed` を見るか `CLOSE_SETTLE_MS` (1000) の上限まで読み直し、最後の状態で `gone` と `hidden` を決める (`Hidden` なら `gone: true, hidden: true`)
 - 根拠: `gone` を読む今の呼び出し側を壊さずに、隠れただけを読み分けられる。B は `gone: false` のときに `destroyed: false` となり、「隠れた」と「まだ見えている」の区別が字面から読みにくい。C では区別が AI の側で付かないまま。壊れる途中やアプリが隠してから後始末して壊す間の「隠れた」を取り違えないよう、隠れた瞬間に抜けず上限まで待って壊れないことを見てから `hidden` と言う (トレイのアプリでは 1 秒かかる。上限は今と同じ。`DestroyWindow` が壊す前に隠すかは Microsoft Learn の文書に無く、推定)
 - 覆る条件: トレイのアプリで 1 秒の待ちが問題になったとき (隠れた状態が続いたら早く抜ける)。`gone` の意味そのものを「破棄」に変えたくなったとき (出力の形の変更なので利用者に聞く)
-- 状態: 採用 (2026-11-03。D-234 で、上限まで見えて残ったときは応答の問い合わせの後に状態を 1 回だけ読み直す。壊れていれば `gone: true`、隠れただけなら `gone: false, hidden: false` のまま)
+- 状態: 採用 (2026-11-03。D-234 で、上限まで見えて残ったときは応答の問い合わせの後に状態を 1 回だけ読み直す。壊れていれば `gone: true`、隠れただけなら `gone: false, hidden: false` のまま。D-249 で、窓が壊れて抜けた後に、同じ上限の残りでプロセスの終わりも待つ。隠れただけの窓は `exited: false` で、待ちは今までどおり)
 - 追記 (2026-11-03、実装と実機): e0ee252 (装置の `window_presence` と close の判定)、cd4b41e (説明)、f8bc79b (隠れるだけのフィクスチャと実機テスト)、0733472 (win32-reviewer の指摘の直し) で実装。根拠の「壊す前に隠すかは文書に無い」は誤りで、Microsoft Learn の「Using Windows」の「Destroying a Window」に WM_DESTROY は窓を画面から外した後に送られるとある (win32-reviewer が見つけた)。だから WM_DESTROY の処理に上限 (1 秒) より長くかかるアプリは `hidden: true` になりうる。`hidden: true` は「上限の間、隠れたまま壊れなかった」の意味。また `IsWindowVisible` は無効なハンドルにも 0 を返すので、`presence_of` は見えないと読んだ後にハンドルと pid を読み直す (最後の読みで壊れた窓を `Hidden` と言わない)。`python scripts/verify.py --ignored` (HEAD 0733472) の ignored が `test result: ok. 37 passed; 0 failed ... finished in 31.47s` を出し、`target/verify/ignored.log` に `FIXTURE close hidden elapsed_ms=1006` と `FIXTURE presence: visible -> hidden -> destroyed`。対照は重い検査の前に、作業領域の control_presence.py で `cargo test --test fixture_real <名前> -- --ignored --nocapture --test-threads=1 --exact` を 1 本ずつ走らせた: (a) 隠れた窓を `Destroyed` と言わせると新しい 2 本が落ちた (exit 101) (b) 可視を先に見て隠れた窓の pid を照らさないと、presence のテストが「隠れた窓でも pid が違えば再利用とみなす」で落ちた (close のテストは通る。見込みどおり)。どちらも書き戻した後の `git diff --stat src/` は空
 
 ### D-097 手引きを要点版 (`ai-cu guide`、MCP の `guide` の引数なし) と全文 (`ai-cu guide --full`、MCP の `full: true`) に分ける。要点版は全文から節の見出しで切り出す (D-060 を置換)
@@ -4240,7 +4240,7 @@
 - テスト: `close_left_open_reports_responding`、`close_not_responding_dialog_prefers_not_responding_note`、`close_gone_during_probe_reports_gone`、`close_hidden_during_probe_stays_not_gone`、`close_does_not_probe_when_gone_or_hidden` (src/run.rs)、`responding_from_tells_timeout_from_other_failures` (src/win32/window.rs)
 - 実機テスト: `fixture_real_close_reports_not_responding_while_window_thread_sleeps` (tests/fixture_real.rs)。窓のスレッドを 4 秒眠らせたフィクスチャを `close` し、`responding: false` と `note` が返ることと、眠りが明けた後に閉じることを見る。`fixture_real_responding_is_false_for_hung_window` は、OS が固まったと見る窓 (約 5 秒汲まない) でも問い合わせが「応答しない」を返すことを見る (`SMTO_ABORTIFHUNG` を付けると落ちる)。`fixture_real_close_reports_note_for_dialog_without_cancel` (D-232) では、残る箱が `responding: true`、閉じる箱がキーなしであることも見る
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (2026-12-26。D-062、D-096、D-232 の状態に追記した。同じ問い合わせを、操作列のあいだの見張りにも使う。最下層の門は `close_allowed` から `responding_allowed` に分けた (範囲は同じ)。D-245)
+- 状態: 採用 (2026-12-26。D-062、D-096、D-232 の状態に追記した。同じ問い合わせを、操作列のあいだの見張りにも使う。最下層の門は `close_allowed` から `responding_allowed` に分けた (範囲は同じ)。D-245。残った窓の項目には、いつも `exited: false` と `exit_code: null` も付く。D-249)
 
 ### D-235 正規化で空になる process の名指しを、窓を探す前に断る
 - 日付: 2026-12-26
@@ -4585,3 +4585,58 @@
 - 追記 (実装、ステップ 1、2026-12-27): 実行器。`Executor::execute_foreground_wait` が `execute_after` (`execute_on` の本体) を打ち直し、前の回までの長さと回数を `WaitBefore` で渡す。1 回分の操作列は `foreground_wait_round`、長さは `foreground_round_ms`。テスト (src/run.rs、モックの時計): `foreground_wait_retries_until_total_then_times_out`、`foreground_wait_covers_hours_with_default_limits`、`foreground_wait_covers_hours_with_widened_limit`、`foreground_wait_met_in_later_round_reports_totals`、`foreground_wait_or_host_and_absent_work_in_later_rounds`、`foreground_wait_returns_window_unmet_at_round_end`、`foreground_wait_is_not_retried_after_stop_request`、`foreground_wait_continues_after_clock_jump`、`foreground_wait_checks_once_after_jump_past_total`、`foreground_wait_stops_when_jump_and_stop_request_coincide`、`foreground_wait_absent_after_clock_jump_has_no_first_check_note`、`foreground_wait_late_round_end_reports_full_length`、`foreground_wait_ends_when_clock_keeps_jumping`、`foreground_wait_too_small_limit_is_denied`、`foreground_wait_round_accepts_only_single_foreground_wait`。ほかに `past_deadline_is_never_shown` (src/error.rs)、`run_options_none_has_no_retry` (src/runner.rs)。対照 (1 か所ずつ壊して `cargo test --lib -- run::tests::foreground_wait_` が落ちるのを見て、バイト一致で書き戻した): `unmet` を見ない → `…_returns_window_unmet_…`、前の回までの分を渡さない → `…_reports_totals`、スリープの枝を外す → `…_continues_after_clock_jump`、残りをまるごと待つ回かでなく経過が合計より短いかで打ち直す → `…_late_round_end_…`、`absent` の注記の条件を外す → `…_no_first_check_note`、確かめる間隔まで上げない → `…_too_small_limit_…`、1 つの待ちの上限 (600000) で頭打ちにしない → `…_with_widened_limit` と `…_accepts_only_single_…`
 - 追記 (実装、ステップ 2、2026-12-27): CLI。`run_script_retrying` が合計の長さを受け、dry-run と検証は 1 回分の操作列を見る。テスト (src/cli.rs): `cli_retry_for_ms_needs_foreground_and_excludes_others`、`cli_retry_for_ms_dry_run_shows_one_round_and_total`、`cli_retry_for_ms_runs_rounds_through_dispatch`、`cli_retry_for_ms_help_matches_limit`。対照 (`cargo test --lib cli_retry_for_ms`): `--timeout-ms` との組を許す、`--foreground` を求めない → `…_excludes_others`、実行に合計の長さを渡さない → `…_through_dispatch`、1 回分の操作列に替えない → `…_dry_run_…` と `…_through_dispatch`、dry-run に `retry_for_ms` を足さない → `…_dry_run_…`、help の上限の数を変える → `…_help_matches_limit`
 - 追記 (実装、ステップ 3、2026-12-27): 手引き、hint、文書。手引きの節 `wait_for` の裏で回すコマンドを `--retry-for-ms 7200000` に替え、`FOREGROUND_WAIT_HINT` に 1 文足した (`MCP_FOREGROUND_WAIT_HINT` は変えていない)。設定の例の `max_duration_ms` のコメント、設定の雛形、TUI の説明は変えない (1 回の実行の上限という意味は同じ)。人が前面にする確認は手動確認の手順 49 (c)。テスト: `foreground_wait_hint_says_how_to_wait_long_per_surface` (src/hint.rs。2 つの面の文が D-167 の文で始まり、後ろの 1 文だけが違う。D-190 の `foreground_wait_hint_mcp_adds_how_to_wait_long` を改名して書き換えた)、`guide_full_says_how_to_wait_foreground_beyond_call_limit` (src/cli.rs。手引きと hint のコマンドを、値を入れて CLI の解釈に通す)。対照: 手引きのコマンドを `--timeout-ms 599000` に戻す、手引きの長さを上限より長くする → 手引きのテスト、CLI の hint から足した文を外す、そのオプションの名前を誤る → 両方のテスト、CLI の文の始まりを変える → hint のテスト
+
+### D-249 `close` の結果 `closed[]` に、閉じた窓のプロセスが終わったか `exited` と終了コード `exit_code` を足す
+- 日付: 2026-12-28
+- 場面: `close` は窓が消えたかまでしか返さないので、アプリが普通に終わったのか、落ちたのか、まだ動いているのかを結果から読めない。終わったプロセスは後から開けないことがあり、終了コードを見るには、呼び出し側が `close` の前に自分でプロセスを開いておくしかなかった
+- 本人 (利用者) が決めたこと: `closed[]` に `exited` (プロセスが終わったか) と `exit_code` (終了コード) の 2 つの欄を足す。待つ長さは短くてよく、終わらなければ `exited: false`、取れなければ null でよい
+- 選択肢: A 窓が消えるのを待つ今の 1 秒 (`CLOSE_SETTLE_MS`) の残りで、プロセスが終わるのも待つ / B 窓が消えてから、別に 1 秒待つ / C 待つ長さを書く欄か、終わりを待つ操作を足す
+- 判断: A (○)。形は次の表。`run`、CLI の `close`、MCP の `close` と `run` で同じ
+
+  | 場面 | `gone` | `hidden` | `exited` | `exit_code` |
+  |---|---|---|---|---|
+  | 窓が壊れ、1 秒のうちにプロセスも終わった | true | false | true | 終了コード (読めなければ null) |
+  | 窓は壊れたが、プロセスはまだ動いている (ほかの窓がある、片付けの途中) | true | false | false | null |
+  | 窓は壊れたが、プロセスを開けなかった・待てなかった | true | false | null | null |
+  | 隠れただけ (トレイ) | true | true | false | null |
+  | 残った (保存の確認など) | false | false | false | null |
+
+  細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - `WM_CLOSE` を置く直前に、窓の持ち主のプロセスを `PROCESS_QUERY_LIMITED_INFORMATION` と `PROCESS_SYNCHRONIZE` だけで開いて持っておく。終わらせる権限は求めない。持っている間はプロセスのオブジェクトが残り、pid も使い回されない (覆る条件なし)
+  - 開いた後に、窓がまだ同じ pid のものかを読み直し、違えば「分からない」にする。探してから開くまでに pid が別のプロセスに使い回されていると、別のプロセスの終了コードを返してしまう (覆る条件なし)
+  - 終わったかは待ち時間 0 の `WaitForSingleObject` で見て、終わっていたときだけ `GetExitCodeProcess` を読む。終了コードの 259 (`STILL_ACTIVE`) は、動いているのか 259 で終わったのか見分けられない (覆る条件なし)
+  - 待つ上限は増やさない。時間の予算 (`max_duration_ms` の検証) が変わらず、今通る操作列が 4 にならない (窓が消えるのは速いのに、終了コードを取り逃した報告)
+  - 待つのは窓が壊れたときだけ。残った窓と隠れただけの窓は、同じ pid の窓がまだ在るのでプロセスは動いている。ハンドルを開けなくても、待たずに `exited: false` にする (覆る条件なし)
+  - 2 つのキーは省かず、分からなければ `null` を出す。「見たが分からなかった」が見える (D-246 の `element` と同じ。覆る条件なし)
+  - `exit_code` は符号なし 32 ビットの数で出す。16 進の欄や、落ちたかの判定は足さない。`0xC0000005` のような値は未処理の例外だが、`exit(-1)` も `0xFFFFFFFF` になり、範囲では分けられない (値を読み違えた報告)
+  - `note` は足さない。`gone`、`hidden`、`responding`、`note` の意味、`ok: true`、終了コードの規約、置く前の判定も変えない。0 以外で終わっても、`close` は頼まれたことをしている (0 以外の終わり方を見落とした報告)
+  - プロセスを待つ間は、停止の要求と期限だけを見て、人のマウスは見ない。この待ちは結果を読むだけで、窓はもう閉じている。今まですぐ返っていた `close` を、待ちの間の人のマウスで 6 にしない。見張りの基準は置き直さないので、続く操作があれば、その頭の確認が動きを拾って止まる (閉じた後の待ちの間に止めたつもりが止まらなかった報告)
+  - `closed[]` の項目は待つ前に積み、確かめるたびに書き直す。待つ間に止められても (6)、窓を閉じたことが失敗の結果に残る (覆る条件なし)
+  - 最下層の門は `close_allowed` をそのまま使う。開くのは `close` の一部で、範囲も断る理由も同じ (`close` の外でも終わりを待つ機能が出たとき)
+  - ハンドルを開けなくても `close` は続ける。助言の読みのせいで、今まで閉じられた窓を断らない (覆る条件なし)
+  - 待つ長さを指定する欄は足さない。操作列の書式を広げない (保存に 1 秒より長くかかるアプリの終了コードが要る報告)
+  - TUI の結果の画面には出さない。欄の読み手は AI (D-234 と同じ。TUI でも見たいと言われたとき)
+- 根拠: A は、時間の予算と `close` 1 回の長さの上限が変わらず、欄が 2 つ増えるだけ。測りは次の表。小さな窓では、窓が消えてから 12〜31 ミリ秒でプロセスが終わり、1 秒の残りに収まった
+
+  | 終わり方 | 窓が消えた | 終わった | `GetExitCodeProcess` |
+  |---|---|---|---|
+  | 0 (3 回) | 7〜8 ms | 33〜38 ms | 0 |
+  | `0xC0000005` | 9 ms | 21 ms | 3221225477 |
+  | 259 | 7 ms | 21 ms | 259 |
+  | 窓が消えてから 0.3 秒後に 7 | 7 ms | 317 ms | 7 |
+  | 窓が消えてから 3 秒後に 7 | 8 ms | 1 秒では終わらない | 259 (動いている) |
+
+  `SYNCHRONIZE` なしのハンドルでは、`WaitForSingleObject` が `WAIT_FAILED` (`GetLastError` は 5) だった。終わった後に手元のハンドルを全部閉じると、窓の無い子プロセスでは 3 回とも `OpenProcess` がすぐ 87 で失敗し、窓のある子プロセスでは 7 回とも、閉じた直後はまだ開けた。どちらになるかは当てにできないので、置く前に開く
+  (via: 作者の手元の調査スクリプト。自前の子プロセスの隠した窓に `PostMessageW` で WM_CLOSE を置いた。入力は送っていない。Windows 11、2026-12-28。259 と待ちの権限は Microsoft Learn の GetExitCodeProcess と WaitForSingleObject)
+- 却下した案: B は、時間の予算が `close` 1 つにつき 1 秒増え、上限を小さくしている設定で今通る操作列が 4 になる。1 秒より長く保存するアプリは `gone: false` になり、B でも取れない。C は、書式と道具の説明が増える
+- 限界:
+  - ほかの窓が残るアプリの窓を 1 つ閉じる `close` は、今まで窓が消えたらすぐ返っていたのが、1 秒まで待って返る
+  - 窓が消えるのに 1 秒近くかかるアプリでは、終わるのを待つ分が残らない
+  - `exited: false` は「返した時点でまだ動いていた」。後で終わっても、その終了コードは後からは読めない
+  - 見るのは窓を持つプロセスだけ。同じアプリの別のプロセス (起動役、子) は見ない。`exited: true` でも exe が使われたままのことはある
+  - `close` が最後の操作なら、終わりを待つ間に人がマウスを動かしても 6 にならず、MCP の「止められた直後は断る」も立たない。今までも窓が消えたらすぐ成功で返っていたので、止まる範囲は今より狭くならない
+  - 0 以外の意味はアプリが決める。`3221225477` (`0xC0000005`) のような大きな値は未処理の例外で落ちた印のことが多い。`4294967295` は `exit(-1)`
+- テスト: `exit_state_from_reads_code_only_when_ended`、`exit_handle_reads_code_of_ended_process`、`exit_handle_says_running_until_process_ends`、`exit_handle_open_refuses_pid_zero` (src/win32/process.rs。窓を出さない `cmd.exe` の子プロセス)、`forbid_real_input_close_refused_in_dev_shell_and_limited_to_fixture`、`watch_exit_is_none_when_window_is_not_owned_by_pid` (src/backend.rs)、`close_reports_exit_code_of_ended_process`、`close_opens_exit_watch_before_posting`、`close_waits_for_exit_after_window_is_gone`、`close_reports_still_running_after_shared_limit`、`close_without_exit_handle_reports_null`、`close_left_open_or_hidden_reports_running_without_waiting_more`、`close_stopped_while_waiting_for_exit_keeps_closed_entry`、`close_exit_wait_leaves_user_mouse_to_next_action` (src/run.rs、モックの時計)
+- 対照 (1 か所ずつ壊して `cargo test --lib -- run::tests::close_ exit_` が落ちるのを見て、sha256 の一致で書き戻した): 終了コードの 259 を「動いている」と読む → `exit_handle_reads_code_of_ended_process`、開いた後の持ち主の読み直しを外す → `watch_exit_is_none_when_window_is_not_owned_by_pid`、開くのを `WM_CLOSE` を置いた後に移す → `close_opens_exit_watch_before_posting`、窓が消えてから数え直す → `close_reports_still_running_after_shared_limit`、項目を積むのを待った後に移す → `close_stopped_while_waiting_for_exit_keeps_closed_entry`、待つ間に人のマウスも見る → `close_exit_wait_leaves_user_mouse_to_next_action`
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用 (D-032、D-062、D-096、D-234 の「状態」に追記した)
