@@ -440,7 +440,7 @@ mod tests {
             ("README.md", README, "## 終了コード", "-"),
             (
                 "src/guide.md",
-                crate::cli::GUIDE,
+                crate::guide::GUIDE,
                 "## 終了コードと次の手",
                 "成功",
             ),

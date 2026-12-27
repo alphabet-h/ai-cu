@@ -21,6 +21,7 @@ use crate::elements::{
 use crate::error::{AppError, ErrorKind};
 use crate::estop::StopSource;
 use crate::geometry::{Point, Rect};
+use crate::guide::{GUIDE, guide_section, guide_section_names, guide_summary};
 use crate::hint::{Hint, Surface, hint};
 use crate::image::{MAX_UPSCALE, UPSCALE_EDGE_LIMIT, effective_scale, rescale, scale_issue};
 use crate::keys::{usable_key_names, usable_modifier_names};
@@ -45,61 +46,12 @@ use crate::validate::{Validation, validate};
 
 pub const ENV_NO_TUI: &str = "AI_CU_NO_TUI";
 
-/// AI 向けの使い方の手引き (`ai-cu guide`)。バイナリに埋め込むので、版と説明が必ず一致する (D-042)
-pub const GUIDE: &str = include_str!("guide.md");
-
-/// 手引きの要点版 (`ai-cu guide`、MCP の `guide` の引数なし) に残す節の見出し (「## 」を除く)。
-/// 読み落とすと事故か拒否になる規則の節だけを残し、手順の説明の節は全文 (`guide --full`) だけに置く (D-097)
-const GUIDE_SUMMARY_SECTIONS: &[&str] = &[
-    "要点",
-    "最初に確かめること",
-    "座標 (最も間違えやすい)",
-    "ウィンドウを前面にする",
-    "終わり方の例 (保存せずに閉じる)",
-    "終了コードと次の手",
-    "してはいけないこと",
-    "MCP の道具として呼ばれているとき",
-];
-
-/// 手引きの要点版。`GUIDE` の前書き、要点版の断り書き、`GUIDE_SUMMARY_SECTIONS` にある節だけを元の順で並べる。
-/// 節は「## 」で始まる行から次の「## 」の行の前まで。中身は `GUIDE` だけから作る (2 箇所に書かない。D-097)
-pub fn guide_summary() -> String {
-    // 前書きと節に分ける。各節は見出しの行を含む
-    let mut preface = String::new();
-    let mut sections: Vec<(&str, String)> = Vec::new();
-    for line in GUIDE.split_inclusive('\n') {
-        if let Some(h) = line.strip_prefix("## ") {
-            sections.push((h.trim_end(), String::new()));
-        }
-        match sections.last_mut() {
-            Some((_, body)) => body.push_str(line),
-            None => preface.push_str(line),
-        }
-    }
-    let omitted: Vec<&str> = sections
-        .iter()
-        .map(|(h, _)| *h)
-        .filter(|h| !GUIDE_SUMMARY_SECTIONS.contains(h))
-        .collect();
-    let mut out = preface;
-    out.push_str(&format!(
-        "これは要点版。全文は `ai-cu guide --full` (MCP の道具 guide では `full: true`)。要点版に無い節: {}\n\n",
-        omitted.join("、")
-    ));
-    for (h, body) in &sections {
-        if GUIDE_SUMMARY_SECTIONS.contains(h) {
-            out.push_str(body);
-        }
-    }
-    out
-}
-
 #[derive(Parser, Debug)]
 #[command(
     name = "ai-cu",
     version = crate::build_info::VERSION,
     about = "AI が Windows のデスクトップを操作するための CLI (一手ずつのサブコマンド、または JSON の操作列)",
-    after_help = "初めて使う AI は、まず `ai-cu guide` を読む (要点版。座標の注意、前面化、終了コードごとの次の手)。全文は `ai-cu guide --full` (使い方の流れ、一手ずつの操作、操作列 JSON)。\n一手ずつ操作するなら、click / double-click / drag / move / scroll / type / key / focus / close / resize / minimize / restore / wait-for の各サブコマンド (`--shot PATH --window PROCESS` か `--shot PATH --region X,Y,W,H` で操作の後に撮る。両方なら窓の中の region を撮る。出力は run と同じ)。focus / close / resize / minimize / restore / wait-for の対象は位置引数で、`--window` は撮る対象 (`--shot` と組む)。\n`clipboard TEXT` (`-` なら標準入力) はクリップボードに文字を置く (Win+V の履歴と同期から外す。元の中身は戻らない。秘密を置かない)。貼るのは続く `key ctrl+v` で、入力の前に置く。\n要素の位置は `find --window PROCESS [--name TEXT] [--type TYPE]` (UI Automation) で取れ、`center` をそのまま click に渡せる。何があるか分からないときは、先に `tree --window PROCESS` で要素の木 (1 行 1 要素の字下げ、`@x,y` は center) を見る。文字列は `text`。\n引数なしで、標準入力と標準出力の両方が端末のときは、設定を編集する TUI を起動する。\n`mcp` は MCP サーバー (stdio) として待ち受ける。クライアントの設定に `ai-cu mcp` を登録する (README の「MCP サーバーモード」)。\n終了コード: 0 成功 / 1 内部 / 2 使い方 / 3 操作列 / 4 ポリシー / 5 設定 / 6 緊急停止 / 7 フォアグラウンドガード / 8 OS / 9 開発シェルでの実入力の拒否 / 10 人が操作中 (shot、pixel、focus を行わない) / 11 前面にできない (focus) / 12 対象のウィンドウが無い (window) / 13 文字列を持つ要素が無い (text) / 14 画面がロックかセーバー (何も送らない) / 15 条件が時間内に満たされない (wait_for、run の wait_stable と wait_change。何も送らない) / 16 別の ai-cu が画面を操作中か、人が TUI を開いていて待ちきれない (何も送らない)"
+    after_help = "初めて使う AI は、まず `ai-cu guide` を読む (要点版。座標の注意、前面化、終了コードごとの次の手)。続きは `ai-cu guide --section NAME` で節ごとに読む (全文は `ai-cu guide --full`)。\n一手ずつ操作するなら、click / double-click / drag / move / scroll / type / key / focus / close / resize / minimize / restore / wait-for の各サブコマンド (`--shot PATH --window PROCESS` か `--shot PATH --region X,Y,W,H` で操作の後に撮る。両方なら窓の中の region を撮る。出力は run と同じ)。focus / close / resize / minimize / restore / wait-for の対象は位置引数で、`--window` は撮る対象 (`--shot` と組む)。\n`clipboard TEXT` (`-` なら標準入力) はクリップボードに文字を置く (Win+V の履歴と同期から外す。元の中身は戻らない。秘密を置かない)。貼るのは続く `key ctrl+v` で、入力の前に置く。\n要素の位置は `find --window PROCESS [--name TEXT] [--type TYPE]` (UI Automation) で取れ、`center` をそのまま click に渡せる。何があるか分からないときは、先に `tree --window PROCESS` で要素の木 (1 行 1 要素の字下げ、`@x,y` は center) を見る。文字列は `text`。\n引数なしで、標準入力と標準出力の両方が端末のときは、設定を編集する TUI を起動する。\n`mcp` は MCP サーバー (stdio) として待ち受ける。クライアントの設定に `ai-cu mcp` を登録する (README の「MCP サーバーモード」)。\n終了コード: 0 成功 / 1 内部 / 2 使い方 / 3 操作列 / 4 ポリシー / 5 設定 / 6 緊急停止 / 7 フォアグラウンドガード / 8 OS / 9 開発シェルでの実入力の拒否 / 10 人が操作中 (shot、pixel、focus を行わない) / 11 前面にできない (focus) / 12 対象のウィンドウが無い (window) / 13 文字列を持つ要素が無い (text) / 14 画面がロックかセーバー (何も送らない) / 15 条件が時間内に満たされない (wait_for、run の wait_stable と wait_change。何も送らない) / 16 別の ai-cu が画面を操作中か、人が TUI を開いていて待ちきれない (何も送らない)"
 )]
 pub struct Cli {
     /// 追加の設定ファイル。deny を足せるが allow は広げられない (人間の設定が基本の層)
@@ -124,14 +76,17 @@ pub enum Command {
         /// 操作列 JSON のファイル。`-` で標準入力
         script: String,
     },
-    /// AI 向けの使い方の手引きの要点版 (Markdown) を出す。初めて使うときに読む。全文は `--full`
+    /// AI 向けの使い方の手引きの要点版 (Markdown) を出す。初めて使うときに読む。続きは `--section NAME` で 1 節ずつ、全文は `--full`
     Guide {
         /// 人間向けの導入の文例 (MCP の登録、CLAUDE.md の文例、TUI での初期設定、Claude Code の権限の例) を、この実行ファイルのパスを埋めて出す
         #[arg(long, conflicts_with = "full")]
         setup: bool,
-        /// 手引きの全文 (基本の流れ、一手ずつの操作、find と text、操作列 JSON、ほかのコマンドを含む) を出す (D-097)
+        /// 手引きの全文 (基本の流れ、一手ずつの操作、find と text、操作列 JSON を含む) を出す (D-097)
         #[arg(long)]
         full: bool,
+        /// 手引きの 1 節だけを出す
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["full", "setup"], value_parser = clap::builder::PossibleValuesParser::new(guide_section_names()))]
+        section: Option<String>,
     },
     /// 操作列 JSON の書式を JSON で出す
     Schema,
@@ -271,7 +226,7 @@ pub enum Command {
         /// 要素の種類 (例 document、edit)
         #[arg(long = "type", value_name = "TYPE", value_parser = parse_type_arg)]
         control_type: Option<String>,
-        /// 本文の上限 (字)。既定と範囲は ai-cu guide --full の「要素を探す」の text の行
+        /// 本文の上限 (字)。既定と範囲は `ai-cu guide --section find` の text の行
         #[arg(long, value_name = "N")]
         max_chars: Option<u64>,
     },
@@ -1407,12 +1362,25 @@ pub fn dispatch(cli: Cli, ctx: &mut Context) -> Outcome {
             }
         },
         Some(Command::Guide {
+            section: Some(name),
+            ..
+        }) => match guide_section(&name) {
+            Some(t) => Outcome::Text(t),
+            // 表に無い名前は引数の解釈が先に断る
+            None => Outcome::err(AppError::new(
+                ErrorKind::Usage,
+                format!("手引きに節 {name} が無い"),
+            )),
+        },
+        Some(Command::Guide {
             setup: false,
             full: false,
+            section: None,
         }) => Outcome::Text(guide_summary()),
         Some(Command::Guide {
             setup: false,
             full: true,
+            section: None,
         }) => Outcome::Text(GUIDE.to_string()),
         Some(Command::Guide { setup: true, .. }) => {
             // 実行ファイルのパスを引くのはこの分岐だけ (D-079)。文は純粋な関数で組む
@@ -2590,22 +2558,6 @@ mod tests {
         Cli::try_parse_from(std::iter::once("ai-cu").chain(args.iter().copied())).unwrap()
     }
 
-    /// 手引きの全文は上限 51000 バイトに収め、最初の節は「要点」(D-097。上限を超えたら D-097 を見直す。上限は
-    /// minimize と restore の小見出しを足すときに 45000 から 48000 にした (D-182)。windows の前面の class の
-    /// 項目を足すときに 48000 から 49000 にした (D-187)。前面の待ちを裏で回す書き方を足すときに 49000 から
-    /// 50000 にした (D-190)。名前の完全一致と wait_for の合う要素の数を足すときに 50000 から 51000 にした
-    /// (D-195)。重なりを削って余白を作り、上限は動かさなかった (D-227、D-245))
-    #[test]
-    fn guide_full_keeps_summary_first_and_stays_within_size_budget() {
-        assert!(
-            GUIDE.len() <= 51_000,
-            "手引きの全文が {} バイトになった。D-097、D-182、D-187、D-190、D-195、D-227 を見直す",
-            GUIDE.len()
-        );
-        let headings: Vec<&str> = GUIDE.lines().filter(|l| l.starts_with("## ")).collect();
-        assert_eq!(headings.first(), Some(&"## 要点"));
-    }
-
     /// 手引きに判断の番号 (`D-` と数字 3 桁) を書かない。使う側の AI は引けず、書き足しのたびに上限を食う (D-227)
     #[test]
     fn guide_has_no_decision_numbers() {
@@ -2740,56 +2692,6 @@ mod tests {
         assert!(!guide_summary().contains("watch_responding"));
     }
 
-    /// 要点版は上限 21000 バイトに収め、前書き・断り書き・一覧の節を含み、一覧に無い節を含まず、
-    /// 断り書きに要点版に無い節の名前を全部挙げる (D-097。上限は終了コード 16 の行を足すときに 20000 から
-    /// 21000 にした (D-114)。重なりを削って余白を作り、上限は動かさなかった (D-227、D-245))
-    #[test]
-    fn guide_summary_keeps_listed_sections_only_and_stays_within_size_budget() {
-        let s = guide_summary();
-        assert!(
-            s.len() <= 21_000,
-            "要点版が {} バイトになった (全文 {} バイト)。D-097、D-114、D-227 を見直す",
-            s.len(),
-            GUIDE.len()
-        );
-        let preface = &GUIDE[..GUIDE.find("\n## ").unwrap() + 1];
-        assert!(s.starts_with(preface), "{s}");
-        let notice_line = s
-            .lines()
-            .find(|l| l.starts_with("これは要点版。"))
-            .expect("断り書きがある");
-        assert!(
-            notice_line.contains("`ai-cu guide --full`"),
-            "{notice_line}"
-        );
-        assert!(notice_line.contains("`full: true`"), "{notice_line}");
-        for h in GUIDE_SUMMARY_SECTIONS {
-            let line = format!("## {h}");
-            assert_eq!(
-                GUIDE.lines().filter(|l| *l == line).count(),
-                1,
-                "全文に「{line}」の行が 1 つだけある"
-            );
-            assert!(s.lines().any(|l| l == line), "要点版に「{line}」が無い");
-        }
-        let omitted: Vec<&str> = GUIDE
-            .lines()
-            .filter_map(|l| l.strip_prefix("## "))
-            .filter(|h| !GUIDE_SUMMARY_SECTIONS.contains(h))
-            .collect();
-        assert!(omitted.contains(&"基本の流れ"), "{omitted:?}");
-        assert!(omitted.contains(&"操作列 JSON"), "{omitted:?}");
-        for h in &omitted {
-            assert!(
-                !s.lines().any(|l| l == format!("## {h}")),
-                "要点版に「## {h}」がある"
-            );
-            assert!(notice_line.contains(h), "断り書きに「{h}」が無い");
-        }
-        // 終了コードの表は要点版にも入る (表の中身は error.rs のテストが全文と ErrorKind で突き合わせる)
-        assert!(s.contains("| 15 | wait_timeout |"), "{s}");
-    }
-
     /// 手引きの全文は、IME がオンの `type` は受け手によって乱れるので先に `imeoff` で切ることと、IME のキーの名前を書く (D-131、D-133)
     #[test]
     fn guide_says_turn_ime_off_before_type() {
@@ -2870,9 +2772,9 @@ mod tests {
         );
     }
 
-    /// 手引きの全文の「要素を探す」節は、wait_for の `trace` が名前の移り変わりを `waited[].trace` と
+    /// 手引きの節 `wait_for` は、wait_for の `trace` が名前の移り変わりを `waited[].trace` と
     /// 15 の `error.detail.trace` に返すことと、終わりの条件を完了の印にすることを 1 行に書き、操作列の種類の一覧と
-    /// ほかのコマンドの wait-for の行にも `trace` を書く。要点版は規則の節だけなので (D-097)、その行は
+    /// 同じ節の wait-for の書式の行にも `trace` を書く。要点版は規則の節だけなので (D-097)、その行は
     /// 要点版に入れない (D-169)。同じ行が、条件なしに時間まで記録する `observe` を案内する (D-211)
     #[test]
     fn guide_mentions_wait_for_trace() {
@@ -3721,10 +3623,32 @@ mod tests {
             Outcome::Text(t) => assert_eq!(t, GUIDE),
             other => panic!("{other:?}"),
         }
-        // --full と --setup は同時に指定できない (使い方の誤り、2。D-097)
-        let err = usage_error_for(&["guide", "--full", "--setup"]);
-        assert_eq!(err.kind, ErrorKind::Usage);
-        assert_eq!(err.kind.exit_code(), 2);
+        match go(
+            &["guide", "--section", "resize"],
+            &env,
+            "",
+            &mut NoDevices,
+            (false, false),
+        ) {
+            Outcome::Text(t) => assert_eq!(Some(t), guide_section("resize")),
+            other => panic!("{other:?}"),
+        }
+        // --full、--setup、--section は同時に指定できず、知らない節も断る (使い方の誤り、2。D-097、D-247)
+        for args in [
+            &["guide", "--full", "--setup"][..],
+            &["guide", "--section", "resize", "--full"],
+            &["guide", "--section", "resize", "--setup"],
+            &["guide", "--section", "tree"],
+        ] {
+            let err = usage_error_for(args);
+            assert_eq!(err.kind, ErrorKind::Usage, "{args:?}");
+            assert_eq!(err.kind.exit_code(), 2);
+        }
+        // 知らない節の失敗には、読める名前の一覧が出る
+        let message = usage_error_for(&["guide", "--section", "tree"]).message;
+        for name in ["wait_for", "exit_codes"] {
+            assert!(message.contains(name), "{name}: {message}");
+        }
     }
 
     fn go(

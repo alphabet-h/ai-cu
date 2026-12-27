@@ -22,11 +22,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    CLICK_MODIFIERS_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS, DRAG_KEYS_NOTE, GUIDE,
+    CLICK_MODIFIERS_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS, DRAG_KEYS_NOTE,
     KEY_HOLD_BLOCKED_NOTE, KEY_HOLD_NOTE, KEY_SYMBOL_NOTE, Outcome, PIXEL_MAX_POINTS, SettleOpt,
-    ShotSpec, TYPE_IME_NOTE, TYPED_INTO_NOTE, click_modifier_names, config_cmd, find_cmd,
-    guide_summary, pixel, run_script, shot, step_with_shot, text_cmd, tree_cmd, window_allowed,
-    windows_cmd, with_policy,
+    ShotSpec, TYPE_IME_NOTE, TYPED_INTO_NOTE, click_modifier_names, config_cmd, find_cmd, pixel,
+    run_script, shot, step_with_shot, text_cmd, tree_cmd, window_allowed, windows_cmd, with_policy,
 };
 use crate::config::{ConfigPaths, DefaultLocator, EnvLookup};
 use crate::device::{BackendError, FrameState, HeldInputs, Image, InputDesktop, WindowInfo};
@@ -39,6 +38,7 @@ use crate::error::{AppError, ErrorKind, reason, stopped_by_user_json};
 use crate::estop::{StopReason, StopSource};
 use crate::foreground_log::{ForegroundLog, WatchState};
 use crate::geometry::{Point, Rect};
+use crate::guide::{GUIDE, guide_summary};
 use crate::hint::{Hint, Surface, hint};
 use crate::jsonrpc::{
     INVALID_PARAMS, INVALID_REQUEST, Incoming, METHOD_NOT_FOUND, Message, PARSE_ERROR, RpcError,
