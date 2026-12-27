@@ -20,8 +20,13 @@
 //!   `ClipCursorGuard` の Drop と数秒の見張りのスレッドで必ず外す (D-151)
 //! - OS のダイアログのテストだけは、自プロセスの MessageBox の箱を対象にする。入力は送らず、`close` を箱だけに限った
 //!   装置で実行する (D-232)
+//! - 別のプロセスの窓を対象にするのは、テストが自分で起こした子 (`fixture_child_window_process`) の窓だけ。入力は送らず、
+//!   その窓だけに限った装置で `WM_CLOSE` を置くだけ (D-249)。子は製品の入力の錠を取らずに窓を出す (親が、子を起こす前に
+//!   取って持っている。子が取りに行っても取れず、60 秒で諦めて失敗になる)
 
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -266,8 +271,8 @@ fn fixture_policy(rect: Rect, edit: impl FnOnce(&mut Config)) -> Policy {
     Policy::new(vec![Layer::from_config(&cfg, "fixture").unwrap()])
 }
 
-/// 読んだ操作列を、窓 `scope` に限った実バックエンドと方針 `policy` で実行する (フィクスチャと、OS のダイアログの箱
-/// (D-232) の両方が使う)
+/// 読んだ操作列を、窓 `scope` に限った実バックエンドと方針 `policy` で実行する (フィクスチャ、OS のダイアログの箱
+/// (D-232)、子のプロセスの窓 (D-249) が使う)
 fn execute_in_scope(
     scope: FixtureScope,
     policy: &Policy,
@@ -285,7 +290,7 @@ fn execute_in_scope(
         clock: &mut clock,
         stops: &mut stops,
         images: &mut images,
-        // 実行器には枠を渡さない。テストの間の枠はフィクスチャ (箱のテストではテスト自身) が持つ (D-094)。枠の窓そのものは overlay の実機テストが見る (D-093)
+        // 実行器には枠を渡さない。テストの間の枠はフィクスチャ (箱と子の窓のテストではテスト自身) が持つ (D-094)。枠の窓そのものは overlay の実機テストが見る (D-093)
         indicator: &mut NoIndicator,
         // 製品の錠 (D-113) はプロセスとして別のスレッドが持っている (`hold_product_input_lock`)。実行器のスレッドは
         // 持ち主でないので、同じ名前を渡すと 30 秒待って 16 になる (D-244)
@@ -1620,6 +1625,9 @@ fn fixture_real_close_posts_wm_close_to_background_fixture_only() {
         b.win.events()
     );
     assert!(!r.closed[0].hidden, "B は壊れたので隠れただけではない");
+    // B はテストのプロセス自身の窓なので、窓が壊れてもプロセスは動いている (D-249)
+    assert_eq!(r.closed[0].exited, Some(false), "{:?}", r.closed);
+    assert_eq!(r.closed[0].exit_code, None, "{:?}", r.closed);
     println!("FIXTURE close: B gone, A still foreground");
 }
 
@@ -1643,7 +1651,9 @@ fn wait_idle_at_least(at_least_ms: u64) -> u64 {
 /// 同じ操作列で前面のフィクスチャに type した直後 (間の wait は `wait_ms`) に、そのフィクスチャを close する 1 回 (D-172)。
 /// close は送り終えてから 200 ms 空けてから判定するので (D-174)、wait 0 でも判定は送り終えた時刻 + 余裕 (32 ms) より後になる。
 /// `capture.min_idle_ms` は 3000。run の前に無操作が 3500 ms 以上になるまで待つ (最初の入力の前 3 秒 (capture.min_idle_ms) 以内の
-/// 入力があると免除されない。本人の決定)。FIXTURE の行は判定の内側の値ではなく、run の直前と直後の無操作の読みで近似する
+/// 入力があると免除されない。本人の決定)。FIXTURE の行は判定の内側の値ではなく、run の直前と直後の無操作の読みで近似する。
+/// 窓はテストのプロセス自身のものなので、close は窓が壊れた後にプロセスの終わりも待ち (D-249)、`run_ms` と
+/// `idle_after_ms` にはその約 1 秒が乗る
 fn close_after_own_type_round(name: &'static str, wait_ms: u64) {
     const MIN_IDLE_MS: u64 = 3000;
     let f = Fixture::open(name);
@@ -1679,7 +1689,8 @@ fn close_after_own_type_round(name: &'static str, wait_ms: u64) {
         .ok()
         .and_then(|r| r.closed.first())
         .is_some_and(|c| c.gone);
-    // 失敗の回も exit と値が残るように、断言の前に出す。idle_after_ms + 32 と wait_ms を比べられる形にする
+    // 失敗の回も exit と値が残るように、断言の前に出す。idle_after_ms + 32 を wait_ms と比べるときは、プロセスの終わりを
+    // 待つ約 1 秒 (D-249) を引く
     println!(
         "FIXTURE close_after_own_input wait_ms={wait_ms} exit={exit} gone={gone} run_ms={run_ms} idle_before_ms={idle_before} idle_after_ms={idle_after}"
     );
@@ -2070,26 +2081,224 @@ fn close_dialog(name: &str, buttons: DialogButtons) -> (FixtureDialog, CloseInfo
     let title = format!("ai-cu fixture {name} {}", std::process::id());
     let dialog = FixtureDialog::open(&title, buttons).expect("箱を開けない");
     let hwnd = dialog.hwnd();
+    let closed = only_closed(close_in_scope(name, hwnd), hwnd);
+    (dialog, closed)
+}
+
+/// 題名が `ai-cu fixture {name} …` の窓 `hwnd` を、その窓だけに限った装置で `close` する (`Fixture` を通さずに開いた窓用。
+/// OS のダイアログの箱 (D-232) と、子のプロセスの窓 (D-249) が使う)
+fn close_in_scope(name: &str, hwnd: usize) -> Result<RunReport, AppError> {
     let rect = window::describe(hwnd)
         .and_then(|w| w.rect)
-        .expect("箱の矩形");
-    println!("fixture dialog: hwnd={hwnd:#x} rect={rect}");
+        .expect("閉じる窓の矩形");
+    println!("fixture {name}: hwnd={hwnd:#x} rect={rect}");
     let exe_name = test_exe_name();
     let script = Script::from_json(&format!(
         r#"{{"version":1,"actions":[{{"type":"close","process":"{exe_name}","title":"fixture {name}"}}]}}"#
     ))
     .expect("操作列");
-    let mut r = execute_in_scope(
+    execute_in_scope(
         FixtureScope { hwnd, rect },
         &fixture_policy(rect, |_| {}),
         &script,
     )
-    .expect("close");
+}
+
+/// `close` 1 つの実行が成功し、閉じた窓が `hwnd` だけだったことを確かめて `closed[0]` を返す
+fn only_closed(r: Result<RunReport, AppError>, hwnd: usize) -> CloseInfo {
+    let mut r = r.expect("close");
     assert_eq!(r.executed, 1);
     assert_eq!(r.closed.len(), 1, "{:?}", r.closed);
     let closed = r.closed.remove(0);
     assert_eq!(closed.hwnd, hwnd);
-    (dialog, closed)
+    closed
+}
+
+// ---- 別のプロセスの窓の close (D-249) ----
+//
+// フィクスチャの窓はテストのプロセス自身のものなので、終わったときの値を見られない。テストの実行ファイルが自分を
+// もう 1 つ起こし (`ChildWindow`)、子 (`fixture_child_window_process`) が窓を 1 枚出す。
+
+/// 子への指示を渡す環境変数。中身は `題名|終了コード|窓が消えてから眠るミリ秒` (`parse_child_spec`)
+const FIXTURE_CHILD_ENV: &str = "AI_CU_FIXTURE_CHILD";
+/// 子が窓のハンドルを親に知らせる印 (後に 10 進。`child_hwnd_in`)
+const CHILD_HWND_MARK: &str = "CHILD_HWND=";
+/// 子の見張り。過ぎたら終了コード `CHILD_LIMIT_EXIT` で終わる (親が先に落ちても、最前面の窓を残さない)
+const CHILD_LIMIT: Duration = Duration::from_secs(20);
+const CHILD_LIMIT_EXIT: i32 = 99;
+/// 親が子の知らせを待つ上限
+const CHILD_READY_LIMIT: Duration = Duration::from_secs(10);
+
+/// `FIXTURE_CHILD_ENV` の中身を (題名, 終了コード, 窓が消えてから眠るミリ秒) に読む
+fn parse_child_spec(spec: &str) -> Option<(&str, u32, u64)> {
+    let [title, exit_code, linger_ms]: [&str; 3] =
+        spec.split('|').collect::<Vec<_>>().try_into().ok()?;
+    Some((title, exit_code.parse().ok()?, linger_ms.parse().ok()?))
+}
+
+/// 子の標準出力の 1 行から窓のハンドルを読む。libtest が同じ行の頭に `test <名前> ... ` を書くので、行の途中も探す
+fn child_hwnd_in(line: &str) -> Option<usize> {
+    let (_, hwnd) = line.split_once(CHILD_HWND_MARK)?;
+    hwnd.trim_end().parse().ok()
+}
+
+/// 子への指示と、子の知らせの行の読み (D-249)。窓もプロセスも作らないので、既定の `cargo test` で走る
+#[test]
+fn child_spec_and_hwnd_line_are_read() {
+    assert_eq!(
+        parse_child_spec("ai-cu fixture x 12|3221225477|300"),
+        Some(("ai-cu fixture x 12", 3_221_225_477, 300))
+    );
+    for bad in ["", "x|0", "x|-1|0", "x|0|0|0"] {
+        assert_eq!(parse_child_spec(bad), None, "{bad:?}");
+    }
+    assert_eq!(
+        child_hwnd_in("test fixture_child_window_process ... CHILD_HWND=1234\r"),
+        Some(1234)
+    );
+    assert_eq!(child_hwnd_in("CHILD_HWND=1234"), Some(1234));
+    assert_eq!(child_hwnd_in("running 1 test"), None);
+    assert_eq!(child_hwnd_in("CHILD_HWND="), None);
+}
+
+/// 子のプロセスの入口 (D-249)。`ChildWindow` が `FIXTURE_CHILD_ENV` を付けて起こしたときだけ、窓を 1 枚出して
+/// ハンドルを知らせ、窓が閉じられたら指示の終了コードで終わる。無ければ何もせずに通る (`--ignored` でテストとしても
+/// 呼ばれる)。入力は送らない。製品の入力の錠 (D-244) は取らず、錠を取る `Watchdog` も使わない (親が持っている)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_child_window_process() {
+    let Ok(spec) = std::env::var(FIXTURE_CHILD_ENV) else {
+        println!("FIXTURE child skipped ({FIXTURE_CHILD_ENV} なし)");
+        return;
+    };
+    std::thread::spawn(|| {
+        std::thread::sleep(CHILD_LIMIT);
+        eprintln!("FIXTURE child: {CHILD_LIMIT:?} を超えたので終わる");
+        std::process::exit(CHILD_LIMIT_EXIT);
+    });
+    let (title, exit_code, linger_ms) =
+        parse_child_spec(&spec).expect("子への指示は 題名|終了コード|ミリ秒");
+    dpi::ensure_per_monitor_v2().expect("Per-Monitor V2 を宣言できない");
+    let primary = screen::primary_screen().expect("主モニタ");
+    let rect = Rect::new(primary.w as i32 / 4, primary.h as i32 / 4, 640, 400);
+    let win = FixtureWindow::open(rect, title).expect("子の窓を開けない");
+    println!("{CHILD_HWND_MARK}{}", win.hwnd());
+    while window::presence_of(win.hwnd(), std::process::id()) != WindowPresence::Destroyed {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(linger_ms));
+    std::process::exit(exit_code as i32);
+}
+
+/// 自分で起こした子 (`fixture_child_window_process`) と、その窓 (D-249)。起こす前に製品の入力の錠を取っておくこと
+/// (`Watchdog::start`)。drop で、子がまだ動いていれば終わらせて待つ
+struct ChildWindow {
+    child: Child,
+    hwnd: usize,
+}
+
+impl ChildWindow {
+    fn open(title: &str, exit_code: u32, linger_ms: u64) -> ChildWindow {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "fixture_child_window_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(
+                FIXTURE_CHILD_ENV,
+                format!("{title}|{exit_code}|{linger_ms}"),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("子を起こせない");
+        let stdout = child.stdout.take().expect("子の標準出力");
+        // 知らせが届かずに落ちても drop が子を片付けるよう、待つ前に組む
+        let mut opened = ChildWindow { child, hwnd: 0 };
+        let (tx, rx) = mpsc::channel::<String>();
+        // 知らせの後も終わりまで読む (読み手を閉じると、子の書き込みが失敗する)
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx.send(line);
+            }
+        });
+        let start = Instant::now();
+        let mut seen = Vec::new();
+        loop {
+            match rx.recv_timeout(CHILD_READY_LIMIT.saturating_sub(start.elapsed())) {
+                Ok(line) => {
+                    if let Some(hwnd) = child_hwnd_in(&line) {
+                        opened.hwnd = hwnd;
+                        return opened;
+                    }
+                    seen.push(line);
+                }
+                Err(e) => panic!("子の窓のハンドルが届かない ({e})。子の標準出力: {seen:?}"),
+            }
+        }
+    }
+}
+
+impl Drop for ChildWindow {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+/// 別のプロセスの窓を `close` すると、プロセスが終わったか (`exited`) と終了コード (`exit_code`) が返る (D-249)。
+/// 窓が消えるのと同じ頃に 0 で終わる子、300 ms 後に落ちた形の値で終わる子、`close` の上限 (1 秒) を過ぎても動いている子の
+/// 3 つを順に起こす。閉じるのは自分で起こした子の窓だけで、入力は送らないので `Watchdog::arm` は呼ばない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_close_reports_exit_code_of_child_process() {
+    let _watchdog = Watchdog::start("close-exit-code");
+    dpi::ensure_per_monitor_v2().expect("Per-Monitor V2 を宣言できない");
+    // 子の窓より先に置き、テストの終わりまで持つ (D-094)
+    let _frame = start_frame(Frame::Show);
+
+    let (closed, _) = close_child(0, 0);
+    assert_eq!(closed.exited, Some(true), "{closed:?}");
+    assert_eq!(closed.exit_code, Some(0), "{closed:?}");
+
+    // 0xC0000005。符号なしの数で返る
+    let (closed, _) = close_child(3_221_225_477, 300);
+    assert_eq!(closed.exited, Some(true), "{closed:?}");
+    assert_eq!(closed.exit_code, Some(3_221_225_477), "{closed:?}");
+
+    let (closed, elapsed_ms) = close_child(7, 3000);
+    assert_eq!(closed.exited, Some(false), "{closed:?}");
+    assert_eq!(closed.exit_code, None, "{closed:?}");
+    assert!(
+        elapsed_ms < 3000,
+        "子が終わるまで待った (上限は 1 秒): {elapsed_ms} ms"
+    );
+}
+
+/// 窓が消えてから `linger_ms` 後に `exit_code` で終わる子を起こして窓を 1 回 `close` し、`closed[0]` と `close` の長さ
+/// (ミリ秒) を返す (D-249)。窓が壊れたことはここで確かめる
+fn close_child(exit_code: u32, linger_ms: u64) -> (CloseInfo, u128) {
+    let name = format!("close-exit-{exit_code}");
+    let title = format!("ai-cu fixture {name} {}", std::process::id());
+    let child = ChildWindow::open(&title, exit_code, linger_ms);
+    let start = Instant::now();
+    let r = close_in_scope(&name, child.hwnd);
+    let elapsed_ms = start.elapsed().as_millis();
+    // 失敗の回も値が残るように、断言の前に出す
+    let seen = r.as_ref().ok().and_then(|r| r.closed.first());
+    println!(
+        "FIXTURE close exit code={exit_code} linger_ms={linger_ms} elapsed_ms={elapsed_ms} exited={:?} exit_code={:?}",
+        seen.and_then(|c| c.exited),
+        seen.and_then(|c| c.exit_code)
+    );
+    let closed = only_closed(r, child.hwnd);
+    assert!(closed.gone && !closed.hidden, "子の窓は壊れる: {closed:?}");
+    (closed, elapsed_ms)
 }
 
 /// 自プロセスのテストの実行ファイルの名前 (`close` と `resize` などの `process` に渡す。D-150)

@@ -4448,7 +4448,7 @@
 - 却下した案: B は、テストの合間に別の ai-cu の実行が割り込み、残した枠 (常駐の MCP は 30 秒。D-107) が次のテストの予告の間を縮める。C は、手で `cargo test -- --ignored` を打つと効かず、Python から Win32 を呼ぶ所が増える。錠なしで続けるのは、元の不具合に戻る
 - 限界: 錠を取らないものの入力 (人、別のソフト) は防げない。別の ai-cu の一続きの呼び出しの合間にテストが始まることも防げない。実機テストの間、別の ai-cu の画面を変える操作は 30 秒待って 16 になり、開いた TUI は Ctrl+C 以外のキーを受け付けない。待ちだけ、撮影だけの操作列は錠を取らないのでテストの間も走り、テストのマウスの動きで 6 になりうる (文は D-243)。始める直前まで動いていた別の ai-cu の枠は 30 秒残り、予告の間のテストだけを単独で打つと落ちることがある
 - 覆る条件: 実機テストの間、別の ai-cu が 16 になるのが困ると言われたとき (B に替える)。60 秒では足りない実行がよくあるとき
-- 状態: 採用 (D-094、D-113 に追記した)
+- 状態: 採用 (D-094、D-113 に追記した。D-249 で例外が 1 つ: 実機テストが自分で起こす子のプロセス (`fixture_child_window_process`) は、錠を取らずに窓を 1 枚出す。錠は親が、子を起こす前に取って持っているので、子が取りに行っても取れず、60 秒で諦めて失敗になる。子は入力を送らない)
 
 ### D-245 操作列のあいだ、窓が応答しなかった区間を測る `watch_responding` を足す
 - 日付: 2026-12-27
@@ -4617,6 +4617,7 @@
   - ハンドルを開けなくても `close` は続ける。助言の読みのせいで、今まで閉じられた窓を断らない (覆る条件なし)
   - 待つ長さを指定する欄は足さない。操作列の書式を広げない (保存に 1 秒より長くかかるアプリの終了コードが要る報告)
   - TUI の結果の画面には出さない。欄の読み手は AI (D-234 と同じ。TUI でも見たいと言われたとき)
+  - 実機テストの子のプロセスは、製品の入力の錠 (D-244) を取らずに窓を出す。錠は親のテストのプロセスが、子を起こす前に取って持っているので、子が取りに行っても取れず、60 秒で諦めて失敗になる。子は入力を送らない (子から入力を送るテストが要るとき)
 - 根拠: A は、時間の予算と `close` 1 回の長さの上限が変わらず、欄が 2 つ増えるだけ。測りは次の表。小さな窓では、窓が消えてから 12〜31 ミリ秒でプロセスが終わり、1 秒の残りに収まった
 
   | 終わり方 | 窓が消えた | 終わった | `GetExitCodeProcess` |
@@ -4641,6 +4642,9 @@
   - ストアアプリの窓 (クラス `ApplicationFrameWindow`) の持ち主は `ApplicationFrameHost.exe` なので、アプリの本体が終わっても `exited: false` になり、1 秒まで待つ (推定。測っていない)
   - 開いた後の読み直しで、窓の持ち主が別のプロセスに替わっていたと分かっても、`WM_CLOSE` は今までどおり置く (`exited` は `null`)。許可を判定してから置くまでの隙間は前からあり、ほかの窓の操作にも共通なので、`close` だけで変えない
 - テスト: `exit_state_from_reads_code_only_when_ended`、`exit_handle_reads_code_of_ended_process`、`exit_handle_says_running_until_process_ends`、`exit_handle_open_refuses_pid_zero` (src/win32/process.rs。窓を出さない `cmd.exe` の子プロセス)、`forbid_real_input_close_refused_in_dev_shell_and_limited_to_fixture`、`watch_exit_is_none_when_window_is_not_owned_by_pid` (src/backend.rs)、`close_reports_exit_code_of_ended_process`、`close_opens_exit_watch_before_posting`、`close_waits_for_exit_after_window_is_gone`、`close_reports_still_running_after_shared_limit`、`close_without_exit_handle_reports_null`、`close_left_open_or_hidden_reports_running_without_waiting_more`、`close_stopped_while_waiting_for_exit_keeps_closed_entry`、`close_exit_wait_leaves_user_mouse_to_next_action`、`close_exit_wait_ends_at_deadline_without_failing` (src/run.rs、モックの時計)
+- 実機テスト (tests/fixture_real.rs、`#[ignore]`): フィクスチャの窓はテストのプロセス自身のものなので、終わったときの値を見られない。テストの実行ファイルが自分をもう 1 つ起こし、子の入口 `fixture_child_window_process` が窓を 1 枚出す (環境変数 `AI_CU_FIXTURE_CHILD` が無ければ何もせずに通る。20 秒で必ず終わる)
+  - `fixture_real_close_reports_exit_code_of_child_process`: 子の窓だけに限った装置で `close` を 1 回ずつ実行する。すぐ 0 で終わる子は `exited: true`・`exit_code: 0`、300 ミリ秒後に `3221225477` で終わる子は `exited: true` とその数、3 秒後に終わる子は `exited: false`・`exit_code: null` で、`close` が 3 秒より早く返ることを見る
+  - `fixture_real_close_posts_wm_close_to_background_fixture_only`: テストのプロセス自身の窓では、窓が壊れても `exited: false`・`exit_code: null` になることも見る
 - 対照 (1 か所ずつ壊して `cargo test --lib -- run::tests::close_ exit_` が落ちるのを見て、sha256 の一致で書き戻した): 終了コードの 259 を「動いている」と読む → `exit_handle_reads_code_of_ended_process`、開いた後の持ち主の読み直しを外す → `watch_exit_is_none_when_window_is_not_owned_by_pid`、開くのを `WM_CLOSE` を置いた後に移す → `close_opens_exit_watch_before_posting`、窓が消えてから数え直す → `close_reports_still_running_after_shared_limit`、項目を積むのを待った後に移す → `close_stopped_while_waiting_for_exit_keeps_closed_entry`、待つ間に人のマウスも見る → `close_exit_wait_leaves_user_mouse_to_next_action`、待つ間の停止の要求を見ない → `close_stopped_while_waiting_for_exit_keeps_closed_entry`、待つ間の期限切れを 6 にする、期限が来ても待ち続ける → どちらも `close_exit_wait_ends_at_deadline_without_failing`
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-032、D-062、D-096、D-234 の「状態」に追記した)
+- 状態: 採用 (D-032、D-062、D-096、D-234、D-244 の「状態」に追記した)
