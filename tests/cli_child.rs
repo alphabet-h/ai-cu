@@ -511,6 +511,11 @@ fn validate_child_guide_is_markdown_for_ai_and_errors_carry_hints() {
     assert!(full.contains("## 基本の流れ"), "{full}");
     assert!(!full.contains("これは要点版。"), "{full}");
     assert!(full.len() > summary.len());
+    // guide --section は 1 節だけ (D-247)
+    let (code, section, _) = run(&["guide", "--section", "exit_codes"], &[], b"");
+    assert_eq!(code, 0);
+    assert!(section.contains("## 終了コードと次の手"), "{section}");
+    assert!(!section.contains("## 要点"), "{section}");
     let (code, stdout, _) = run(&["validate", "-"], &[], b"{");
     assert_eq!(code, 3);
     let v: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");

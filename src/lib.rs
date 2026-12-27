@@ -17,6 +17,7 @@ pub mod estop;
 pub mod focus_helper;
 pub mod foreground_log;
 pub mod geometry;
+pub mod guide;
 pub mod hint;
 pub mod image;
 pub mod jsonrpc;

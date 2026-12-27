@@ -1,0 +1,377 @@
+//! AI 向けの使い方の手引き。全文は `guide.md` の 1 つだけに書き、要点版と 1 節ずつの読み出しは、
+//! 節の表 (`GUIDE_SECTIONS`) と同じ分け方で全文から切り出す (2 箇所に書かない。D-097、D-247)。
+
+/// 手引きの全文 (`ai-cu guide --full`)。バイナリに埋め込むので、版と説明が必ず一致する (D-042)
+pub const GUIDE: &str = include_str!("guide.md");
+
+/// 手引きの 1 節。`name` は CLI の `--section` の値で、一度出したら変えない (呼び手が壊れる。D-247)
+#[derive(Debug)]
+pub struct GuideSection {
+    pub name: &'static str,
+    /// `guide.md` の見出しの行そのもの (`#` を含む)
+    pub heading: &'static str,
+    /// 要点版に入れるか。読み落とすと事故か拒否になる規則の節だけを真にする (D-097)
+    summary: bool,
+    /// 要点版の断り書きで名前に添える補足。名前だけで分かるなら空
+    gloss: &'static str,
+}
+
+const fn in_summary(name: &'static str, heading: &'static str) -> GuideSection {
+    GuideSection {
+        name,
+        heading,
+        summary: true,
+        gloss: "",
+    }
+}
+
+const fn more(name: &'static str, heading: &'static str, gloss: &'static str) -> GuideSection {
+    GuideSection {
+        name,
+        heading,
+        summary: false,
+        gloss,
+    }
+}
+
+/// 手引きの節の表。並びは `guide.md` の見出しの並びと同じ (テストで突き合わせる)
+pub const GUIDE_SECTIONS: &[GuideSection] = &[
+    in_summary("points", "## 要点"),
+    in_summary("first_checks", "## 最初に確かめること"),
+    more("flow", "## 基本の流れ", "基本の流れ"),
+    more(
+        "steps",
+        "## 一手ずつ操作する (押して、撮る)",
+        "一手ずつの操作",
+    ),
+    more(
+        "find",
+        "## 要素を探す (find) と文字列を読む (text)",
+        "tree と text も",
+    ),
+    more("wait_for", "### 条件がそろうまで待つ (wait_for)", ""),
+    more("pixel", "### 点の色を読む (pixel)", ""),
+    in_summary("coords", "## 座標 (最も間違えやすい)"),
+    in_summary("focus", "## ウィンドウを前面にする"),
+    more("script", "## 操作列 JSON", "操作列 JSON"),
+    more(
+        "key_down",
+        "### キーを押したまま字を送る (key_down / key_up)",
+        "",
+    ),
+    more("resize", "### 窓の大きさを変える (resize)", ""),
+    more("minimize", "### 窓を最小化する (minimize)", ""),
+    more("restore", "### 最小化の窓を戻す (restore)", ""),
+    more(
+        "clipboard",
+        "### クリップボードに文字を置く (clipboard)",
+        "",
+    ),
+    in_summary("close", "## 終わり方の例 (保存せずに閉じる)"),
+    in_summary("exit_codes", "## 終了コードと次の手"),
+    in_summary("rules", "## してはいけないこと"),
+    in_summary("mcp", "## MCP の道具として呼ばれているとき"),
+];
+
+/// 分けた 1 節。`body` は見出しの行から、次の見出しの行の前まで
+struct Part<'a> {
+    heading: &'a str,
+    body: &'a str,
+}
+
+/// 前書きと節に分ける。節は「## 」か「### 」で始まる行から始まる。``` で囲んだ中の行は見出しと数えない
+fn split_sections(text: &str) -> (&str, Vec<Part<'_>>) {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    let mut in_fence = false;
+    for line in text.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        } else if !in_fence && (line.starts_with("## ") || line.starts_with("### ")) {
+            starts.push((at, line.trim_end()));
+        }
+        at += line.len();
+    }
+    let preface_end = starts.first().map_or(text.len(), |(s, _)| *s);
+    let parts = starts
+        .iter()
+        .enumerate()
+        .map(|(i, &(start, heading))| {
+            let end = starts.get(i + 1).map_or(text.len(), |(s, _)| *s);
+            Part {
+                heading,
+                body: &text[start..end],
+            }
+        })
+        .collect();
+    (&text[..preface_end], parts)
+}
+
+fn section_by_heading(heading: &str) -> Option<&'static GuideSection> {
+    GUIDE_SECTIONS.iter().find(|s| s.heading == heading)
+}
+
+/// 読める節の名前 (`GUIDE_SECTIONS` の順)
+pub fn guide_section_names() -> impl Iterator<Item = &'static str> {
+    GUIDE_SECTIONS.iter().map(|s| s.name)
+}
+
+/// 要点版に無い節の名前 (補足があれば括弧で添える) の並び
+pub fn guide_more_sections() -> String {
+    GUIDE_SECTIONS
+        .iter()
+        .filter(|s| !s.summary)
+        .map(|s| {
+            if s.gloss.is_empty() {
+                s.name.to_string()
+            } else {
+                format!("{} ({})", s.name, s.gloss)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+/// 手引きの要点版 (`ai-cu guide`、MCP の `guide` の引数なし)。前書き、断り書き、表で要点版に入れるとした節だけを
+/// 元の順で並べる (D-097)
+pub fn guide_summary() -> String {
+    let (preface, parts) = split_sections(GUIDE);
+    let mut out = format!(
+        "{preface}これは要点版。続きは節の名前で読む: `ai-cu guide --section find` (MCP は `section`)。要点版に無い節: {}。全文は `ai-cu guide --full` (MCP は `full: true`)\n\n",
+        guide_more_sections()
+    );
+    for part in &parts {
+        if section_by_heading(part.heading).is_some_and(|s| s.summary) {
+            out.push_str(part.body);
+        }
+    }
+    out
+}
+
+/// 手引きの 1 節。頭に要点版を先に読む案内を付ける。「### 」の節を持つ「## 」の節は、子の本文を入れず、
+/// 末尾に子の名前だけを並べる。表に無い名前は `None` (D-247)
+pub fn guide_section(name: &str) -> Option<String> {
+    let section = GUIDE_SECTIONS.iter().find(|s| s.name == name)?;
+    let (_, parts) = split_sections(GUIDE);
+    let at = parts.iter().position(|p| p.heading == section.heading)?;
+    let mut out = format!(
+        "これは手引きの節 `{name}`。初めてなら、先に要点版 (`ai-cu guide`、MCP は引数なし) を読む。\n\n{}\n",
+        parts[at].body.trim_end()
+    );
+    if section.heading.starts_with("## ") {
+        let children: Vec<String> = parts[at + 1..]
+            .iter()
+            .take_while(|p| p.heading.starts_with("### "))
+            .filter_map(|p| section_by_heading(p.heading))
+            .map(|s| format!("`{}`", s.name))
+            .collect();
+        if !children.is_empty() {
+            out.push_str(&format!(
+                "\nこの節の続きは別に読む: {}\n",
+                children.join("、")
+            ));
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// 表の見出しは、手引きの見出しと数も順も同じ。節を足して表に足し忘れると落ちる (D-247)
+    #[test]
+    fn guide_sections_match_headings() {
+        let (_, parts) = split_sections(GUIDE);
+        let found: Vec<&str> = parts.iter().map(|p| p.heading).collect();
+        let table: Vec<&str> = GUIDE_SECTIONS.iter().map(|s| s.heading).collect();
+        assert_eq!(found, table);
+        let mut names: Vec<&str> = guide_section_names().collect();
+        for n in &names {
+            assert!(
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{n}"
+            );
+        }
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), total, "名前が重なっている");
+    }
+
+    /// 前書きと節の本文を順につなぐと、全文と一字一句同じ (どの行も落とさない)
+    #[test]
+    fn guide_sections_cover_the_whole_guide() {
+        let (preface, parts) = split_sections(GUIDE);
+        let joined: String = std::iter::once(preface)
+            .chain(parts.iter().map(|p| p.body))
+            .collect();
+        assert!(joined == GUIDE, "つないだものが全文と違う");
+    }
+
+    #[test]
+    fn guide_split_ignores_headings_in_code_fence() {
+        let (preface, parts) = split_sections("前\n## a\n```\n## x\n### y\n```\n後\n### b\n");
+        assert_eq!(preface, "前\n");
+        let got: Vec<(&str, &str)> = parts.iter().map(|p| (p.heading, p.body)).collect();
+        assert_eq!(
+            got,
+            [
+                ("## a", "## a\n```\n## x\n### y\n```\n後\n"),
+                ("### b", "### b\n")
+            ]
+        );
+    }
+
+    #[test]
+    fn guide_section_returns_one_section_with_pointer_to_summary() {
+        let s = guide_section("resize").unwrap();
+        let first = s.lines().next().unwrap();
+        for word in ["`resize`", "要点版", "`ai-cu guide`"] {
+            assert!(first.contains(word), "{word}: {first}");
+        }
+        let headings: Vec<&str> = s.lines().filter(|l| l.starts_with('#')).collect();
+        assert_eq!(headings, ["### 窓の大きさを変える (resize)"]);
+        assert!(!s.contains("この節の続きは別に読む"), "{s}");
+    }
+
+    #[test]
+    fn guide_section_with_children_lists_them_without_their_body() {
+        for (name, last) in [
+            (
+                "script",
+                "この節の続きは別に読む: `key_down`、`resize`、`minimize`、`restore`、`clipboard`",
+            ),
+            ("find", "この節の続きは別に読む: `wait_for`、`pixel`"),
+        ] {
+            let s = guide_section(name).unwrap();
+            assert!(!s.lines().any(|l| l.starts_with("### ")), "{s}");
+            assert_eq!(s.lines().last(), Some(last));
+        }
+    }
+
+    /// `marker` の直後から次の `end` までの語を集める
+    fn names_after<'a>(text: &'a str, marker: &str, end: char) -> Vec<&'a str> {
+        text.match_indices(marker)
+            .filter_map(|(at, _)| text[at + marker.len()..].split(end).next())
+            .collect()
+    }
+
+    /// 手引きの中の相互参照と、`text --max-chars` の help が指す節は、どれも名前で読める。
+    /// 節だけを読むと「上の」「下の」の先が無いので、見出しを位置で指さない
+    #[test]
+    fn guide_cross_references_name_existing_sections() {
+        let refs = names_after(GUIDE, "節 `", '`');
+        assert!(!refs.is_empty(), "相互参照が見つからない");
+        for name in refs {
+            assert!(guide_section(name).is_some(), "手引きが指す節 {name}");
+        }
+        for by_position in ["上の「", "下の「"] {
+            assert!(!GUIDE.contains(by_position), "{by_position}");
+        }
+        let cli = crate::cli::Cli::command();
+        let help = cli
+            .find_subcommand("text")
+            .and_then(|c| c.get_arguments().find(|a| a.get_id() == "max_chars"))
+            .and_then(|a| a.get_help())
+            .expect("text --max-chars の help がある")
+            .to_string();
+        let refs = names_after(&help, "--section ", '`');
+        assert!(!refs.is_empty(), "{help}");
+        for name in refs {
+            assert!(guide_section(name).is_some(), "help が指す節 {name}");
+        }
+    }
+
+    /// 打った先の要素 (`typed_into`。D-246) の読み方は、一手ずつの節にだけ書く (要点版の余白を使わない。D-247)
+    #[test]
+    fn guide_steps_section_mentions_typed_into() {
+        let s = guide_section("steps").unwrap();
+        assert!(
+            s.lines()
+                .any(|l| l.contains("typed_into") && l.contains("null")),
+            "{s}"
+        );
+        assert!(!guide_summary().contains("typed_into"));
+    }
+
+    #[test]
+    fn guide_section_unknown_is_none() {
+        for name in ["tree", "", "Resize"] {
+            assert!(guide_section(name).is_none(), "{name}");
+        }
+    }
+
+    /// 大きさは読む単位の節で見張る。全文の上限は、Claude Code が結果をファイルに逃がす 50000 字より下に収まる
+    /// 大きさ (D-247)。最初の節は「要点」(D-097)
+    #[test]
+    fn guide_sections_stay_within_size_budget() {
+        let (_, parts) = split_sections(GUIDE);
+        assert_eq!(parts[0].heading, "## 要点");
+        for p in &parts {
+            let name = section_by_heading(p.heading).map_or("(表に無い)", |s| s.name);
+            assert!(
+                p.body.len() <= 8_000,
+                "節 {name} の本文が {} バイトになった。節を `###` に分ける (D-247)",
+                p.body.len()
+            );
+        }
+        assert!(
+            GUIDE.len() <= 60_000,
+            "手引きの全文が {} バイトになった。D-247 を見直す",
+            GUIDE.len()
+        );
+    }
+
+    /// 要点版は上限 21000 バイトに収め、前書き・断り書き・表で真の節を含み、偽の節を含まず、断り書きに
+    /// 要点版に無い節の名前と、節ごとと全文の読み方を挙げる (D-097、D-247。上限は D-114 で 20000 から 21000 にした)
+    #[test]
+    fn guide_summary_keeps_flagged_sections_only_and_stays_within_size_budget() {
+        let s = guide_summary();
+        assert!(
+            s.len() <= 21_000,
+            "要点版が {} バイトになった (全文 {} バイト)。D-097、D-114、D-227 を見直す",
+            s.len(),
+            GUIDE.len()
+        );
+        let (preface, _) = split_sections(GUIDE);
+        assert!(s.starts_with(preface), "{s}");
+        let notice = s
+            .lines()
+            .find(|l| l.starts_with("これは要点版。"))
+            .expect("断り書きがある");
+        for word in [
+            "`ai-cu guide --section find`",
+            "`section`",
+            "`ai-cu guide --full`",
+            "`full: true`",
+        ] {
+            assert!(notice.contains(word), "{word}: {notice}");
+        }
+        let (_, list) = notice
+            .split_once("要点版に無い節: ")
+            .expect("節の並びがある");
+        let (list, _) = list.split_once("。全文は").expect("並びの終わりがある");
+        let listed: Vec<&str> = list
+            .split('、')
+            .map(|n| n.split(' ').next().unwrap())
+            .collect();
+        let omitted: Vec<&str> = GUIDE_SECTIONS
+            .iter()
+            .filter(|x| !x.summary)
+            .map(|x| x.name)
+            .collect();
+        assert_eq!(listed, omitted);
+        for section in GUIDE_SECTIONS {
+            assert_eq!(
+                s.lines().any(|l| l == section.heading),
+                section.summary,
+                "{}",
+                section.heading
+            );
+        }
+        // 終了コードの表は要点版にも入る (表の中身は error.rs のテストが全文と ErrorKind で突き合わせる)
+        assert!(s.contains("| 15 | wait_timeout |"), "{s}");
+    }
+}

@@ -529,7 +529,7 @@ automation_id、フォーカス、状態 (D-089)。(a) はメモ帳が前面で�
 **A. MCP の客として (Claude Code に登録する。人が行う)**: 別の作業用のプロジェクトで
 `claude mcp add ai-cu -- <repo>\target\release\ai-cu.exe mcp --log <repo>\target\manual-check\mcp.log` を実行し (利用者の設定ファイルが変わるので人が行う。登録済みなら `claude mcp remove ai-cu` してから。`--log` は取り消しの受信を見るため。D-061)、
 そのプロジェクトで Claude Code を起動して `/mcp` で ai-cu が接続済みと出ることを見る。そのセッションに次を頼む (GO をもらってから):
-- [ ] `guide` → 手引きが返る。`windows` → メモ帳が出て、端末 (Claude Code を動かしている WindowsTerminal.exe など) は出ない
+- [ ] `guide` → 手引きが返る。`section: "wait_for"` で 1 節だけが返る。`windows` → メモ帳が出て、端末 (Claude Code を動かしている WindowsTerminal.exe など) は出ない
 - [ ] `focus` (notepad.exe、`shot` に window) → `focused` にメモ帳、画像が会話に出る (端末が前面でも隠れたメモ帳が前面になる = 孫プロセスからの SetForegroundWindow)
 - [ ] `type`「MCP から」+ 改行 → `text` でその文字列が読める
 - [ ] `run` に `wait` 20000 ミリ秒、`focus` (notepad.exe)、`type` の順で呼び、「Called ai-cu」が出てから 10 秒ほど後に Esc → `target/manual-check/mcp.log` に「tools/call run は取り消された」(時刻が Esc を押した頃)、メモ帳は前面にならず何も入らない。`focus` を待ちより前に置かない (メモ帳が前面になり、Esc が Claude Code に届かない)。早く押しすぎると、送る前の段階 (権限の判定と推定) ごと取りやめになり、ログに 1 行も出ない
