@@ -407,7 +407,7 @@
   - 環境変数は停止要因を足すことしかできない
 - 根拠: 低レベルフックは、メッセージポンプの維持と、時間内に返さないと黙って解除される性質があり、ウイルス対策ソフトの誤検知の恐れもある (docs/design-notes.md)。マウスを動かせば止まる方式は、利用者に分かりやすい
 - 覆る条件: ポーリングの間隔の間に起きる誤爆が問題になったとき (低レベルフックを足す)
-- 状態: 採用。一部置換 (枠の見えていない、待ちだけの実行では人のマウスで止めない形に D-233 で変えた)。人のマウスの距離には、束の頭でカーソルを戻した分も足す (D-240)。CLI の `wait-for --retry-for-ms` の待ちは、最大実行時間を 1 回分ごとに数え、PC のスリープなどで超えただけなら止めずに待ち続ける (D-248)。`close` で窓が壊れた後、プロセスの終わりを待つ間も、人のマウスを見ない (D-249)
+- 状態: 採用。一部置換 (枠の見えていない、待ちだけの実行では人のマウスで止めない形に D-233 で変えた)。人のマウスの距離には、束の頭でカーソルを戻した分も足す (D-240)。CLI の `wait-for --retry-for-ms` の待ちは、最大実行時間を 1 回分ごとに数え、PC のスリープなどで超えただけなら止めずに待ち続ける (D-248)。`close` で窓が壊れた後、プロセスの終わりを待つ間も、人のマウスを見ない。その間に最大実行時間が来たら、6 にせず待つのをやめる (D-249)
 
 ### D-033 フォアグラウンドガードの判定対象
 - 日付: 2026-10-07
@@ -4611,6 +4611,7 @@
   - `exit_code` は符号なし 32 ビットの数で出す。16 進の欄や、落ちたかの判定は足さない。`0xC0000005` のような値は未処理の例外だが、`exit(-1)` も `0xFFFFFFFF` になり、範囲では分けられない (値を読み違えた報告)
   - `note` は足さない。`gone`、`hidden`、`responding`、`note` の意味、`ok: true`、終了コードの規約、置く前の判定も変えない。0 以外で終わっても、`close` は頼まれたことをしている (0 以外の終わり方を見落とした報告)
   - プロセスを待つ間は、停止の要求と期限だけを見て、人のマウスは見ない。この待ちは結果を読むだけで、窓はもう閉じている。今まですぐ返っていた `close` を、待ちの間の人のマウスで 6 にしない。見張りの基準は置き直さないので、続く操作があれば、その頭の確認が動きを拾って止まる (閉じた後の待ちの間に止めたつもりが止まらなかった報告)
+  - プロセスを待つ間に実行の期限 (`limits.max_duration_ms`) が来たら、6 にせず、待つのをやめて、最後に見た状態のまま成功で返る。時間の予算は撮影や要素の読みの時間を数えないので、期限のすぐ手前の `close` は起きうる。今まで成功で返っていたものを、結果を読むためだけの待ちで 6 にしない。続く操作があれば、その頭の確認が期限を拾って 6 になる。停止の要求 (目印のファイル、MCP の取り消しと EOF) は、待つ間も今までどおり 6 (覆る条件なし)
   - `closed[]` の項目は待つ前に積み、確かめるたびに書き直す。待つ間に止められても (6)、窓を閉じたことが失敗の結果に残る (覆る条件なし)
   - 最下層の門は `close_allowed` をそのまま使う。開くのは `close` の一部で、範囲も断る理由も同じ (`close` の外でも終わりを待つ機能が出たとき)
   - ハンドルを開けなくても `close` は続ける。助言の読みのせいで、今まで閉じられた窓を断らない (覆る条件なし)
@@ -4635,8 +4636,11 @@
   - `exited: false` は「返した時点でまだ動いていた」。後で終わっても、その終了コードは後からは読めない
   - 見るのは窓を持つプロセスだけ。同じアプリの別のプロセス (起動役、子) は見ない。`exited: true` でも exe が使われたままのことはある
   - `close` が最後の操作なら、終わりを待つ間に人がマウスを動かしても 6 にならず、MCP の「止められた直後は断る」も立たない。今までも窓が消えたらすぐ成功で返っていたので、止まる範囲は今より狭くならない
-  - 0 以外の意味はアプリが決める。`3221225477` (`0xC0000005`) のような大きな値は未処理の例外で落ちた印のことが多い。`4294967295` は `exit(-1)`
-- テスト: `exit_state_from_reads_code_only_when_ended`、`exit_handle_reads_code_of_ended_process`、`exit_handle_says_running_until_process_ends`、`exit_handle_open_refuses_pid_zero` (src/win32/process.rs。窓を出さない `cmd.exe` の子プロセス)、`forbid_real_input_close_refused_in_dev_shell_and_limited_to_fixture`、`watch_exit_is_none_when_window_is_not_owned_by_pid` (src/backend.rs)、`close_reports_exit_code_of_ended_process`、`close_opens_exit_watch_before_posting`、`close_waits_for_exit_after_window_is_gone`、`close_reports_still_running_after_shared_limit`、`close_without_exit_handle_reports_null`、`close_left_open_or_hidden_reports_running_without_waiting_more`、`close_stopped_while_waiting_for_exit_keeps_closed_entry`、`close_exit_wait_leaves_user_mouse_to_next_action` (src/run.rs、モックの時計)
-- 対照 (1 か所ずつ壊して `cargo test --lib -- run::tests::close_ exit_` が落ちるのを見て、sha256 の一致で書き戻した): 終了コードの 259 を「動いている」と読む → `exit_handle_reads_code_of_ended_process`、開いた後の持ち主の読み直しを外す → `watch_exit_is_none_when_window_is_not_owned_by_pid`、開くのを `WM_CLOSE` を置いた後に移す → `close_opens_exit_watch_before_posting`、窓が消えてから数え直す → `close_reports_still_running_after_shared_limit`、項目を積むのを待った後に移す → `close_stopped_while_waiting_for_exit_keeps_closed_entry`、待つ間に人のマウスも見る → `close_exit_wait_leaves_user_mouse_to_next_action`
+  - 0 以外の意味はアプリが決める。`3221225477` (`0xC0000005`) のような大きな値は未処理の例外で落ちた印のことが多い。`4294967295` は `exit(-1)`。`3221225786` (`0xC000013A`) はコンソールの窓が閉じられて終わった印で、落ちたのではない。隠したコンソールの窓に WM_CLOSE を置いた 3 回とも、窓の持ち主は中のプロセスで、終了コードはこの値だった
+    (via: 作者の手元の調査スクリプト。自前の子プロセスの隠したコンソールの窓に `PostMessageW` で WM_CLOSE を置いた。入力は送っていない。Windows 11、2026-12-28)
+  - ストアアプリの窓 (クラス `ApplicationFrameWindow`) の持ち主は `ApplicationFrameHost.exe` なので、アプリの本体が終わっても `exited: false` になり、1 秒まで待つ (推定。測っていない)
+  - 開いた後の読み直しで、窓の持ち主が別のプロセスに替わっていたと分かっても、`WM_CLOSE` は今までどおり置く (`exited` は `null`)。許可を判定してから置くまでの隙間は前からあり、ほかの窓の操作にも共通なので、`close` だけで変えない
+- テスト: `exit_state_from_reads_code_only_when_ended`、`exit_handle_reads_code_of_ended_process`、`exit_handle_says_running_until_process_ends`、`exit_handle_open_refuses_pid_zero` (src/win32/process.rs。窓を出さない `cmd.exe` の子プロセス)、`forbid_real_input_close_refused_in_dev_shell_and_limited_to_fixture`、`watch_exit_is_none_when_window_is_not_owned_by_pid` (src/backend.rs)、`close_reports_exit_code_of_ended_process`、`close_opens_exit_watch_before_posting`、`close_waits_for_exit_after_window_is_gone`、`close_reports_still_running_after_shared_limit`、`close_without_exit_handle_reports_null`、`close_left_open_or_hidden_reports_running_without_waiting_more`、`close_stopped_while_waiting_for_exit_keeps_closed_entry`、`close_exit_wait_leaves_user_mouse_to_next_action`、`close_exit_wait_ends_at_deadline_without_failing` (src/run.rs、モックの時計)
+- 対照 (1 か所ずつ壊して `cargo test --lib -- run::tests::close_ exit_` が落ちるのを見て、sha256 の一致で書き戻した): 終了コードの 259 を「動いている」と読む → `exit_handle_reads_code_of_ended_process`、開いた後の持ち主の読み直しを外す → `watch_exit_is_none_when_window_is_not_owned_by_pid`、開くのを `WM_CLOSE` を置いた後に移す → `close_opens_exit_watch_before_posting`、窓が消えてから数え直す → `close_reports_still_running_after_shared_limit`、項目を積むのを待った後に移す → `close_stopped_while_waiting_for_exit_keeps_closed_entry`、待つ間に人のマウスも見る → `close_exit_wait_leaves_user_mouse_to_next_action`、待つ間の停止の要求を見ない → `close_stopped_while_waiting_for_exit_keeps_closed_entry`、待つ間の期限切れを 6 にする、期限が来ても待ち続ける → どちらも `close_exit_wait_ends_at_deadline_without_failing`
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (D-032、D-062、D-096、D-234 の「状態」に追記した)
