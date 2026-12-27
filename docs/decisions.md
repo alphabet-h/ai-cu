@@ -3161,7 +3161,7 @@
   - CLI の `--timeout-ms` の help と `schema` の wait_for の「最大 600000」は直さない (既定の設定で 600000 が 4 になる食い違いは以前からあり、この判断の範囲の外。4 の message が待ちの合計と上限を言う)。focus の 11 (`refused_other_app`) の hint には足さない (長く待つと分かるのは時間切れの後)
 - 根拠: CLI の wait-for は既に前面の待ちを持ち、終了コードで結果を返すので、windows の出力を grep する輪は要らない。報告の 2 件とも hint に書いてあれば足りたと言う。B は外に見える表面の変更で、時間の予算 `max_duration_ms` の意味も変わる。C は MCP の口と常駐の作りが大きく変わる
 - 覆る条件: 10 分弱ごとの打ち直しでも足りない報告 (1 回の呼び出しで数時間待ちたい理由がある)、または CLI を呼べない MCP の客からの同じ報告 (B か C を考える)。MCP の客の多くがシェルを持たないと分かったとき (MCP の文を「人に戻ったら知らせてもらう」に寄せる)。guide を読まずに同じ回り道をした報告 (D-056 の例外として hint にコマンドを書くか聞き直す)。CLI の呼び出し側から同じ回り道の報告が来たとき (CLI の文を足すかを聞く)。余裕か max_duration_ms の既定が変わったとき (案内の値を直す)。常駐の MCP の設定の場所を CLI が引き継げるようになったとき (`--config` の句を外す)
-- 状態: 採用。一部置換 (`--timeout-ms` の help と `schema` の記載は D-210)
+- 状態: 採用。一部置換 (`--timeout-ms` の help と `schema` の記載は D-210)。MCP の hint と `foreground` の説明が指す先を、手引きの全文から節 `wait_for` に替えた (D-247)
 
 ### D-191 TUI の右の枠の説明の高さは、作業用の Buffer に同じ Paragraph を描いて番兵の行で測る
 - 日付: 2026-12-13
@@ -4542,6 +4542,6 @@
 - 限界:
   - 節だけを読む AI は、要点版の規則を知らないまま操作しうる。頭の 1 行で案内するだけで、止めはしない
   - 節の名前は CLI と MCP の表面になるので、後から変えると呼び手が壊れる
-- テスト: `guide_sections_match_headings`、`guide_sections_cover_the_whole_guide`、`guide_split_ignores_headings_in_code_fence`、`guide_section_*`、`guide_cross_references_name_existing_sections`、`guide_sections_stay_within_size_budget`、`guide_summary_keeps_flagged_sections_only_and_stays_within_size_budget` (src/guide.rs)、`guide_without_setup_is_the_ai_guide` (src/cli.rs)、`validate_child_guide_is_markdown_for_ai_and_errors_carry_hints` (tests/cli_child.rs)
+- テスト: `guide_sections_match_headings`、`guide_sections_cover_the_whole_guide`、`guide_split_ignores_headings_in_code_fence`、`guide_section_*`、`guide_cross_references_name_existing_sections`、`guide_sections_stay_within_size_budget`、`guide_summary_keeps_flagged_sections_only_and_stays_within_size_budget` (src/guide.rs)、`guide_without_setup_is_the_ai_guide` (src/cli.rs)、`validate_child_guide_is_markdown_for_ai_and_errors_carry_hints` (tests/cli_child.rs)、`tools_guide_schema_has_section_enum`、`mcp_guide_and_config_are_results_without_devices`、`mcp_guide_section_works_with_broken_config`、`pointers_to_guide_name_existing_sections` (src/mcp.rs)
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-097、D-195、D-227 に追記した)
+- 状態: 採用 (D-097、D-190、D-195、D-227 に追記した)
