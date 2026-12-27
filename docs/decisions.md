@@ -4516,7 +4516,7 @@
   - 全層が `general.password_input` を許す設定では、判定に要らない読みでもスレッドを立てる。UIA の時間切れを守らずに戻らないアプリへ続けて打つと、終わらないスレッドが上限の 4 本までたまる。以後は読まずに `null` で送るが、その間に `password_input` を許さない設定に戻すと、スレッドが終わるまで判定が 8 になる (D-104 の上限と同じ)
 - テスト: `focused_element_cuts_long_name_and_id` (src/elements.rs)、`describe_only_when_password_read_did_not_time_out`、`bounded_read_returns_early_value_when_rest_hangs` (src/win32/uia.rs)、`describe_focus_limited_to_fixture_foreground` (src/backend.rs)、`typed_into_*` (src/run.rs)、`mcp_type_key_and_run_return_typed_into`、`mcp_type_key_run_descriptions_mention_typed_into` (src/mcp.rs)、`type_and_key_help_mention_typed_into`、`schema_typed_into_shape_matches_result_keys` (src/cli.rs)、実機の `fixture_real_typed_into_reports_focused_child` (tests/fixture_real.rs)
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-054、D-090、D-104、D-227 に追記した)
+- 状態: 採用 (D-054、D-090、D-104、D-227 に追記した。手引きの節 `steps` に項目を足した (D-247))
 - 追記 (2026-12-27、実機): `python scripts/verify.py --ignored` (HEAD a684f9c) の ignored の手順が `test result: ok. 103 passed; 0 failed`。`fixture_real_typed_into_reports_focused_child` は、パスワード欄で種類 `edit`・automation_id `103`、親の窓で種類 `pane` を返し、撮影の許可を切ると件が無かった。固まった窓では、種類などを頼んでも判定は `TimedOut` で断った。対照: 種類などをいつも読まない形にすると、要素が null になってこのテストが落ちた (exit 101。書き戻しは sha256 が前後で一致)
 
 ### D-247 手引きを節ごとに読む口 (`ai-cu guide --section NAME`、MCP の `guide` の `section`) を足し、大きさの見張りを節に移す
@@ -4537,11 +4537,12 @@
   - 要点版の断り書きは、要点版に無い節を名前で並べ、節の読み方を先に、全文を後に案内する。引数なしと全文の口の意味は変えない (覆る条件なし)
   - 上限は、1 節の本文 8000 バイト、全文 60000 バイト (51000 から)、要点版 21000 バイト (変えない)。60000 バイトは約 31000 字 (推定。変更の前の 50993 バイト / 26758 字の比から) で、Claude Code が結果をファイルに逃がす 50000 字より下 (via: code.claude.com/docs/en/mcp を 2026-12-27 に読んだ)。25000 トークンは超えうるが、逃がされた結果は読める (節が 8000 を超えたら `###` に分ける。全文が 60000 を超えたとき、全文がファイルに逃がされて読まれなかった報告)
   - 全文を指していた案内 (`--help` の末尾、`text --max-chars` の help、MCP の hint と説明と instructions) は、節の名前に替える。これが無いと新しい口が使われない (覆る条件なし)
+  - 手引きに `typed_into` (D-246) の 1 項目を足す。置き場は節 `steps` で、要点版には入れない。一手ずつの `type` / `key` で一番効き、結果の欄は `run` も同じ (覆る条件なし)
 - 根拠: 読む単位が節になるので、読む側の負担は節の大きさで決まり、全文の上限が書き足しを止めなくてよい。要点版の大きさは 20898 バイトで上限の内 (via: `cargo run --quiet -- guide > target/verify/guide-summary.md` の後に `wc -c target/verify/guide-summary.md`)
 - 却下した案: B は前回 (D-227) 作った余白を 2 日で使い切った手で、読む量の問題も残る。C は読む量が増え続ける。D は複数に当たる場合の決まりが要り、MCP の enum にできない
 - 限界:
   - 節だけを読む AI は、要点版の規則を知らないまま操作しうる。頭の 1 行で案内するだけで、止めはしない
   - 節の名前は CLI と MCP の表面になるので、後から変えると呼び手が壊れる
-- テスト: `guide_sections_match_headings`、`guide_sections_cover_the_whole_guide`、`guide_split_ignores_headings_in_code_fence`、`guide_section_*`、`guide_cross_references_name_existing_sections`、`guide_sections_stay_within_size_budget`、`guide_summary_keeps_flagged_sections_only_and_stays_within_size_budget` (src/guide.rs)、`guide_without_setup_is_the_ai_guide` (src/cli.rs)、`validate_child_guide_is_markdown_for_ai_and_errors_carry_hints` (tests/cli_child.rs)、`tools_guide_schema_has_section_enum`、`mcp_guide_and_config_are_results_without_devices`、`mcp_guide_section_works_with_broken_config`、`pointers_to_guide_name_existing_sections` (src/mcp.rs)
+- テスト: `guide_sections_match_headings`、`guide_sections_cover_the_whole_guide`、`guide_split_ignores_headings_in_code_fence`、`guide_section_*`、`guide_cross_references_name_existing_sections`、`guide_steps_section_mentions_typed_into`、`guide_sections_stay_within_size_budget`、`guide_summary_keeps_flagged_sections_only_and_stays_within_size_budget` (src/guide.rs)、`guide_without_setup_is_the_ai_guide` (src/cli.rs)、`validate_child_guide_is_markdown_for_ai_and_errors_carry_hints` (tests/cli_child.rs)、`tools_guide_schema_has_section_enum`、`mcp_guide_and_config_are_results_without_devices`、`mcp_guide_section_works_with_broken_config`、`pointers_to_guide_name_existing_sections` (src/mcp.rs)
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-097、D-190、D-195、D-227 に追記した)
+- 状態: 採用 (D-097、D-190、D-195、D-227、D-246 に追記した)

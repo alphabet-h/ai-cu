@@ -9,6 +9,8 @@ ai-cu run <FILE|->            操作列 JSON を実行する (- で標準入力)
 ai-cu run <FILE|-> --dry-run  装置に触れず、検証と展開した手順だけを出す
 ai-cu validate <FILE|->       操作列 JSON を検証する (装置に触れない)
 ai-cu guide                   AI 向けの使い方の手引きの要点版 (Markdown) を出す (規則の節だけ。D-097)
+ai-cu guide --section NAME    手引きの 1 節だけ。要点版に無い節の名前は要点版の断り書きに、全部の名前は guide --help と、知らない名前を渡したとき (2) の message に出る。
+                              続きの節があれば、その名前が末尾に出る。--full、--setup と一緒に使えない (D-247)
 ai-cu guide --full            手引きの全文 (基本の流れ、一手ずつの操作、find と text、操作列 JSON を含む)
 ai-cu guide --setup           人間向けの導入の文例 (この実行ファイルのパスを埋める)
 ai-cu windows [--include-hidden]

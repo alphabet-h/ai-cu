@@ -284,6 +284,18 @@ mod tests {
         }
     }
 
+    /// 打った先の要素 (`typed_into`。D-246) の読み方は、一手ずつの節にだけ書く (要点版の余白を使わない。D-247)
+    #[test]
+    fn guide_steps_section_mentions_typed_into() {
+        let s = guide_section("steps").unwrap();
+        assert!(
+            s.lines()
+                .any(|l| l.contains("typed_into") && l.contains("null")),
+            "{s}"
+        );
+        assert!(!guide_summary().contains("typed_into"));
+    }
+
     #[test]
     fn guide_section_unknown_is_none() {
         for name in ["tree", "", "Resize"] {
