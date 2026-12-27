@@ -5,9 +5,9 @@ use serde::Serialize;
 
 use crate::config::normalize_process;
 use crate::device::{
-    BackendError, ClipboardSet, Clock, CoverTraits, Desktop, HelperOutcome, Image, Indicator,
-    InputDesktop, InputEvent, InputLock, InputSink, ShowCmd, StackWindow, TopWindow, WindowInfo,
-    WindowPresence,
+    BackendError, ClipboardSet, Clock, CoverTraits, Desktop, ExitState, ExitWatch, HelperOutcome,
+    Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink, ShowCmd, StackWindow,
+    TopWindow, WindowInfo, WindowPresence,
 };
 use crate::elements::{
     ElementQuery, Elements, FocusedElement, UiElement, WAIT_MATCHES_CAP, element_json, first_text,
@@ -1047,6 +1047,14 @@ pub struct CloseInfo {
     pub gone: bool,
     /// `gone` が真で、窓が破棄されず同じプロセスのまま隠れただけ (トレイに入るアプリ。プロセスは動いている)。D-096
     pub hidden: bool,
+    /// 窓を持っていたプロセスも終わったか (D-249)。偽は「返した時点でまだ動いていた」で、後で終わっても、その終了
+    /// コードは読めない。残った窓と隠れただけの窓は、待たずに偽。確かめられなければ None で、キーは省かず `null` を
+    /// 出す。見るのは窓の持ち主だけで、同じ exe の別のプロセス (起動役、子) は残りうる
+    pub exited: Option<bool>,
+    /// 終わったプロセスの終了コード (D-249)。終わっていないか読めなければ None で、キーは省かず `null` を出す。0 以外の
+    /// 意味はアプリが決める (`3221225477` (`0xC0000005`) のような大きな値は、未処理の例外で落ちた印のことが多い。
+    /// `3221225786` (`0xC000013A`) はコンソールが閉じられて終わった印で、落ちたのではない)
+    pub exit_code: Option<u32>,
     /// `gone` が偽のとき、窓がメッセージに応答しているか (D-234)。偽なら WM_CLOSE の処理の途中か、固まっている。
     /// 真は「メッセージを汲んでいる」だけで、閉じるのを断ったとは限らない。消えたか、確かめられなければキーごと省く。
     /// resize・minimize・restore の `not_responding` (`IsHungAppWindow`。約 5 秒) とは別の、100 ミリ秒の問い合わせ
@@ -3287,11 +3295,18 @@ impl Executor<'_> {
         if let Some(r) = self.stops.poll() {
             return Err(Self::stopped(r));
         }
-        let limit = self.policy.max_duration_ms();
-        if self.clock.now_ms().saturating_sub(ctx.start_ms) > limit {
-            return Err(Self::stopped(StopReason::Deadline { limit_ms: limit }));
+        if self.past_deadline(ctx) {
+            return Err(Self::stopped(StopReason::Deadline {
+                limit_ms: self.policy.max_duration_ms(),
+            }));
         }
         Ok(())
+    }
+
+    /// 実行の期限 (`max_duration_ms`) を過ぎたか。判定はここだけ。停止の確認は 6 にし、`close` の後にプロセスの
+    /// 終わりを待つ間 (`wait_exit`。D-249) は待つのをやめるだけにする
+    fn past_deadline(&self, ctx: &Ctx<'_>) -> bool {
+        self.clock.now_ms().saturating_sub(ctx.start_ms) > self.policy.max_duration_ms()
     }
 
     /// 利用者のマウスの移動 (6)。直前に自分が送った移動の線分から閾値より離れていれば止める。
@@ -4039,6 +4054,10 @@ impl Executor<'_> {
     /// 壊れたら待たずに抜け、隠れている間は上限まで待ってから決める (D-096)。
     /// 上限まで見えて残ったときだけ、応答しているかを 1 回問い合わせて (`responding`。応答しなければ `note` も)、状態を
     /// 1 回読み直す。その間に壊れていれば `gone` は真、隠れただけなら残ったとする (D-234)。
+    /// 窓が壊れたら、同じ上限の残りでプロセスが終わるのも待ち、終わったか (`exited`) と終了コード (`exit_code`) を残す
+    /// (`wait_exit`。D-249)。この待ちは結果を読むだけで窓はもう閉じているので、人のマウスでは止めず、実行の期限が
+    /// 来ても待つのをやめて成功で返る (停止の要求では止まる)。見張りの基準は置き直さないので、続く操作があれば、
+    /// その頭の確認が待つ間の動きと期限を拾って止まる。
     /// 同じ実行 (MCP では持ち越した前の呼び出しも。D-186) で自分の入力を送った後なら、置く前に送り終えてから
     /// `CLOSE_AFTER_OWN_INPUT_MS` を空ける (D-174)。
     fn close(
@@ -4099,6 +4118,11 @@ impl Executor<'_> {
             ctx.surface,
             state.own_input_exemption(),
         )?;
+        // 終わった後のプロセスは開けるとは限らないので、置く前に開いておく。開けなくても閉じる (D-249)
+        let exit_watch = self
+            .desktop
+            .watch_exit(w.info.hwnd, w.info.pid)
+            .map_err(backend_error)?;
         if !self
             .desktop
             .post_close(w.info.hwnd)
@@ -4154,6 +4178,9 @@ impl Executor<'_> {
         } else {
             None
         };
+        // 窓が残っているか隠れただけなら、プロセスは動いている (同じ pid の窓が在る)。壊れたときは次の待ちで決める。
+        // 待つ間に止められても窓を閉じたことが結果に残るよう、先に積む (D-249)
+        let destroyed = gone && !hidden;
         ctx.closed.push(CloseInfo {
             action_index: i,
             hwnd: w.info.hwnd,
@@ -4161,10 +4188,46 @@ impl Executor<'_> {
             title: shown_title(self.policy, &w.info),
             gone,
             hidden,
+            exited: if destroyed { None } else { Some(false) },
+            exit_code: None,
             responding,
             note,
         });
+        if destroyed && let Some(watch) = exit_watch {
+            self.wait_exit(watch.as_ref(), waited, ctx)?;
+        }
         Ok(())
+    }
+
+    /// `close` で窓が壊れた後、持ち主のプロセスが終わるのを待つ (D-249)。`waited` は窓が消えるのを待った長さで、
+    /// 合わせて `CLOSE_SETTLE_MS` まで (窓が消えてから数え直さない)。見るたびに `closed` の最後の項目を書き直すので、
+    /// 待つ間に止められても (6) 最後に見た状態が残る。待つ間に見るのは停止の要求と実行の期限で、人のマウスは見ない
+    /// (`close` の説明)。期限が来たら 6 にせず、最後に見た状態のまま成功で返る: 頼まれた `close` は済んでいる。時間の
+    /// 予算は撮影や要素の読みの時間を数えないので、期限のすぐ手前の `close` は起きうる
+    fn wait_exit(
+        &mut self,
+        watch: &dyn ExitWatch,
+        mut waited: u64,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), AppError> {
+        loop {
+            let seen = watch.poll();
+            if let Some(info) = ctx.closed.last_mut() {
+                (info.exited, info.exit_code) = match seen {
+                    ExitState::Running => (Some(false), None),
+                    ExitState::Exited(code) => (Some(true), code),
+                    ExitState::Unknown => (None, None),
+                };
+            }
+            if seen != ExitState::Running || waited >= CLOSE_SETTLE_MS || self.past_deadline(ctx) {
+                return Ok(());
+            }
+            self.clock.sleep_ms(STOP_POLL_MS);
+            waited += STOP_POLL_MS;
+            if let Some(r) = self.stops.poll() {
+                return Err(Self::stopped(r));
+            }
+        }
     }
 
     /// 窓に触れる操作 (close、resize) の前の 2 つの判定 (D-062、D-150)。無効な窓 (モーダルのダイアログを開いている。
@@ -6888,6 +6951,8 @@ mod tests {
                 title: Some("b.txt - メモ帳".into()),
                 gone: true,
                 hidden: false,
+                exited: Some(true),
+                exit_code: Some(0),
                 responding: None,
                 note: None,
             }]
@@ -8092,6 +8157,245 @@ mod tests {
             assert!(world.borrow().responding_calls.is_empty(), "hides={hides}");
             assert_eq!(json.get("responding"), None, "hides={hides}");
         }
+    }
+
+    // --- close の後の、プロセスの終わり (D-249) ---
+
+    /// `a.txt` の窓 (0x20) が WM_CLOSE ですぐ壊れ、持ち主のプロセスは `after_ms` 後に終わる (None は終わらない) world。
+    /// 前面は端末
+    fn close_exit_world(after_ms: Option<u64>) -> World {
+        let mut w = World::new();
+        w.foreground = Some(terminal());
+        w.top = vec![top(0x20, "notepad.exe", "a.txt")];
+        w.close_exit_after_ms = after_ms;
+        w
+    }
+
+    /// WM_CLOSE を置いてから今まで (模擬の時計)
+    fn since_close(w: &World) -> u64 {
+        w.now_ms - w.close_at_ms.last().expect("WM_CLOSE を置いた")
+    }
+
+    /// 2 つの欄のキーが、値が無くても JSON にある (`null` を出す)
+    fn assert_exit_json(json: &serde_json::Value, exited: Option<bool>, exit_code: Option<u32>) {
+        assert_eq!(json.get("exited"), Some(&serde_json::json!(exited)));
+        assert_eq!(json.get("exit_code"), Some(&serde_json::json!(exit_code)));
+    }
+
+    /// close (D-249): 窓が壊れてプロセスも終わったら `exited: true` と終了コード。大きな値は符号なしのまま、読めなければ null
+    #[test]
+    fn close_reports_exit_code_of_ended_process() {
+        for code in [Some(0), Some(3_221_225_477), None] {
+            let mut w = close_exit_world(Some(0));
+            w.close_exit_code = code;
+            let (c, json) = close_a_txt(&w.shared());
+            assert!(c.gone && !c.hidden, "{code:?}");
+            assert_eq!((c.exited, c.exit_code), (Some(true), code));
+            assert_exit_json(&json, Some(true), code);
+        }
+    }
+
+    /// close (D-249): プロセスは WM_CLOSE を置く前に 1 回だけ開く (終わった後では開けないことがある)。置けなければ
+    /// 今までどおり 12 で、`closed` には何も入らない
+    #[test]
+    fn close_opens_exit_watch_before_posting() {
+        let mut w = close_exit_world(Some(0));
+        w.top[0].info.pid = 77;
+        let world = w.shared();
+        close_a_txt(&world);
+        assert_eq!(world.borrow().exit_watches, vec![(0x20, 77, 0)]);
+
+        let mut w = close_exit_world(Some(0));
+        w.close_fails = true;
+        let (r, _) = exec(
+            &w.shared(),
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(CLOSE_A),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WindowNotFound);
+        assert_eq!(progress(&e).get("closed"), None);
+    }
+
+    /// close (D-249): 窓が消えた後、プロセスが終わるのを上限の残りで待つ。終われば上限を待たずに返る
+    #[test]
+    fn close_waits_for_exit_after_window_is_gone() {
+        let world = close_exit_world(Some(300)).shared();
+        let (c, _) = close_a_txt(&world);
+        assert_eq!((c.exited, c.exit_code), (Some(true), Some(0)));
+        let waited = since_close(&world.borrow());
+        assert!((300..CLOSE_SETTLE_MS).contains(&waited), "{waited}");
+    }
+
+    /// close (D-249): 終わらないプロセス (ほかの窓が残るアプリ) は、窓の待ちと合わせて上限まで待って `exited: false`。
+    /// 窓が遅れて消えても、消えてから数え直さない
+    #[test]
+    fn close_reports_still_running_after_shared_limit() {
+        for gone_after in [None, Some(600)] {
+            let mut w = close_exit_world(None);
+            w.close_hides = gone_after.is_some();
+            w.hidden_then_destroyed_after_ms = gone_after;
+            let world = w.shared();
+            let (c, json) = close_a_txt(&world);
+            assert!(c.gone && !c.hidden, "{gone_after:?}");
+            assert_exit_json(&json, Some(false), None);
+            let waited = since_close(&world.borrow());
+            assert!(
+                (CLOSE_SETTLE_MS..CLOSE_SETTLE_MS + 200).contains(&waited),
+                "{gone_after:?}: {waited}"
+            );
+        }
+    }
+
+    /// close (D-249): プロセスを開けないか、終わったかを確かめられなくても閉じる。2 つの欄は null (キーはある) で、待たない
+    #[test]
+    fn close_without_exit_handle_reports_null() {
+        for unopened in [true, false] {
+            let mut w = close_exit_world(None);
+            w.close_exit_unopened = unopened;
+            w.close_exit_unknown = !unopened;
+            let world = w.shared();
+            let (c, json) = close_a_txt(&world);
+            assert!(c.gone && !c.hidden, "unopened={unopened}");
+            assert_exit_json(&json, None, None);
+            let w = world.borrow();
+            assert_eq!(w.close_calls, vec![0x20], "unopened={unopened}");
+            assert_eq!(since_close(&w), 0, "unopened={unopened}");
+        }
+    }
+
+    /// close (D-249): 残った窓と隠れただけの窓は、同じ pid の窓が在るのでプロセスは動いている。開けたかによらず
+    /// `exited: false` にし、今の上限より長く待たない
+    #[test]
+    fn close_left_open_or_hidden_reports_running_without_waiting_more() {
+        for (hides, unopened) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("hides={hides} unopened={unopened}");
+            // 口を見ていれば `exited: true` になる world
+            let mut w = close_exit_world(Some(0));
+            w.close_kept = !hides;
+            w.close_hides = hides;
+            w.close_exit_unopened = unopened;
+            let world = w.shared();
+            let (c, json) = close_a_txt(&world);
+            assert_eq!((c.gone, c.hidden), (hides, hides), "{case}");
+            assert_exit_json(&json, Some(false), None);
+            let waited = since_close(&world.borrow());
+            assert!(
+                (CLOSE_SETTLE_MS..CLOSE_SETTLE_MS + 200).contains(&waited),
+                "{case}: {waited}"
+            );
+        }
+    }
+
+    /// WM_CLOSE を置いてから模擬の時計で `after_ms` 経った後の、最初の停止の確認で、止めるか (`to` が None)、利用者が
+    /// カーソルを `to` へ動かしたことにする。その時刻 (置いてからの長さ) を `fired` に残す (プロセスの終わりを待つ
+    /// 途中を撃つ。D-249)
+    struct DuringExitWait {
+        world: Rc<RefCell<World>>,
+        after_ms: u64,
+        to: Option<Point>,
+        fired: Rc<RefCell<Option<u64>>>,
+    }
+
+    impl StopSource for DuringExitWait {
+        fn poll(&mut self) -> Option<StopReason> {
+            let mut w = self.world.borrow_mut();
+            let since = w.now_ms - w.close_at_ms.last()?;
+            if since < self.after_ms || self.fired.borrow().is_some() {
+                return None;
+            }
+            *self.fired.borrow_mut() = Some(since);
+            match self.to {
+                Some(p) => {
+                    w.cursor = p;
+                    None
+                }
+                None => Some(StopReason::External {
+                    message: "test".into(),
+                }),
+            }
+        }
+    }
+
+    /// 終わらないプロセスの窓を閉じる操作列を打ち、終わりを待つ途中 (300 ミリ秒後) に `DuringExitWait` を起こした結果
+    fn run_with_event_during_exit_wait(
+        actions: &str,
+        to: Option<Point>,
+    ) -> Result<RunReport, AppError> {
+        let world = close_exit_world(None).shared();
+        let fired = Rc::new(RefCell::new(None));
+        let mut stops = StopSet::new();
+        stops.push(Box::new(DuringExitWait {
+            world: world.clone(),
+            after_ms: 300,
+            to,
+            fired: fired.clone(),
+        }));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &script(actions));
+        let at = fired.borrow().expect("待つ途中で起きた");
+        assert!((300..CLOSE_SETTLE_MS).contains(&at), "{at}");
+        r
+    }
+
+    /// close (D-249): プロセスの終わりを待つ間の停止の要求は 6。窓を閉じたことは失敗の結果に残る
+    #[test]
+    fn close_stopped_while_waiting_for_exit_keeps_closed_entry() {
+        let e = run_with_event_during_exit_wait(CLOSE_A, None).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        let p = progress(&e);
+        assert_eq!(p["partial"], true);
+        assert_eq!(p["closed"][0]["gone"], true, "{p}");
+        assert_exit_json(&p["closed"][0], Some(false), None);
+    }
+
+    /// close (D-249): プロセスの終わりを待つ間の人のマウスでは `close` を止めない。基準は置き直さないので、続く操作が
+    /// あれば、その頭の確認で 6 になる
+    #[test]
+    fn close_exit_wait_leaves_user_mouse_to_next_action() {
+        let far = Some(Point::new(900, 900));
+        let report = run_with_event_during_exit_wait(CLOSE_A, far).unwrap();
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.closed[0].exited, Some(false));
+
+        let actions = format!(r#"{CLOSE_A},{{"type":"wait","ms":100}}"#);
+        let e = run_with_event_during_exit_wait(&actions, far).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        let p = progress(&e);
+        assert_eq!(p["executed"], 1, "{p}");
+        assert_eq!(p["closed"][0]["gone"], true, "{p}");
+    }
+
+    /// close (D-249): プロセスの終わりを待つ途中で実行の期限が来たら、待つのをやめて成功で返る (最後に見た状態のまま)。
+    /// 続く操作があれば、その頭の確認が期限を拾って 6 になる
+    #[test]
+    fn close_exit_wait_ends_at_deadline_without_failing() {
+        // 検証は予算 (close 1200 と wait 100) + 余裕 1000 <= 5000 で通る。最初の停止の確認 (close の頭) で時計を
+        // 期限の 300 ミリ秒前まで進め、待つ途中で期限を越えさせる
+        let p = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 5000\n"));
+        let run = |actions: &str| {
+            let world = close_exit_world(None).shared();
+            let mut stops = StopSet::new();
+            stops.push(Box::new(JumpAt(world.clone(), 1, 4700)));
+            let (r, _) = exec(&world, &p, &mut stops, &script(actions));
+            let waited = since_close(&world.borrow());
+            assert!((300..CLOSE_SETTLE_MS).contains(&waited), "{waited}");
+            r
+        };
+
+        let report = run(CLOSE_A).unwrap();
+        assert_eq!(report.executed, 1);
+        let json = serde_json::to_value(&report).unwrap()["closed"][0].clone();
+        assert_eq!(json["gone"], true, "{json}");
+        assert_exit_json(&json, Some(false), None);
+
+        let e = run(&format!(r#"{CLOSE_A},{{"type":"wait","ms":100}}"#)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert!(e.message.contains("最大実行時間"), "{}", e.message);
+        let p = progress(&e);
+        assert_eq!(p["executed"], 1, "{p}");
+        assert_eq!(p["closed"][0]["gone"], true, "{p}");
+        assert_exit_json(&p["closed"][0], Some(false), None);
     }
 
     // ---- resize (D-150) ----

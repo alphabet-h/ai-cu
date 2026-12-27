@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use crate::config::{EnvLookup, ProcessEnv, dev_forbid_active};
 use crate::device::{
-    BackendError, ClipboardSet, CoverTraits, Desktop, FrameState, HeldInputs, HelperOutcome,
-    HiddenWindow, Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink, ShowCmd,
-    StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPlacement,
+    BackendError, ClipboardSet, CoverTraits, Desktop, ExitWatch, FrameState, HeldInputs,
+    HelperOutcome, HiddenWindow, Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink,
+    ShowCmd, StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPlacement,
     WindowPresence,
 };
 use crate::geometry::{Point, Rect};
@@ -409,6 +409,24 @@ impl Desktop for Win32Desktop {
             hwnd,
             crate::focus_helper::TIMEOUT_MS,
         ))
+    }
+
+    fn watch_exit(
+        &self,
+        hwnd: usize,
+        pid: u32,
+    ) -> Result<Option<Box<dyn ExitWatch>>, BackendError> {
+        // `close` の一部なので、門は post_close と同じ (D-249)
+        close_allowed(self.fixture_hwnd, hwnd, &ProcessEnv)?;
+        let Some(handle) = win32::process::ExitHandle::open(pid) else {
+            return Ok(None);
+        };
+        // 開いた後に窓がまだ同じ pid のものなら、開いたのはその窓のプロセス (持っている間は pid が使い回されない)。
+        // 先に確かめると、開くまでの間に別のプロセスへ使い回された pid を開きうる
+        if win32::window::presence_of(hwnd, pid) == WindowPresence::Destroyed {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(handle)))
     }
 
     fn post_close(&self, hwnd: usize) -> Result<bool, BackendError> {
@@ -1709,6 +1727,24 @@ mod tests {
             desktop.post_close(0xDEAD),
             Err(BackendError::OutOfScope(_))
         ));
+        // 置く前にプロセスを開く口も同じ門 (D-249)
+        assert!(matches!(
+            desktop.watch_exit(0xDEAD, std::process::id()),
+            Err(BackendError::OutOfScope(_))
+        ));
+    }
+
+    /// D-249: プロセスを開けても、窓の持ち主がその pid でなければ口を返さない (別のプロセスの終了コードを返さない)。
+    /// 0x10 は無効な窓
+    #[test]
+    fn watch_exit_is_none_when_window_is_not_owned_by_pid() {
+        let pid = std::process::id();
+        assert!(
+            win32::process::ExitHandle::open(pid).is_some(),
+            "自分のプロセスは開ける"
+        );
+        let desktop = Win32Desktop::for_fixture(scope());
+        assert!(matches!(desktop.watch_exit(0x10, pid), Ok(None)));
     }
 
     /// 応答の問い合わせの最下層 (D-234、D-245): 範囲は close と同じで、文は「閉じる」と言わない

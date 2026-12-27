@@ -7356,6 +7356,8 @@ mod tests {
             title: Some("a.txt - メモ帳".into()),
             gone,
             hidden,
+            exited: Some(gone && !hidden),
+            exit_code: (gone && !hidden).then_some(0),
             responding: None,
             note: None,
         };

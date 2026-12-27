@@ -22,7 +22,8 @@ pub const CLICK_SETTLE_MS: u64 = 200;
 pub const FOCUS_SETTLE_MS: u64 = 500;
 /// `scroll` のノッチとノッチの間の待ち (D-063)。本物のホイールに合わせて 1 ノッチずつ送る
 pub const SCROLL_NOTCH_INTERVAL_MS: u64 = 20;
-/// `close` で `WM_CLOSE` を置いた後、ウィンドウが消えるのを待つ上限 (D-062)。時間の予算にも数える
+/// `close` で `WM_CLOSE` を置いた後、ウィンドウが消えるのを待つ上限 (D-062)。消えた後にプロセスが終わるのを待つ分も
+/// この中に収める (D-249)。時間の予算にも数える
 pub const CLOSE_SETTLE_MS: u64 = 1000;
 /// 同じ実行で自分の入力を送った後の `close` が、`WM_CLOSE` を置く前に、送り終えた時刻から空ける間 (D-174)。
 /// 置いたメッセージは入力より先に取り出される (GetMessage の順) ので、配られていない打鍵を追い越さないように。

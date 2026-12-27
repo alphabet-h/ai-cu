@@ -136,6 +136,23 @@ pub enum WindowPresence {
     Destroyed,
 }
 
+/// プロセスが終わったかの 1 回の読み (`ExitWatch::poll`。D-249)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitState {
+    /// まだ動いている
+    Running,
+    /// 終わった。値は終了コード (読めなければ None)
+    Exited(Option<u32>),
+    /// 終わったかを確かめられなかった (待てなかった)
+    Unknown,
+}
+
+/// 開いておいたプロセスの終わりを見る口 (`Desktop::watch_exit`。D-249)。持っている間は、終わった後でも終了コードを読める
+pub trait ExitWatch {
+    /// 待たずに 1 回だけ見る。待って読み直すのは呼ぶ側
+    fn poll(&self) -> ExitState;
+}
+
 /// 窓の大きさの読み (`Desktop::window_geometry`。`resize` が使う。D-150)。矩形は物理ピクセルのスクリーン座標
 /// (DPI 非対応の窓の `client` も物理で返ることを、倍率 1.25 の画面の実機テストで測った。D-150、docs/design-notes.md)。
 /// 最小化は `find_window` の `TopWindow::minimized` で先に見て、送る直前にここの `minimized` でもう一度見る (2 重の確認)。
@@ -405,6 +422,10 @@ pub trait Desktop {
     /// 呼ばせる (D-057)。常駐の MCP サーバーが前面化の権利を失っていて、前面がホストのときにだけ使う。
     /// 起動の失敗や時間切れも結果として返す (前面化の失敗の経路なので、8 にはしない)
     fn set_foreground_by_helper(&self, hwnd: usize) -> Result<HelperOutcome, BackendError>;
+    /// 窓の持ち主のプロセスを開いて、終わりを見る口を返す (D-249)。終わった後に開けるかは当てにできないので、
+    /// `post_close` の前に呼ぶ。開けないか、`hwnd` の持ち主がもう `pid` でなければ `Ok(None)`。読み取りだけ
+    fn watch_exit(&self, hwnd: usize, pid: u32)
+    -> Result<Option<Box<dyn ExitWatch>>, BackendError>;
     /// `WM_CLOSE` を 1 回置く (D-062)。戻り値は置けたか。入力は送らず、前面も変えない
     fn post_close(&self, hwnd: usize) -> Result<bool, BackendError>;
     /// 窓の大きさの読み (外側、DWM の枠、中身、最大化、画面の DPI。D-150)。窓が無ければ `Ok(None)` (呼ぶ側は 12)。
