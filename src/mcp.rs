@@ -6710,6 +6710,7 @@ mod tests {
             rect: Rect::new(0, 0, 100, 100),
             see_through: false,
             hung: false,
+            listed: true,
         }];
         (f, floor)
     }

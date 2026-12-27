@@ -4707,3 +4707,48 @@
 - 文書: 次の手は手引きの節 `steps` と docs/reference/exit-codes.md、`visible` と `see_through` の定義と省く条件は docs/reference/cli.md、機密の判定の限界は docs/reference/safety.md (docs/reference/config.md から指す)、実機テストは docs/reference/development.md、測った事実は docs/design-notes.md に書いた。手引きの全文は 52472 バイト (前は 51583。上限 60000)、要点版は 20992 バイトのまま (via: `cargo run --quiet -- guide > target/verify/250s4-guide-summary.md` の後に `wc -c target/verify/250s4-guide-summary.md src/guide.md`)
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (D-077、D-135 の「状態」に追記した)
+
+### D-251 deny に書いた窓が OS の窓の一覧 (`EnumWindows`) に出なくても、撮影の機密の判定で見つける
+- 日付: 2026-12-28
+- 場面: 撮影の機密の判定 (D-077) は、deny の窓を `stack_windows` (`EnumWindows` の一覧) から探す。日本語入力の候補の窓 (`explorer.exe` の `ApplicationFrameWindow`) は `EnumWindows` に出ないので、`deny.processes` や `deny.classes` に書いても見つからず、`region` だけの撮影、全画面の撮影、`pixel` に写りうる (コードの読みからの推定)。D-250 は限界として残し、別の課題にした
+- 本人 (利用者) が決めたこと: この件に着手する (2026-12-28)
+- 選択肢: A `EnumWindows` に無い窓だけを、`FindWindowExW` で最上位の窓をたどって足す / B `EnumWindows` をこのたどりに置き換える / C 撮る矩形の中を `WindowFromPoint` で間引いて見る
+- 判断: A (○)。足した窓は deny の判定の相手にするが、後ろの窓を隠す「覆い」には数えない。見つける力だけが増え、今まで断っていた撮影が通ることは無い。終了コードの規約、`error` のキー、設定の書式は変えない。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - `FindWindowExW` で最上位の窓をたどり、`EnumWindows` に無い窓だけを足す。`EnumWindows` の並びと、そこから読んだ窓の扱いは変えない。測った 3 つの口 (`EnumWindows`、`GetWindow`、`FindWindowExW`) のうち、候補の窓の類いが出たのは `FindWindowExW` だけ。置き換えずに足せば、覆いの引き算 (順が違うと漏れる向きに倒れる) は今のまま (たどりにも出ない窓が写った報告。`WindowFromPoint` で間引いて見る判定を足す)
+  - 足した窓は、一覧の先頭 (いちばん手前) に置き、覆いに数えない。枠が画面いっぱいでも一部しか塗らないとみられる窓 (スタートメニューなど。推定) があり、枠を引くと、後ろの deny の窓を隠れたことにして漏れる。先頭に置けば、手前の窓で隠れたことにもならない。どちらも断る向き (足した窓のせいで、後ろに隠れているはずの deny の窓で断られて困る事例)
+  - `StackWindow` に真偽の欄 `listed` (`EnumWindows` の一覧で見つけたか) を足し、`run::visible_in_stack` は `listed` が偽の窓を覆いに数えない。`stack_window(hwnd)` で直接読んだ窓は、一覧を見ていないので偽。`see_through` を真に差し替える形にすると、隠れの 7 の `error.detail.see_through` の値が候補の窓で変わる。欄を分ければ、外に出る値は今のまま。`StackWindow` は結果の JSON には出ていない (覆いに数えない理由がほかにも増えたとき。1 つの列挙にまとめる)
+  - 変えるのは `stack_windows` だけ。`windows` の一覧、`hidden_windows`、`hidden_allowed`、窓の名指し (`find_window`)、枠の検出は、今の `EnumWindows` のまま。この件の困りごとは撮影の守りで、操作の相手に入力の面や候補の窓を足すと、名指しの選び方や一覧の見え方が変わる (一覧や名指しにも出してほしいという要望。外に見える結果が変わるので本人に聞く)
+  - たどりが途中で切れたら (前の窓が閉じられた。`GetLastError` が 0 でない NULL)、頭から打ち直す。5 回とも最後まで進めなければ、一覧の読みの失敗として、撮らずに断る (8 `os_error`)。切れたまま進めると、足すはずの窓を黙って落とす。測った範囲では 1 度も切れず、5 回続くのは異常 (8 で断られ続ける環境の報告)
+  - 最後まで進めても、`EnumWindows` の一覧のうちまだ生きている窓がたどりに欠けていれば打ち直す。前の窓が途中で奥へ動くと、間を飛ばすため。見つけた窓は打ち直しをまたいで足し合わせる。5 回とも欠けるなら、集めた分を使って続ける。競合なら 5 回続かない。続くなら、たどりに出ない窓がある環境とみられ、その窓は `EnumWindows` の側で入っているので漏れない。断ると、その環境では deny を書いた人の撮影が止まる (欠けが続く環境の報告)
+  - 1 回のたどりは 65,536 歩まで。同じ窓に 2 度会っても止まらず、足さずに進む。前の窓が手前へ動くと同じ窓をもう一度通るので、そこで止めると残りを落とす。上限は、終わらない場合の守りで、越えたら切れたのと同じに扱う (覆る条件なし)
+  - `win32::window::stack_windows` は `Result<Vec<StackWindow>, String>` を返す。実装置の口は既に `Result` で、`src/win32/` のほかの関数と同じ形 (覆る条件なし)
+  - 隠れの 7 の直接の読み (D-250 の `stack_window`) は残す。一覧を読んだ後に出た窓と、フィクスチャ専用の装置で要る (覆る条件なし)
+  - 隠れの 7 の `visible` は、候補の窓では今までと同じ (枠と撮る矩形の重なり)。足した窓は先頭に並び、手前に覆いが無い。計算は `visible_in_stack` のまま (覆る条件なし)
+  - 判定の論理は純関数にして、モックと閉じた関数で撃つ。実の候補の窓は、変換中の撮影の実機テスト (D-250) に deny と並びの確かめを足して見る。候補の窓を実際に出して読めるのは、IME を外さないフィクスチャだけ (覆る条件なし)
+  - 手動確認 (CHECKLIST) は足さない。上の実機テストが、本番の装置の読みと判定を実の候補の窓で通す (実機テストが通るのに、実のアプリで写った報告)
+  - hint は変えない (機密の 7 の hint のまま)。候補の窓を deny に書いた人だけが当たる。隠れの 7 の専用の文 (D-250) は今までどおり。手引きも変えない (候補の窓の機密の 7 で、次の手が分からなかった報告)
+- 根拠: A は、順に頼る覆いの引き算を今のまま残して、見つける窓だけを増やす。測ったことは次の表
+
+  | 問い | 結果 |
+  |---|---|
+  | `FindWindowExW(NULL, 前の窓, NULL, NULL)` のたどりは、`EnumWindows` より多く出すか | 出す。`EnumWindows` 487 個、たどり 541 個。`EnumWindows` にあってたどりに無い窓は 0 個、逆は 54 個。54 個は、`explorer.exe` と `TextInputHost.exe` の `ApplicationFrameWindow` と `Windows.UI.Core.CoreWindow` (入力の面)、`StartMenuExperienceHost.exe`、`SearchHost.exe`、`ShellExperienceHost.exe`、`ShellHost.exe` など、普通のアプリより上の層の窓が主 |
+  | `GetTopWindow` と `GetWindow(GW_HWNDNEXT)` では | 487 個で、`EnumWindows` と同じ数。候補の窓の類いは出ない |
+  | 並びは同じか | 見えている窓だけを比べると、40 回中 40 回同じ。全体では違う (`EnumWindows` は既定の IME の窓を最後に回す)。たどりの並びは `GetWindow` の並びと同じ |
+  | たどりは安定しているか | 500 回打って、500 回とも最後まで進み (NULL、`GetLastError` は 0)、`EnumWindows` の窓を欠かした回は 0 |
+  | 時間 | たどりの中央値 0.94 ミリ秒、最大 6.25 ミリ秒 (`EnumWindows` は 0.29 ミリ秒と 2.03 ミリ秒。Python の ctypes 越しの値) |
+  | たどる途中で「前の窓」が閉じられたら | NULL で、`GetLastError` は 1400 (`ERROR_INVALID_WINDOW_HANDLE`)。最後まで進んだとき (0) と見分けられる |
+  | メッセージ専用の窓は出るか | 自前のものはたどりに出なかった。文書は、親と前の窓の両方が NULL なら message-only の窓も探すと書く。出ても見えないので、判定には入らない |
+  | 候補の窓などを出していないとき、たどりだけに出て見えている窓 | 2 個 (どちらも `explorer.exe` で、大きさ 0)。撮る矩形とは交わらない |
+  | たどりだけに出る窓の枠は、中身を塗る範囲を表すか | 表さないとみられるものがある (推定)。スタートメニューの窓は、閉じている間の枠が 3840x2100 (画面の幅いっぱい)、入力の面の `CoreWindow` は 3072x1728。どちらも `WS_EX_LAYERED` が無い (拡張スタイルは `0x200008` と `0x8200008`) ので、`see_through` では見分けられない。開いたときに全部を塗るかは確かめていない |
+
+  Microsoft Learn の FindWindowExW は、`hWndChildAfter` を「The search begins with the next child window in the Z order」と書く。`GetWindowText` を呼ぶのは `lpszWindow` が NULL でないときなので、NULL を渡せば題名を読みに行かず、応答しない窓で止まらない。EnumWindows の Remarks は「For Windows 8 and later, EnumWindows enumerates only top-level windows of desktop apps」
+  (via: 作者の手元の使い捨てのスクリプト。`EnumWindows`、`FindWindowExW`、`GetWindow` の列挙を読んで比べた。入力は送っていない。Windows 11、2026-12-28)
+- 却下した案: B は、覆いの引き算の順まで変わり、漏れる向きの危険が増える。C は、点の間に収まる窓を見逃し、`pixel` の点ごとにも要る
+- 限界:
+  - `FindWindowExW` のたどりにも出ない窓は見つけられない。そういう窓があるかは分かっていない (`WindowFromPoint` と突き合わせて調べ尽くしてはいない)
+  - たどりの間に、前の窓が、足すはずの窓だけを飛び越えて動くと、その回は落としうる (数ミリ秒の競合。`EnumWindows` の窓が欠けないので、打ち直しの条件に当たらない)
+  - 足した窓はいちばん手前にあるとみなすので、手前の普通の窓に覆われていても断る (D-077 の「覆われていれば通る」の例外)。機密の 7 の `visible` も、手前を引かない枠と撮る矩形の重なりになる (断る向き)
+  - 足した窓は枠の矩形で判定するので、枠の一部しか塗らない窓を deny に書くと、塗っていない所だけの撮影も断る (断る向き)
+  - 判定と撮影の間に窓が動く、または新しく出る競合は、D-077 からの限界のまま
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用

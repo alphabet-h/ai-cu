@@ -7654,6 +7654,7 @@ mod tests {
             rect,
             see_through: false,
             hung: false,
+            listed: true,
         }
     }
 

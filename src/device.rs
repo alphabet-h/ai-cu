@@ -89,7 +89,8 @@ pub struct WindowOwner {
     pub process: String,
 }
 
-/// 撮影の判定 (D-077) に使う、Z 順の窓 1 つ。`stack_windows` が前面から奥への順で返す。
+/// 撮影の判定 (D-077) に使う、Z 順の窓 1 つ。`stack_windows` が、`listed` が偽の窓を先頭に、続けて `listed` が真の
+/// 窓を前面から奥への順で返す (D-251)。
 /// `info.title` は常に空 (判定はプロセス名とクラスだけで行い、画面上の情報である題名は持たない)。
 /// `info.elevated` は読むが、判定には使わない。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -104,6 +105,10 @@ pub struct StackWindow {
     pub see_through: bool,
     /// 応答しない窓か (`IsHungAppWindow`)。ゴーストの窓を deny に数えるかの判定に使う (D-115)
     pub hung: bool,
+    /// OS の窓の一覧 (`EnumWindows`) で見つけたか。偽の窓は、枠が画面いっぱいでも一部しか塗らないとみられるものが
+    /// ある (スタートメニューなど。開いたときの塗りは確かめていない) ので、覆いとみなさない (断る向き。D-251)。
+    /// `stack_window` で直接読んだ窓は、一覧を見ていないので偽
+    pub listed: bool,
 }
 
 /// 撮影の隠れの判定 (D-142) に使う、覆う窓の性質 (`Desktop::cover_traits`)。設定は見ない。
@@ -387,12 +392,13 @@ pub trait Desktop {
     /// トップレベルのウィンドウ (見えないもの、ツールウィンドウ、cloaked を含む) の持ち主。pid ごとに 1 つ。読み取りだけ (D-074)
     fn window_owners(&self) -> Result<Vec<WindowOwner>, BackendError>;
     /// 見えていて cloaked でなく最小化していないトップレベルの窓すべて (題名の無いもの、ツールウィンドウを含む)。
-    /// 前面から奥へ。題名は読まない (`info.title` は空)。撮影の判定 (D-077) に使う。読み取りだけ。
+    /// `listed` が偽の窓が先頭、続けて `listed` が真の窓が前面から奥へ (D-251)。題名は読まない (`info.title` は空)。
+    /// 撮影の判定 (D-077) に使う。読み取りだけ。
     /// OS の窓の一覧 (`EnumWindows`) に出ない窓 (IME の候補の窓など。D-250) は入らない
     fn stack_windows(&self) -> Result<Vec<StackWindow>, BackendError>;
     /// 窓 1 つを、`stack_windows` の要素と同じ形で直接読む (D-250)。`EnumWindows` に出ないが点の下には当たる窓
-    /// (IME の候補の窓) が撮影の対象を覆ったとき、隠れの 7 の `error.detail` に使う。Z 順は分からない。
-    /// 見えない、最小化、閉じた窓は `Ok(None)`。読み取りだけ
+    /// (IME の候補の窓) が撮影の対象を覆ったとき、隠れの 7 の `error.detail` に使う。Z 順は分からず、一覧を見て
+    /// いないので `listed` は偽 (D-251)。見えない、最小化、閉じた窓は `Ok(None)`。読み取りだけ
     fn stack_window(&self, hwnd: usize) -> Result<Option<StackWindow>, BackendError>;
     /// 見えないトップレベルの窓 (`IsWindowVisible` が偽か、見えるが cloaked)。前面から奥へ (Z 順)。許可で絞らない
     /// (絞るのは呼ぶ側)。読み取りだけ (D-099)

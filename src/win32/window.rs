@@ -644,7 +644,8 @@ fn window_region(h: HWND, ex: u32) -> (WindowRegion, Option<(i32, i32)>) {
 /// 撮影の判定 (D-077) のための 1 つの窓。見えていて、cloaked でなく、最小化しておらず、枠の矩形が取れるときだけ
 /// Some。読む途中で閉じられた窓 (pid が 0、または最後の `IsWindow` が偽) も None (空の情報のまま不透明な覆いに
 /// 数えて奥の deny の窓を引かないため。覆いを落とすのは断る向き)。題名は読まない。応答しないか (`hung`) は
-/// `IsHungAppWindow` で読む (メッセージを送らない。D-115)。読み取りだけ。
+/// `IsHungAppWindow` で読む (メッセージを送らない。D-115)。OS の窓の一覧は見ないので `listed` は偽 (一覧から読む
+/// `stack_windows` が入れ直す。D-251)。読み取りだけ。
 pub fn stack_window(hwnd: usize) -> Option<StackWindow> {
     let h = hwnd as HWND;
     // 見えないか cloaked なら外す (判定の元は `hidden_state`。D-099)
@@ -682,16 +683,19 @@ pub fn stack_window(hwnd: usize) -> Option<StackWindow> {
         // `rect` はリージョンで縮めない (deny の窓としても覆いとしても枠のまま。D-112)
         see_through: not_a_cover(ex, layered, affinity, exact_frame, region_full),
         hung,
+        listed: false,
     })
 }
 
 /// 撮影の判定 (D-077) のための、見えていて cloaked でなく最小化していないトップレベルの窓すべて (題名の無いもの、
 /// ツールウィンドウを含む)。順は `EnumWindows` の順 (Z 順。前面から奥へ。design-notes)。題名は読まない。読み取りだけ。
+/// どれも一覧から読むので `listed` は真 (D-251)。
 /// `EnumWindows` に出ない窓 (IME の候補の窓など。D-250) は入らない。hwnd が分かっていれば `stack_window` で読める。
 pub fn stack_windows() -> Vec<StackWindow> {
     top_level_hwnds()
         .into_iter()
         .filter_map(stack_window)
+        .map(|w| StackWindow { listed: true, ..w })
         .collect()
 }
 

@@ -708,6 +708,7 @@ fn target_shown(process: &str, title: Option<&str>, hwnd: Option<u64>) -> String
 /// (deny の窓の判定で覆いに数えない窓か。隠れの判定は、真なら 7 のまま。同じアプリの付属の窓を数えない
 /// 例外 (D-142) は偽のときだけ) を、見えている部分が残れば
 /// その外接矩形の `visible` (機密の 7 と同じ定義) を足す。読めなければ省き、7 のまま (D-135)。
+/// `see_through` は窓から読んだ値のまま入れる。`listed` が偽の窓は、`see_through` が偽でも覆いに数えない (D-251)。
 /// 一覧は読めたが覆う窓が無いとき (`EnumWindows` に出ない IME の候補の窓など) だけ、その窓を `stack_window` で
 /// 1 回直接読んで同じ 2 つを足す。Z 順が分からず手前の窓を引けないので、`visible` は枠と撮る矩形の重なりになり、
 /// 広めに出ることがある。一覧が読めない (門で断られた) ときは直接も読まない (D-250)。
@@ -869,13 +870,16 @@ fn resolve_capture_window_parts(
     Ok(Resolved::Clear(shot_rect, w.info))
 }
 
-/// 撮る矩形 `rect` に見えている、設定で拒否されたウィンドウ (D-077)。`stack` は前面から奥への Z 順。
-/// 前面から順に、deny のプロセスかクラス (`check_window_deny`。allow は見ない) に当たり `rect` と重なる窓について、
-/// それより前面の窓のうち覆いとみなすもの (`see_through` でない。透けうる、撮影から外れる、枠が不確かな窓と、
-/// リージョンが枠をまるごと覆わない窓 (D-112) は除く) の
+/// 撮る矩形 `rect` に見えている、設定で拒否されたウィンドウ (D-077)。`stack` は `stack_windows` の順 (`listed` が偽の
+/// 窓が先頭、続けて前面から奥への Z 順。D-251)。
+/// 先頭から順に、deny のプロセスかクラス (`check_window_deny`。allow は見ない) に当たり `rect` と重なる窓について、
+/// それより前面の窓のうち覆いとみなすもの (`listed` で `see_through` でない。OS の窓の一覧に出ない窓 (D-251)、
+/// 透けうる、撮影から外れる、枠が不確かな窓と、リージョンが枠をまるごと覆わない窓 (D-112) は除く) の
 /// 矩形を覆いとして重なりから引き、残りがあれば
 /// (その窓, 残りの外接矩形) を返す。`host_pids` (ai-cu を起動した側) と `self_hwnd` (TUI の端末) の窓は
 /// deny に当たっても数えないが、覆いとしては引く。奥の窓と deny の窓自身は覆いにしない。
+/// `listed` が偽の窓も deny の相手にする。いちばん手前にあるとみなすので、手前の窓に覆われていても数える (断る向き。
+/// D-251)。
 /// 応答しない (`hung`) deny の窓が数える窓のうちに 1 つでもあれば、ゴーストの窓 (`is_ghost_window`) をすべて
 /// その窓の rule の deny の窓として数える (ゴーストは覆いのまま。元の窓とは結ばない。D-115)
 pub fn sensitive_window(
@@ -955,14 +959,15 @@ fn sensitive_window_hit(
 }
 
 /// `stack[index]` の窓の、撮る矩形 `rect` に見えている部分の外接矩形 (D-077、D-135)。枠と `rect` の重なりから、
-/// それより前面の窓のうち覆いとみなすもの (`see_through` でない) の矩形を引く。重ならない、または残らなければ None。
+/// それより前面の窓のうち覆いとみなすもの (`listed` で `see_through` でない) の矩形を引く。`listed` が偽の窓は、枠が
+/// 塗る範囲を表さないとみられるものがあるので引かない (D-251)。重ならない、または残らなければ None。
 /// 機密の 7 (`sensitive_window_hit`) と隠れの 7 (`occluded_error`) の `visible` が共有する。隠れの 7 で覆う窓が
 /// 重なりの一覧に無いときは、その窓だけの一覧を渡す。手前の窓を引かないので、枠と `rect` の重なりになる (D-250)
 fn visible_in_stack(stack: &[StackWindow], index: usize, rect: &Rect) -> Option<Rect> {
     let overlap = stack.get(index)?.rect.intersection(rect)?;
     let covers: Vec<Rect> = stack[..index]
         .iter()
-        .filter(|c| !c.see_through)
+        .filter(|c| c.listed && !c.see_through)
         .map(|c| c.rect)
         .collect();
     bounding(&visible_parts(overlap, &covers))
@@ -12186,6 +12191,31 @@ mod tests {
         assert_eq!(d["see_through"], false);
     }
 
+    /// 覆う窓が、OS の窓の一覧に出ない窓 (`listed` が偽) として重なりの一覧にあれば、直接は読まずに一覧の側から
+    /// visible と see_through を入れる。visible は、手前に並ぶ一覧に出ない窓を引かない。see_through は窓から読んだ値の
+    /// まま (覆いに数えないからといって真に差し替えない) (D-251)
+    #[test]
+    fn occluded_detail_uses_unlisted_cover_from_the_stack() {
+        let world = occluded_world(vec![
+            unlisted(
+                other("explorer.exe", 0x30, 5),
+                Rect::new(700, 300, 200, 400),
+            ),
+            unlisted(chrome(), OCC_COVER),
+        ])
+        .shared();
+        let e = resolve_occluded(&world);
+        let d = detail(&e);
+        assert_eq!(d["window"]["hwnd"], 0x11);
+        assert_eq!(
+            d["visible"],
+            serde_json::json!({ "x": 500, "y": 300, "w": 240, "h": 230 })
+        );
+        assert_eq!(d["see_through"], false);
+        assert_eq!(world.borrow().stack_calls, 1);
+        assert_eq!(world.borrow().stack_window_calls, 0);
+    }
+
     /// 覆う窓が一覧に無ければ、その窓だけを 1 回直接読む (D-250。`EnumWindows` に出ない IME の候補の窓など)。
     /// visible は枠と撮る矩形の重なり (はみ出した分は切る)
     #[test]
@@ -12739,7 +12769,7 @@ mod tests {
         assert!(e.detail.is_none(), "{:?}", e.detail);
     }
 
-    /// Z 順の窓 1 つ (D-077)。`stack_windows` と同じく題名は空にする
+    /// Z 順の窓 1 つ (D-077)。`stack_windows` と同じく題名は空にする。OS の窓の一覧に出る窓 (`listed` が真)
     fn stacked(info: WindowInfo, rect: Rect, see_through: bool) -> StackWindow {
         let mut info = info;
         info.title = String::new();
@@ -12748,6 +12778,15 @@ mod tests {
             rect,
             see_through,
             hung: false,
+            listed: true,
+        }
+    }
+
+    /// OS の窓の一覧 (`EnumWindows`) に出ない窓 (D-251)。`stack_windows` の先頭に並ぶ
+    fn unlisted(info: WindowInfo, rect: Rect) -> StackWindow {
+        StackWindow {
+            listed: false,
+            ..stacked(info, rect, false)
         }
     }
 
@@ -12898,6 +12937,60 @@ mod tests {
         ];
         let (_, visible) = sensitive_window(&mixed, &p, &WHOLE, &[], None).unwrap();
         assert_eq!(visible, Rect::new(200, 100, 100, 200));
+    }
+
+    /// OS の窓の一覧に出ない窓 (IME の候補の窓など) も、プロセスでもクラスでも deny の相手になる。いちばん手前に
+    /// あるとみなすので、奥に並ぶ大きな不透明の窓があっても、見えている部分は枠と撮る矩形の重なりのまま。枠の外の
+    /// 矩形なら通る (D-251)
+    #[test]
+    fn sensitive_window_finds_unlisted_window_even_behind_covers_in_the_list() {
+        let frame = Rect::new(0, 10, 460, 333);
+        let mut candidate = other("explorer.exe", 0x40, 5);
+        candidate.class = "ApplicationFrameWindow".into();
+        let stack = [
+            unlisted(candidate, frame),
+            notepad_cover(Rect::new(0, 0, 1000, 1000)),
+        ];
+        for deny in [
+            "processes=[\"explorer.exe\"]",
+            "classes=[\"ApplicationFrameWindow\"]",
+        ] {
+            let p = policy(&format!("{ENABLED}[deny]\n{deny}\n"));
+            let hit = sensitive_window(&stack, &p, &WHOLE, &[], None);
+            assert_eq!(
+                hit.map(|(w, visible)| (w.hwnd, visible)),
+                Some((0x40, frame)),
+                "{deny}"
+            );
+            assert_eq!(
+                sensitive_window(&stack, &p, &Rect::new(500, 500, 10, 10), &[], None),
+                None,
+                "枠の外: {deny}"
+            );
+        }
+    }
+
+    /// OS の窓の一覧に出ない窓は、枠が画面いっぱいでも一部しか塗らないとみられるものがある (スタートメニューなど) ので、
+    /// 覆いに数えない。後ろの deny の窓は隠れたことにならない。同じ窓でも一覧に出る (`listed` が真) なら覆い (D-251)
+    #[test]
+    fn sensitive_window_does_not_count_unlisted_window_as_cover() {
+        let p = deny_zed();
+        let zed = stacked(terminal(), Rect::new(100, 100, 200, 200), false);
+        let start = unlisted(other("StartMenuExperienceHost.exe", 0x41, 6), WHOLE);
+        let hit = sensitive_window(&[start.clone(), zed.clone()], &p, &WHOLE, &[], None);
+        assert_eq!(
+            hit.map(|(w, visible)| (w.hwnd, visible)),
+            Some((0x10, Rect::new(100, 100, 200, 200)))
+        );
+        let in_list = StackWindow {
+            listed: true,
+            ..start
+        };
+        assert_eq!(
+            sensitive_window(&[in_list, zed], &p, &WHOLE, &[], None),
+            None,
+            "listed だけで分かれる"
+        );
     }
 
     /// 撮る矩形の外の deny の窓は見ない。allow に無いだけの窓は数えない。起動した側 (host_pids) と TUI の端末
