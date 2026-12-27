@@ -1,7 +1,8 @@
 //! UI Automation (COM) の境界 (D-054)。要素の名前、種類、矩形、文字列を読むだけで、入力は送らない。
 //! find の経路ではフォーカスと状態 (Toggle / SelectionItem / ExpandCollapse) とパスワードの要素か (IsPassword) も読む
 //! (D-089、D-090)。文字列を読む問い合わせでは IsPassword を先に読み、真の要素の文字列は読まずに飛ばす (D-090)。
-//! 入力の判定のために、システム全体のキーボードフォーカスの要素の IsPassword も読む (`focused_is_password`。D-090)。
+//! 入力の判定のために、システム全体のキーボードフォーカスの要素の IsPassword も読む (`focused_element`。D-090)。
+//! 頼まれたときは、同じ 1 回の読みで取った要素の種類・名前・automation_id も読む (D-246)。
 //! 右クリックとドロップの判定のために、点の下の要素の IsPassword も読む (`point_is_password`。D-149)。
 //! find と wait_for の要素の条件の読みでは、結果に入れる要素から問い合わせの窓まで祖先の矩形を上り、center が
 //! 祖先か仮想画面の外なら `clipped` を立てる (`read_clipped`。判定は `elements::clip_verdict`。D-176)。
@@ -21,16 +22,17 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
     IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, TreeScope_Descendants, UIA_BoundingRectanglePropertyId,
-    UIA_E_TIMEOUT, UIA_ExpandCollapsePatternId, UIA_NativeWindowHandlePropertyId,
+    IUIAutomationValuePattern, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_E_TIMEOUT,
+    UIA_ExpandCollapsePatternId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
     UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::core::{BSTR, HRESULT};
 
 use crate::elements::{
-    CLIP_ANCESTORS_MAX, ElementQuery, Elements, ReadError, TreeSource, UiElement, UiTree, WalkStep,
-    clip_verdict, control_type_name, expand_collapse_state_name, skip_or_abort, toggle_state_name,
-    walk_tree,
+    CLIP_ANCESTORS_MAX, ElementQuery, Elements, FocusedElement, FocusedRead, ReadError, TreeSource,
+    UiElement, UiTree, WalkStep, clip_verdict, control_type_name, expand_collapse_state_name,
+    skip_or_abort, toggle_state_name, walk_tree,
 };
 use crate::geometry::{Point, Rect};
 
@@ -109,6 +111,27 @@ fn run_bounded<T: Send + 'static>(
     max_inflight: usize,
     f: impl FnOnce() -> Result<T, UiaError> + Send + 'static,
 ) -> Result<T, UiaError> {
+    run_bounded_with_early(name, limit, inflight, max_inflight, move |_early| f())
+}
+
+/// `run_bounded_with_early` のスレッドが送るもの
+enum BoundedMsg<T> {
+    /// 途中の値 (まだ閉包は続く)
+    Early(T),
+    /// 閉包の戻り
+    Done(Result<T, UiaError>),
+}
+
+/// `run_bounded` の本体で、閉包が途中の値を `early` で先に渡せる形 (D-246)。待ちの上限は途中の値の前後を通して 1 つ。
+/// 閉包が返ればその値 (Err も) を返し、上限に達するか閉包が panic したときは、途中の値 (最後に渡されたもの) を
+/// 受け取っていれば `Ok` で返す。受け取っていなければ `TimedOut` と `Failed`
+fn run_bounded_with_early<T: Send + 'static>(
+    name: &str,
+    limit: Duration,
+    inflight: &'static AtomicUsize,
+    max_inflight: usize,
+    f: impl FnOnce(&dyn Fn(T)) -> Result<T, UiaError> + Send + 'static,
+) -> Result<T, UiaError> {
     // 比べて足すのを 1 つの操作にする (呼び出しは今は直列だが、並列になっても上限を超えて立てない)
     if let Err(n) = inflight.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
         (n < max_inflight).then_some(n + 1)
@@ -125,7 +148,10 @@ fn run_bounded<T: Send + 'static>(
             // 最初に作り、閉包の panic の巻き戻しでも数を戻す
             let _guard = InflightGuard(inflight);
             // 時間切れの後は受け手がもう無いので、送れなくても捨てる
-            let _ = tx.send(f());
+            let r = f(&|v| {
+                let _ = tx.send(BoundedMsg::Early(v));
+            });
+            let _ = tx.send(BoundedMsg::Done(r));
         });
     let handle = match spawned {
         Ok(h) => h,
@@ -134,24 +160,32 @@ fn run_bounded<T: Send + 'static>(
             return Err(UiaError::Failed(format!("UIA のスレッドを作れない: {e}")));
         }
     };
-    match rx.recv_timeout(limit) {
-        Ok(r) => {
-            // 送った後は終わりかけなので待つ。panic はもう起きない (結果は送り済み)
-            let _ = handle.join();
-            r
-        }
-        Err(RecvTimeoutError::Timeout) => {
-            drop(handle);
-            Err(UiaError::TimedOut(format!(
-                "UIA の読み取りが {} 秒で時間切れ (応答しないアプリの恐れ)。スレッドは切り離した。\
-                 同じアプリをすぐ読み直すと固まったスレッドが増える",
-                secs_text(limit)
-            )))
-        }
-        Err(RecvTimeoutError::Disconnected) => {
-            // 送らずに送り手が drop された = 閉包が panic した
-            let _ = handle.join();
-            Err(UiaError::Failed("UIA のスレッドが異常終了した".into()))
+    let start = Instant::now();
+    let mut early = None;
+    loop {
+        match rx.recv_timeout(limit.saturating_sub(start.elapsed())) {
+            Ok(BoundedMsg::Early(v)) => early = Some(v),
+            Ok(BoundedMsg::Done(r)) => {
+                // 送った後は終わりかけなので待つ。panic はもう起きない (結果は送り済み)
+                let _ = handle.join();
+                return r;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                drop(handle);
+                return early.ok_or_else(|| {
+                    UiaError::TimedOut(format!(
+                        "UIA の読み取りが {} 秒で時間切れ (応答しないアプリの恐れ)。スレッドは切り離した。\
+                         同じアプリをすぐ読み直すと固まったスレッドが増える",
+                        secs_text(limit)
+                    ))
+                });
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                // 戻りを送らずに送り手が drop された = 閉包が panic した
+                let _ = handle.join();
+                return early
+                    .ok_or_else(|| UiaError::Failed("UIA のスレッドが異常終了した".into()));
+            }
         }
     }
 }
@@ -252,8 +286,10 @@ fn root_element(
 /// 要素と木の計測の入口 (`probe_elements`、`probe_tree`) も、縮めた待ちとしてこの値を使う (D-109)
 const FOCUS_TIMEOUT_MS: u32 = 1000;
 
-/// フォーカスの判定 (`focused_is_password`) を待つ上限。接続 1 回と処理 2 回 (`GetFocusedElement` と
-/// `CurrentIsPassword`) の UIA の待ち (各 `FOCUS_TIMEOUT_MS`) に余裕を足し、UIA 自身の時間切れが先に返れるようにする (D-104)
+/// フォーカスの判定 (`focused_element`) を待つ上限。接続 1 回と処理 2 回 (`GetFocusedElement` と
+/// `CurrentIsPassword`) の UIA の待ち (各 `FOCUS_TIMEOUT_MS`) に余裕を足し、UIA 自身の時間切れが先に返れるようにする (D-104)。
+/// 種類などの読み (`describe_focused`) の待ちはこの余裕を使い切りうるが、判定の結論はその前に途中の値で受け取っているので、
+/// 上限に達しても 8 にはならない (D-246)
 const FOCUS_READ_LIMIT: Duration = Duration::from_millis(3 * FOCUS_TIMEOUT_MS as u64 + 1000);
 
 /// フォーカスの判定の終わっていないスレッドの数 (要素と木とは別に数え、別の窓が固まっても判定に響かない。D-104)
@@ -308,24 +344,44 @@ fn attr<T>(what: &str, r: windows::core::Result<T>) -> Result<Option<T>, ReadErr
 /// 要素の読みの子の繰り返しで、時間切れで打ち切ったときの文の頭 (D-110。根の時間切れには付けない)
 const CHILD_READ_CONTEXT: &str = "子の要素の読み: ";
 
-/// システム全体のキーボードフォーカスの要素が IsPassword か (D-090)。`elements` と同じく専用のスレッドで MTA を
-/// 初期化して読む。フォーカスの要素が無い (null) か IsPassword が読めなければ `Ok(None)`。
-/// 待ちは `FOCUS_READ_LIMIT` まで。時間切れ (UIA 自身の時間切れを含む) は `TimedOut` (D-104)。
-/// hwnd を取らないので、窓で絞らない (呼び出し側の門は `backend::focused_password_allowed`)
-pub fn focused_is_password() -> Result<Option<bool>, UiaError> {
+/// システム全体のキーボードフォーカスの要素を 1 回取り、IsPassword か (D-090) と、`describe` が真なら種類・名前・
+/// automation_id (D-246) を読む。`elements` と同じく専用のスレッドで MTA を初期化して読む。フォーカスの要素が無い (null) か
+/// IsPassword が読めなければ `password` が None。待ちは `FOCUS_READ_LIMIT` まで。判定の時間切れ (UIA 自身の時間切れを
+/// 含む) は `TimedOut` (D-104)。種類などは助言なので、読まないとき (`describe_now`)・失敗・時間切れは `element` を None に
+/// するだけで、先に受け取った `password` の結論を返す。
+/// hwnd を取らないので、窓で絞らない (呼び出し側の門は `backend::focused_password_allowed` と、`describe` を決める
+/// `backend::describes_focus`)
+pub fn focused_element(describe: bool) -> Result<FocusedRead, UiaError> {
     let b = focus_bounds();
-    run_bounded(
+    run_bounded_with_early(
         b.name,
         b.limit,
         b.inflight,
         MAX_INFLIGHT_UIA_THREADS,
-        focused_is_password_on_mta_thread,
+        move |early| focused_element_on_mta_thread(describe, early),
     )
 }
 
-fn focused_is_password_on_mta_thread() -> Result<Option<bool>, UiaError> {
-    let raw = read_focus_raw(|| {}).map_err(UiaError::Failed)?;
-    classify_focus(&raw, GET_FOCUSED_ELEMENT)
+/// 結論が出たら、種類などを読む前に `early` へ渡す。結論が Err の生の読み (要素が取れない、IsPassword の時間切れ) では
+/// `read_element_raw` は種類などを読まない
+fn focused_element_on_mta_thread(
+    describe: bool,
+    early: &dyn Fn(FocusedRead),
+) -> Result<FocusedRead, UiaError> {
+    let (raw, element) = read_focus_raw(
+        || {},
+        |raw| {
+            if let Ok(password) = classify_focus(raw, GET_FOCUSED_ELEMENT) {
+                early(FocusedRead {
+                    password,
+                    element: None,
+                });
+            }
+        },
+        describe,
+    )
+    .map_err(UiaError::Failed)?;
+    classify_focus(&raw, GET_FOCUSED_ELEMENT).map(|password| FocusedRead { password, element })
 }
 
 /// フォーカスの判定で要素を取る UIA の呼び出しの名前 (文に出す。D-108)
@@ -335,7 +391,7 @@ const GET_FOCUSED_ELEMENT: &str = "GetFocusedElement";
 const ELEMENT_FROM_POINT: &str = "ElementFromPoint";
 
 /// 点 `p` (物理ピクセルの画面座標) の下の UIA の要素が IsPassword か (D-149。右クリックとドロップの入力の判定)。
-/// フォーカスの判定 (`focused_is_password`) と同じ上限と本数の組 (`focus_bounds`)、同じ生の読み
+/// フォーカスの判定 (`focused_element`) と同じ上限と本数の組 (`focus_bounds`)、同じ生の読み
 /// (`read_element_raw`) と同じ振り分け (`classify_focus`) を使い、要素の取り方だけを `ElementFromPoint` にする。
 /// `ElementFromPoint` は物理座標を取る (Microsoft Learn「Understanding Screen Scaling Issues」。プロセスは
 /// Per-Monitor V2 を宣言している)。点の下に要素が無ければ (S_OK と null) `Ok(None)`、要素が消えていれば
@@ -349,12 +405,14 @@ pub fn point_is_password(p: Point) -> Result<Option<bool>, UiaError> {
         MAX_INFLIGHT_UIA_THREADS,
         move || {
             let pt = POINT { x: p.x, y: p.y };
-            let raw = read_element_raw(
+            let (raw, _) = read_element_raw(
                 // SAFETY: CoInitializeEx 済みのスレッドで作った有効な automation オブジェクト (read_element_raw の約束)。
                 //         POINT を値で渡すだけ。点の下に要素が無ければ S_OK と null が windows-core の Error::empty
                 //         (code が S_OK) に変換されて返るだけ (GetFocusedElement と同じ)。
                 |automation| unsafe { automation.ElementFromPoint(pt) },
                 || {},
+                |_| {},
+                false,
             )
             .map_err(UiaError::Failed)?;
             classify_focus(&raw, ELEMENT_FROM_POINT)
@@ -422,25 +480,97 @@ fn elapsed_ms(start: Instant) -> u64 {
 /// `CurrentIsPassword` (経過を測る) の順に呼び、HRESULT と経過を集める。本番 (`between` は何もしない) と計測の入口が
 /// 同じ呼び出しを同じ順で行う。COM の初期化や UIA の入口を作れなければ Err。
 /// `between` は COM を MTA で初期化したこのスレッドで、UIA のオブジェクトを持ったまま走る。COM のオブジェクトを
-/// スレッドの外へ持ち出さない閉包だけを渡す (計測の入口では、上限で切り離された後に走りうる)
-fn read_focus_raw(between: impl FnOnce()) -> Result<FocusRaw, String> {
+/// スレッドの外へ持ち出さない閉包だけを渡す (計測の入口では、上限で切り離された後に走りうる)。
+/// `on_password` と `describe` と戻りの 2 つ目は `read_element_raw` のとおり (D-246)
+fn read_focus_raw(
+    between: impl FnOnce(),
+    on_password: impl FnOnce(&FocusRaw),
+    describe: bool,
+) -> Result<(FocusRaw, Option<FocusedElement>), String> {
     read_element_raw(
         // SAFETY: CoInitializeEx 済みのスレッドで作った有効な automation オブジェクト (read_element_raw の約束)。
         //         フォーカスの要素が無ければ S_OK と null が windows-core の Error::empty (code が S_OK) に変換されて
         //         返るだけ (walker_step と同じ)。
         |automation| unsafe { automation.GetFocusedElement() },
         between,
+        on_password,
+        describe,
     )
+}
+
+/// 種類などを読むか (純関数。D-246)。頼まれていて、縮めた待ちが効いていて、IsPassword の読みが UIA の時間切れでなく
+/// (遅いと分かっている相手に往復を足さない)、自分のほかに終わっていない判定のスレッドが無いとき (固まったスレッドを
+/// 助言の読みで積もらせると、上限の本数で判定そのものが 8 になる) だけ
+fn describe_now(
+    describe: bool,
+    short_timeouts: bool,
+    password_timed_out: bool,
+    other_threads: usize,
+) -> bool {
+    describe && short_timeouts && !password_timed_out && other_threads == 0
+}
+
+/// `CurrentIsPassword` の読みが UIA 自身の時間切れか (`is_uia_timeout`)
+fn password_timed_out(read: Option<&PasswordRead>) -> bool {
+    matches!(read, Some(PasswordRead { result: Err(code), .. }) if is_uia_timeout(HRESULT(*code)))
+}
+
+/// 取った要素の種類・名前・automation_id を、キャッシュの要求 1 回 (相手のアプリとの往復 1 回) でまとめて読む (D-246)。
+/// どれかの呼び出しが失敗すれば (時間切れを含む) 読み直さずに None
+fn describe_focused(
+    automation: &IUIAutomation,
+    el: &IUIAutomationElement,
+) -> Option<FocusedElement> {
+    // SAFETY: 有効な automation オブジェクトのメソッド。新しいキャッシュの要求を返すだけ。既定の TreeScope は Element
+    //         (要素自身だけをキャッシュする。clip_reader と同じ)。
+    let request = unsafe { automation.CreateCacheRequest() }.ok()?;
+    // 既定の TreeFilter はコントロールビューで、そこに出ない要素はキャッシュされない (Microsoft Learn「Caching UI
+    // Automation Properties and Control Patterns」)。フォーカスの要素はどのビューの要素でもありうるので、全要素にする
+    // SAFETY: 有効な automation オブジェクトのメソッド。全要素に合う条件を返すだけ。
+    let raw_view = unsafe { automation.RawViewCondition() }.ok()?;
+    // SAFETY: request と raw_view は同じスレッドで得た有効なオブジェクト。条件を要求に設定するだけ。
+    unsafe { request.SetTreeFilter(&raw_view) }.ok()?;
+    for id in [
+        UIA_ControlTypePropertyId,
+        UIA_NamePropertyId,
+        UIA_AutomationIdPropertyId,
+    ] {
+        // SAFETY: request は有効なキャッシュの要求。プロパティの id を値で渡すだけで、知らない id なら Err になるだけ。
+        unsafe { request.AddProperty(id) }.ok()?;
+    }
+    // SAFETY: el と request は同じスレッドで得た有効なオブジェクト。元の el は変えず、同じ要素を指す新しい要素を返す
+    //         (Microsoft Learn「IUIAutomationElement::BuildUpdatedCache」)。返った要素は drop で Release される。
+    //         要素が消えていれば Err に、UIA の待ちが切れれば Err (UIA_E_TIMEOUT など) になるだけ。
+    let cached = unsafe { el.BuildUpdatedCache(&request) }.ok()?;
+    // SAFETY: cached は有効な要素で、3 つのプロパティは上の request に載せてある。getter はキャッシュの値を複製して返し
+    //         (種類は i32 の newtype、BSTR は windows クレートが解放する)、載っていなければ Err になるだけ。
+    let (ty, name, aid) = unsafe {
+        (
+            cached.CachedControlType().ok()?,
+            cached.CachedName().ok()?,
+            cached.CachedAutomationId().ok()?,
+        )
+    };
+    Some(FocusedElement::new(
+        control_type_name(ty.0),
+        &bstr_text(&name),
+        &bstr_text(&aid),
+    ))
 }
 
 /// 生の読みの本体 (D-108、D-149)。COM を MTA で初期化し、縮めた待ちの入口を作って、要素の取り方 `get`
 /// (`GetFocusedElement` か `ElementFromPoint`。経過を測り、`FocusRaw::focused` に入れる) → `between()` → 要素があれば
 /// `CurrentIsPassword` (経過を測る) の順に呼ぶ。`get` は COM を MTA で初期化したこのスレッドで、このスレッドで作った
-/// 有効な入口を受けて呼ばれる。返した要素はこの関数の中で Release される。`between` の約束は `read_focus_raw` のとおり
+/// 有効な入口を受けて呼ばれる。返した要素はこの関数の中で Release される。`between` の約束は `read_focus_raw` のとおり。
+/// その後 `on_password` に生の読みを 1 回渡し (要素が無くても渡す)、要素があって `describe_now` が真なら種類などを読んで
+/// 2 つ目に返す (D-246)。`on_password` も COM のオブジェクトを持ったまま走るので、値だけを受け取る。
+/// `describe` を真にするのは `UIA_FOCUS_INFLIGHT` に数えたスレッドからだけ (自分を引いて、他のスレッドの数を読む)
 fn read_element_raw(
     get: impl FnOnce(&IUIAutomation) -> windows::core::Result<IUIAutomationElement>,
     between: impl FnOnce(),
-) -> Result<FocusRaw, String> {
+    on_password: impl FnOnce(&FocusRaw),
+    describe: bool,
+) -> Result<(FocusRaw, Option<FocusedElement>), String> {
     let _apartment = ComApartment::init_mta()?;
     let (automation, short_timeouts) = automation_with_short_timeouts()?;
     let start = Instant::now();
@@ -457,9 +587,9 @@ fn read_element_raw(
         ),
     };
     between();
-    let is_password = element.map(|el| {
+    let is_password = element.as_ref().map(|el| {
         let start = Instant::now();
-        // SAFETY: el は同じスレッドで得た有効な要素 (`_apartment` より後に作り、この閉包の終わりで先に Release される)。
+        // SAFETY: el は同じスレッドで得た有効な要素 (`_apartment` より後に作った局所の `element` で、先に Release される)。
         //         getter は BOOL を値で返すだけで、要素が消えていれば Err (UIA_E_ELEMENTNOTAVAILABLE) に、UIA の待ちが
         //         切れれば Err (UIA_E_TIMEOUT など) になるだけ (read_password と同じ)。
         let r = unsafe { el.CurrentIsPassword() };
@@ -468,11 +598,23 @@ fn read_element_raw(
             result: r.map(|b| b.as_bool()).map_err(|e| e.code().0),
         }
     });
-    Ok(FocusRaw {
+    let raw = FocusRaw {
         short_timeouts,
         focused,
         is_password,
-    })
+    };
+    on_password(&raw);
+    let described = element.as_ref().and_then(|el| {
+        describe_now(
+            describe,
+            raw.short_timeouts,
+            password_timed_out(raw.is_password.as_ref()),
+            UIA_FOCUS_INFLIGHT.load(Ordering::SeqCst).saturating_sub(1),
+        )
+        .then(|| describe_focused(&automation, el))
+        .flatten()
+    });
+    Ok((raw, described))
 }
 
 /// 生の読みを判定の戻り値に振り分ける純関数 (D-104、D-108)。要素を取る呼び出し `api` (`GetFocusedElement`、
@@ -526,7 +668,7 @@ fn probe_bounds() -> Bounds {
     }
 }
 
-/// 実機の計測用 (D-108)。本番からは呼ばない。本番の判定 (`focused_is_password`) と同じ生の読みを、2 つの呼び出しの
+/// 実機の計測用 (D-108)。本番からは呼ばない。本番の判定 (`focused_element`) と同じ生の読みを、2 つの呼び出しの
 /// 間に `between` を挟んで行い、生の読みと本番と同じ振り分けの結果を返す。待ちは `PROBE_READ_LIMIT` まで
 #[doc(hidden)]
 pub fn probe_focused_password(
@@ -539,7 +681,7 @@ pub fn probe_focused_password(
         b.inflight,
         MAX_INFLIGHT_UIA_THREADS,
         move || {
-            let raw = read_focus_raw(between).map_err(UiaError::Failed)?;
+            let (raw, _) = read_focus_raw(between, |_| {}, false).map_err(UiaError::Failed)?;
             let classified = classify_focus(&raw, GET_FOCUSED_ELEMENT);
             Ok(FocusProbe {
                 raw,
@@ -1424,6 +1566,72 @@ mod tests {
         assert!(m.contains("起動し直す"), "{m}");
         assert!(!CALLED.load(Ordering::SeqCst));
         assert_eq!(C.load(Ordering::SeqCst), 2);
+    }
+
+    /// 途中の値を渡した後は、上限に達しても panic しても途中の値を返し、閉包が返ればその値を返す。渡していなければ
+    /// 今までどおり TimedOut と Failed (D-246)。眠る閉包は `release` が落ちるまで待つ形で、テストの後に残さない
+    #[test]
+    fn bounded_read_returns_early_value_when_rest_hangs() {
+        static C: AtomicUsize = AtomicUsize::new(0);
+        const SHORT: Duration = Duration::from_millis(200);
+        const LONG: Duration = Duration::from_secs(5);
+        for send_early in [true, false] {
+            let (release, hold) = mpsc::channel::<()>();
+            let r = run_bounded_with_early("t-early-hang", SHORT, &C, 4, move |early| {
+                if send_early {
+                    early(1);
+                }
+                let _ = hold.recv();
+                Ok(2)
+            });
+            assert_eq!(C.load(Ordering::SeqCst), 1, "閉包がまだ待っていない");
+            drop(release);
+            let deadline = Instant::now() + LONG;
+            while C.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(C.load(Ordering::SeqCst), 0);
+            if send_early {
+                assert_eq!(r, Ok(1));
+            } else {
+                assert!(matches!(r, Err(UiaError::TimedOut(_))), "{r:?}");
+            }
+
+            let r: Result<i32, UiaError> =
+                run_bounded_with_early("t-early-panic", LONG, &C, 4, move |early| {
+                    if send_early {
+                        early(1);
+                    }
+                    panic!("閉包の panic (テストの意図どおり)")
+                });
+            if send_early {
+                assert_eq!(r, Ok(1));
+            } else {
+                assert!(matches!(r, Err(UiaError::Failed(_))), "{r:?}");
+            }
+        }
+        let r = run_bounded_with_early("t-early-done", LONG, &C, 4, |early| {
+            early(1);
+            Ok(2)
+        });
+        assert_eq!(r, Ok(2));
+        assert_eq!(C.load(Ordering::SeqCst), 0);
+    }
+
+    /// 種類などは、頼まれていて、縮めた待ちが効き、IsPassword が UIA の時間切れでなく、他に終わっていない判定の
+    /// スレッドが無いときだけ読む (D-246)。IsPassword の他の失敗では読む
+    #[test]
+    fn describe_only_when_password_read_did_not_time_out() {
+        let timed_out =
+            |r: Result<bool, HRESULT>| password_timed_out(raw(None, Some(r)).is_password.as_ref());
+        assert!(describe_now(true, true, timed_out(Ok(false)), 0));
+        assert!(describe_now(true, true, timed_out(Err(E_FAIL)), 0));
+        assert!(!describe_now(false, true, timed_out(Ok(false)), 0));
+        assert!(!describe_now(true, false, timed_out(Ok(false)), 0));
+        for t in timeout_codes() {
+            assert!(!describe_now(true, true, timed_out(Err(t)), 0), "{t}");
+        }
+        assert!(!describe_now(true, true, timed_out(Ok(false)), 1));
     }
 
     /// 要素と木の組は UIA_READ_LIMIT と UIA_READ_INFLIGHT を使う (D-104)

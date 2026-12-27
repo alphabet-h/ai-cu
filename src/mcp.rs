@@ -24,8 +24,9 @@ use serde_json::{Value, json};
 use crate::cli::{
     CLICK_MODIFIERS_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS, DRAG_KEYS_NOTE, GUIDE,
     KEY_HOLD_BLOCKED_NOTE, KEY_HOLD_NOTE, KEY_SYMBOL_NOTE, Outcome, PIXEL_MAX_POINTS, SettleOpt,
-    ShotSpec, TYPE_IME_NOTE, click_modifier_names, config_cmd, find_cmd, guide_summary, pixel,
-    run_script, shot, step_with_shot, text_cmd, tree_cmd, window_allowed, windows_cmd, with_policy,
+    ShotSpec, TYPE_IME_NOTE, TYPED_INTO_NOTE, click_modifier_names, config_cmd, find_cmd,
+    guide_summary, pixel, run_script, shot, step_with_shot, text_cmd, tree_cmd, window_allowed,
+    windows_cmd, with_policy,
 };
 use crate::config::{ConfigPaths, DefaultLocator, EnvLookup};
 use crate::device::{BackendError, FrameState, HeldInputs, Image, InputDesktop, WindowInfo};
@@ -1018,7 +1019,7 @@ pub fn tools() -> Vec<Value> {
             "type",
             "文字を入れる",
             &format!(
-                "前面のウィンドウに文字を入れる (1 文字ずつ、既定 20 ミリ秒の間隔。改行は Enter、タブは Tab)。先に focus と入力欄の click を行う。{TYPE_IME_NOTE}。秘密は入れない。長い文字列はクライアントの制限時間に注意 (1 秒に約 50 文字)。{STEP_NOTE}。{LEAD_NOTE}"
+                "前面のウィンドウに文字を入れる (1 文字ずつ、既定 20 ミリ秒の間隔。改行は Enter、タブは Tab)。先に focus と入力欄の click を行う。{TYPE_IME_NOTE}。秘密は入れない。長い文字列はクライアントの制限時間に注意 (1 秒に約 50 文字)。{TYPED_INTO_NOTE}。{STEP_NOTE}。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": input_step_props(json!({ "text": { "type": "string", "description": "入れる文字列 (そのまま入る。- も文字)" }, "interval_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "文字の間の待ち (既定 20。0 は受け手が文字を落としうる)" } })), "required": ["text"] }),
             input_tool(false),
@@ -1027,7 +1028,7 @@ pub fn tools() -> Vec<Value> {
             "key",
             "キーの組み合わせ",
             &format!(
-                "前面のウィンドウにキーの組み合わせを送る (例 ctrl+s、alt+tab、enter、f5、shift+left)。Win を含むもの、Alt+F4、Ctrl+Alt+ 系、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否。{STEP_NOTE}。{LEAD_NOTE}"
+                "前面のウィンドウにキーの組み合わせを送る (例 ctrl+s、alt+tab、enter、f5、shift+left)。Win を含むもの、Alt+F4、Ctrl+Alt+ 系、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否。{TYPED_INTO_NOTE}。{STEP_NOTE}。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": input_step_props(json!({ "keys": { "type": "string", "description": format!("組み合わせ (大文字小文字と修飾キーの順序は問わない)。IME のキーは kanji (半角/全角)、convert (変換)、nonconvert (無変換)、imeon、imeoff (反応は IME とアプリに依る)。{KEY_SYMBOL_NOTE}。未知のキーの失敗の issues の message に使える名前が出る") }, "repeat": schema_key_repeat(), "interval_ms": schema_key_interval() })), "required": ["keys"] }),
             input_tool(false),
@@ -1081,7 +1082,7 @@ pub fn tools() -> Vec<Value> {
             "run",
             "操作列を実行する",
             &format!(
-                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。watch_responding を書けば窓が応答しなかった区間が watch_responding に入る。{LEAD_NOTE}"
+                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。type、key、key_down があれば typed_into (打ち始めにフォーカスがあった要素。意図した欄と違えば text で確かめる)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。watch_responding を書けば窓が応答しなかった区間が watch_responding に入る。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "actions": { "type": "array", "minItems": 1, "items": schema_action() }, "on_error": schema_on_error(), "target": schema_target(), "watch_responding": schema_watch_responding(), "dry_run": schema_dry_run(), "inline": schema_inline() }, "required": ["actions"] }),
             input_tool(false),
@@ -10825,6 +10826,51 @@ mod tests {
         assert_eq!(r["result"]["isError"], false, "{r}");
         assert!(started.is_empty());
         assert!(text_json(&r).get("watch_responding").is_none(), "{r}");
+    }
+
+    /// 道具 type、key、run の説明は結果の `typed_into` に触れ、2048 字の上限に収まる (D-246)
+    #[test]
+    fn mcp_type_key_run_descriptions_mention_typed_into() {
+        let list = tools();
+        for name in ["type", "key", "run"] {
+            let t = list.iter().find(|t| t["name"] == name).unwrap();
+            let d = t["description"].as_str().unwrap();
+            assert!(d.contains("typed_into"), "{name}: {d}");
+            assert!(d.chars().count() <= 2048, "{name}: {}", d.chars().count());
+        }
+    }
+
+    /// 道具 type、key、run の結果の最上位に、打ち始めにフォーカスがあった要素が同じ形で出る (D-246)
+    #[test]
+    fn mcp_type_key_and_run_return_typed_into() {
+        let dir = unique_temp_dir("mcp-typed-into");
+        let floor = floor_file(&dir, ENABLED);
+        for (tool, args) in [
+            ("type", json!({ "text": "a" })),
+            ("key", json!({ "keys": "enter" })),
+            (
+                "run",
+                json!({ "actions": [{ "type": "type", "text": "a" }] }),
+            ),
+        ] {
+            let mut f = Fixture::new(MapEnv::default());
+            f.world.borrow_mut().focused_element = Some(crate::elements::FocusedElement::new(
+                "edit".into(),
+                "検索",
+                "box",
+            ));
+            let mut s = f.server(paths(&floor));
+            let r = reply(&mut s, &call(1, tool, args));
+            assert_eq!(r["result"]["isError"], false, "{tool}: {r}");
+            assert_eq!(
+                text_json(&r)["typed_into"],
+                json!([{
+                    "action_index": 0,
+                    "element": { "type": "edit", "name": "検索", "automation_id": "box" },
+                }]),
+                "{tool}: {r}"
+            );
+        }
     }
 
     /// dry_run では見張らず、出力は watch_responding の無い呼び出しと同じ (D-245)

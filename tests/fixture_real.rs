@@ -60,7 +60,7 @@ use ai_cu::win32::overlay::{
     OVERLAY_CLASS, OverlayThread, OverlayWindow, overlay_shown_for_ms, overlay_windows,
 };
 use ai_cu::win32::uia::{
-    FocusProbe, ReadProbe, UiaError, elements as uia_elements, focused_is_password, probe_elements,
+    FocusProbe, ReadProbe, UiaError, elements as uia_elements, focused_element, probe_elements,
     probe_focused_password, probe_tree,
 };
 use ai_cu::win32::{dpi, input, screen, window};
@@ -2957,7 +2957,7 @@ fn fixture_real_uia_focus_probe_stalled_before_get_focused() {
 }
 
 /// 固まった窓のパスワード欄の判定 (D-108 の (a')): 前面のフィクスチャのスレッドを 6 秒眠らせてから本番の判定
-/// (`focused_is_password`) を読み、結果と経過を `FIXTURE focus_probe a_prod=` の行に出す。断言は場の対照 (眠らせない
+/// (`focused_element`) を読み、結果と経過を `FIXTURE focus_probe a_prod=` の行に出す。断言は場の対照 (眠らせない
 /// 本番の判定が `Ok(Some(false))`)、読みの始めと終わりの両方で眠っていたこと、本番の判定が `Err(TimedOut)` で断る
 /// こと (fail-closed。ステップ 2 で足した)。入力は `activate` の前面化のクリックだけ
 #[test]
@@ -2965,7 +2965,7 @@ fn fixture_real_uia_focus_probe_stalled_before_get_focused() {
 fn fixture_real_uia_focus_check_on_stalled_fixture() {
     let f = Fixture::open("uia-focus-a-prod");
     f.activate();
-    let base = focused_is_password();
+    let base = focused_element(false).map(|r| r.password);
     println!(
         "FIXTURE focus_probe a_prod_base={}",
         focus_result_text(&base)
@@ -2974,8 +2974,10 @@ fn fixture_real_uia_focus_check_on_stalled_fixture() {
     let stalled = f.win.stall(FOCUS_STALL);
     let stalled_before = f.win.is_stalled();
     let start = Instant::now();
-    let r = focused_is_password();
+    let r = focused_element(false).map(|r| r.password);
     let ms = start.elapsed().as_millis();
+    // 種類などを頼んでも結論は同じ (D-246)。眠りは 6 秒で、2 回の読みの待ちの和より長い
+    let described = focused_element(true);
     let stalled_after = f.win.is_stalled();
     let woke = wait_focus_stall_end(&f);
     println!(
@@ -2989,6 +2991,10 @@ fn fixture_real_uia_focus_check_on_stalled_fixture() {
     assert!(
         matches!(r, Err(UiaError::TimedOut(_))),
         "固まった窓で本番の判定が断らない (fail-closed でない): {r:?}"
+    );
+    assert!(
+        matches!(described, Err(UiaError::TimedOut(_))),
+        "種類などを頼むと、固まった窓で判定が断らない: {described:?}"
     );
 }
 
@@ -4804,7 +4810,7 @@ fn fixture_real_type_into_password_edit_refused_by_default_and_allowed_by_config
         1,
         "クリックの後 2 秒でパスワード欄がフォーカスを持たない: {focused:?}"
     );
-    let focus = desktop.focused_is_password();
+    let focus = desktop.focused_element(false).map(|r| r.password);
     println!("FIXTURE password focus={focus:?}");
     assert_password_refused(f.execute(type_x), "既定の設定");
     std::thread::sleep(Duration::from_millis(200));
@@ -4854,6 +4860,104 @@ fn fixture_real_type_into_password_edit_refused_by_default_and_allowed_by_config
         "FIXTURE password type refused=2 allowed_len={}",
         after.chars().count()
     );
+}
+
+/// 打ち始めにフォーカスがあった要素 (`typed_into`。D-246): パスワード欄をクリックしてから打つと、その欄の automation_id が
+/// 出て、欄の中身と打った字は結果のどこにも出ない。親の空いた所をクリックしてフォーカスを戻すと、同じ設定の `key` に
+/// 別の要素が出る。撮影の許可を切った設定では、同じ `key` を送っても欄ごと無い
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_typed_into_reports_focused_child() {
+    let f = Fixture::open_with_password("typed-into");
+    let desktop = Win32Desktop::for_fixture(f.scope());
+    let edit = f
+        .win
+        .child_rect(FIXTURE_PASSWORD_ID)
+        .expect("パスワード欄の矩形");
+    assert!(
+        f.client.contains_rect(&edit),
+        "パスワード欄がクライアント領域 {} からはみ出す: {edit}",
+        f.client
+    );
+    let c = edit.center();
+    let away = f.at(400, 300);
+    assert!(!edit.contains(away), "親の空いた所が欄に重なる: {away:?}");
+    let allowed = fixture_policy(f.client, |cfg| {
+        cfg.general.capture_enabled = true;
+        cfg.general.password_input = true;
+    });
+    let no_capture = fixture_policy(f.client, |cfg| {
+        cfg.general.capture_enabled = false;
+        cfg.general.password_input = true;
+    });
+    let id = FIXTURE_PASSWORD_ID.to_string();
+    let key_f5 = r#"{"type":"key","keys":"f5"}"#;
+    // 要素の欄は結果の JSON から読む (構造体の欄は、切る前の名前で組めないよう非公開)。null なら落とす
+    let automation_id = |r: &RunReport| {
+        serde_json::to_value(r).unwrap()["typed_into"][0]["element"]["automation_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("打った先の要素が無い: {r:?}"))
+            .to_string()
+    };
+    f.activate();
+
+    // (1) 欄にフォーカスを移してから打つ。打つ字は、結果の他の所に現れない字にする
+    f.execute(&format!(r#"{{"type":"click","x":{},"y":{}}}"#, c.x, c.y))
+        .expect("パスワード欄のクリック");
+    let focused = wait_password_query(&f, &desktop, true, |r| r.elements.len() == 1);
+    assert_eq!(
+        focused.elements.len(),
+        1,
+        "クリックの後 2 秒でパスワード欄がフォーカスを持たない: {focused:?}"
+    );
+    let r = f
+        .execute_with(&allowed, r#"{"type":"type","text":"~"}"#)
+        .expect("パスワード欄への type");
+    println!(
+        "FIXTURE typed_into edit={:?} elapsed_ms={}",
+        r.typed_into, r.elapsed_ms
+    );
+    assert_eq!(r.typed_into.len(), 1, "{r:?}");
+    assert_eq!(r.typed_into[0].action_index, 0, "{r:?}");
+    assert_eq!(automation_id(&r), id, "{r:?}");
+    // 中身が無いことの断言が空回りしないよう、打った字が欄に入ったことを先に確かめる
+    let after = wait_password_len(&f, FIXTURE_PASSWORD_TEXT.chars().count() + 1);
+    assert!(after.contains('~'), "打った字が欄に届かない");
+    let json = serde_json::to_string(&r).unwrap();
+    for secret in [FIXTURE_PASSWORD_TEXT, after.as_str(), "~"] {
+        assert!(!json.contains(secret), "結果に欄の中身が出た: {json}");
+    }
+
+    // (2) フォーカスを親に戻してからキーを打つと、欄ではない要素が出る
+    f.execute(&format!(
+        r#"{{"type":"click","x":{},"y":{}}}"#,
+        away.x, away.y
+    ))
+    .expect("親の空いた所のクリック");
+    let unfocused = wait_password_query(&f, &desktop, true, |r| r.elements.is_empty());
+    assert!(
+        unfocused.elements.is_empty(),
+        "親をクリックした後 2 秒でパスワード欄のフォーカスが外れない: {unfocused:?}"
+    );
+    let r = f.execute_with(&allowed, key_f5).expect("親への key");
+    println!(
+        "FIXTURE typed_into parent={:?} elapsed_ms={}",
+        r.typed_into, r.elapsed_ms
+    );
+    assert_eq!(r.typed_into.len(), 1, "{r:?}");
+    assert_ne!(automation_id(&r), id, "{r:?}");
+
+    // (3) 撮影の許可を切ると、同じキーを送っても欄ごと無い
+    let r = f
+        .execute_with(&no_capture, key_f5)
+        .expect("撮影の許可の無い設定の key");
+    println!(
+        "FIXTURE typed_into no_capture={:?} elapsed_ms={}",
+        r.typed_into, r.elapsed_ms
+    );
+    assert_eq!(r.executed, 1, "{r:?}");
+    let json = serde_json::to_value(&r).unwrap();
+    assert!(json.get("typed_into").is_none(), "{json}");
 }
 
 /// パスワード欄の右クリック (D-149): フィクスチャ限定の実入力で、既定の設定 (password_input 偽) のまま

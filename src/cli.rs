@@ -377,6 +377,7 @@ pub enum Command {
         step: StepOpts,
     },
     /// 一手ずつ: 文字を入れる (`-` で標準入力から読む。改行は Enter)
+    #[command(after_help = TYPED_INTO_NOTE)]
     Type {
         /// 入れる文字列。`-` なら標準入力から読む (複数行や引用符を含むとき)
         text: String,
@@ -389,6 +390,7 @@ pub enum Command {
         step: StepOpts,
     },
     /// 一手ずつ: キーの組み合わせ (例 ctrl+s、enter、alt+tab)
+    #[command(after_help = TYPED_INTO_NOTE)]
     Key {
         /// 組み合わせ (例 ctrl+s、shift+left、f5)。Win を含むもの、Alt+F4 などは組み込みで拒否
         keys: String,
@@ -2481,6 +2483,10 @@ pub(crate) fn config_cmd(action: ConfigCmd, paths: &ConfigPaths) -> Outcome {
 /// `type` の文字と IME の 1 句 (D-133)。`ai-cu schema` と MCP の `type` と `run` の `type` の説明が使う
 pub(crate) const TYPE_IME_NOTE: &str = "文字は Unicode で送る。IME がオンだと受け手によっては順が乱れたり変換の窓が出たりするので、先に key の imeoff で切り、打った後に text か shot で確かめる (改行とタブはキーとして送る)";
 
+/// `type` と `key` の結果の `typed_into` の説明 (D-246)。`ai-cu schema` と `ai-cu type` / `ai-cu key` の help と、MCP の
+/// `type` と `key` の説明が使う (1 か所)
+pub(crate) const TYPED_INTO_NOTE: &str = "結果の最上位の typed_into[] に、打ち始めにフォーカスがあった要素が {action_index, element: {type, name, automation_id}} で出る (分からなければ element は null。撮影の許可が無ければ typed_into ごと無い)。意図した欄と違えば text で確かめる";
+
 /// 窓の名指しの `hwnd` の説明 (D-180)。`ai-cu schema` の focus / close / wait_for / resize と撮る対象の window が使う
 const HWND_NOTE: &str = "省略可。windows が返した hwnd (1 以上の整数。0 は 3)。process (と title) にも合う窓だけに解き、合わなければ見つからないときと同じ。同じ題名の窓が複数あるときに狙いを選ぶ";
 
@@ -2537,9 +2543,9 @@ pub fn schema() -> Value {
             "drag": { "from": point, "to": point, "button": "既定 left", "steps": "補間の回数 1..=1000 (既定 20)", "duration_ms": "全体の時間 (既定 300、最大 60000)", "keys_before_release": DRAG_KEYS_NOTE },
             "move": { "x": "整数", "y": "整数" },
             "scroll": { "clicks": "0 以外で絶対値 100 以下の整数。正で上 / 右 (1 = 1 ノッチ。1 ノッチずつ 20 ミリ秒空けて送る)", "horizontal": "真偽 (既定 false)", "x": "省略可 (y と組で、先にそこへ移動)", "y": "省略可" },
-            "type": { "text": format!("文字列 (改行は Enter、タブは Tab、その他は KEYEVENTF_UNICODE)。{TYPE_IME_NOTE}"), "interval_ms": "文字と文字の間の待ち (既定 20、最大 1000。1 文字ずつ送る。0 は受け手が文字を落としうる)" },
-            "key": { "keys": format!("組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)。{KEY_SYMBOL_NOTE}"), "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS) },
-            "key_down": { "keys": format!("押したままにするキー。{KEY_HOLD_NOTE}"), "備考": format!("押下 1 つを送り、後の待ちは無い。操作の種類 (許可の名前) は key で、deny.keys / allow.keys と組み込みの拒否はこのキーに掛かる。同時に {} キーまで。押したままの間は、{KEY_HOLD_BLOCKED_NOTE} を書けず、閉じ忘れ・重ねとともに検証で 3。押したままの間のキーの束は、key_down のときの前面のプロセスにだけ送る (違えば 7 target_changed)。止まったら後始末で離し、失敗の出力の最上位の released_keys に離したキーが入る (続けるなら残りの操作の先頭に key_down を足して送る)。強制終了と panic では離せない (D-189)", crate::script::MAX_HELD_KEYS), "例": { "type": "key_down", "keys": "enter" } },
+            "type": { "text": format!("文字列 (改行は Enter、タブは Tab、その他は KEYEVENTF_UNICODE)。{TYPE_IME_NOTE}"), "interval_ms": "文字と文字の間の待ち (既定 20、最大 1000。1 文字ずつ送る。0 は受け手が文字を落としうる)", "備考": TYPED_INTO_NOTE },
+            "key": { "keys": format!("組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)。{KEY_SYMBOL_NOTE}"), "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS), "備考": TYPED_INTO_NOTE },
+            "key_down": { "keys": format!("押したままにするキー。{KEY_HOLD_NOTE}"), "備考": format!("押下 1 つを送り、後の待ちは無い。操作の種類 (許可の名前) は key で、deny.keys / allow.keys と組み込みの拒否はこのキーに掛かる。同時に {} キーまで。押したままの間は、{KEY_HOLD_BLOCKED_NOTE} を書けず、閉じ忘れ・重ねとともに検証で 3。押したままの間のキーの束は、key_down のときの前面のプロセスにだけ送る (違えば 7 target_changed)。止まったら後始末で離し、失敗の出力の最上位の released_keys に離したキーが入る (続けるなら残りの操作の先頭に key_down を足して送る)。強制終了と panic では離せない (D-189)。{TYPED_INTO_NOTE}", crate::script::MAX_HELD_KEYS), "例": { "type": "key_down", "keys": "enter" } },
             "key_up": { "keys": format!("離すキー。{KEY_HOLD_NOTE}"), "備考": format!("key_down で押したままのキーを離す (押したままでなければ 3)。離しは許可のキーの規則に掛けない。後に {} ミリ秒待つ (D-189)", crate::plan::KEY_SETTLE_MS) },
             "wait": { "ms": format!("待つミリ秒 (最大 600000。{wait_total})") },
             "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と一緒なら region はその窓の中の撮る範囲 (画面の座標)。窓に収まらなければ終了コード 12 (reason region_outside_window))", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": format!("保存する画像の縮尺 (0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数。既定 1)。2 以上は最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)"), "max_edge": format!("長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る。拡大 (scale が 2 以上) は、長辺が max_edge (無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない"), "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下。{wait_total})。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
@@ -4048,7 +4054,7 @@ mod tests {
             (ENV_DEV_FLOOR, &floor_file(&dir, ENABLED)),
         ]);
         // NoDevices は呼ばれたら panic する。キーの操作 (type と key) でも装置に触れない
-        // (パスワード欄の判定 `focused_is_password` は実行器の中だけで読む。D-090)
+        // (パスワード欄の判定 `focused_element` は実行器の中だけで読む。D-090)
         let script = r#"{"version":1,"actions":[{"type":"click","x":10,"y":10},{"type":"type","text":"a"},{"type":"key","keys":"enter"}]}"#;
         let o = go(
             &["run", "--dry-run", "-"],
@@ -8234,6 +8240,44 @@ mod tests {
         let gap = report["unresponsive"][0].as_object().unwrap();
         for key in report.as_object().unwrap().keys().chain(gap.keys()) {
             assert!(words.contains(&key.as_str()), "{key}: {shape}");
+        }
+    }
+
+    /// `type` と `key` の help に、結果の `typed_into` の説明が出る (D-246)
+    #[test]
+    fn type_and_key_help_mention_typed_into() {
+        let mut cmd = Cli::command();
+        for sub in ["type", "key"] {
+            let help = cmd
+                .find_subcommand_mut(sub)
+                .unwrap()
+                .render_help()
+                .to_string();
+            assert!(help.contains("typed_into"), "{sub}: {help}");
+        }
+    }
+
+    /// `schema` の type、key、key_down の備考に書いた `typed_into` の形は、実際の結果のキーを落とさない (D-246)。
+    /// 後ろの文にも同じ語が出るので、波かっこの中だけを切り出して語の単位で比べる
+    #[test]
+    fn schema_typed_into_shape_matches_result_keys() {
+        let typed = serde_json::to_value(crate::run::TypedInto {
+            action_index: 0,
+            element: Some(crate::elements::FocusedElement::new("edit".into(), "", "")),
+        })
+        .unwrap();
+        let element = typed["element"].as_object().unwrap();
+        let s = schema();
+        for action in ["type", "key", "key_down"] {
+            let note = s["actions"][action]["備考"].as_str().unwrap();
+            assert!(note.contains("typed_into[]"), "{action}: {note}");
+            let shape = &note[note.find('{').unwrap()..=note.rfind('}').unwrap()];
+            let words: Vec<&str> = shape
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .collect();
+            for key in typed.as_object().unwrap().keys().chain(element.keys()) {
+                assert!(words.contains(&key.as_str()), "{action} {key}: {shape}");
+            }
         }
     }
 

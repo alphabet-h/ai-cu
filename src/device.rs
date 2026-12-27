@@ -474,10 +474,13 @@ pub trait Desktop {
         max_depth: usize,
         max_nodes: usize,
     ) -> Result<crate::elements::UiTree, BackendError>;
-    /// システム全体のキーボードフォーカスの要素が、パスワードの要素 (UIA の IsPassword) か。`Ok(None)` は
-    /// 読めなかった (フォーカスの要素が無い、IsPassword が読めない)。入力の判定の一部で、画面の情報は返さない
-    /// (D-090)。読み取りだけ
-    fn focused_is_password(&self) -> Result<Option<bool>, BackendError>;
+    /// システム全体のキーボードフォーカスの要素を 1 回読み、パスワードの要素 (UIA の IsPassword) かと、`describe` が
+    /// 真なら種類・名前・automation_id も返す (D-090、D-246)。`password` の None は読めなかった (フォーカスの要素が無い、
+    /// IsPassword が読めない)。`describe` が偽なら `element` は必ず None。種類などを読めなくても Err にせず `element` を
+    /// None にするだけで、`password` の結論を変えない。名前は画面の情報なので、`describe` を真にする呼び手が撮影の
+    /// 許可を確かめる (`password` だけなら入力の判定の一部で、画面の情報を返さない)。読み取りだけ
+    fn focused_element(&self, describe: bool)
+    -> Result<crate::elements::FocusedRead, BackendError>;
     /// 点 `p` (物理ピクセルの画面座標) の下の UIA の要素がパスワードの要素か。`Ok(None)` は読めなかった。
     /// 入力の判定の一部で画面の情報は返さない (D-149)。読み取りだけ
     fn point_is_password(&self, p: Point) -> Result<Option<bool>, BackendError>;
