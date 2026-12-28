@@ -285,6 +285,14 @@ fn plan_end_session(hwnd: usize, plan: Option<EndSessionPlan>) {
     }
 }
 
+/// 窓が壊れたときに、プロセスごと終わる計画だけを外す (ハンドルが再利用されても、別の窓がプロセスを終わらせない。
+/// 受けた記録は残す。D-252)
+fn disarm_end_session(hwnd: usize) {
+    for e in end_session_entries().iter_mut().filter(|e| e.hwnd == hwnd) {
+        e.plan.exit = None;
+    }
+}
+
 /// `hwnd` が受けたサインアウトの知らせを記録し、計画を返す。計画の無い窓なら、記録せずに `None`。
 /// 眠る間も終わる間も lock を持たないように、計画を写して返す
 fn receive_end_session(hwnd: HWND, msg: u32, wparam: WPARAM) -> Option<EndSessionPlan> {
@@ -542,6 +550,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|(h, _)| *h != hwnd as usize);
+            disarm_end_session(hwnd as usize);
             // SAFETY: このスレッドのメッセージループに WM_QUIT を置くだけ。
             unsafe { PostQuitMessage(0) };
             return 0;
@@ -1707,6 +1716,16 @@ mod tests {
         }
         let other = |msg| receive_end_session(OTHER as HWND, msg, 0).is_none();
         assert!(other(WM_QUERYENDSESSION) && other(WM_ENDSESSION));
+        // 窓が壊れたら、終わる計画だけが外れる。外れていなければ、次の「終わる」でこのプロセスごと落ちる。
+        // WM_DESTROY の処理は呼んだスレッドに WM_QUIT を置くので、別のスレッドで呼ぶ
+        std::thread::spawn(|| {
+            // SAFETY: WM_DESTROY の処理は一覧から番号を外し、このスレッドに WM_QUIT を置くだけで、番号を Win32 に
+            //         渡さず、ポインタも読まない。
+            unsafe { wndproc(PLANNED as HWND, WM_DESTROY, 0, 0) }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(send(WM_ENDSESSION, 1), 0);
         plan_end_session(PLANNED, None);
         assert!(receive_end_session(PLANNED as HWND, WM_ENDSESSION, 1).is_none());
     }
