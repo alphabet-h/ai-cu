@@ -21,8 +21,10 @@
 //! - OS のダイアログのテストだけは、自プロセスの MessageBox の箱を対象にする。入力は送らず、`close` を箱だけに限った
 //!   装置で実行する (D-232)
 //! - 別のプロセスの窓を対象にするのは、テストが自分で起こした子 (`fixture_child_window_process`) の窓だけ。入力は送らず、
-//!   その窓だけに限った装置で `WM_CLOSE` を置くだけ (D-249)。子は製品の入力の錠を取らずに窓を出す (親が、子を起こす前に
-//!   取って持っている。子が取りに行っても取れず、60 秒で諦めて失敗になる)
+//!   その窓だけに限った装置で、`WM_CLOSE` を置く (D-249) か、サインアウトの知らせを送る (D-252) だけ。子は製品の入力の錠を
+//!   取らずに窓を出す (親が、子を起こす前に取って持っている。子が取りに行っても取れず、60 秒で諦めて失敗になる)
+//! - サインアウトの知らせは、名指しした窓のプロセスの最上位の窓すべてに届く。送るのは自分で起こした子の窓だけで、テストの
+//!   プロセス自身にも、ほかのアプリにも送らない (D-252)
 
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -41,6 +43,7 @@ use ai_cu::elements::{
     ElementQuery, Elements, ReadError, TREE_DEPTH_DEFAULT, TREE_LIMIT_DEFAULT, TREE_MAX_NODES,
     TreeYield, UiElement, UiTree, first_text, normalize_newlines, render_tree,
 };
+use ai_cu::end_session::{EndResult, Told};
 use ai_cu::error::{AppError, ErrorKind, reason};
 use ai_cu::estop::StopSet;
 use ai_cu::foreground_log::{ForegroundLog, WatchState};
@@ -48,16 +51,16 @@ use ai_cu::geometry::{Point, Rect};
 use ai_cu::hint::{Hint, LEAD_USER_ACTIVE_HINT, Surface, hint};
 use ai_cu::image::{PngFileWriter, decode_png, frame_diff, hex_color, thumb};
 use ai_cu::policy::Policy;
-use ai_cu::run::{self, CloseInfo, ExecOptions, Executor, RunReport, WatchReport};
+use ai_cu::run::{self, CloseInfo, EndSessionInfo, ExecOptions, Executor, RunReport, WatchReport};
 use ai_cu::runner::{DeviceFactory, RealDevices};
 use ai_cu::script::{Button, InputTarget, Script, WatchResponding};
 use ai_cu::win32::fixture_dialog::{DialogButtons, FixtureDialog};
 use ai_cu::win32::fixture_window::{
-    FIXTURE_BUTTON_ID, FIXTURE_BUTTON_TEXT, FIXTURE_CAPTION_HEIGHT, FIXTURE_CLIP_BOX_ID,
-    FIXTURE_CLIP_HIDDEN_ID, FIXTURE_CLIP_HIDDEN_TEXT, FIXTURE_CLIP_VISIBLE_ID,
+    EndSessionPlan, FIXTURE_BUTTON_ID, FIXTURE_BUTTON_TEXT, FIXTURE_CAPTION_HEIGHT,
+    FIXTURE_CLIP_BOX_ID, FIXTURE_CLIP_HIDDEN_ID, FIXTURE_CLIP_HIDDEN_TEXT, FIXTURE_CLIP_VISIBLE_ID,
     FIXTURE_CLIP_VISIBLE_TEXT, FIXTURE_EDIT_ID, FIXTURE_EDIT_TEXT, FIXTURE_GCS_COMPSTR,
-    FIXTURE_GCS_RESULTSTR, FIXTURE_PASSWORD_ID, FIXTURE_PASSWORD_TEXT, FIXTURE_RGB, FixtureEvent,
-    FixtureRegion, FixtureWindow, clip_cursor_for_test,
+    FIXTURE_GCS_RESULTSTR, FIXTURE_PASSWORD_ID, FIXTURE_PASSWORD_TEXT, FIXTURE_RGB,
+    FIXTURE_WM_ENDSESSION, FixtureEvent, FixtureRegion, FixtureWindow, clip_cursor_for_test,
 };
 use ai_cu::win32::foreground_hook::{self, WatchOptions};
 use ai_cu::win32::input_mutex::{INPUT_LOCK_NAME, InputMutex};
@@ -2384,18 +2387,25 @@ fn close_dialog(name: &str, buttons: DialogButtons) -> (FixtureDialog, CloseInfo
     (dialog, closed)
 }
 
-/// 題名が `ai-cu fixture {name} …` の窓 `hwnd` を、その窓だけに限った装置で `close` する (`Fixture` を通さずに開いた窓用。
-/// OS のダイアログの箱 (D-232) と、子のプロセスの窓 (D-249) が使う)
+/// 題名が `ai-cu fixture {name} …` の窓 `hwnd` を、その窓だけに限った装置で `close` する
 fn close_in_scope(name: &str, hwnd: usize) -> Result<RunReport, AppError> {
+    let exe_name = test_exe_name();
+    execute_on_window(
+        name,
+        hwnd,
+        &format!(r#"{{"type":"close","process":"{exe_name}","title":"fixture {name}"}}"#),
+    )
+}
+
+/// 操作 1 つ `action` を、窓 `hwnd` だけに限った装置で実行する (`Fixture` を通さずに開いた窓用。OS のダイアログの箱
+/// (D-232) と、子のプロセスの窓 (D-249、D-252) が使う)
+fn execute_on_window(name: &str, hwnd: usize, action: &str) -> Result<RunReport, AppError> {
     let rect = window::describe(hwnd)
         .and_then(|w| w.rect)
-        .expect("閉じる窓の矩形");
+        .expect("対象の窓の矩形");
     println!("fixture {name}: hwnd={hwnd:#x} rect={rect}");
-    let exe_name = test_exe_name();
-    let script = Script::from_json(&format!(
-        r#"{{"version":1,"actions":[{{"type":"close","process":"{exe_name}","title":"fixture {name}"}}]}}"#
-    ))
-    .expect("操作列");
+    let script =
+        Script::from_json(&format!(r#"{{"version":1,"actions":[{action}]}}"#)).expect("操作列");
     execute_in_scope(
         FixtureScope { hwnd, rect },
         &fixture_policy(rect, |_| {}),
@@ -2413,37 +2423,54 @@ fn only_closed(r: Result<RunReport, AppError>, hwnd: usize) -> CloseInfo {
     closed
 }
 
-// ---- 別のプロセスの窓の close (D-249) ----
+// ---- 別のプロセスの窓の close (D-249) と end_session (D-252) ----
 //
-// フィクスチャの窓はテストのプロセス自身のものなので、終わったときの値を見られない。テストの実行ファイルが自分を
-// もう 1 つ起こし (`ChildWindow`)、子 (`fixture_child_window_process`) が窓を 1 枚出す。
+// フィクスチャの窓はテストのプロセス自身のものなので、終わったときの値を見られず、サインアウトの知らせも送れない。
+// テストの実行ファイルが自分をもう 1 つ起こし (`ChildWindow`)、子 (`fixture_child_window_process`) が窓を出す。
 
-/// 子への指示を渡す環境変数。中身は `題名|終了コード|窓が消えてから眠るミリ秒` (`parse_child_spec`)
+/// 子への指示を渡す環境変数。中身は `題名|終了コード|終わる前に眠るミリ秒` (`parse_child_spec`)
 const FIXTURE_CHILD_ENV: &str = "AI_CU_FIXTURE_CHILD";
-/// 子が窓のハンドルを親に知らせる印 (後に 10 進。`child_hwnd_in`)
+/// サインアウトの問い合わせへの返事を子に渡す環境変数 (`agree` か `refuse`。D-252)。あれば、子は隠れた窓をもう 1 枚開き、
+/// その窓だけがこの返事をする
+const FIXTURE_CHILD_SESSION_ENV: &str = "AI_CU_FIXTURE_CHILD_SESSION";
+/// 子が窓のハンドルを親に知らせる印 (後に 10 進。`child_number_in`)
 const CHILD_HWND_MARK: &str = "CHILD_HWND=";
+/// 子が、隠れた窓の受けた `WM_ENDSESSION` の wParam を親に知らせる印 (後に 10 進。最初の 1 通だけ。D-252)
+const CHILD_END_SESSION_MARK: &str = "CHILD_END_SESSION=";
 /// 子の見張り。過ぎたら終了コード `CHILD_LIMIT_EXIT` で終わる (親が先に落ちても、最前面の窓を残さない)
 const CHILD_LIMIT: Duration = Duration::from_secs(20);
 const CHILD_LIMIT_EXIT: i32 = 99;
-/// 親が子の知らせを待つ上限
+/// 親が子の窓のハンドルの知らせを待つ上限
 const CHILD_READY_LIMIT: Duration = Duration::from_secs(10);
+/// 親が、実行の後に、隠れた窓の受けた `WM_ENDSESSION` の知らせを待つ上限 (D-252)
+const CHILD_END_SESSION_LIMIT: Duration = Duration::from_secs(2);
 
-/// `FIXTURE_CHILD_ENV` の中身を (題名, 終了コード, 窓が消えてから眠るミリ秒) に読む
+/// `FIXTURE_CHILD_ENV` の中身を (題名, 終了コード, 終わる前に眠るミリ秒) に読む
 fn parse_child_spec(spec: &str) -> Option<(&str, u32, u64)> {
     let [title, exit_code, linger_ms]: [&str; 3] =
         spec.split('|').collect::<Vec<_>>().try_into().ok()?;
     Some((title, exit_code.parse().ok()?, linger_ms.parse().ok()?))
 }
 
-/// 子の標準出力の 1 行から窓のハンドルを読む。libtest が同じ行の頭に `test <名前> ... ` を書くので、行の途中も探す
-fn child_hwnd_in(line: &str) -> Option<usize> {
-    let (_, hwnd) = line.split_once(CHILD_HWND_MARK)?;
-    hwnd.trim_end().parse().ok()
+/// `FIXTURE_CHILD_SESSION_ENV` の中身を、問い合わせに同意するかに読む (D-252)
+fn parse_child_session(answer: &str) -> Option<bool> {
+    match answer {
+        "agree" => Some(true),
+        "refuse" => Some(false),
+        _ => None,
+    }
 }
 
-/// 子への指示と、子の知らせの行の読み (D-249)。窓もプロセスも作らないので、既定の `cargo test` で走る
+/// 子の標準出力の 1 行から、印 `mark` の後の数を読む。libtest が同じ行の頭に `test <名前> ... ` を書くので、行の途中も探す
+fn child_number_in(mark: &str, line: &str) -> Option<usize> {
+    let (_, number) = line.split_once(mark)?;
+    number.trim_end().parse().ok()
+}
+
+/// 子への指示と、子の知らせの行の読み (D-249、D-252)。窓もプロセスも作らないので、既定の `cargo test` で走る
 #[test]
-fn child_spec_and_hwnd_line_are_read() {
+fn child_spec_and_lines_are_read() {
+    let child_hwnd_in = |line| child_number_in(CHILD_HWND_MARK, line);
     assert_eq!(
         parse_child_spec("ai-cu fixture x 12|3221225477|300"),
         Some(("ai-cu fixture x 12", 3_221_225_477, 300))
@@ -2458,11 +2485,20 @@ fn child_spec_and_hwnd_line_are_read() {
     assert_eq!(child_hwnd_in("CHILD_HWND=1234"), Some(1234));
     assert_eq!(child_hwnd_in("running 1 test"), None);
     assert_eq!(child_hwnd_in("CHILD_HWND="), None);
+    assert_eq!(
+        child_number_in(CHILD_END_SESSION_MARK, "CHILD_END_SESSION=0\r"),
+        Some(0)
+    );
+    assert_eq!(child_hwnd_in("CHILD_END_SESSION=1"), None);
+    assert_eq!(parse_child_session("agree"), Some(true));
+    assert_eq!(parse_child_session("refuse"), Some(false));
+    assert_eq!(parse_child_session(""), None);
 }
 
 /// 子のプロセスの入口 (D-249)。`ChildWindow` が `FIXTURE_CHILD_ENV` を付けて起こしたときだけ、窓を 1 枚出して
 /// ハンドルを知らせ、窓が閉じられたら指示の終了コードで終わる。無ければ何もせずに通る (`--ignored` でテストとしても
-/// 呼ばれる)。入力は送らない。製品の入力の錠 (D-244) は取らず、錠を取る `Watchdog` も使わない (親が持っている)
+/// 呼ばれる)。`FIXTURE_CHILD_SESSION_ENV` もあれば、サインアウトの知らせに答える隠れた窓をもう 1 枚開く (D-252)。
+/// 入力は送らない。製品の入力の錠 (D-244) は取らず、錠を取る `Watchdog` も使わない (親が持っている)
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_child_window_process() {
@@ -2480,13 +2516,40 @@ fn fixture_child_window_process() {
     dpi::ensure_per_monitor_v2().expect("Per-Monitor V2 を宣言できない");
     let primary = screen::primary_screen().expect("主モニタ");
     let rect = Rect::new(primary.w as i32 / 4, primary.h as i32 / 4, 640, 400);
+    let linger = Duration::from_millis(linger_ms);
     let win = FixtureWindow::open(rect, title).expect("子の窓を開けない");
+    let hidden = std::env::var(FIXTURE_CHILD_SESSION_ENV).ok().map(|answer| {
+        let agree = parse_child_session(&answer).expect("返事は agree か refuse");
+        let hidden =
+            FixtureWindow::open(rect, &format!("{title} hidden")).expect("子の 2 枚目を開けない");
+        hidden.hide();
+        assert!(!hidden.is_visible(), "子の 2 枚目が隠れない");
+        hidden.set_end_session(Some(EndSessionPlan {
+            agree,
+            exit: Some((linger, exit_code)),
+        }));
+        hidden
+    });
+    // 親はこの行を読むとすぐ送り始めるので、隠れた窓の支度を終えてから出す
     println!("{CHILD_HWND_MARK}{}", win.hwnd());
+    let mut reported = false;
     while window::presence_of(win.hwnd(), std::process::id()) != WindowPresence::Destroyed {
+        if !reported && let Some(wparam) = hidden.as_ref().and_then(first_end_session) {
+            println!("{CHILD_END_SESSION_MARK}{wparam}");
+            reported = true;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_millis(linger_ms));
+    std::thread::sleep(linger);
     std::process::exit(exit_code as i32);
+}
+
+/// 窓が最初に受けた `WM_ENDSESSION` の wParam (0 は「終わらない」。D-252)
+fn first_end_session(w: &FixtureWindow) -> Option<usize> {
+    w.end_session_seen()
+        .into_iter()
+        .find(|(msg, _)| *msg == FIXTURE_WM_ENDSESSION)
+        .map(|(_, wparam)| wparam)
 }
 
 /// 自分で起こした子 (`fixture_child_window_process`) と、その窓 (D-249)。起こす前に製品の入力の錠を取っておくこと
@@ -2494,10 +2557,14 @@ fn fixture_child_window_process() {
 struct ChildWindow {
     child: Child,
     hwnd: usize,
+    /// 子の標準出力の行
+    lines: mpsc::Receiver<String>,
 }
 
 impl ChildWindow {
-    fn open(title: &str, exit_code: u32, linger_ms: u64) -> ChildWindow {
+    /// `session` は、サインアウトの問い合わせに隠れた窓が返す返事 (`FIXTURE_CHILD_SESSION_ENV`。D-252)。None なら隠れた
+    /// 窓を開かない
+    fn open(title: &str, exit_code: u32, linger_ms: u64, session: Option<&str>) -> ChildWindow {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
@@ -2510,32 +2577,47 @@ impl ChildWindow {
                 FIXTURE_CHILD_ENV,
                 format!("{title}|{exit_code}|{linger_ms}"),
             )
+            .envs(session.map(|answer| (FIXTURE_CHILD_SESSION_ENV, answer)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .expect("子を起こせない");
         let stdout = child.stdout.take().expect("子の標準出力");
+        let (tx, lines) = mpsc::channel::<String>();
         // 知らせが届かずに落ちても drop が子を片付けるよう、待つ前に組む
-        let mut opened = ChildWindow { child, hwnd: 0 };
-        let (tx, rx) = mpsc::channel::<String>();
+        let mut opened = ChildWindow {
+            child,
+            hwnd: 0,
+            lines,
+        };
         // 知らせの後も終わりまで読む (読み手を閉じると、子の書き込みが失敗する)
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let _ = tx.send(line);
             }
         });
+        opened.hwnd = opened
+            .wait_number(CHILD_HWND_MARK, CHILD_READY_LIMIT)
+            .expect("子の窓のハンドル");
+        opened
+    }
+
+    /// 子の標準出力に印 `mark` と数の行が出るのを `limit` まで待つ。出なければ、読んだ行を添えた文を返す
+    fn wait_number(&self, mark: &str, limit: Duration) -> Result<usize, String> {
         let start = Instant::now();
         let mut seen = Vec::new();
         loop {
-            match rx.recv_timeout(CHILD_READY_LIMIT.saturating_sub(start.elapsed())) {
+            match self
+                .lines
+                .recv_timeout(limit.saturating_sub(start.elapsed()))
+            {
                 Ok(line) => {
-                    if let Some(hwnd) = child_hwnd_in(&line) {
-                        opened.hwnd = hwnd;
-                        return opened;
+                    if let Some(number) = child_number_in(mark, &line) {
+                        return Ok(number);
                     }
                     seen.push(line);
                 }
-                Err(e) => panic!("子の窓のハンドルが届かない ({e})。子の標準出力: {seen:?}"),
+                Err(e) => return Err(format!("{mark} が届かない ({e})。子の標準出力: {seen:?}")),
             }
         }
     }
@@ -2584,7 +2666,7 @@ fn fixture_real_close_reports_exit_code_of_child_process() {
 fn close_child(exit_code: u32, linger_ms: u64) -> (CloseInfo, u128) {
     let name = format!("close-exit-{exit_code}");
     let title = format!("ai-cu fixture {name} {}", std::process::id());
-    let child = ChildWindow::open(&title, exit_code, linger_ms);
+    let child = ChildWindow::open(&title, exit_code, linger_ms, None);
     let start = Instant::now();
     let r = close_in_scope(&name, child.hwnd);
     let elapsed_ms = start.elapsed().as_millis();
@@ -2598,6 +2680,77 @@ fn close_child(exit_code: u32, linger_ms: u64) -> (CloseInfo, u128) {
     let closed = only_closed(r, child.hwnd);
     assert!(closed.gone && !closed.hidden, "子の窓は壊れる: {closed:?}");
     (closed, elapsed_ms)
+}
+
+/// 子の見える窓を名指して `end_session` を送ると、同じ子の隠れた窓にも届き、返事と、プロセスの終わりが返る (D-252)。
+/// 知らせの処理の中で 300 ms かけて 7 で終わる子、同じ指示で起こし直して取り消し (`cancel`) を送る子、隠れた窓が拒む子の
+/// 3 つを順に起こす。見える窓は既定の処理のまま (同意して、終わらない)。送るのは自分で起こした子の窓だけで、入力は
+/// 送らないので `Watchdog::arm` は呼ばない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_end_session_reaches_hidden_window_and_reports_exit() {
+    let _watchdog = Watchdog::start("end-session");
+    dpi::ensure_per_monitor_v2().expect("Per-Monitor V2 を宣言できない");
+    // 子の窓より先に置き、テストの終わりまで持つ (D-094)
+    let _frame = start_frame(Frame::Show);
+
+    let (info, _) = end_session_child("agree", false);
+    assert_eq!(info.agreed, Some(true), "{info:?}");
+    assert_eq!(info.told, Some(Told::Ending), "{info:?}");
+    assert!(info.windows.len() >= 2, "隠れた窓にも送る: {info:?}");
+    // `end_ms` の無い `gone` は、送る前に無くなっていた別の窓
+    assert!(
+        info.windows
+            .iter()
+            .any(|w| w.end == Some(EndResult::Gone) && w.end_ms >= Some(CHILD_EXIT_DELAY_MS)),
+        "知らせの処理の中で終わった窓: {info:?}"
+    );
+    assert_eq!(info.exited, Some(true), "{info:?}");
+    assert_eq!(info.exit_code, Some(CHILD_EXIT_CODE), "{info:?}");
+    assert!(info.exit_ms >= Some(CHILD_EXIT_DELAY_MS), "{info:?}");
+
+    let (info, child_end) = end_session_child("agree", true);
+    assert_eq!(info.told, Some(Told::Cancelled), "{info:?}");
+    assert_eq!(info.exited, Some(false), "{info:?}");
+    assert_eq!(child_end, Ok(0), "隠れた窓に「終わらない」が届く");
+
+    let (info, child_end) = end_session_child("refuse", false);
+    assert_eq!(info.agreed, Some(false), "{info:?}");
+    assert_eq!(info.told, Some(Told::Cancelled), "{info:?}");
+    assert_eq!(info.exited, Some(false), "{info:?}");
+    assert_eq!(child_end, Ok(0), "拒んだ窓に「終わらない」が届く");
+}
+
+/// 「終わる」の知らせを受けた子が、その処理の中で眠る長さと、終わるときの終了コード (D-252)
+const CHILD_EXIT_DELAY_MS: u64 = 300;
+const CHILD_EXIT_CODE: u32 = 7;
+
+/// 隠れた窓が問い合わせに `session` (`agree` か `refuse`) と答える子を起こし、見える窓を名指して `end_session` を 1 回
+/// 送る。返すのは `end_session[0]` と、隠れた窓が受けた `WM_ENDSESSION` の wParam (D-252)
+fn end_session_child(session: &str, cancel: bool) -> (EndSessionInfo, Result<usize, String>) {
+    let name = format!("end-session-{session}");
+    let title = format!("ai-cu fixture {name} {}", std::process::id());
+    let child = ChildWindow::open(&title, CHILD_EXIT_CODE, CHILD_EXIT_DELAY_MS, Some(session));
+    let (exe_name, hwnd) = (test_exe_name(), child.hwnd);
+    let start = Instant::now();
+    let r = execute_on_window(
+        &name,
+        hwnd,
+        &format!(
+            r#"{{"type":"end_session","process":"{exe_name}","hwnd":{hwnd},"cancel":{cancel}}}"#
+        ),
+    );
+    let elapsed_ms = start.elapsed().as_millis();
+    let child_end = child.wait_number(CHILD_END_SESSION_MARK, CHILD_END_SESSION_LIMIT);
+    // 失敗の回も値が残るように、断言の前に出す
+    println!(
+        "FIXTURE end_session session={session} cancel={cancel} elapsed_ms={elapsed_ms} child_end={child_end:?} result={:?}",
+        r.as_ref().ok().and_then(|r| r.end_session.first())
+    );
+    let mut r = r.expect("end_session");
+    assert_eq!(r.executed, 1);
+    assert_eq!(r.end_session.len(), 1, "{:?}", r.end_session);
+    (r.end_session.remove(0), child_end)
 }
 
 /// 自プロセスのテストの実行ファイルの名前 (`close` と `resize` などの `process` に渡す。D-150)

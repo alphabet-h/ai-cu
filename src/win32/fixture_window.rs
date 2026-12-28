@@ -18,6 +18,9 @@
 //! スレッドを `dur` だけ眠らせ、後に続く入力を入力の列に残す (打った直後の close が配られていない打鍵を追い越さないかの
 //! 実機テスト用。D-174)。
 //!
+//! `set_end_session(Some(plan))` にしたフィクスチャは、サインアウトの知らせに計画どおりに答えて記録する。知らせの処理の
+//! 中でプロセスごと終わる計画もある (`end_session` の実機テスト用。D-252)。
+//!
 //! `stall` は窓のスレッドを一時的に眠らせ、メッセージを汲まない自プロセスの窓を作る (D-105)。
 //! 別のスレッドから眠らせるときは `staller` の値 (`FixtureStaller`) を渡す (D-108)。
 //!
@@ -64,13 +67,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsHungAppWindow, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
     RegisterClassExW, SC_KEYMENU, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SendMessageTimeoutW,
     SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, ShowWindowAsync,
-    TranslateMessage, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_GETTEXT, WM_GETTEXTLENGTH, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    TranslateMessage, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_VISIBLE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETTEXT, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 
 use crate::geometry::{Point, Rect};
@@ -104,6 +107,8 @@ pub const FIXTURE_CAPTION_HEIGHT: i32 = 40;
 pub const FIXTURE_GCS_COMPSTR: u32 = GCS_COMPSTR;
 /// `FixtureEvent::ImeComposition` の `flags` の、確定した文字列がある印 (`GCS_RESULTSTR`。D-133)
 pub const FIXTURE_GCS_RESULTSTR: u32 = GCS_RESULTSTR;
+/// `FixtureWindow::end_session_seen` の、終わるか終わらないかの知らせの番号 (`WM_ENDSESSION`。D-252)
+pub const FIXTURE_WM_ENDSESSION: u32 = WM_ENDSESSION;
 /// 切られた子つきのフィクスチャ (`open_with_clipped`) の入れ物 (専用のクラスの子の窓) の位置と大きさ。
 /// 親のクライアント座標 (D-176)
 pub const FIXTURE_CLIP_BOX_RECT: Rect = Rect::new(10, 10, 300, 100);
@@ -238,6 +243,55 @@ fn count_keydown_sleep(hwnd: HWND) {
     } else {
         v.push((hwnd as usize, 1));
     }
+}
+
+/// サインアウトの知らせへの答え方 (`FixtureWindow::set_end_session`。D-252)
+#[derive(Debug, Clone, Copy)]
+pub struct EndSessionPlan {
+    /// 問い合わせ (`WM_QUERYENDSESSION`) に同意するか
+    pub agree: bool,
+    /// あれば、「終わる」の知らせ (`WM_ENDSESSION`、wParam 1) の処理の中で、この長さだけ眠ってから、この終了コードで
+    /// プロセスごと終わる。テストのプロセス自身の窓には付けない (テストごと終わる)
+    pub exit: Option<(Duration, u32)>,
+}
+
+/// サインアウトの知らせに計画で答えるフィクスチャと、受けた記録 (`set_end_session`、`end_session_seen`。D-252)
+struct EndSessionEntry {
+    hwnd: usize,
+    plan: EndSessionPlan,
+    /// (メッセージの番号, wParam)。受けた順
+    seen: Vec<(u32, usize)>,
+}
+
+static END_SESSION: Mutex<Vec<EndSessionEntry>> = Mutex::new(Vec::new());
+
+/// `END_SESSION` を取る。毒されていても中身を使う (`stalled` と同じ。窓の手続きの中で panic させない)
+fn end_session_entries() -> MutexGuard<'static, Vec<EndSessionEntry>> {
+    END_SESSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `hwnd` の計画を付け替える (`None` なら外す)。前の計画の記録は消える
+fn plan_end_session(hwnd: usize, plan: Option<EndSessionPlan>) {
+    let mut v = end_session_entries();
+    v.retain(|e| e.hwnd != hwnd);
+    if let Some(plan) = plan {
+        v.push(EndSessionEntry {
+            hwnd,
+            plan,
+            seen: Vec::new(),
+        });
+    }
+}
+
+/// `hwnd` が受けたサインアウトの知らせを記録し、計画を返す。計画の無い窓なら、記録せずに `None`。
+/// 眠る間も終わる間も lock を持たないように、計画を写して返す
+fn receive_end_session(hwnd: HWND, msg: u32, wparam: WPARAM) -> Option<EndSessionPlan> {
+    let mut v = end_session_entries();
+    let entry = v.iter_mut().find(|e| e.hwnd == hwnd as usize)?;
+    entry.seen.push((msg, wparam));
+    Some(entry.plan)
 }
 
 /// フィクスチャの窓のスレッドを `wparam` ミリ秒だけ眠らせる自前のメッセージ (`stall`。D-105 の実機テスト用)。
@@ -456,6 +510,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // SAFETY: 対応する BeginPaint に渡したのと同じ PAINTSTRUCT を渡す。
             unsafe { EndPaint(hwnd, &ps) };
             return 0;
+        }
+        // 計画を付けたフィクスチャだけが自分で答える。無ければ下の既定の処理に進む (問い合わせに同意し、終わらない。D-252)
+        WM_QUERYENDSESSION | WM_ENDSESSION => {
+            if let Some(plan) = receive_end_session(hwnd, msg, wparam) {
+                if msg == WM_QUERYENDSESSION {
+                    return LRESULT::from(plan.agree);
+                }
+                if wparam != 0
+                    && let Some((delay, code)) = plan.exit
+                {
+                    std::thread::sleep(delay);
+                    // 知らせの処理の中で保存して終わるアプリを模す。戻らずに終わるので、送った側には返りが無い。巻き戻しは
+                    // 起きず、この時点で一覧の lock は持っていない
+                    std::process::exit(code as i32);
+                }
+                return 0;
+            }
         }
         WM_CLOSE if hides_on_close(hwnd) => {
             // トレイに入るアプリを模す: 壊さず隠すだけ (D-096)。一覧に無ければ下の既定の処理 (DestroyWindow) に進む
@@ -1291,6 +1362,22 @@ impl FixtureWindow {
             .map_or(0, |(_, n)| *n)
     }
 
+    /// サインアウトの知らせ (`WM_QUERYENDSESSION`、`WM_ENDSESSION`) に `plan` で答えさせ、受けた分を記録する
+    /// (`end_session` の実機テスト用。D-252)。`None` なら既定の処理 (同意して、終わらない) に戻す。呼ぶたびに記録を消す。
+    /// Drop は自分で外してから閉じる。入力は送らない。
+    pub fn set_end_session(&self, plan: Option<EndSessionPlan>) {
+        plan_end_session(self.hwnd, plan);
+    }
+
+    /// `set_end_session` の後に受けたサインアウトの知らせの (メッセージの番号, wParam)。受けた順。計画が無ければ空 (D-252)
+    pub fn end_session_seen(&self) -> Vec<(u32, usize)> {
+        end_session_entries()
+            .iter()
+            .find(|e| e.hwnd == self.hwnd)
+            .map(|e| e.seen.clone())
+            .unwrap_or_default()
+    }
+
     /// フィクスチャに表示のアフィニティ (`WDA_NONE`、`WDA_EXCLUDEFROMCAPTURE` など) を付ける (D-077 の実機テスト用)。
     /// 戻り値は OS が受け付けたか。付けるのは自分のプロセスの窓だけで、入力は送らない。
     pub fn set_display_affinity(&self, affinity: u32) -> bool {
@@ -1531,6 +1618,8 @@ impl Drop for FixtureWindow {
         self.set_hide_on_close(false);
         // 押下の眠りも外す (閉じた後のハンドルが再利用されても、別の窓を眠らせないように。D-174)
         self.set_keydown_delay(None);
+        // サインアウトの計画も、閉じる前に外す (同じ理由。残すと、使い回された窓がプロセスごと終わらせうる。D-252)
+        self.set_end_session(None);
         // SAFETY: このフィクスチャのウィンドウに WM_CLOSE を送るだけ (既に無ければ失敗するだけ)。
         unsafe { PostMessageW(self.handle(), WM_CLOSE, 0, 0) };
         if let Some(t) = self.thread.take() {
@@ -1586,6 +1675,40 @@ mod tests {
         assert!(!may_post(true, 0, me));
         // pid 0 は読めない印なので、0 同士でも置かない
         assert!(!may_post(true, 0, 0));
+    }
+
+    /// サインアウトの知らせには、計画を付けた窓だけが計画どおりに答え、受けた順に記録する。「終わらない」(wParam 0) では、
+    /// 終わる計画があっても終わらない (終わると、このテストのプロセスごと落ちる)。D-252
+    #[test]
+    fn end_session_plan_answers_and_records_per_window() {
+        // 窓は作らない。下の番号は、窓の手続きと一覧の照合にだけ使う
+        const PLANNED: usize = 0xDEAD_0001;
+        const OTHER: usize = 0xDEAD_0002;
+        // SAFETY: 計画のある番号へのサインアウトの知らせでは、窓の手続きは一覧を引いて値を返すだけで、番号を Win32 に
+        //         渡さず、ポインタも読まない。
+        let send = |msg, wparam| unsafe { wndproc(PLANNED as HWND, msg, wparam, 0) };
+        for agree in [true, false] {
+            plan_end_session(
+                PLANNED,
+                Some(EndSessionPlan {
+                    agree,
+                    exit: Some((Duration::ZERO, 7)),
+                }),
+            );
+            assert_eq!(send(WM_QUERYENDSESSION, 0), LRESULT::from(agree));
+            assert_eq!(send(WM_ENDSESSION, 0), 0);
+            // 付け替えると、前の回の記録は残らない
+            let seen: Vec<_> = end_session_entries()
+                .iter()
+                .filter(|e| e.hwnd == PLANNED)
+                .map(|e| e.seen.clone())
+                .collect();
+            assert_eq!(seen, [vec![(WM_QUERYENDSESSION, 0), (WM_ENDSESSION, 0)]]);
+        }
+        let other = |msg| receive_end_session(OTHER as HWND, msg, 0).is_none();
+        assert!(other(WM_QUERYENDSESSION) && other(WM_ENDSESSION));
+        plan_end_session(PLANNED, None);
+        assert!(receive_end_session(PLANNED as HWND, WM_ENDSESSION, 1).is_none());
     }
 
     /// 4 辺は右と下を含まない形 (x + w、y + h)。空の範囲と i32 に収まらない辺は掛けない (D-151)
