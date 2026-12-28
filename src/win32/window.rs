@@ -24,16 +24,17 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
-    GetClientRect, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowDisplayAffinity,
-    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HTCAPTION,
-    InternalGetWindowText, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    LWA_ALPHA, LWA_COLORKEY, PostMessageW, SMTO_ABORTIFHUNG, SMTO_NORMAL, SW_MINIMIZE,
-    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW,
-    SetForegroundWindow, SetWindowPos, ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT,
-    WM_CLOSE, WM_NCHITTEST, WM_NULL, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_LAYERED,
-    WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+    GetClassNameW, GetClientRect, GetForegroundWindow, GetLayeredWindowAttributes,
+    GetWindowDisplayAffinity, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, HTCAPTION, InternalGetWindowText, IsHungAppWindow, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, LWA_COLORKEY, PostMessageW, SMTO_ABORTIFHUNG,
+    SMTO_NORMAL, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
+    WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WM_CLOSE, WM_NCHITTEST, WM_NULL,
+    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 
 use crate::device::{
@@ -389,7 +390,8 @@ pub fn describe(hwnd: usize) -> Option<TopWindow> {
 
 /// トップレベルのウィンドウのハンドルすべて (`EnumWindows`。見えるか、ツールウィンドウか、cloaked かで絞らない)。
 /// Z 順 (前面から奥へ)。読み取りだけ (D-074)。戻り値の成否は見ない (途中で止まっても、集めた分を返す)。
-/// `EnumWindows` に出ない窓 (IME の候補の窓など。`WindowFromPoint` には当たる。D-250) は入らない。
+/// `EnumWindows` に出ない窓 (IME の候補の窓など。`WindowFromPoint` には当たる。D-250) は入らない。その窓も要る
+/// 撮影の判定は、`stack_windows` が別にたどって足す (D-251)。
 pub fn top_level_hwnds() -> Vec<usize> {
     let mut hwnds: Vec<usize> = Vec::new();
     // SAFETY: コールバックは上の collect_hwnd で、lparam は呼び出しの間だけ生きている hwnds を指す。
@@ -644,7 +646,8 @@ fn window_region(h: HWND, ex: u32) -> (WindowRegion, Option<(i32, i32)>) {
 /// 撮影の判定 (D-077) のための 1 つの窓。見えていて、cloaked でなく、最小化しておらず、枠の矩形が取れるときだけ
 /// Some。読む途中で閉じられた窓 (pid が 0、または最後の `IsWindow` が偽) も None (空の情報のまま不透明な覆いに
 /// 数えて奥の deny の窓を引かないため。覆いを落とすのは断る向き)。題名は読まない。応答しないか (`hung`) は
-/// `IsHungAppWindow` で読む (メッセージを送らない。D-115)。読み取りだけ。
+/// `IsHungAppWindow` で読む (メッセージを送らない。D-115)。OS の窓の一覧は見ないので `listed` は偽 (一覧を読む
+/// `stack_windows` が、一覧にあった窓だけ真に入れ直す。D-251)。読み取りだけ。
 pub fn stack_window(hwnd: usize) -> Option<StackWindow> {
     let h = hwnd as HWND;
     // 見えないか cloaked なら外す (判定の元は `hidden_state`。D-099)
@@ -682,17 +685,181 @@ pub fn stack_window(hwnd: usize) -> Option<StackWindow> {
         // `rect` はリージョンで縮めない (deny の窓としても覆いとしても枠のまま。D-112)
         see_through: not_a_cover(ex, layered, affinity, exact_frame, region_full),
         hung,
+        listed: false,
     })
 }
 
-/// 撮影の判定 (D-077) のための、見えていて cloaked でなく最小化していないトップレベルの窓すべて (題名の無いもの、
-/// ツールウィンドウを含む)。順は `EnumWindows` の順 (Z 順。前面から奥へ。design-notes)。題名は読まない。読み取りだけ。
-/// `EnumWindows` に出ない窓 (IME の候補の窓など。D-250) は入らない。hwnd が分かっていれば `stack_window` で読める。
-pub fn stack_windows() -> Vec<StackWindow> {
-    top_level_hwnds()
-        .into_iter()
-        .filter_map(stack_window)
+/// 最上位の窓のたどりの 1 歩の結果 (D-251)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalkStep {
+    /// 次の窓
+    Next(usize),
+    /// 最後まで進んだ
+    End,
+    /// 途中で切れた (前の窓が閉じられたなど)。続きは分からない。値は `GetLastError` で、失敗の文に入れる
+    Lost(u32),
+}
+
+/// `after` の次の最上位の窓 (`None` なら最初の窓。D-251)。`FindWindowExW` に親もクラスも題名も指定せずにたどる。
+/// `EnumWindows` に出ない窓 (IME の候補の窓など) も返る。読み取りだけ。
+fn next_top_window(after: Option<usize>) -> WalkStep {
+    let after = after.map_or(std::ptr::null_mut(), |v| v as HWND);
+    // 最後まで進んだときの NULL は、誤りの値を 0 のまま残す (測定。文書には無い。D-251)。前の API が残した値で切れたと
+    // 読まないように消しておく
+    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    unsafe { SetLastError(0) };
+    // SAFETY: クラス名と題名は NULL (省略可能な引数) で、ポインタは渡さない。ハンドルは値を渡すだけで、閉じられた
+    // ハンドルなら NULL が返る (測定。D-251)。
+    // 題名が NULL なら相手の題名を読みに行かないので、応答しない窓で止まらない (Microsoft Learn の FindWindowExW の
+    // Remarks は、GetWindowText を呼ぶのを題名が NULL でないときと書く)。
+    let h = unsafe {
+        FindWindowExW(
+            std::ptr::null_mut(),
+            after,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を読むだけ。
+    let err = unsafe { GetLastError() };
+    walk_step_from(hwnd_value(h), err)
+}
+
+/// `FindWindowExW` の戻り値と直後の `GetLastError` から、1 歩の結果を決める (D-251)。0 (NULL) は、誤りの値が 0 なら
+/// 最後まで進んだ、それ以外は途中で切れた (前の窓が閉じられていると 1400 `ERROR_INVALID_WINDOW_HANDLE`)。
+/// 前の窓が最上位でなくなった (別の窓の子になった) ときも NULL と 0 で、ここでは見分けられない。その後ろの一覧の窓が
+/// 欠けることで見つける (`walk_top_windows`)
+fn walk_step_from(hwnd: usize, err: u32) -> WalkStep {
+    match (hwnd, err) {
+        (0, 0) => WalkStep::End,
+        (0, err) => WalkStep::Lost(err),
+        (h, _) => WalkStep::Next(h),
+    }
+}
+
+/// 最上位の窓をたどる回数の上限 (途中で切れたか、一覧の窓が欠けたときの打ち直しを含む。D-251)
+const WALK_ATTEMPTS: usize = 5;
+/// 1 回のたどりの歩数の上限。窓の順が動き続けて終わらない場合の守りで、越えたら途中で切れたのと同じに扱う (D-251)
+const WALK_STEPS: usize = 65_536;
+
+/// 最上位の窓を頭から順にたどり、会った窓を会った順に返す (重複なし。純関数。D-251)。`next` は 1 歩進む口、`list` は
+/// `EnumWindows` の一覧を読む口、`alive` は窓がまだあるか。
+/// 途中で切れたら頭から打ち直す (切れたまま返すと、残りの窓を黙って落とす)。最後まで進んでも、一覧のうちまだある
+/// 窓にその回で会っていなければ打ち直す (前の窓が途中で奥へ動くと、間の窓を飛ばす)。欠けは 1 回ごとに見る: 足し合わせで
+/// 見ると、別々の所を飛ばした回どうしで一覧の窓だけがそろい、どの回も飛ばした窓に気づかない。返す窓は、打ち直しを
+/// またいで足し合わせる。
+/// 一覧は打ち直しのたびに、たどりの直前で読み直す。最初の一覧のままだと、途中で別の窓の子になった窓 (`alive` は真のまま)
+/// が、落ち着いた後の回でも欠けに数えられ続ける。
+/// 同じ窓にもう一度会っても止まらない (前の窓が手前へ動くと同じ所をまた通る。止めると残りを落とす)。
+/// 欠けが続いても、`WALK_ATTEMPTS` 回とも最後まで進めて、毎回同じ窓が欠けたなら、集めた分を返す (たどりに出ない窓がある
+/// 環境とみる。その窓は `EnumWindows` の側で入るので、判定からは漏れない)。1 回でも切れたか、欠けた窓が回によって違えば、
+/// 窓が動いて間を飛ばした印とみて `Err` (一緒に飛ばした一覧に無い窓を、黙って落とさない)。`Err` の値は最後に切れたときの
+/// 誤り (歩数の上限と、欠けた窓が違っただけのときは 0)
+fn walk_top_windows(
+    list: &dyn Fn() -> Vec<usize>,
+    next: &mut dyn FnMut(Option<usize>) -> WalkStep,
+    alive: &dyn Fn(usize) -> bool,
+) -> Result<Vec<usize>, u32> {
+    use std::collections::{BTreeSet, HashSet};
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    let mut cut = None;
+    let mut first_missing: Option<BTreeSet<usize>> = None;
+    for _ in 0..WALK_ATTEMPTS {
+        let listed = list();
+        let mut met = HashSet::new();
+        let mut after = None;
+        let mut lost = Some(0);
+        for _ in 0..WALK_STEPS {
+            match next(after) {
+                WalkStep::Next(h) => {
+                    met.insert(h);
+                    if seen.insert(h) {
+                        found.push(h);
+                    }
+                    after = Some(h);
+                }
+                WalkStep::End => {
+                    lost = None;
+                    break;
+                }
+                WalkStep::Lost(err) => {
+                    lost = Some(err);
+                    break;
+                }
+            }
+        }
+        if lost.is_some() {
+            cut = lost;
+            continue;
+        }
+        // 集合で比べる (読み直すと並びが変わりうる)
+        let missing: BTreeSet<usize> = listed
+            .into_iter()
+            .filter(|&h| !met.contains(&h) && alive(h))
+            .collect();
+        if missing.is_empty() {
+            return Ok(found);
+        }
+        if first_missing.get_or_insert_with(|| missing.clone()) != &missing {
+            cut = cut.or(Some(0));
+        }
+    }
+    match cut {
+        Some(err) => Err(err),
+        None => Ok(found),
+    }
+}
+
+/// 重なりの一覧の順 (純関数。D-251)。たどり (`walked`) のうち `EnumWindows` の一覧 (`listed`) に無い窓を先頭に
+/// `(hwnd, false)` で、続けて `listed` をそのままの順で `(hwnd, true)` で並べる
+fn stack_order(listed: &[usize], walked: &[usize]) -> Vec<(usize, bool)> {
+    let known: std::collections::HashSet<usize> = listed.iter().copied().collect();
+    walked
+        .iter()
+        .filter(|h| !known.contains(h))
+        .map(|&h| (h, false))
+        .chain(listed.iter().map(|&h| (h, true)))
         .collect()
+}
+
+/// `EnumWindows` の一覧 (`list` で読む) に、たどって見つけた窓を足した並び (`stack_order`)。たどりを終えられなければ
+/// 失敗にする (足すはずの窓を落としたまま、撮ってよいと判定しない。純関数。D-251)。
+/// 一覧はたどりの後に読み直して、並びにはそちらを使う (覆いの引き算が古い順に頼ると、漏れる向きに倒れる)
+fn stack_hwnds(
+    list: &dyn Fn() -> Vec<usize>,
+    next: &mut dyn FnMut(Option<usize>) -> WalkStep,
+    alive: &dyn Fn(usize) -> bool,
+) -> Result<Vec<(usize, bool)>, String> {
+    let walked = walk_top_windows(list, next, alive).map_err(|err| {
+        format!(
+            "最上位の窓の一覧を読み切れない ({WALK_ATTEMPTS} 回たどっても、途中で切れるか一覧の窓が欠けた。最後の誤り {err})"
+        )
+    })?;
+    Ok(stack_order(&list(), &walked))
+}
+
+/// 撮影の判定 (D-077) のための、見えていて cloaked でなく最小化していないトップレベルの窓すべて (題名の無いもの、
+/// ツールウィンドウを含む)。題名は読まない。読み取りだけ。
+/// `EnumWindows` の一覧の窓 (`listed` が真) は、その順 (Z 順。前面から奥へ。design-notes) のまま並べる。一覧に出ない窓
+/// (IME の候補の窓など。D-250) は、`FindWindowExW` で最上位の窓をたどって見つけ、`listed` を偽にして先頭に足す (D-251)。
+/// - たどりに置き換えずに足すのは、覆いの引き算が頼る一覧の順を変えないため (順が違うと漏れる向きに倒れる)
+/// - 先頭 (いちばん手前) に置くのは、手前の窓に隠れたことにしないため。覆いに数えない (`run::visible_in_stack`) のは、
+///   枠が画面いっぱいでも一部しか塗らないとみられる窓 (スタートメニューなど) があるため。どちらも断る向き
+/// - `GetTopWindow` と `GetWindow(GW_HWNDNEXT)` でたどっても、`EnumWindows` に出ない窓は出なかった
+///
+/// 一覧はたどりの後に読み直すので、その間に出た普通の窓も `listed` が真で入る。
+/// たどりを終えられなければ (`walk_top_windows`) `Err` (呼ぶ側は撮らない)
+pub fn stack_windows() -> Result<Vec<StackWindow>, String> {
+    let alive = |hwnd: usize| {
+        // SAFETY: ハンドルの値を渡すだけ。閉じられたハンドルなら 0 が返る。
+        unsafe { IsWindow(hwnd as HWND) != 0 }
+    };
+    let order = stack_hwnds(&top_level_hwnds, &mut next_top_window, &alive)?;
+    Ok(order
+        .into_iter()
+        .filter_map(|(hwnd, listed)| stack_window(hwnd).map(|w| StackWindow { listed, ..w }))
+        .collect())
 }
 
 /// 見えないトップレベルの窓 (`IsWindowVisible` が偽か、見えるが cloaked。D-099)。順は `EnumWindows` の順 (Z 順。
@@ -1193,6 +1360,258 @@ mod tests {
         assert_eq!(responding_from(false, 1460), Some(false));
         assert_eq!(responding_from(false, 0), None);
         assert_eq!(responding_from(false, 1400), None);
+    }
+
+    /// たどりの 1 歩の結果 (D-251)。NULL は、誤りの値が 0 のときだけ「最後まで進んだ」とし、前の窓が閉じられた (1400)
+    /// などは「切れた」にする。窓が返れば、誤りの値は見ない
+    #[test]
+    fn walk_step_from_tells_end_from_a_cut() {
+        assert_eq!(walk_step_from(0, 0), WalkStep::End);
+        assert_eq!(walk_step_from(0, 1400), WalkStep::Lost(1400));
+        assert_eq!(walk_step_from(0, 5), WalkStep::Lost(5));
+        assert_eq!(walk_step_from(0x10, 0), WalkStep::Next(0x10));
+        assert_eq!(walk_step_from(0x10, 1400), WalkStep::Next(0x10));
+    }
+
+    /// 台本どおりに答える `walk_top_windows` (D-251)。`script` は歩の答えの列で、使い切ったら最後の答えを繰り返す。
+    /// 結果と、`next` に渡った値の列を返す
+    fn walk(
+        listed: &[usize],
+        script: &[WalkStep],
+        alive: impl Fn(usize) -> bool,
+    ) -> (Result<Vec<usize>, u32>, Vec<Option<usize>>) {
+        let mut asked = Vec::new();
+        let found = walk_top_windows(
+            &|| listed.to_vec(),
+            &mut |after| {
+                let step = script.get(asked.len()).or(script.last());
+                asked.push(after);
+                *step.expect("台本が空でない")
+            },
+            &alive,
+        );
+        (found, asked)
+    }
+
+    /// 頭から打った回数 (`next(None)` の回数)
+    fn starts(asked: &[Option<usize>]) -> usize {
+        asked.iter().filter(|a| a.is_none()).count()
+    }
+
+    /// 最後まで順にたどり、前の答えを次の問いに渡す (D-251)
+    #[test]
+    fn walk_top_windows_collects_in_order_until_end() {
+        use WalkStep::{End, Next};
+        let (found, asked) = walk(&[1, 2, 3], &[Next(1), Next(2), Next(3), End], |_| true);
+        assert_eq!(found, Ok(vec![1, 2, 3]));
+        assert_eq!(asked, [None, Some(1), Some(2), Some(3)]);
+    }
+
+    /// 途中で切れたら、一覧の窓が欠けていなくても頭から打ち直し、切れる前に会った窓も残す (D-251)
+    #[test]
+    fn walk_top_windows_restarts_when_cut_and_keeps_what_it_saw() {
+        use WalkStep::{End, Lost, Next};
+        let steps = [Next(1), Next(2), Lost(1400), Next(1), Next(3), End];
+        let (found, asked) = walk(&[1], &steps, |_| true);
+        assert_eq!(found, Ok(vec![1, 2, 3]));
+        assert_eq!(asked, [None, Some(1), Some(2), None, Some(1), Some(3)]);
+    }
+
+    /// 毎回切れるなら、上限の回数で諦めて `Err` (集めた分を、最後まで見たものとして返さない)。値は最後の誤り (D-251)
+    #[test]
+    fn walk_top_windows_gives_up_when_every_attempt_is_cut() {
+        use WalkStep::{Lost, Next};
+        let mut asked = Vec::new();
+        let found = walk_top_windows(
+            &|| vec![1],
+            &mut |after| {
+                asked.push(after);
+                if after.is_none() { Next(1) } else { Lost(1400) }
+            },
+            &|_| true,
+        );
+        assert_eq!(found, Err(1400));
+        assert_eq!(starts(&asked), 5);
+    }
+
+    /// 欠けたまま最後まで進んだ回があっても、ほかの回が切れていれば `Err` (欠けは窓が動いて間を飛ばした印とみる。一緒に
+    /// 飛ばした一覧に無い窓を黙って落とさない)。切れた回が先でも後でも同じ (D-251)
+    #[test]
+    fn walk_top_windows_fails_when_a_short_walk_is_mixed_with_cuts() {
+        use WalkStep::{End, Lost, Next};
+        let (found, asked) = walk(&[1, 2], &[Next(1), End, Lost(1400)], |_| true);
+        assert_eq!(found, Err(1400));
+        assert_eq!(starts(&asked), 5);
+
+        let mut cut_first = vec![Lost(5)];
+        cut_first.extend([Next(1), End].repeat(WALK_ATTEMPTS));
+        let (found, asked) = walk(&[1, 2], &cut_first, |_| true);
+        assert_eq!(found, Err(5));
+        assert_eq!(starts(&asked), 5);
+    }
+
+    /// 同じ窓にもう一度会っても止まらず、足さずに進む (D-251)
+    #[test]
+    fn walk_top_windows_passes_windows_it_already_saw() {
+        use WalkStep::{End, Next};
+        let steps = [Next(1), Next(2), Next(1), Next(3), End];
+        let (found, asked) = walk(&[1], &steps, |_| true);
+        assert_eq!(found, Ok(vec![1, 2, 3]));
+        assert_eq!(starts(&asked), 1);
+    }
+
+    /// 終わらないたどりは歩数の上限で切り、途中で切れたのと同じに扱う (D-251)
+    #[test]
+    fn walk_top_windows_stops_at_step_limit() {
+        let (found, asked) = walk(&[1], &[WalkStep::Next(1)], |_| true);
+        assert_eq!(found, Err(0));
+        assert_eq!(asked.len(), WALK_ATTEMPTS * WALK_STEPS);
+    }
+
+    /// 欠けは 1 回のたどりごとに見る。1 回目が 2 と 9、2 回目が 9 と 3 を飛ばすと、一覧の窓 1、2、3 は足し合わせでそろうが、
+    /// 一覧に無い 9 にはどちらも会っていない。ここで終わらずに打ち直して 9 を拾う (D-251)
+    #[test]
+    fn walk_top_windows_judges_completeness_per_walk_not_by_the_union() {
+        use WalkStep::{End, Next};
+        let mut steps = vec![Next(1), Next(3), End, Next(1), Next(2), End];
+        steps.extend([Next(1), Next(2), Next(9), Next(3), End]);
+        let (found, asked) = walk(&[1, 2, 3], &steps, |_| true);
+        assert_eq!(found, Ok(vec![1, 3, 2, 9]));
+        assert_eq!(starts(&asked), 3);
+    }
+
+    /// 一覧は打ち直しのたびに読み直す。1 回目のたどりの途中で 2 が別の窓の子になると、2 はまだあるが一覧からもたどりからも
+    /// 消える。2 回目が落ち着いて最後まで進めば、それで終わる。欠けは集合で比べ、一覧の並びだけの違いは同じ欠けとみる
+    /// (D-251)
+    #[test]
+    fn walk_top_windows_rereads_the_list_for_each_walk() {
+        use WalkStep::{End, Next};
+        let reads = std::cell::Cell::new(0);
+        let read = |lists: [&[usize]; 2]| lists[reads.replace(reads.get() + 1) % 2].to_vec();
+        let mut steps = [Next(1), Next(2), End, Next(1), Next(9), Next(3), End].into_iter();
+        let found = walk_top_windows(
+            &|| read([&[1, 2, 3], &[1, 3]]),
+            &mut |_| steps.next().expect("2 回目で終わる"),
+            &|_| true,
+        );
+        assert_eq!(found, Ok(vec![1, 2, 9, 3]));
+        assert_eq!(reads.get(), 2);
+
+        let mut steps = [Next(1), End].repeat(WALK_ATTEMPTS).into_iter();
+        let found = walk_top_windows(
+            &|| read([&[1, 2, 3], &[1, 3, 2]]),
+            &mut |_| steps.next().expect("5 回で終わる"),
+            &|_| true,
+        );
+        assert_eq!(found, Ok(vec![1]));
+    }
+
+    /// 一覧はたどりの直前に読む。後で読むと、たどりが飛ばした一覧の窓 (2) がその間に別の窓の子になったとき、一覧から
+    /// 消えていて欠けに気づかず、一緒に飛ばした 9 を落とす (D-251)
+    #[test]
+    fn walk_top_windows_reads_the_list_before_each_walk() {
+        use WalkStep::{End, Next};
+        let walked = std::cell::Cell::new(false);
+        let mut steps = [Next(1), End, Next(1), Next(9), End].into_iter();
+        let found = walk_top_windows(
+            &|| if walked.get() { vec![1] } else { vec![1, 2] },
+            &mut |_| {
+                walked.set(true);
+                steps.next().expect("2 回目で終わる")
+            },
+            &|_| true,
+        );
+        assert_eq!(found, Ok(vec![1, 9]));
+    }
+
+    /// 5 回とも最後まで進んでも、欠けた窓が回によって違えば `Err` (たどりに出ない窓がある環境ではなく、窓が動いている)。
+    /// 切れた回もあれば、値はそのときの誤り (D-251)
+    #[test]
+    fn walk_top_windows_fails_when_the_missing_windows_differ_between_walks() {
+        use WalkStep::{End, Lost, Next};
+        let steps = [Next(1), Next(3), End, Next(1), Next(2), End].repeat(WALK_ATTEMPTS);
+        let (found, asked) = walk(&[1, 2, 3], &steps, |_| true);
+        assert_eq!(found, Err(0));
+        assert_eq!(starts(&asked), 5);
+
+        let mut cut_first = vec![Lost(5)];
+        cut_first.extend(steps);
+        let (found, asked) = walk(&[1, 2, 3], &cut_first, |_| true);
+        assert_eq!(found, Err(5));
+        assert_eq!(starts(&asked), 5);
+    }
+
+    /// 最後まで進んでも、一覧の窓のうちまだあるものに会っていなければ打ち直す。閉じられた窓なら待たない。毎回同じ窓が
+    /// 欠けるなら、上限の回数で、集めた分を返す (D-251)
+    #[test]
+    fn walk_top_windows_retries_when_a_live_listed_window_is_missing() {
+        use WalkStep::{End, Next};
+        let listed = [1, 2, 3];
+        let steps = [Next(1), End, Next(1), Next(2), Next(3), End];
+        let (found, asked) = walk(&listed, &steps, |_| true);
+        assert_eq!(found, Ok(vec![1, 2, 3]));
+        assert_eq!(starts(&asked), 2, "欠けていれば打ち直す");
+
+        let (found, asked) = walk(&listed, &steps, |h| h == 1);
+        assert_eq!(found, Ok(vec![1]));
+        assert_eq!(starts(&asked), 1, "閉じられた窓は待たない");
+
+        let always_short = [Next(1), End].repeat(WALK_ATTEMPTS);
+        let (found, asked) = walk(&listed, &always_short, |_| true);
+        assert_eq!(found, Ok(vec![1]));
+        assert_eq!(starts(&asked), 5, "欠けが続いても上限まで");
+    }
+
+    /// 一覧に無い窓が先に、たどった順で並び、一覧の窓は一覧の順のまま続く (たどりの順には合わせない) (D-251)
+    #[test]
+    fn stack_order_puts_unlisted_first_and_keeps_listed_order() {
+        assert_eq!(
+            stack_order(&[10, 11, 12], &[1, 11, 10, 2, 12]),
+            [(1, false), (2, false), (10, true), (11, true), (12, true)]
+        );
+        assert_eq!(stack_order(&[10, 11], &[]), [(10, true), (11, true)]);
+    }
+
+    /// たどりが最後まで進めなければ、一覧の窓だけで続けずに失敗にし、文に最後の誤りの値を入れる。進めれば `stack_order` の
+    /// 並び (D-251)
+    #[test]
+    fn stack_hwnds_fails_when_the_walk_never_ends() {
+        use WalkStep::{End, Lost, Next};
+        let list = || vec![10, 11];
+        let e = stack_hwnds(&list, &mut |_| Lost(1400), &|_| true).unwrap_err();
+        assert!(e.contains("読み切れない") && e.contains("1400"), "{e}");
+        let mut steps = [Next(1), Next(11), Next(10), End].into_iter();
+        let order = stack_hwnds(&list, &mut |_| steps.next().unwrap(), &|_| true);
+        assert_eq!(order, Ok(stack_order(&[10, 11], &[1, 11, 10])));
+        assert_eq!(order, Ok(vec![(1, false), (10, true), (11, true)]));
+    }
+
+    /// 並びは、たどりの後に読み直した一覧で決める (たどりの間に手前と奥が入れ替わった窓を、古い順で覆いに使わない。
+    /// たどりの間に出た普通の窓も `listed` が真になる) (D-251)
+    #[test]
+    fn stack_hwnds_orders_by_the_list_read_after_the_walk() {
+        use WalkStep::{End, Next};
+        let walked = std::cell::Cell::new(false);
+        let list = || {
+            if walked.get() {
+                vec![12, 11, 10]
+            } else {
+                vec![10, 11]
+            }
+        };
+        let mut steps = [Next(1), Next(12), Next(10), Next(11), End].into_iter();
+        let order = stack_hwnds(
+            &list,
+            &mut |_| {
+                walked.set(true);
+                steps.next().unwrap()
+            },
+            &|_| true,
+        );
+        assert_eq!(
+            order,
+            Ok(vec![(1, false), (12, true), (11, true), (10, true)])
+        );
     }
 
     /// 配置の読みの判定と換算 (D-229)。状態は `show_cmd` で決め、`flags` は最小化のときだけ見る (最大化を解いた窓に

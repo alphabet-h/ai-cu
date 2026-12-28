@@ -209,15 +209,18 @@ pub struct World {
     pub hidden_listing: Vec<HiddenWindow>,
     /// `capture` が呼ばれた回数 (撮る前に断ったことを確かめる。D-075)
     pub capture_calls: usize,
-    /// 撮影の判定 (D-077) に使う Z 順の窓 (前面から奥へ。`stack_windows` が返す)。既定は空
+    /// 撮影の判定 (D-077) に使う Z 順の窓 (`stack_windows` がこのままの順で返す)。実の口に合わせて、`listed` が偽の
+    /// 窓を先頭に、続けて `listed` が真の窓を前面から奥への順で入れる (D-251)。既定は空
     pub stack: Vec<StackWindow>,
     /// `stack_windows` が呼ばれた回数 (失敗した読みも数える)。撮れたときの deny の無い設定では列挙しない (D-077)。
     /// 隠れの 7 では deny によらず 1 回 (D-135)
     pub stack_calls: usize,
-    /// 真なら `stack_windows` が `Err(BackendError::Os(..))` を返す (D-135)。既定は偽。`stack_window` には効かない
+    /// 真なら `stack_windows` が `Err(BackendError::Os(..))` を返す (D-135。実の口では、最上位の窓をたどり切れない
+    /// とき。D-251)。既定は偽。`stack_window` には効かない
     pub stack_err: bool,
-    /// `stack_windows` には出ないが、`stack_window` で読める窓 (`EnumWindows` に出ない IME の候補の窓を模す。D-250)。
-    /// 既定は空
+    /// `stack_windows` には出ないが、`stack_window` で読める窓 (たどりでも見つからなかった窓を模す。D-250、D-251)。
+    /// `EnumWindows` に出ないだけの窓 (IME の候補の窓など) は、`listed` を偽にして `stack` の先頭に入れる (D-251)。
+    /// 入れた `listed` によらず、`stack_window` は偽にして返す (実の口と同じ。D-251)。既定は空
     pub unlisted: Vec<StackWindow>,
     /// 真なら `stack_window` が `Err(BackendError::Os(..))` を返す (D-250)。既定は偽
     pub stack_window_err: bool,
@@ -867,7 +870,10 @@ impl Desktop for MockDesktop {
             .iter()
             .chain(&w.unlisted)
             .find(|s| s.info.hwnd == hwnd)
-            .cloned())
+            .map(|s| StackWindow {
+                listed: false,
+                ..s.clone()
+            }))
     }
 
     fn is_caption(&self, hwnd: usize, p: Point) -> bool {
