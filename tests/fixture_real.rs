@@ -837,6 +837,75 @@ fn fixture_real_drag_interpolates_between_endpoints() {
     println!("FIXTURE drag from=(60,60) to=(420,260) moves={moves}");
 }
 
+/// 引いて終点に着いた後、離しの前にキーが届き、着いてからは終点の外へ動いていないか。違えば理由を返す。
+///
+/// 着いた時点は、終点への最初の移動で数える。位置が変わらなくても、同じ点への `WM_MOUSEMOVE` が後から届く回があり
+/// (離しの直前に送る終点への戻しか、Windows が足したもの。D-240 の追記)、最後の移動で数えると、正しい順でも落ちる。
+fn check_key_between_end_and_release(
+    ev: &[FixtureEvent],
+    (x, y): (i32, i32),
+    vk: u16,
+) -> Result<(), &'static str> {
+    let end = FixtureEvent::DragMove { x, y };
+    let up = FixtureEvent::ButtonUp {
+        button: Button::Left,
+        x,
+        y,
+    };
+    let find = |want: &FixtureEvent| ev.iter().position(|e| e == want);
+    let arrived = find(&end).ok_or("終点への移動が無い")?;
+    let key = find(&FixtureEvent::KeyDown { vk }).ok_or("キーの押下が無い")?;
+    let release = find(&up).ok_or("終点の離しが無い")?;
+    if key < arrived {
+        return Err("キーが、終点に着く前に届いた");
+    }
+    if release < key {
+        return Err("キーが、離しの後に届いた");
+    }
+    if ev[arrived..]
+        .iter()
+        .any(|e| matches!(e, FixtureEvent::DragMove { .. }) && *e != end)
+    {
+        return Err("終点に着いた後、別の点へ動いた");
+    }
+    Ok(())
+}
+
+/// 終点と同じ点への移動がキーの後に届いても通し (D-240)、順の違いと別の点への動きは落とす。窓は使わない
+#[test]
+fn key_between_end_and_release_ignores_only_moves_to_the_end() {
+    const END: (i32, i32) = (420, 260);
+    const ESC: u16 = 0x1B;
+    let at = |x, y| FixtureEvent::DragMove { x, y };
+    let (mid, end) = (at(390, 243), at(END.0, END.1));
+    let key = FixtureEvent::KeyDown { vk: ESC };
+    let up = FixtureEvent::ButtonUp {
+        button: Button::Left,
+        x: END.0,
+        y: END.1,
+    };
+    let check = |ev: &[&FixtureEvent]| {
+        let ev: Vec<_> = ev.iter().map(|e| (*e).clone()).collect();
+        check_key_between_end_and_release(&ev, END, ESC)
+    };
+    assert_eq!(check(&[&mid, &end, &key, &up]), Ok(()));
+    assert_eq!(check(&[&mid, &end, &key, &end, &up]), Ok(()));
+    assert_eq!(
+        check(&[&mid, &key, &end, &up]),
+        Err("キーが、終点に着く前に届いた")
+    );
+    assert_eq!(
+        check(&[&mid, &end, &up, &key]),
+        Err("キーが、離しの後に届いた")
+    );
+    for moved in [[&mid, &end, &key, &mid, &up], [&mid, &end, &mid, &key, &up]] {
+        assert_eq!(check(&moved), Err("終点に着いた後、別の点へ動いた"));
+    }
+    assert_eq!(check(&[&mid, &key, &up]), Err("終点への移動が無い"));
+    assert_eq!(check(&[&mid, &end, &up]), Err("キーの押下が無い"));
+    assert_eq!(check(&[&mid, &end, &key]), Err("終点の離しが無い"));
+}
+
 /// drag の `keys_before_release` (D-239): 終点に着いた後、離しの前に Esc が前面のフィクスチャへ届く
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
@@ -858,16 +927,11 @@ fn fixture_real_drag_sends_keys_before_release() {
     };
     let ev = f.events_until(|e| e.contains(&up));
     println!("events: {ev:?}");
-    let last_move = ev
-        .iter()
-        .rposition(|e| *e == FixtureEvent::DragMove { x: 420, y: 260 })
-        .expect("終点への移動");
-    let key = ev
-        .iter()
-        .position(|e| *e == FixtureEvent::KeyDown { vk: 0x1B })
-        .expect("Esc の押下");
-    let release = ev.iter().position(|e| *e == up).expect("終点の離し");
-    assert!(last_move < key && key < release, "{ev:?}");
+    assert_eq!(
+        check_key_between_end_and_release(&ev, (420, 260), 0x1B),
+        Ok(()),
+        "{ev:?}"
+    );
     println!("FIXTURE drag_keys order=ok");
 }
 
