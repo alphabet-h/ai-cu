@@ -25,11 +25,12 @@ use crate::config::{
     self, Config, DiskState, EditLayer, SaveError, normalize_class, normalize_process,
 };
 use crate::device::{InputLock, WindowInfo};
+use crate::end_session::Told;
 use crate::error::AppError;
 use crate::geometry::Rect;
 use crate::keys::KeyCombo;
 use crate::plan::normalize_newlines_crlf;
-use crate::run::RunReport;
+use crate::run::{EndSessionInfo, RunReport};
 use crate::runner::{FirstBatch, PreflightReport, ScriptRunner};
 use crate::script::{Action, ActionKind, Button, ClickModifier, Script};
 
@@ -354,7 +355,7 @@ impl Field {
                 "道具の名前を , で区切る。",
             ],
             Field::IndicatorEnabled => vec![
-                "有効にすると、画面を変える操作 (マウス、キー、文字入力、focus、close、resize、minimize、restore、clipboard) の前に、画面の縁に青い枠と案内の札を出す。",
+                "有効にすると、画面を変える操作 (マウス、キー、文字入力、focus、close、resize、minimize、restore、clipboard、end_session) の前に、画面の縁に青い枠と案内の札を出す。",
                 "枠が出ていなければ予告の間を待ってから動かす。無効なら予告の間も音も無い。",
                 "どれかの層で有効なら出す (追加の層 (--config など) に [indicator] が無ければ、その層は既定の有効で加わる)。",
             ],
@@ -1522,6 +1523,7 @@ impl App {
                         ));
                     }
                 }
+                lines.extend(r.end_session.iter().map(end_session_line));
                 // 置いた文そのものは結果に無い (D-157)。数と印だけを出す
                 for c in &r.clipboard {
                     lines.push(format!(
@@ -2792,6 +2794,16 @@ fn raw_summary(a: &Action) -> String {
                 None => format!("{kind} {process}{h}"),
             }
         }
+        Action::EndSession {
+            process,
+            hwnd,
+            cancel,
+            ..
+        } => format!(
+            "{kind} {process}{}{}",
+            hwnd_label(Some(*hwnd)),
+            if *cancel { " (取り消し)" } else { "" }
+        ),
     }
 }
 
@@ -2837,11 +2849,33 @@ fn hwnd_label(hwnd: Option<u64>) -> String {
     hwnd.map(|h| format!(" hwnd={h:#x}")).unwrap_or_default()
 }
 
-/// 結果の行に出す窓の題名 (close、resize、minimize、restore)。撮影の許可が無く実行器が伏せた (None) なら「(題名は伏せた)」(D-152)
+/// 結果の行に出す窓の題名 (close、resize、minimize、restore、end_session)。撮影の許可が無く実行器が伏せた (None) なら「(題名は伏せた)」(D-152)
 fn result_title(title: Option<&str>) -> String {
     match title {
         Some(t) => format!("\"{t}\""),
         None => "(題名は伏せた)".to_string(),
+    }
+}
+
+/// `end_session` の結果の 1 行 (D-252)。頭の語はプロセスがどうなったかで、何を伝えたかをかっこに添える
+fn end_session_line(e: &EndSessionInfo) -> String {
+    let what = format!("{} {}", e.process, result_title(e.title.as_deref()));
+    let i = e.action_index;
+    let told = match e.told {
+        Some(Told::Ending) => "終わると伝えた",
+        Some(Told::Cancelled) if e.agreed == Some(false) => {
+            "アプリが同意しなかったので、取り消しを伝えた"
+        }
+        Some(Told::Cancelled) => "取り消しを伝えた",
+        None => "何も伝えていない",
+    };
+    match (e.exited, e.told) {
+        (Some(true), _) => format!("終わった actions[{i}]: {what} ({told})"),
+        (Some(false), Some(Told::Cancelled)) => {
+            format!("取り消した actions[{i}]: {what} ({told}。プロセスは動いている)")
+        }
+        (Some(false), _) => format!("⚠ actions[{i}]: {what} はまだ動いている ({told})"),
+        (None, _) => format!("⚠ actions[{i}]: {what} が終わったかは確かめられない ({told})"),
     }
 }
 
@@ -3023,6 +3057,9 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
         Some(FirstBatch::Restore) => {
             "最初の操作は restore: 最小化の窓を前面を変えずに戻す (前面が端末か同じアプリでなければ 7、無効か応答しなければ 7、人が使っていれば 10、見つからなければ 12、ロック中は 14 で止まる)".into()
         }
+        Some(FirstBatch::EndSession) => {
+            "最初の操作は end_session: 前面は変えず、対象のアプリのプロセスの窓すべてに、サインアウトの知らせを送る (送らない相手なら 7、同じアプリを前面で人が使っていれば 10、見つからなければ 12 で止まる)".into()
+        }
         // clipboard はバッチを作らない (D-157)。clipboard を含むなら「待ちと撮影だけ」と書かない
         None if r.clipboards > 0 => "入力のバッチは無い (待ち、撮影、clipboard だけ)".into(),
         None => "入力のバッチは無い (待ちと撮影だけ)".into(),
@@ -3055,6 +3092,12 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
         lines.push(format!(
             "⚠ clipboard が {} 件: クリップボードを上書きする (元の中身は戻らない)",
             r.clipboards
+        ));
+    }
+    if r.end_sessions > 0 {
+        lines.push(format!(
+            "⚠ end_session が {} 件: アプリのプロセスごと終わらせる知らせを送る (同じプロセスの窓は全部閉じうる。知らせた後に止めても、取り消せない)",
+            r.end_sessions
         ));
     }
     if r.unrestricted {
@@ -7289,6 +7332,7 @@ mod tests {
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
+                end_session: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1,
                 error_shot: None,
@@ -7372,6 +7416,7 @@ mod tests {
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
+                end_session: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -7403,6 +7448,109 @@ mod tests {
             assert!(has(&text, "(題名は伏せた)"), "{text}");
             assert!(!has(&text, "None"), "{text}");
             assert!(!has(&text, "メモ帳"), "{text}");
+        }
+    }
+
+    /// end_session (D-252): 確認の画面は「待ちと撮影だけ」と言わず、プロセスごと終わりうることと取り消せないことを
+    /// 警告する。結果の画面は、終わった、残った、取り消した、確かめられないを言い分ける
+    #[test]
+    fn tui_confirm_and_result_describe_end_session() {
+        let r = report(
+            r#"{"type":"end_session","process":"notepad.exe","hwnd":32}"#,
+            ENABLED,
+        );
+        assert_eq!(r.first_batch, Some(FirstBatch::EndSession));
+        assert_eq!(r.end_sessions, 1);
+        let lines = confirm_lines(&r).join("\n");
+        for word in [
+            "最初の操作は end_session",
+            "end_session が 1 件",
+            "プロセスごと終わらせる",
+            "取り消せない",
+        ] {
+            assert!(lines.contains(word), "{word}: {lines}");
+        }
+        assert!(!lines.contains("待ちと撮影だけ"), "{lines}");
+        assert_eq!(
+            action_summary(&r.script.actions[0]),
+            "end_session notepad.exe hwnd=0x20"
+        );
+        let cancel = report(
+            r#"{"type":"end_session","process":"notepad.exe","hwnd":32,"cancel":true}"#,
+            ENABLED,
+        );
+        assert_eq!(cancel.end_sessions, 1);
+        assert_eq!(
+            action_summary(&cancel.script.actions[0]),
+            "end_session notepad.exe hwnd=0x20 (取り消し)"
+        );
+
+        let info = |told, agreed, exited| EndSessionInfo {
+            action_index: 0,
+            hwnd: 0x20,
+            process: "notepad.exe".into(),
+            title: Some("a.txt - メモ帳".into()),
+            agreed,
+            told,
+            windows: Vec::new(),
+            exited,
+            exit_code: None,
+            exit_ms: None,
+            note: None,
+        };
+        let mut a = app();
+        let mut finish = |e: EndSessionInfo| {
+            a.on_run_finished(Ok(crate::run::RunReport {
+                executed: 1,
+                screenshots: Vec::new(),
+                focused: Vec::new(),
+                typed_into: Vec::new(),
+                closed: Vec::new(),
+                waited: Vec::new(),
+                resized: Vec::new(),
+                minimized: Vec::new(),
+                restored: Vec::new(),
+                end_session: vec![e],
+                clipboard: Vec::new(),
+                elapsed_ms: 1000,
+                error_shot: None,
+                watch_responding: None,
+            }));
+            draw(&a, 120, 32)
+        };
+        let (ending, cancelled) = (Some(Told::Ending), Some(Told::Cancelled));
+        for (e, word) in [
+            (
+                info(ending, Some(true), Some(true)),
+                "終わった actions[0]: notepad.exe",
+            ),
+            (info(ending, Some(true), Some(false)), "はまだ動いている"),
+            (
+                info(cancelled, Some(true), Some(false)),
+                "取り消した actions[0]: notepad.exe",
+            ),
+            (info(cancelled, Some(false), Some(false)), "同意しなかった"),
+            // 取り消したのに終わったアプリを、取り消したとだけ言わない
+            (
+                info(cancelled, Some(true), Some(true)),
+                "終わった actions[0]: notepad.exe",
+            ),
+            (info(None, None, Some(false)), "何も伝えていない"),
+            (info(ending, Some(true), None), "確かめられない"),
+        ] {
+            let text = finish(e.clone());
+            assert!(has(&text, word), "{word}: {text}");
+            assert!(has(&text, "\"a.txt - メモ帳\""), "{text}");
+            assert_eq!(
+                has(&text, "終わった actions"),
+                e.exited == Some(true),
+                "{text}"
+            );
+            assert_eq!(
+                has(&text, "取り消した actions"),
+                e.told == cancelled && e.exited == Some(false),
+                "{text}"
+            );
         }
     }
 
@@ -7451,6 +7599,7 @@ mod tests {
                 resized: vec![z],
                 minimized: Vec::new(),
                 restored: Vec::new(),
+                end_session: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -7522,6 +7671,7 @@ mod tests {
                 resized: Vec::new(),
                 minimized: vec![m],
                 restored: Vec::new(),
+                end_session: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -7593,6 +7743,7 @@ mod tests {
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: vec![m],
+                end_session: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -7702,6 +7853,7 @@ mod tests {
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
+            end_session: Vec::new(),
             clipboard: vec![crate::run::ClipboardInfo {
                 action_index: 0,
                 chars: 8,
@@ -7750,9 +7902,10 @@ mod tests {
                 text.lines().any(|l| l.contains("[ ] minimize")),
                 "minimize は出す\n{text}"
             );
-            // minimize は ALL の末尾から 2 つ目 (末尾は restore)。先頭から上へ 2 つ (末尾へ回る) で選ぶ
+            // minimize は ALL の末尾から 3 つ目 (後ろは restore と end_session)。先頭から上へ 3 つ (末尾へ回る) で選ぶ
             let kinds = checklist_kinds();
-            assert_eq!(kinds[kinds.len() - 2], ActionKind::Minimize);
+            assert_eq!(kinds[kinds.len() - 3], ActionKind::Minimize);
+            a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Char(' ')));
@@ -7785,8 +7938,10 @@ mod tests {
                 text.lines().any(|l| l.contains("[ ] restore")),
                 "restore は出す\n{text}"
             );
-            // restore は ALL の末尾。先頭から上へ 1 つ (末尾へ回る) で選ぶ
-            assert_eq!(checklist_kinds().last(), Some(&ActionKind::Restore));
+            // restore は ALL の末尾から 2 つ目 (末尾は end_session)。先頭から上へ 2 つ (末尾へ回る) で選ぶ
+            let kinds = checklist_kinds();
+            assert_eq!(kinds[kinds.len() - 2], ActionKind::Restore);
+            a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Char(' ')));
             a.update(&press(KeyCode::Enter));
@@ -7971,6 +8126,7 @@ mod tests {
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
+                end_session: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 3000,
                 error_shot: None,
@@ -8079,6 +8235,7 @@ mod tests {
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
+            end_session: Vec::new(),
             clipboard: Vec::new(),
             elapsed_ms: 1234,
             error_shot: None,
@@ -8334,9 +8491,9 @@ mod tests {
             let line = action_summary(action);
             assert!(line.contains(action.kind().name()), "{line}");
         }
-        // example に無い種類 (drag、scroll、double_click、move、close、wait_for) も 1 行要約に種類の名前が出る
+        // example に無い種類 (drag、scroll、double_click、move、close、wait_for、end_session) も 1 行要約に種類の名前が出る
         let drag = crate::script::Script::from_json(
-            r#"{"version":1,"actions":[{"type":"drag","from":{"x":1,"y":2},"to":{"x":3,"y":4}},{"type":"scroll","clicks":-2},{"type":"double_click","x":5,"y":6},{"type":"move","x":7,"y":8},{"type":"close","process":"notepad.exe","title":"メモ"},{"type":"wait_for","process":"notepad.exe","title":"メモ","element":{"name":"保存","type":"button"},"text":"保存しました","absent":true},{"type":"wait_for","process":"notepad.exe"}]}"#,
+            r#"{"version":1,"actions":[{"type":"drag","from":{"x":1,"y":2},"to":{"x":3,"y":4}},{"type":"scroll","clicks":-2},{"type":"double_click","x":5,"y":6},{"type":"move","x":7,"y":8},{"type":"close","process":"notepad.exe","title":"メモ"},{"type":"wait_for","process":"notepad.exe","title":"メモ","element":{"name":"保存","type":"button"},"text":"保存しました","absent":true},{"type":"wait_for","process":"notepad.exe"},{"type":"end_session","process":"notepad.exe","hwnd":1}]}"#,
         )
         .unwrap();
         for action in &drag.actions {

@@ -13,20 +13,21 @@ use crate::elements::{
     ElementQuery, Elements, FocusedElement, UiElement, WAIT_MATCHES_CAP, element_json, first_text,
     normalize_newlines, parse_control_type, short_name, textless_note,
 };
+use crate::end_session::{EndResult, Reply, SessionEnding, SessionProgress, Told};
 use crate::error::{AppError, ErrorKind, reason};
 use crate::estop::{StopReason, StopSet};
 use crate::geometry::{Point, Rect, bounding, offset_length, visible_parts};
 use crate::hint::{Hint, Surface, hint};
 use crate::plan::{
-    CLIPBOARD_OPEN_MS, CLOSE_AFTER_OWN_INPUT_MS, CLOSE_SETTLE_MS, FOCUS_SETTLE_MS,
-    OCCLUDED_GRACE_MS, RESIZE_SETTLE_MS, SHOW_SETTLE_MS, Step, Target, Until, WAIT_FOR_POLL_MS,
-    WAIT_SCREEN_POLL_MS,
+    CLIPBOARD_OPEN_MS, CLOSE_AFTER_OWN_INPUT_MS, CLOSE_SETTLE_MS, END_SESSION_GRACE_MS,
+    FOCUS_SETTLE_MS, OCCLUDED_GRACE_MS, RESIZE_SETTLE_MS, SHOW_SETTLE_MS, Step, Target, Until,
+    WAIT_FOR_POLL_MS, WAIT_SCREEN_POLL_MS,
 };
 use crate::policy::Policy;
 use crate::response_watch::WatchOutcome;
 use crate::script::{
-    Action, Button, ElementFilter, InputTarget, MAX_SINGLE_WAIT_MS, RESIZE_MAX, ResizeArea, Script,
-    Settle, WatchResponding, WindowTarget,
+    Action, ActionKind, Button, ElementFilter, InputTarget, MAX_SINGLE_WAIT_MS, RESIZE_MAX,
+    ResizeArea, Script, Settle, WatchResponding, WindowTarget,
 };
 use crate::validate::{validate, wait_cap_ms};
 
@@ -62,6 +63,10 @@ const DIALOG_CLASS: &str = "#32770";
 pub(crate) const CLOSE_DIALOG_NOTE: &str = "対象はダイアログで、WM_CLOSE を置いても残った。キャンセルに当たるボタンの無いダイアログ (はい/いいえ だけ、OK だけの TaskDialog など) は close では閉じない。close を繰り返さず、find でボタンと文を読み、focus で前面にしてから click で押す。どのボタンを押すか分からなければ人間に聞く";
 /// close: 残った窓がメッセージに応答しないときの `closed[].note`。`CLOSE_DIALOG_NOTE` より先に見る (D-234)
 pub(crate) const CLOSE_NOT_RESPONDING_NOTE: &str = "対象は WM_CLOSE を置いた後も残り、メッセージに応答していない。アプリがまだ WM_CLOSE を処理している途中 (保存など) か、固まっている。閉じるのを断ったとも、アプリの不具合とも決めず、close を繰り返さずに、数秒おいて windows で見直す";
+/// end_session: 知らせの処理は終わったのにプロセスが残ったときの `end_session[].note` (D-252)
+pub(crate) const END_SESSION_LEFT_NOTE: &str = "知らせの処理は終わったが、プロセスは動いている。本当のサインアウトでは、ここで OS がプロセスを終わらせうる (裏で保存を続けていれば失われる)";
+/// end_session: 知らせの処理が終わったと確かめられないままプロセスが残ったときの `end_session[].note` (D-252)
+pub(crate) const END_SESSION_BUSY_NOTE: &str = "知らせの処理が終わったと確かめられない。保存の途中かもしれないので、数秒おいて windows で見直す";
 /// ai-cu を起動した側 (エージェント、シェル、端末。親プロセスの連鎖) のウィンドウ (D-055)
 pub const HOST_WINDOW_HINT: &str = "何も送っていない。届く先が ai-cu を起動した側 (エージェント、シェル、端末) のウィンドウなので、設定にかかわらず送らない。先に focus で対象のアプリを前面にしてから送る";
 /// 撮影と要素の読み取りの対象が、ai-cu を起動した側のウィンドウ (D-055)
@@ -522,10 +527,23 @@ fn absent_note(unmet: &str, textless: usize) -> &'static str {
     }
 }
 
+/// 名指しで探さない窓を言う文 (D-139)。`concat!` は定数を受け取れないので、文字列に開くマクロにして 2 つの文で共有する
+macro_rules! not_searched {
+    () => {
+        "許可の外と ai-cu を起動した側の窓は探さない"
+    };
+}
+
 /// 名指しで見つからないときの message の末尾に足す文 (D-139)。hint は変えず (D-056、D-134)、名指しの範囲は
 /// この 1 文で伝える
 pub const NAMED_WINDOW_SCOPE_NOTE: &str =
-    "許可の外と ai-cu を起動した側の窓は探さない (windows に出る窓だけを名指しできる)";
+    concat!(not_searched!(), " (windows に出る窓だけを名指しできる)");
+
+/// `end_session` の `NAMED_WINDOW_SCOPE_NOTE`。隠れた窓も名指しできる (D-252)
+pub(crate) const END_SESSION_SCOPE_NOTE: &str = concat!(
+    not_searched!(),
+    " (windows か、include_hidden の hidden_windows に出る窓を名指しできる)"
+);
 
 /// 名指し (`find_window`) の候補に入れてよい窓か (D-139)。`windows` の一覧に出る窓と同じ (設定の `check_window`
 /// (プロセス、クラス) を通り、ai-cu を起動した側 (`host_pids`。D-055) でない) で、実行器ではさらに TUI の端末
@@ -547,7 +565,8 @@ pub fn hwnd_matches(want: Option<u64>, w: &WindowInfo) -> bool {
 
 /// 名指し (`find_window`) の述語 (D-139、D-180): `named_window_admitted` を通り、hwnd の指定があればそれにも合う窓。
 /// 通らない窓は無いものとして扱う (hwnd が許可の外の窓を指しても、窓が無いのと同じ)。`windows` の一覧の述語は
-/// `named_window_admitted` のまま
+/// `named_window_admitted` のまま。`end_session` は、隠れた窓も名指しできるよう `find_window` の代わりに
+/// `process_windows` の窓に掛ける (D-252)
 pub fn named_target_admitted(
     policy: &Policy,
     w: &WindowInfo,
@@ -572,14 +591,14 @@ pub fn check_named_process(policy: &Policy, process: &str) -> Result<(), AppErro
         .map_err(|d| d.into_error(ErrorKind::PolicyDenied))
 }
 
-/// focus / close / resize / minimize の結果に出す窓の題名 (D-152)。撮影の許可 (`windows` と同じ) が無ければ None
-/// (JSON の null) にし、許可された窓の題名を読ませない。4 つの結果 (`FocusInfo`、`CloseInfo`、`ResizeInfo`、
-/// `ShowInfo`) が通る
+/// focus / close / resize / minimize / end_session の結果に出す窓の題名 (D-152)。撮影の許可 (`windows` と同じ) が
+/// 無ければ None (JSON の null) にし、許可された窓の題名を読ませない。5 つの結果 (`FocusInfo`、`CloseInfo`、
+/// `ResizeInfo`、`ShowInfo`、`EndSessionInfo`) が通る
 fn shown_title(policy: &Policy, w: &WindowInfo) -> Option<String> {
     policy.titles_readable().then(|| w.title.clone())
 }
 
-/// focus / close / resize / minimize の失敗の message に書く対象の表示 (D-152)。撮影の許可が無ければ題名を外し、
+/// focus / close / resize / minimize / end_session の失敗の message に書く対象の表示 (D-152)。撮影の許可が無ければ題名を外し、
 /// process と hwnd だけにする
 fn target_label(policy: &Policy, w: &WindowInfo) -> String {
     if policy.titles_readable() {
@@ -1104,6 +1123,113 @@ pub struct CloseInfo {
     pub note: Option<&'static str>,
 }
 
+/// `end_session` でサインアウトの知らせを送ったプロセスの記録 (D-252)。`note` のほかは、値が無くてもキーを省かず
+/// `null` を出す
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EndSessionInfo {
+    pub action_index: usize,
+    /// 名指しの窓
+    pub hwnd: usize,
+    pub process: String,
+    /// 名指しの窓の題名 (題名の無い窓は空の文字列)。`CloseInfo::title` と同じく、今は None の経路は無い
+    pub title: Option<String>,
+    /// 同意した窓があり、残りも同意したか壊れたなら真、拒んだ窓があれば偽。ほか (時間切れなど) は分からないので None
+    pub agreed: Option<bool>,
+    /// 伝えた結論。伝える窓が残っていないか、1 枚にも問い合わせていなければ None
+    pub told: Option<Told>,
+    /// 知らせを送る相手にした窓ごとの答え。設定のクラスの規則で外した窓は、在ったことも書かない (D-139)
+    pub windows: Vec<EndSessionWindow>,
+    /// プロセスが終わったか (`CloseInfo::exited` と同じ読み方)
+    pub exited: Option<bool>,
+    /// 終わったプロセスの終了コード (`CloseInfo::exit_code` と同じ読み方)
+    pub exit_code: Option<u32>,
+    /// 送り始めてから、プロセスが終わったと分かるまで (`STOP_POLL_MS` 刻み)。終わっていなければ None
+    pub exit_ms: Option<u64>,
+    /// 「終わる」を伝えたのにプロセスが残ったときの、読み方と次の手。ほかはキーごと省く
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
+}
+
+/// `end_session` の窓 1 つの答え (D-252)。値の意味は `end_session::Answer`
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EndSessionWindow {
+    pub hwnd: usize,
+    pub class: String,
+    pub reply: Option<Reply>,
+    pub reply_ms: Option<u64>,
+    pub end: Option<EndResult>,
+    pub end_ms: Option<u64>,
+}
+
+impl EndSessionInfo {
+    /// 送り始めた時点の記録。まだ何も分かっていない
+    fn new(
+        action_index: usize,
+        named: &WindowInfo,
+        title: Option<String>,
+        targets: &[&WindowInfo],
+    ) -> Self {
+        EndSessionInfo {
+            action_index,
+            hwnd: named.hwnd,
+            process: named.process.clone(),
+            title,
+            agreed: None,
+            told: None,
+            windows: targets
+                .iter()
+                .map(|w| EndSessionWindow {
+                    hwnd: w.hwnd,
+                    class: w.class.clone(),
+                    reply: None,
+                    reply_ms: None,
+                    end: None,
+                    end_ms: None,
+                })
+                .collect(),
+            exited: Some(false),
+            exit_code: None,
+            exit_ms: None,
+            note: None,
+        }
+    }
+
+    /// 今の進み具合とプロセスの状態に書き直す。`elapsed_ms` は送り始めてからの長さ
+    fn update(&mut self, p: &SessionProgress, exit: ExitState, elapsed_ms: u64) {
+        self.agreed = p.agreed();
+        self.told = p.told;
+        for (w, a) in self.windows.iter_mut().zip(&p.answers) {
+            (w.reply, w.reply_ms) = (a.reply, a.reply_ms);
+            (w.end, w.end_ms) = (a.end, a.end_ms);
+        }
+        (self.exited, self.exit_code) = exit_fields(exit);
+        if self.exited == Some(true) {
+            self.exit_ms.get_or_insert(elapsed_ms);
+        }
+        let left = self.told == Some(Told::Ending) && self.exited == Some(false);
+        // 問い合わせで壊れた窓には伝えていないので見ない
+        let handled = self
+            .windows
+            .iter()
+            .filter(|w| w.reply != Some(Reply::Gone))
+            .all(|w| matches!(w.end, Some(EndResult::Returned | EndResult::Gone)));
+        self.note = left.then_some(if handled {
+            END_SESSION_LEFT_NOTE
+        } else {
+            END_SESSION_BUSY_NOTE
+        });
+    }
+}
+
+/// プロセスの終わりの読みを、結果の `exited` と `exit_code` に写す (D-249、D-252)
+fn exit_fields(seen: ExitState) -> (Option<bool>, Option<u32>) {
+    match seen {
+        ExitState::Running => (Some(false), None),
+        ExitState::Exited(code) => (Some(true), code),
+        ExitState::Unknown => (None, None),
+    }
+}
+
 /// `type`、`key`、`key_down` の最初の押下の束を送る直前に、フォーカスがあった要素 (D-246)。束を OS に渡せた操作
 /// だけ、1 つの操作に 1 件。`type` の途中の Tab や改行の後の要素は入れない
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1138,6 +1264,9 @@ pub struct RunReport {
     /// `restore` で最小化から戻したウィンドウ (操作の順。D-182)。無ければ出力に出さない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub restored: Vec<ShowInfo>,
+    /// `end_session` でサインアウトの知らせを送ったプロセス (操作の順。D-252)。無ければ出力に出さない
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub end_session: Vec<EndSessionInfo>,
     /// `clipboard` で文字を置いた記録 (操作の順。D-157)。無ければ出力に出さない。置いた文は入れない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub clipboard: Vec<ClipboardInfo>,
@@ -1449,7 +1578,7 @@ fn own_input_is_last(idle_ms: u64, since_own_ms: u64) -> bool {
 /// 自分の入力の後に人の入力があったか (D-172、D-186): `capture.min_idle_ms` の内に入力があり (`user_active`)、
 /// その最後の入力が自分の入力の束ではない (`own_input_is_last` が偽)。`since_own_ms` は自分の入力の束を送り終えた
 /// 時刻からの経過で、None (自分の入力が無い、または免除しない) なら `user_active` と同じ。close・resize・minimize・
-/// restore の無操作の判定と、実行の最初の束の前の人の入力の読みが共有する
+/// restore・end_session の無操作の判定と、実行の最初の束の前の人の入力の読みが共有する
 fn human_input_after_own(idle_ms: u64, min_idle_ms: u64, since_own_ms: Option<u64>) -> bool {
     user_active(idle_ms, min_idle_ms)
         && !since_own_ms.is_some_and(|since| own_input_is_last(idle_ms, since))
@@ -1748,7 +1877,7 @@ struct State {
     own_input_end_ms: Option<u64>,
     /// この実行で人の入力を見たか (D-172)。入力の束を送る直前の読みで、実行の前の `capture.min_idle_ms` の内
     /// (取り込んだ時刻があれば、その後の入力に限る。D-186) か、前の束の後に入力があった (または読めなかった) なら
-    /// 立てる。立てば close と resize の免除をしない
+    /// 立てる。立てば close・resize・minimize・restore・end_session の免除をしない
     human_input_seen: bool,
     /// この実行で入力の束を送ったか (D-186)。持ち越しの書き戻しと、最初の束の前の読みの判定に使う (時刻の比較では
     /// 同じミリ秒に送ったときに見落とすので、真偽で持つ)。後始末の束では立てない
@@ -1936,8 +2065,8 @@ impl State {
         self.stray = (0, 0);
     }
 
-    /// close と resize の無操作の判定で、自分の入力の後とみなす起点 (D-172)。同じ実行か、MCP では持ち越した前の
-    /// 呼び出しの時刻 (D-186)。人の入力を見た実行では None
+    /// close・resize・minimize・restore・end_session の無操作の判定で、自分の入力の後とみなす起点 (D-172)。同じ実行か、
+    /// MCP では持ち越した前の呼び出しの時刻 (D-186)。人の入力を見た実行では None
     fn own_input_exemption(&self) -> Option<u64> {
         if self.human_input_seen {
             None
@@ -2128,7 +2257,7 @@ struct Ctx<'h> {
     /// 次の手の文を選ぶ呼ばれ方 (D-056)
     surface: Surface,
     executed: usize,
-    /// 今の操作 (plans の 1 要素) の副作用 (入力のバッチ、前面化の依頼、WM_CLOSE) を一部でも起こしたか (D-065)。
+    /// 今の操作 (plans の 1 要素) の副作用 (入力のバッチ、前面化の依頼、WM_CLOSE、サインアウトの知らせ) を一部でも起こしたか (D-065)。
     /// 各操作の頭で false にする
     partial: bool,
     /// 今の操作で送り終えた入力の束の数 (D-168)。各操作の頭で 0 にする。repeat の key の `keys_sent` に使う
@@ -2144,6 +2273,7 @@ struct Ctx<'h> {
     resized: Vec<ResizeInfo>,
     minimized: Vec<ShowInfo>,
     restored: Vec<ShowInfo>,
+    end_session: Vec<EndSessionInfo>,
     clipboard: Vec<ClipboardInfo>,
     /// run の残りの `trace` の名前の文字数 (始めは `MAX_TRACE_CHARS`)。trace つきの wait_for が記録を返すたびに、
     /// 残した件の名前の文字数を引く (D-169)
@@ -2165,6 +2295,7 @@ impl Ctx<'_> {
             resized: std::mem::take(&mut self.resized),
             minimized: std::mem::take(&mut self.minimized),
             restored: std::mem::take(&mut self.restored),
+            end_session: std::mem::take(&mut self.end_session),
             clipboard: std::mem::take(&mut self.clipboard),
             elapsed_ms: self.before.elapsed_ms + now_ms.saturating_sub(self.start_ms),
             error_shot: None,
@@ -2208,6 +2339,36 @@ struct NamedTarget<'a> {
     title: Option<&'a str>,
     /// `windows` の hwnd での名指し (D-180)
     hwnd: Option<u64>,
+}
+
+/// `end_session` の指定 (`Step::EndSession` のフィールドの借用。D-252)
+struct EndSessionSpec<'a> {
+    process: &'a str,
+    hwnd: u64,
+    cancel: bool,
+    timeout_ms: u64,
+}
+
+/// 設定にかかわらず、サインアウトの知らせを送らないプロセスか (D-252)。`windows` は同じプロセスの最上位の窓すべて。
+/// 送らないなら、断る文に入れる理由を返す
+fn refused_process(windows: &[WindowInfo], self_hwnd: Option<usize>) -> Option<&'static str> {
+    if windows.iter().any(|w| self_hwnd == Some(w.hwnd)) {
+        return Some("ai-cu を動かしている端末の窓を持つプロセス");
+    }
+    // 終わると、デスクトップとタスクバーが消える
+    if windows.iter().any(|w| {
+        ["progman", "shell_traywnd"].contains(&crate::config::normalize_class(&w.class).as_str())
+    }) {
+        return Some("Windows のシェル (デスクトップとタスクバー)");
+    }
+    // いくつものストアアプリの枠を持つので、名指しと違うアプリに及ぶ
+    if windows
+        .iter()
+        .any(|w| normalize_process(&w.process) == "applicationframehost")
+    {
+        return Some("いくつものストアアプリの窓の枠を持つプロセス (ApplicationFrameHost)");
+    }
+    None
 }
 
 /// 論理の大きさを物理に換算する (D-150)。四捨五入 `(v * dpi + 48) / 96`。u64 で計算するので溢れない
@@ -2443,7 +2604,7 @@ impl Executor<'_> {
     /// `execute_with` に加えて、失敗の次の手 (hint) の文を `opts.surface` (CLI か MCP か) で選び (D-056)、
     /// 画面を変える操作の前に枠と予告の間を入れる (D-093。残す時間と予告の省略は `opts`)。
     /// 判定と送るものは `surface` に依らない。
-    /// 画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard) を含む実行は、検証の後で入力の錠 (別の ai-cu との排他) を取ってから
+    /// 画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard、end_session) を含む実行は、検証の後で入力の錠 (別の ai-cu との排他) を取ってから
     /// 操作の前の判定に進み、成否によらず終わりに解く (D-113)
     pub fn execute_on(
         &mut self,
@@ -2518,6 +2679,7 @@ impl Executor<'_> {
                     | Step::Minimize { .. }
                     | Step::Restore { .. }
                     | Step::Clipboard { .. }
+                    | Step::EndSession { .. }
             )
         });
         // 内側が枠を自分で解いたか、操作の後に止められたか (枠の後始末を 1 回にする)
@@ -2670,7 +2832,7 @@ impl Executor<'_> {
             Ok(cursor) => {
                 state.watch_from(Some(cursor));
             }
-            // close、resize、minimize、clipboard、wait、wait_for だけの操作列は、入力デスクトップが使えない (ロック中) ときもマウスの監視なしで進む。
+            // close、resize、minimize、clipboard、end_session、wait、wait_for だけの操作列は、入力デスクトップが使えない (ロック中) ときもマウスの監視なしで進む。
             // 読めるようになったら check_stop が監視を始める (D-066、D-068)
             Err(BackendError::DesktopUnavailable(_)) if !needs_desktop => {}
             Err(e) => return Err(backend_error(e)),
@@ -2680,8 +2842,8 @@ impl Executor<'_> {
             Some(spec) => Some((spec, self.resolve_watched_window(spec, opts)?)),
             None => None,
         };
-        // 枠と予告の間 (D-093)。画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard) があり、始めのカーソルが読めた
-        // (マウスの監視がある) ときだけ。ロック中に監視なしで始まる close や resize や minimize や clipboard だけの操作列では出さない
+        // 枠と予告の間 (D-093)。画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard、end_session) があり、始めのカーソルが読めた
+        // (マウスの監視がある) ときだけ。ロック中に監視なしで始まる close や resize や minimize や clipboard や end_session だけの操作列では出さない
         let shown = changes_screen && self.policy.indicator_enabled() && state.prev.is_some();
         if shown {
             let lead_ms = self.policy.indicator_lead_ms();
@@ -2747,6 +2909,7 @@ impl Executor<'_> {
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
+            end_session: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -3096,7 +3259,7 @@ impl Executor<'_> {
                             }
                             return Err(backend_error(e).at(i));
                         }
-                        // 送り終えた時刻 (close と resize の無操作の判定で、自分の入力の後を見分ける。D-172)。
+                        // 送り終えた時刻 (close や end_session などの無操作の判定で、自分の入力の後を見分ける。D-172)。
                         // 送ったことは真偽でも持つ (持ち越しの書き戻し。D-186)。自分の minimize の記録の起点も
                         // 進める (自分の束を人の入力に数えない。D-230)
                         let sent_ms = self.clock.now_ms();
@@ -3223,6 +3386,22 @@ impl Executor<'_> {
                     Step::Clipboard { text, chars, lines } => self
                         .clipboard(i, text, (*chars, *lines), state, ctx)
                         .map_err(|e| e.at(i))?,
+                    // close と同じく入力を送らないので、入力デスクトップの判定は通さない (D-252)
+                    Step::EndSession {
+                        process,
+                        hwnd,
+                        cancel,
+                        timeout_ms,
+                    } => {
+                        let spec = EndSessionSpec {
+                            process,
+                            hwnd: *hwnd,
+                            cancel: *cancel,
+                            timeout_ms: *timeout_ms,
+                        };
+                        self.end_session(i, &spec, state, ctx)
+                            .map_err(|e| e.at(i))?
+                    }
                     // 読むだけなので、入力デスクトップの判定は通さない (ロック中も読める。D-068)
                     Step::WaitFor {
                         process,
@@ -3285,7 +3464,7 @@ impl Executor<'_> {
 
     fn stopped(reason: StopReason) -> AppError {
         let mut e = AppError::new(ErrorKind::Stopped, reason.to_string());
-        // 前面の待ちの打ち直しだけが見る印 (D-248)
+        // 前面の待ちの打ち直し (D-248) と、`end_session` の待ち (D-252) だけが見る印
         e.past_deadline = matches!(reason, StopReason::Deadline { .. });
         e
     }
@@ -3342,7 +3521,8 @@ impl Executor<'_> {
     }
 
     /// 実行の期限 (`max_duration_ms`) を過ぎたか。判定はここだけ。停止の確認は 6 にし、`close` の後にプロセスの
-    /// 終わりを待つ間 (`wait_exit`。D-249) は待つのをやめるだけにする
+    /// 終わりを待つ間 (`wait_exit`。D-249) と、`end_session` で結論を伝えた後 (`watch_ending`。D-252) は、待つのを
+    /// やめるだけにする
     fn past_deadline(&self, ctx: &Ctx<'_>) -> bool {
         self.clock.now_ms().saturating_sub(ctx.start_ms) > self.policy.max_duration_ms()
     }
@@ -3369,8 +3549,8 @@ impl Executor<'_> {
         surface: Surface,
         on_move: MouseMove,
     ) -> Result<bool, AppError> {
-        // 監視なしで始めた (ロック中の close、resize、clipboard、wait、wait_for だけの操作列。D-066、D-068、D-150、D-157)
-        // か、前面の待ちの後の置き直し (D-167): 読めるようになった時点の点から監視を始める
+        // 監視なしで始めた (ロック中の close、resize、minimize、clipboard、end_session、wait、wait_for だけの操作列。
+        // D-066、D-068、D-150、D-157、D-182、D-252) か、前面の待ちの後の置き直し (D-167): 読めるようになった時点の点から監視を始める
         if state.prev.is_none() && state.expected.is_none() {
             match self.desktop.cursor_pos() {
                 Ok(p) => {
@@ -4096,8 +4276,8 @@ impl Executor<'_> {
     /// (`wait_exit`。D-249)。この待ちは結果を読むだけで窓はもう閉じているので、人のマウスでは止めず、実行の期限が
     /// 来ても待つのをやめて成功で返る (停止の要求では止まる)。見張りの基準は置き直さないので、続く操作があれば、
     /// その頭の確認が待つ間の動きと期限を拾って止まる。
-    /// 同じ実行 (MCP では持ち越した前の呼び出しも。D-186) で自分の入力を送った後なら、置く前に送り終えてから
-    /// `CLOSE_AFTER_OWN_INPUT_MS` を空ける (D-174)。
+    /// 同じ実行 (MCP では持ち越した前の呼び出しも。D-186) で自分の入力を送った後なら、置く前に間を空ける
+    /// (`wait_after_own_input`。D-174)。
     fn close(
         &mut self,
         i: usize,
@@ -4136,16 +4316,7 @@ impl Executor<'_> {
         self.check_window(&w.info, ctx, "閉じる対象", Hint::CloseDenied)?;
         // 撮影の許可が無ければ題名を外す (D-152。今は入口で断るので、守りの重ね)
         let describe = target_label(policy, &w.info);
-        // 同じ実行 (MCP では取り込んだ前の呼び出しも。D-186) で自分の入力を送ったなら、送り終えてから
-        // `CLOSE_AFTER_OWN_INPUT_MS` 経つまで待つ。置いた WM_CLOSE は入力の列に残る打鍵より先に取り出される (GetMessage の順。D-174)。人の入力を見たかによらず
-        // 生の時刻を見る。wait と同じく停止と人のマウスを見て、止まれば置かない。待つ間の人のキー入力は、この後の
-        // 操作中の判定が拾う
-        if let Some(end) = state.own_input_end_ms {
-            let elapsed = self.clock.now_ms().saturating_sub(end);
-            if elapsed < CLOSE_AFTER_OWN_INPUT_MS {
-                self.sleep(CLOSE_AFTER_OWN_INPUT_MS - elapsed, state, ctx)?;
-            }
-        }
+        self.wait_after_own_input(state, ctx)?;
         // モーダルのダイアログを開いている (無効な) ウィンドウは、閉じるボタンも押せない。click と同じ範囲に留める。
         // 対象 (か所有されたダイアログ) が前面で人が操作中なら取り上げない
         self.refuse_if_disabled_or_active(
@@ -4237,6 +4408,21 @@ impl Executor<'_> {
         Ok(())
     }
 
+    /// 窓を閉じるメッセージ (`close` の WM_CLOSE、`end_session` の知らせ) を送る前の間 (D-174、D-252)。同じ実行 (MCP では
+    /// 取り込んだ前の呼び出しも。D-186) で自分の入力を送ったなら、送り終えてから `CLOSE_AFTER_OWN_INPUT_MS` 経つまで
+    /// 待つ。送ったメッセージは、入力の列に残る打鍵より先に取り出される (GetMessage の順)。人の入力を見たかによらず
+    /// 生の時刻を見る。wait と同じく停止と人のマウスを見て、止まれば何も送らない。待つ間の人のキー入力は、この後の
+    /// 操作中の判定が拾う
+    fn wait_after_own_input(&mut self, state: &mut State, ctx: &Ctx<'_>) -> Result<(), AppError> {
+        if let Some(end) = state.own_input_end_ms {
+            let elapsed = self.clock.now_ms().saturating_sub(end);
+            if elapsed < CLOSE_AFTER_OWN_INPUT_MS {
+                self.sleep(CLOSE_AFTER_OWN_INPUT_MS - elapsed, state, ctx)?;
+            }
+        }
+        Ok(())
+    }
+
     /// `close` で窓が壊れた後、持ち主のプロセスが終わるのを待つ (D-249)。`waited` は窓が消えるのを待った長さで、
     /// 合わせて `CLOSE_SETTLE_MS` まで (窓が消えてから数え直さない)。見るたびに `closed` の最後の項目を書き直すので、
     /// 待つ間に止められても (6) 最後に見た状態が残る。待つ間に見るのは停止の要求と実行の期限で、人のマウスは見ない
@@ -4251,11 +4437,7 @@ impl Executor<'_> {
         loop {
             let seen = watch.poll();
             if let Some(info) = ctx.closed.last_mut() {
-                (info.exited, info.exit_code) = match seen {
-                    ExitState::Running => (Some(false), None),
-                    ExitState::Exited(code) => (Some(true), code),
-                    ExitState::Unknown => (None, None),
-                };
+                (info.exited, info.exit_code) = exit_fields(seen);
             }
             if seen != ExitState::Running || waited >= CLOSE_SETTLE_MS || self.past_deadline(ctx) {
                 return Ok(());
@@ -4268,6 +4450,181 @@ impl Executor<'_> {
         }
     }
 
+    /// 名指しの窓を持つプロセスの最上位の窓すべて (隠れた窓も) に、サインアウトの知らせを送る (D-252)。入力は送らず、
+    /// 前面も変えない。送るのは裏のスレッド (`Desktop::begin_end_session`) で、ここは進み具合と停止を見て、待つ。
+    /// 同意しない、終わらない、時間切れでも成功で、どうなったかは `end_session` の項目に残す。
+    /// 「終わる」は取り消せないので、送る前にすべて確かめ、どの断りでも何も送っていない。送り始めた後は、どの出口でも
+    /// 締めて (`SessionEnding::settle`)、一部の窓だけが終わると思った状態や、終わる支度のままの窓を残さない
+    fn end_session(
+        &mut self,
+        i: usize,
+        spec: &EndSessionSpec<'_>,
+        state: &mut State,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), AppError> {
+        let surface = ctx.surface;
+        let not_found = |message: String| {
+            AppError::new(ErrorKind::WindowNotFound, message)
+                .with_hint(hint(Hint::EndSessionNotFound, surface))
+        };
+        let policy = self.policy;
+        // 検証の守りの重ね (close の `refuse_title_naming` と同じ)。窓を探す前に断る
+        policy
+            .check_action_kind(ActionKind::EndSession)
+            .map_err(|d| d.into_error(ErrorKind::PolicyDenied))?;
+        // 窓を数えるより先に待つ。自分の入力で閉じた窓や開いた窓を、数え違えない
+        self.wait_after_own_input(state, ctx)?;
+        // 桁が落ちても、下の述語が元の値で比べるので、別の窓を名指さない
+        let windows = self
+            .desktop
+            .process_windows(spec.hwnd as usize)
+            .map_err(backend_error)?;
+        // 名指しの述語は close と同じもの (D-139、D-180)。違うのは、見えない窓も候補に入ること
+        let want = normalize_process(spec.process);
+        let Some(named) = windows.iter().find(|w| {
+            normalize_process(&w.process) == want
+                && named_target_admitted(policy, w, ctx.host_pids, ctx.self_hwnd, Some(spec.hwnd))
+        }) else {
+            return Err(not_found(format!(
+                "終了を知らせる対象が見つからない (process={:?}{})。{END_SESSION_SCOPE_NOTE}",
+                spec.process,
+                hwnd_shown(Some(spec.hwnd))
+            )));
+        };
+        self.check_window(named, ctx, "終了を知らせる対象", Hint::EndSessionDenied)?;
+        let describe = target_label(policy, named);
+        if let Some(why) = refused_process(&windows, ctx.self_hwnd) {
+            return Err(AppError::new(
+                ErrorKind::ForegroundGuard,
+                format!("対象 ({describe}) は{why}なので、設定にかかわらず終了を知らせない"),
+            )
+            .with_hint(hint(Hint::EndSessionDenied, surface))
+            .with_detail(serde_json::json!({ "window": window_detail(named) })));
+        }
+        // 同じプロセスの窓は全部終わりうるので、前面かは窓 (`front_is`) ではなくプロセスで見る。ダイアログを開いた
+        // 無効な窓は断らない: OS は無効な窓にも送り、そのままのサインアウトは確かめたい場面の 1 つ。
+        // 無操作を求めない設定では前面を読まない
+        if policy.capture_min_idle_ms() != 0
+            && self
+                .desktop
+                .foreground_window()
+                .map_err(backend_error)?
+                .is_some_and(|fg| fg.pid == named.pid)
+        {
+            self.refuse_if_user_active(
+                &describe,
+                &format!("、前面の窓と同じプロセスの対象 ({describe}) に終了を知らせない"),
+                Hint::EndSessionUserActive,
+                surface,
+                state.own_input_exemption(),
+                false,
+            )?;
+        }
+        // 許可の外の窓には送らない。外した窓が在ったことも、その数も、どこにも出さない (D-139)
+        let targets: Vec<&WindowInfo> = windows
+            .iter()
+            .filter(|w| policy.check_window(w).is_ok())
+            .collect();
+        let hwnds: Vec<usize> = targets.iter().map(|w| w.hwnd).collect();
+        let nothing_sent = || {
+            not_found(format!(
+                "対象のプロセスを開けないか、窓の持ち主が替わったので、何も送っていない ({describe})"
+            ))
+        };
+        // 開いておく間は pid が使い回されないので、送る直前の「まだ同じプロセスの窓か」の確かめが確かになる。
+        // 締めの知らせまで効かせるため、`settle` の後まで持つ
+        let Some(watch) = self
+            .desktop
+            .watch_exit(named.hwnd, named.pid)
+            .map_err(backend_error)?
+        else {
+            return Err(nothing_sent());
+        };
+        let Some(mut ending) = self
+            .desktop
+            .begin_end_session(named.hwnd, named.pid, &hwnds, spec.cancel, spec.timeout_ms)
+            .map_err(backend_error)?
+        else {
+            return Err(nothing_sent());
+        };
+        // 送り始めた (この後の待ちで止まっても、知らせは届いている。D-065)
+        ctx.partial = true;
+        let started = self.clock.now_ms();
+        ctx.end_session.push(EndSessionInfo::new(
+            i,
+            named,
+            shown_title(policy, named),
+            &targets,
+        ));
+        let watched = self.watch_ending(
+            spec.timeout_ms,
+            started,
+            ending.as_ref(),
+            watch.as_ref(),
+            state,
+            ctx,
+        );
+        let settled = ending.settle();
+        self.note_ending(&settled, watch.as_ref(), started, ctx);
+        watched
+    }
+
+    /// `end_session` の待ち (D-252)。`STOP_POLL_MS` ごとに進み具合を項目に書き、待ち終わりか、止まるところで返る。
+    /// 待ち終わりは停止の確かめより先に見る (終わったのと同時に動いたマウスで 6 にしない)。
+    /// 結論 (`told`) を伝えた後も、停止の要求と人のマウスでは 6 になる (枠の札は、動かすと止まると約束している)。
+    /// 実行の期限だけは、伝えた後なら待つのをやめて成功で返る: 頼まれた知らせは済んでいる (`wait_exit` と同じ)。
+    /// 期限を見るのは停止の確かめの 1 か所だけにし、伝えたかはその後で読む。2 か所で見るとその間に期限が来たとき、
+    /// 先に読むとその後に伝え終えたときに、伝えたのに 6 になる
+    fn watch_ending(
+        &mut self,
+        timeout_ms: u64,
+        started: u64,
+        ending: &dyn SessionEnding,
+        watch: &dyn ExitWatch,
+        state: &mut State,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), AppError> {
+        let mut done_at = None;
+        loop {
+            let progress = ending.poll();
+            let exit = self.note_ending(&progress, watch, started, ctx);
+            let elapsed = self.clock.now_ms().saturating_sub(started);
+            let over = if progress.done {
+                let since_done = elapsed - *done_at.get_or_insert(elapsed);
+                exit != ExitState::Running
+                    || elapsed >= timeout_ms
+                    // 終わると伝えていなければ残るのが普通なので、終わってしまわないかを短く見るだけにする
+                    || (progress.told != Some(Told::Ending) && since_done >= CLOSE_SETTLE_MS)
+            } else {
+                elapsed >= timeout_ms + END_SESSION_GRACE_MS
+            };
+            if over {
+                return Ok(());
+            }
+            if let Err(e) = self.check_stop(state, ctx) {
+                let told_in_time = e.past_deadline && ending.poll().told.is_some();
+                return if told_in_time { Ok(()) } else { Err(e) };
+            }
+            self.clock.sleep_ms(STOP_POLL_MS);
+        }
+    }
+
+    /// 進み具合と、プロセスの今の状態を、`end_session` の最後の項目に書く。読んだ状態を返す
+    fn note_ending(
+        &self,
+        progress: &SessionProgress,
+        watch: &dyn ExitWatch,
+        started: u64,
+        ctx: &mut Ctx<'_>,
+    ) -> ExitState {
+        let exit = watch.poll();
+        let elapsed = self.clock.now_ms().saturating_sub(started);
+        if let Some(info) = ctx.end_session.last_mut() {
+            info.update(progress, exit, elapsed);
+        }
+        exit
+    }
+
     /// 窓に触れる操作 (close、resize) の前の 2 つの判定 (D-062、D-150)。無効な窓 (モーダルのダイアログを開いている。
     /// 人も閉じるボタンや縁を押せない) は 7 (`target_disabled`)。対象か、対象に所有されたダイアログが前面で、人が
     /// 操作中 (`capture.min_idle_ms`) なら 10。`refusal` は文の結び (「閉じない」など)、`hints` は (無効, 操作中) の次の手。
@@ -4275,7 +4632,8 @@ impl Executor<'_> {
     /// 見た実行では None。`State::own_input_exemption`)。その後に入力が無ければ (`own_input_is_last`) 操作中に数えない
     /// (D-172、D-186)。
     /// 2 つの判定は `refuse_if_disabled` と `refuse_if_user_active` で、minimize は前面の読みを自分で持ち、restore は無操作を
-    /// 前面によらず掛けるので、それらを直に呼ぶ (D-182)
+    /// 前面によらず掛けるので、それらを直に呼ぶ (D-182)。end_session は無効な窓を断らず、前面をプロセスで見るので、
+    /// `refuse_if_user_active` だけを直に呼ぶ (D-252)
     fn refuse_if_disabled_or_active(
         &self,
         w: &WindowInfo,
@@ -4324,7 +4682,8 @@ impl Executor<'_> {
     }
 
     /// 人が操作中 (`capture.min_idle_ms`) なら 10 (D-062、D-150、D-182)。前面かどうかは見ない (掛けるかは呼ぶ側が
-    /// 決める)。`in_front` が真なら文に「対象 (…) が前面にあり、」と書く (close と resize の今の文)。
+    /// 決める)。`in_front` が真なら文に「対象 (…) が前面にあり、」と書く (close と resize の今の文)。前面にあるのが
+    /// 対象とは限らない end_session (D-252) は偽にし、`refusal` で言う。
     /// `own_input_end_ms` の免除は `refuse_if_disabled_or_active` と同じ (D-172)
     fn refuse_if_user_active(
         &self,
@@ -8326,9 +8685,9 @@ mod tests {
         }
     }
 
-    /// WM_CLOSE を置いてから模擬の時計で `after_ms` 経った後の、最初の停止の確認で、止めるか (`to` が None)、利用者が
-    /// カーソルを `to` へ動かしたことにする。その時刻 (置いてからの長さ) を `fired` に残す (プロセスの終わりを待つ
-    /// 途中を撃つ。D-249)
+    /// WM_CLOSE を置いてから (`end_session` なら知らせを送り始めてから) 模擬の時計で `after_ms` 経った後の、最初の
+    /// 停止の確認で、止めるか (`to` が None)、利用者がカーソルを `to` へ動かしたことにする。その時刻 (置いてからの
+    /// 長さ) を `fired` に残す (プロセスの終わりを待つ途中を撃つ。D-249、D-252)
     struct DuringExitWait {
         world: Rc<RefCell<World>>,
         after_ms: u64,
@@ -8339,7 +8698,7 @@ mod tests {
     impl StopSource for DuringExitWait {
         fn poll(&mut self) -> Option<StopReason> {
             let mut w = self.world.borrow_mut();
-            let since = w.now_ms - w.close_at_ms.last()?;
+            let since = w.now_ms - w.close_at_ms.last().max(w.end_session_at_ms.last())?;
             if since < self.after_ms || self.fired.borrow().is_some() {
                 return None;
             }
@@ -8434,6 +8793,701 @@ mod tests {
         assert_eq!(p["executed"], 1, "{p}");
         assert_eq!(p["closed"][0]["gone"], true, "{p}");
         assert_exit_json(&p["closed"][0], Some(false), None);
+    }
+
+    // ---- end_session (D-252) ----
+
+    /// メモ帳の窓 0x20 を名指す `end_session`
+    const END_A: &str = r#"{"type":"end_session","process":"notepad.exe","hwnd":32}"#;
+
+    /// メモ帳のプロセス (見える a.txt 0x20 と、題名の無い隠れた窓 0x21) がある world。前面は端末。既定では、全部の窓が
+    /// すぐ同意して処理から返り、プロセスもすぐ終わる
+    fn end_session_world() -> World {
+        let mut tray = top(0x21, "notepad.exe", "");
+        tray.info.class = "TrayClass".into();
+        let mut w = World::new();
+        w.foreground = Some(terminal());
+        w.top = vec![top(0x20, "notepad.exe", "a.txt")];
+        w.hidden = vec![tray];
+        w
+    }
+
+    /// 終わらないプロセスと、送り始めてからの進み具合の計画
+    fn end_session_plan_world(plan: Vec<(u64, SessionProgress)>) -> World {
+        let mut w = end_session_world();
+        w.close_exit_after_ms = None;
+        w.end_session_plan = plan;
+        w
+    }
+
+    /// 窓ごとの (返事, 伝えた結果) から進み具合を作る
+    fn session_progress(
+        done: bool,
+        told: Option<Told>,
+        answers: [(Option<Reply>, Option<EndResult>); 2],
+    ) -> SessionProgress {
+        SessionProgress {
+            done,
+            told,
+            answers: answers
+                .map(|(reply, end)| crate::end_session::Answer {
+                    reply,
+                    end,
+                    ..Default::default()
+                })
+                .to_vec(),
+        }
+    }
+
+    /// 1 枚目に「終わる」を伝えて、処理が終わるのを待っている
+    fn telling_ending() -> SessionProgress {
+        let agreed = (Some(Reply::Agreed), None);
+        session_progress(false, Some(Told::Ending), [agreed; 2])
+    }
+
+    fn run_end_session(world: &Rc<RefCell<World>>, actions: &str) -> Result<RunReport, AppError> {
+        let p = policy(ENABLED);
+        exec(world, &p, &mut StopSet::new(), &script(actions)).0
+    }
+
+    /// 送り始めてから今まで (模擬の時計)
+    fn since_end_session(w: &World) -> u64 {
+        w.now_ms - w.end_session_at_ms.last().expect("送り始めた")
+    }
+
+    /// 何も送っていない: 送る口にも、送る前に開くプロセスにも触れていない
+    fn assert_never_started(world: &Rc<RefCell<World>>, case: &str) {
+        let w = world.borrow();
+        assert!(w.end_session_calls.is_empty(), "{case}");
+        assert!(w.exit_watches.is_empty(), "{case}");
+    }
+
+    /// 送り始めた後の失敗の結果に残った項目
+    fn failed_end_session(e: &AppError) -> &serde_json::Value {
+        let p = progress(e);
+        assert_eq!(p["partial"], true, "{p}");
+        assert_eq!(p["end_session"].as_array().map(Vec::len), Some(1), "{p}");
+        &p["end_session"][0]
+    }
+
+    /// D-252: 隠れた窓を名指しても、同じプロセスの最上位の窓すべてに送る。同じ名前の別のプロセスの窓には送らない
+    #[test]
+    fn end_session_reaches_hidden_and_visible_windows_of_the_process() {
+        let mut w = end_session_world();
+        let mut twin = top(0x30, "notepad.exe", "b.txt");
+        twin.info.pid = 77;
+        w.top.push(twin);
+        let world = w.shared();
+        let r = run_end_session(
+            &world,
+            r#"{"type":"end_session","process":"notepad","hwnd":33},{"type":"end_session","process":"notepad.exe","hwnd":32,"cancel":true,"timeout_ms":500}"#,
+        )
+        .unwrap();
+        let w = world.borrow();
+        assert_eq!(
+            w.end_session_calls,
+            vec![
+                (0x21, 4242, vec![0x20, 0x21], false, 10_000),
+                (0x20, 4242, vec![0x20, 0x21], true, 500),
+            ]
+        );
+        assert_eq!(w.exit_watches.len(), 2, "送る前にプロセスを開く");
+        assert_eq!(w.end_session_settled_at_ms.len(), 2, "どちらも締める");
+        assert!(w.sent.is_empty() && w.close_calls.is_empty() && w.focus_calls.is_empty());
+        assert_eq!(r.executed, 2);
+        let hwnds: Vec<usize> = r.end_session[0].windows.iter().map(|w| w.hwnd).collect();
+        assert_eq!(hwnds, vec![0x20, 0x21]);
+        assert_eq!(r.end_session[0].hwnd, 0x21);
+        assert_eq!(r.end_session[0].title.as_deref(), Some(""));
+    }
+
+    /// D-252: 結果の JSON の全部の欄。値が無い欄は、キーを省かず null を出す (`note` だけは省く)。end_session の無い
+    /// 操作列には `end_session` のキーが無い
+    #[test]
+    fn end_session_reports_replies_and_exit() {
+        let json = |w: World, actions: &str| {
+            serde_json::to_value(run_end_session(&w.shared(), actions).unwrap()).unwrap()
+        };
+        let mut w = end_session_world();
+        w.close_exit_after_ms = Some(300);
+        assert_eq!(
+            json(w, END_A)["end_session"],
+            serde_json::json!([{
+                "action_index": 0, "hwnd": 32, "process": "notepad.exe", "title": "a.txt",
+                "agreed": true, "told": "ending",
+                "windows": [
+                    { "hwnd": 32, "class": "TargetClass", "reply": "agreed", "reply_ms": 0, "end": "returned", "end_ms": 0 },
+                    { "hwnd": 33, "class": "TrayClass", "reply": "agreed", "reply_ms": 0, "end": "returned", "end_ms": 0 }
+                ],
+                "exited": true, "exit_code": 0, "exit_ms": 300
+            }])
+        );
+
+        // 問い合わせの返事も無いまま時間切れ。プロセスが終わったかも確かめられない
+        let mut w = end_session_plan_world(vec![(0, SessionProgress::new(2))]);
+        w.close_exit_unknown = true;
+        let none = |hwnd: usize, class: &str| serde_json::json!({ "hwnd": hwnd, "class": class, "reply": null, "reply_ms": null, "end": null, "end_ms": null });
+        assert_eq!(
+            json(
+                w,
+                r#"{"type":"end_session","process":"notepad.exe","hwnd":32,"timeout_ms":100}"#
+            )["end_session"],
+            serde_json::json!([{
+                "action_index": 0, "hwnd": 32, "process": "notepad.exe", "title": "a.txt",
+                "agreed": null, "told": "cancelled",
+                "windows": [none(32, "TargetClass"), none(33, "TrayClass")],
+                "exited": null, "exit_code": null, "exit_ms": null
+            }])
+        );
+
+        let wait = json(end_session_world(), r#"{"type":"wait","ms":10}"#);
+        assert_eq!(wait.get("end_session"), None);
+    }
+
+    /// D-252: 無い hwnd、プロセスの名前の違い、クラスの拒否、起動した側の窓、TUI の端末の窓そのものは、どれも窓が
+    /// 無いのと同じ 12 で、文も同じ。末尾で名指しの範囲を言い、何も送らない
+    #[test]
+    fn end_session_not_found() {
+        let open = policy(ENABLED);
+        let me = top(0x20, "notepad.exe", "a.txt").info;
+        let other_name = r#"{"type":"end_session","process":"other.exe","hwnd":32}"#;
+        let other_hwnd = r#"{"type":"end_session","process":"notepad.exe","hwnd":153}"#;
+        for (case, json, p, self_window, hosts) in [
+            ("無い hwnd", other_hwnd, &open, None, &[][..]),
+            ("名前が違う", other_name, &open, None, &[]),
+            ("クラスの拒否", END_A, &class_denied_policy(), None, &[]),
+            ("起動した側", END_A, &open, None, &[4242]),
+            ("TUI の端末", END_A, &open, Some(&me), &[]),
+        ] {
+            let world = end_session_world().shared();
+            let s = script(json);
+            let (r, _) = exec_with(&world, p, &mut StopSet::new(), &s, self_window, hosts);
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::WindowNotFound, "{case}: {e}");
+            assert_eq!(e.kind.exit_code(), 12);
+            assert_like_absent_in(&e, &absent_err(p, &s), END_SESSION_SCOPE_NOTE);
+            assert!(e.message.contains("hidden_windows"), "{}", e.message);
+            assert_eq!(
+                e.hint.as_deref(),
+                Some(crate::hint::END_SESSION_NOT_FOUND_HINT)
+            );
+            assert_eq!(progress(&e)["partial"], false, "{case}");
+            assert_never_started(&world, case);
+        }
+    }
+
+    /// D-252 の守りの重ね: 検証を通さずに実行器へ渡しても、3 つの許可のどれかが無ければ、窓を探す前に 4
+    #[test]
+    fn end_session_refuses_without_permission_at_entry() {
+        let allow = |list: &str| policy(&format!("{ENABLED}[allow]\nactions=[{list}]\n"));
+        for (p, rule) in [
+            (policy(NO_CAPTURE), "general.capture_enabled"),
+            (allow(r#""end_session","screenshot""#), "allow.actions"),
+            (allow(r#""end_session","close""#), "allow.actions"),
+            (allow(r#""close","screenshot""#), "allow.actions"),
+        ] {
+            // 無い窓でも 4 のまま (12 にしない)
+            for world in [end_session_world().shared(), World::new().shared()] {
+                let e = exec_unvalidated(&world, &p, &script(END_A)).unwrap_err();
+                assert_eq!(e.kind, ErrorKind::PolicyDenied, "{e}");
+                assert_eq!(e.action_index, Some(0));
+                assert_eq!(deny_rule(&e), Some(rule));
+                assert_never_started(&world, rule);
+            }
+        }
+    }
+
+    /// D-252: 設定が許していても、シェル、`ApplicationFrameHost.exe`、TUI の端末の窓を持つプロセス、管理者権限の
+    /// プロセスには送らない (7)。シェルの窓を持たない `explorer.exe` (フォルダーの窓だけ) には送る
+    #[test]
+    fn end_session_never_starts_on_refused_process() {
+        let me = top(0x21, "WindowsTerminal.exe", "端末").info;
+        for (process, class, self_window, word) in [
+            ("explorer.exe", "Progman", None, "シェル"),
+            ("explorer.exe", "Shell_TrayWnd", None, "シェル"),
+            ("explorer.exe", "shell_traywnd", None, "シェル"),
+            (
+                "ApplicationFrameHost.exe",
+                "Any",
+                None,
+                "ApplicationFrameHost",
+            ),
+            ("WindowsTerminal.exe", "Any", Some(&me), "端末の窓を持つ"),
+            ("elevated.exe", "Any", None, "管理者権限"),
+            ("explorer.exe", "CabinetWClass", None, ""),
+        ] {
+            let case = format!("{process} {class}");
+            let mut second = top(0x21, process, "");
+            second.info.class = class.into();
+            let mut w = end_session_world();
+            w.top = vec![top(0x20, process, "名指しの窓")];
+            w.top[0].info.elevated = Some(word == "管理者権限");
+            w.hidden = vec![second];
+            let world = w.shared();
+            let s = script(&format!(
+                r#"{{"type":"end_session","process":"{process}","hwnd":32}}"#
+            ));
+            let p = policy(ENABLED);
+            let (r, _) = exec_excluding(&world, &p, &mut StopSet::new(), &s, self_window);
+            if word.is_empty() {
+                r.unwrap();
+                assert_eq!(world.borrow().end_session_calls.len(), 1, "{case}");
+                continue;
+            }
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{case}: {e}");
+            assert!(e.message.contains(word), "{case}: {}", e.message);
+            assert_eq!(detail(&e)["window"]["hwnd"], 0x20, "{case}");
+            assert_eq!(progress(&e)["partial"], false, "{case}");
+            if word != "管理者権限" {
+                assert_eq!(
+                    e.hint.as_deref(),
+                    Some(crate::hint::END_SESSION_DENIED_HINT),
+                    "{case}"
+                );
+            }
+            assert_never_started(&world, &case);
+        }
+    }
+
+    /// D-252: 設定のクラスの規則に当たる窓には送らない。結果は、その窓が初めから無いときと同じで、在ったことを出さない
+    #[test]
+    fn end_session_skips_windows_refused_by_class() {
+        let p = policy(&format!("{ENABLED}[deny]\nclasses=[\"TrayClass\"]\n"));
+        let run = |w: World| {
+            let world = w.shared();
+            let (r, _) = exec(&world, &p, &mut StopSet::new(), &script(END_A));
+            let json = serde_json::to_value(r.unwrap()).unwrap();
+            let calls = world.borrow().end_session_calls.clone();
+            (json, calls)
+        };
+        let (json, calls) = run(end_session_world());
+        assert_eq!(calls, vec![(0x20, 4242, vec![0x20], false, 10_000)]);
+        let mut without = end_session_world();
+        without.hidden.clear();
+        assert_eq!((json, calls), run(without));
+    }
+
+    /// D-252: 前面が対象と同じプロセスの別の窓でも、人が操作中なら 10。前面が別のプロセスか、無操作を求めない設定なら送る
+    #[test]
+    fn end_session_user_active_looks_at_whole_process() {
+        let world = |fg: WindowInfo| {
+            let mut w = end_session_world();
+            w.top.insert(0, top(0x22, "notepad.exe", "b.txt"));
+            w.foreground = Some(fg);
+            w.idle_ms = 100;
+            w.shared()
+        };
+        let same_process = top(0x22, "notepad.exe", "b.txt").info;
+        let w = world(same_process.clone());
+        let e = run_end_session(&w, END_A).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.kind.exit_code(), 10);
+        assert!(
+            e.message.contains("前面の窓と同じプロセスの対象"),
+            "{}",
+            e.message
+        );
+        assert!(!e.message.contains("が前面にあり"), "{}", e.message);
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(crate::hint::END_SESSION_USER_ACTIVE_HINT)
+        );
+        assert_eq!(progress(&e)["partial"], false);
+        assert_never_started(&w, "同じプロセスが前面");
+
+        let w = world(terminal());
+        run_end_session(&w, END_A).unwrap();
+        assert_eq!(w.borrow().end_session_calls.len(), 1);
+
+        let w = world(same_process);
+        let off = policy(&format!("{ENABLED}[capture]\nmin_idle_ms = 0\n"));
+        let (r, _) = exec(&w, &off, &mut StopSet::new(), &script(END_A));
+        r.unwrap();
+        assert_eq!(w.borrow().end_session_calls.len(), 1);
+    }
+
+    /// D-252: 自分の入力の直後は、close と同じ間 (`CLOSE_AFTER_OWN_INPUT_MS`) を空けてから送る。間の途中で止まれば
+    /// 何も送らない
+    #[test]
+    fn end_session_waits_after_own_input() {
+        let s = script(&format!(r#"{{"type":"type","text":"ab"}},{END_A}"#));
+        let world = own_input_world().shared();
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        r.unwrap();
+        let gap = {
+            let w = world.borrow();
+            w.end_session_at_ms[0] - w.sent_at_ms.last().unwrap()
+        };
+        assert!(
+            (CLOSE_AFTER_OWN_INPUT_MS..CLOSE_AFTER_OWN_INPUT_MS + STOP_POLL_MS).contains(&gap),
+            "{gap}"
+        );
+
+        let world = own_input_world().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterLastSend {
+            world: world.clone(),
+            sends: 2,
+            after_ms: 100,
+        }));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(progress(&e)["partial"], false);
+        assert_never_started(&world, "間の途中で止めた");
+    }
+
+    /// D-252: 対象のプロセスが前面でも、同じ操作列の自分の入力は人の操作に数えない (D-172 と同じ)
+    #[test]
+    fn end_session_right_after_own_input_in_same_run_sends() {
+        let world = own_input_world().shared();
+        let r = run_end_session(&world, &format!(r#"{{"type":"type","text":"ab"}},{END_A}"#));
+        assert_eq!(r.unwrap().end_session.len(), 1);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2);
+        assert_eq!(w.end_session_calls.len(), 1);
+    }
+
+    /// D-252: 自分の入力の後に人の入力があれば 10
+    #[test]
+    fn end_session_after_own_input_then_human_input_is_10() {
+        let world = own_input_world().shared();
+        human_input_after_send(&world, 1, 200);
+        let e = run_end_session(
+            &world,
+            &format!(r#"{{"type":"type","text":"ab"}},{{"type":"wait","ms":500}},{END_A}"#),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::UserActive, "{e}");
+        assert_eq!(e.action_index, Some(2));
+        assert_never_started(&world, "人の入力");
+    }
+
+    /// D-252: プロセスを開けないか、送る直前に窓の持ち主が替わっていれば、何も送らずに 12
+    #[test]
+    fn end_session_without_exit_handle_sends_nothing() {
+        for unopened in [true, false] {
+            let mut w = end_session_world();
+            w.close_exit_unopened = unopened;
+            w.end_session_unowned = !unopened;
+            let world = w.shared();
+            let e = run_end_session(&world, END_A).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::WindowNotFound, "{e}");
+            assert!(e.message.contains("何も送っていない"), "{}", e.message);
+            assert_eq!(
+                e.hint.as_deref(),
+                Some(crate::hint::END_SESSION_NOT_FOUND_HINT)
+            );
+            let p = progress(&e);
+            assert_eq!(p["partial"], false, "{p}");
+            assert_eq!(p.get("end_session"), None, "{p}");
+            let w = world.borrow();
+            assert_eq!(w.exit_watches.len(), 1);
+            assert!(w.end_session_calls.is_empty());
+        }
+    }
+
+    /// 送り始めて 30 ミリ秒の後の、最初の停止の確認で、止めるか (`to` が None) 人がカーソルを動かした結果。
+    /// 締めは 1 回で、その後に返っている
+    fn stop_during_end_session(plan: SessionProgress, to: Option<Point>) -> AppError {
+        let world = end_session_plan_world(vec![(20, plan)]).shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(DuringExitWait {
+            world: world.clone(),
+            after_ms: 30,
+            to,
+            fired: Rc::default(),
+        }));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &script(END_A));
+        let w = world.borrow();
+        assert_eq!(since_end_session(&w), STOP_POLL_MS, "次の確認で止まる");
+        assert_eq!(w.end_session_settled_at_ms, vec![w.now_ms]);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        e
+    }
+
+    /// D-252: 問い合わせの途中で人がマウスを動かせば 6。問い合わせた窓に「終わらない」を伝えてから返る
+    #[test]
+    fn end_session_user_mouse_cancels_while_asking() {
+        let asking = session_progress(false, None, [(Some(Reply::Agreed), None), (None, None)]);
+        let e = stop_during_end_session(asking, Some(Point::new(900, 900)));
+        let info = failed_end_session(&e);
+        assert_eq!(info["told"], "cancelled", "{info}");
+        assert_eq!(info["windows"][0]["reply"], "agreed", "{info}");
+        assert_eq!(info["exited"], false, "{info}");
+    }
+
+    /// D-252: 「終わる」を伝えた後の待ちでも、人のマウスで 6 になる (枠の札は、動かすと止まると約束している)。
+    /// 伝えたことは結果に残る
+    #[test]
+    fn end_session_user_mouse_after_told_ending_is_6() {
+        for done in [false, true] {
+            let mut plan = telling_ending();
+            plan.done = done;
+            let e = stop_during_end_session(plan, Some(Point::new(900, 900)));
+            let info = failed_end_session(&e);
+            assert_eq!(info["told"], "ending", "{info}");
+            assert_eq!(info["exited"], false, "{info}");
+        }
+    }
+
+    /// D-252: 「終わる」を伝えた後の待ちでも、停止の要求で 6 になる
+    #[test]
+    fn end_session_stop_request_after_told_ending_is_6() {
+        let e = stop_during_end_session(telling_ending(), None);
+        let info = failed_end_session(&e);
+        assert_eq!(info["told"], "ending", "{info}");
+        assert_eq!(info["exited"], false, "{info}");
+    }
+
+    /// D-252: プロセスが終わったと分かるのと同じ回に人がカーソルを動かしても、end_session は成功。続く操作があれば、
+    /// その頭の確認で 6
+    #[test]
+    fn end_session_finished_wins_over_mouse() {
+        let run = |actions: &str| {
+            let mut w = end_session_world();
+            w.close_exit_after_ms = Some(STOP_POLL_MS);
+            let world = w.shared();
+            let mut stops = StopSet::new();
+            stops.push(Box::new(DuringExitWait {
+                world: world.clone(),
+                after_ms: 30,
+                to: Some(Point::new(900, 900)),
+                fired: Rc::default(),
+            }));
+            exec(&world, &policy(ENABLED), &mut stops, &script(actions)).0
+        };
+        let info = run(END_A).unwrap().end_session.remove(0);
+        assert_eq!((info.exited, info.exit_ms), (Some(true), Some(50)));
+
+        let e = run(&format!(r#"{END_A},{{"type":"wait","ms":100}}"#)).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        let p = progress(&e);
+        assert_eq!(p["executed"], 1, "{p}");
+        assert_eq!(p["end_session"][0]["exited"], true, "{p}");
+    }
+
+    /// D-252: 「終わる」を伝えた後に実行の期限が来たら、待つのをやめて成功で返る。伝えたのと期限が同じ 50 ミリ秒の内に
+    /// 来ても同じ。伝える前に来たら、「終わらない」を伝えて 6
+    #[test]
+    fn end_session_deadline_after_told_ending_succeeds() {
+        // 検証は予算 (1000 + 400) + 余裕 1000 <= 5000 で通る
+        let p = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 5000\n"));
+        let json = r#"{"type":"end_session","process":"notepad.exe","hwnd":32,"timeout_ms":1000}"#;
+        // 最初の停止の確認 (操作の頭) で時計を `at` まで進めてから送り始め、20 ミリ秒で `plan` になる
+        let run = |plan: SessionProgress, at: u64| {
+            let world = end_session_plan_world(vec![(20, plan)]).shared();
+            let mut stops = StopSet::new();
+            stops.push(Box::new(JumpAt(world.clone(), 1, at)));
+            let (r, _) = exec(&world, &p, &mut stops, &script(json));
+            let w = world.borrow();
+            assert_eq!(w.end_session_settled_at_ms, vec![w.now_ms]);
+            (r, since_end_session(&w))
+        };
+        for (at, waited) in [(4700, 350), (4970, 50)] {
+            let (r, since) = run(telling_ending(), at);
+            let info = r.unwrap().end_session.remove(0);
+            assert_eq!(since, waited, "期限で待つのをやめる");
+            assert_eq!((info.told, info.exited), (Some(Told::Ending), Some(false)));
+        }
+        let (r, _) = run(SessionProgress::new(2), 4700);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert!(e.message.contains("最大実行時間"), "{}", e.message);
+        assert_eq!(failed_end_session(&e)["told"], "cancelled");
+    }
+
+    /// D-252: 停止の確かめの最中 (目印のファイルを見る間など) に期限が来ても、伝えた後なら成功で返る。進み具合を
+    /// 読んだ後に伝え終えていたときも同じ
+    #[test]
+    fn end_session_deadline_during_stop_check_succeeds_once_told() {
+        let cancelled = session_progress(
+            true,
+            Some(Told::Cancelled),
+            [
+                (Some(Reply::Refused), Some(EndResult::Notified)),
+                (None, None),
+            ],
+        );
+        for (plan, told) in [
+            (telling_ending(), Told::Ending),
+            (cancelled, Told::Cancelled),
+        ] {
+            // 停止の確認は、1 回目が操作の頭、2 回目が送り始めた直後 (まだ伝えていない)、3 回目が 50 ミリ秒後
+            for (nth, before) in [(2, 0), (3, STOP_POLL_MS)] {
+                let world = end_session_plan_world(vec![(20, plan.clone())]).shared();
+                let limit = policy(ENABLED).max_duration_ms();
+                let mut stops = StopSet::new();
+                stops.push(Box::new(JumpAt(world.clone(), nth, limit + 1)));
+                let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &script(END_A));
+                let info = r.unwrap().end_session.remove(0);
+                assert_eq!((info.told, info.exited), (Some(told), Some(false)));
+                let w = world.borrow();
+                assert_eq!(since_end_session(&w), before + limit + 1);
+                assert_eq!(w.end_session_settled_at_ms, vec![w.now_ms]);
+            }
+        }
+    }
+
+    /// D-252: 「終わらない」を伝えた後 (拒まれた、cancel) は、終わってしまわないかを 1 秒だけ見て成功で返る。終わったら
+    /// すぐ返る
+    #[test]
+    fn end_session_cancelled_returns_after_settle() {
+        let refused = session_progress(
+            true,
+            Some(Told::Cancelled),
+            [
+                (Some(Reply::Refused), Some(EndResult::Notified)),
+                (None, None),
+            ],
+        );
+        let cancel = r#"{"type":"end_session","process":"notepad.exe","hwnd":32,"cancel":true}"#;
+        for (plan, json, agreed) in [
+            (vec![(0, refused)], END_A, Some(false)),
+            (vec![], cancel, Some(true)),
+        ] {
+            let world = end_session_plan_world(plan.clone()).shared();
+            let info = run_end_session(&world, json).unwrap().end_session.remove(0);
+            assert_eq!(info.told, Some(Told::Cancelled));
+            assert_eq!(info.agreed, agreed);
+            assert_eq!((info.exited, info.exit_ms), (Some(false), None));
+            assert_eq!(info.note, None);
+            assert_eq!(since_end_session(&world.borrow()), CLOSE_SETTLE_MS);
+
+            let mut w = end_session_plan_world(plan);
+            w.close_exit_after_ms = Some(300);
+            let info = run_end_session(&w.shared(), json)
+                .unwrap()
+                .end_session
+                .remove(0);
+            assert_eq!((info.exited, info.exit_ms), (Some(true), Some(300)));
+        }
+    }
+
+    /// D-252: 「終わる」を伝えたのにプロセスが残ったときの `note`。伝えた窓が全部処理を終えたか (問い合わせで壊れた窓は
+    /// 見ない) で言い分ける。終わったときと取り消したときは付けない
+    #[test]
+    fn end_session_notes_left_and_busy_process() {
+        let agreed = |end| (Some(Reply::Agreed), end);
+        let returned = agreed(Some(EndResult::Returned));
+        let gone_while_asking = (Some(Reply::Gone), None);
+        let left = Some(END_SESSION_LEFT_NOTE);
+        let busy = Some(END_SESSION_BUSY_NOTE);
+        for (first, told, after_ms, note) in [
+            (returned, Told::Ending, None, left),
+            (agreed(Some(EndResult::Gone)), Told::Ending, None, left),
+            (gone_while_asking, Told::Ending, None, left),
+            (agreed(Some(EndResult::TimedOut)), Told::Ending, None, busy),
+            (agreed(Some(EndResult::Failed)), Told::Ending, None, busy),
+            (agreed(Some(EndResult::Notified)), Told::Ending, None, busy),
+            (agreed(None), Told::Ending, None, busy),
+            (returned, Told::Ending, Some(100), None),
+            (
+                agreed(Some(EndResult::Notified)),
+                Told::Cancelled,
+                None,
+                None,
+            ),
+        ] {
+            let case = format!("{first:?} {told:?} {after_ms:?}");
+            let plan = session_progress(true, Some(told), [first, returned]);
+            let mut w = end_session_plan_world(vec![(0, plan)]);
+            w.close_exit_after_ms = after_ms;
+            let world = w.shared();
+            let r = run_end_session(
+                &world,
+                r#"{"type":"end_session","process":"notepad.exe","hwnd":32,"timeout_ms":300}"#,
+            )
+            .unwrap();
+            assert_eq!(r.end_session[0].note, note, "{case}");
+            assert_eq!(
+                since_end_session(&world.borrow()),
+                after_ms.unwrap_or(300),
+                "{case}: 上限か、終わるまで待つ"
+            );
+        }
+    }
+
+    /// D-252: ダイアログを開いている (無効な) 窓を名指しても送る。close は断る
+    #[test]
+    fn end_session_sends_to_disabled_window() {
+        let mut w = end_session_world();
+        w.disabled = vec![0x20];
+        let world = w.shared();
+        let e = run_end_session(&world, CLOSE_A).unwrap_err();
+        assert_eq!(e.reason, Some(reason::TARGET_DISABLED), "{e}");
+        run_end_session(&world, END_A).unwrap();
+        assert_eq!(world.borrow().end_session_calls.len(), 1);
+    }
+
+    /// D-252: 裏のスレッドを立てられなければ 8。何も送っていないので `partial` は偽で、項目も無い
+    #[test]
+    fn end_session_worker_failure_is_8_and_not_partial() {
+        let mut w = end_session_world();
+        w.end_session_fails = true;
+        let world = w.shared();
+        let e = run_end_session(&world, END_A).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::OsError, "{e}");
+        assert_eq!(e.kind.exit_code(), 8);
+        let p = progress(&e);
+        assert_eq!(p["partial"], false, "{p}");
+        assert_eq!(p.get("end_session"), None, "{p}");
+    }
+
+    /// D-252: 裏のスレッドが上限を過ぎても終わらなければ、余裕 (`END_SESSION_GRACE_MS`) まで待って締め、成功で返る
+    #[test]
+    fn end_session_gives_up_when_worker_is_stuck() {
+        for (stuck, told) in [
+            (SessionProgress::new(2), Told::Cancelled),
+            (telling_ending(), Told::Ending),
+        ] {
+            let world = end_session_plan_world(vec![(0, stuck)]).shared();
+            let r = run_end_session(
+                &world,
+                r#"{"type":"end_session","process":"notepad.exe","hwnd":32,"timeout_ms":1000}"#,
+            )
+            .unwrap();
+            assert_eq!(r.end_session[0].told, Some(told));
+            let w = world.borrow();
+            assert_eq!(since_end_session(&w), 1000 + END_SESSION_GRACE_MS);
+            assert_eq!(w.end_session_settled_at_ms, vec![w.now_ms]);
+        }
+    }
+
+    /// D-252: 入力のバッチが無くても画面を変えるので、枠を出し、入力の錠を取る
+    #[test]
+    fn end_session_only_shows_overlay_and_takes_input_lock() {
+        let world = end_session_world().shared();
+        assert_eq!(run_end_session(&world, END_A).unwrap().end_session.len(), 1);
+        let w = world.borrow();
+        assert_eq!(w.shows.len(), 1);
+        assert_eq!(w.releases, vec![0]);
+        assert_eq!(w.lock_try_calls, 1);
+        assert_eq!(lock_releases(&w), 1);
+        assert!(w.sent.is_empty());
+    }
+
+    /// D-252: ロック中 (カーソルが 5 で読めず、前面が無い) でも、end_session だけの操作列は監視なしで送る
+    #[test]
+    fn preflight_end_session_only_runs_unmonitored_while_locked() {
+        for actions in [
+            END_A.to_string(),
+            format!(r#"{{"type":"wait","ms":200}},{END_A}"#),
+        ] {
+            let mut w = end_session_world();
+            w.foreground = None;
+            w.input_desktop = Ok(winlogon());
+            w.cursor_fail_after_reads = Some((0, cursor_locked()));
+            let world = w.shared();
+            let report =
+                run_end_session(&world, &actions).unwrap_or_else(|e| panic!("{actions}: {e}"));
+            assert_eq!(report.end_session[0].exited, Some(true), "{actions}");
+            let w = world.borrow();
+            assert_eq!(w.end_session_calls.len(), 1);
+            assert_eq!(w.keys_held_calls, 0, "入力が無いので keys_held を見ない");
+        }
     }
 
     // ---- resize (D-150) ----
@@ -11877,6 +12931,7 @@ mod tests {
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
+                end_session: Vec::new(),
                 clipboard: Vec::new(),
                 trace_chars_left: MAX_TRACE_CHARS,
                 trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -14089,16 +15144,17 @@ mod tests {
     /// 名指しの失敗 `e` が窓が無いときの失敗 `absent` と同じ (kind、reason、message、hint、detail) で、message が
     /// 範囲の文で終わる (D-139)
     fn assert_like_absent(e: &AppError, absent: &AppError) {
+        assert_like_absent_in(e, absent, NAMED_WINDOW_SCOPE_NOTE);
+    }
+
+    /// `assert_like_absent` の、範囲の文 `scope` を渡せる形 (`end_session` は隠れた窓も名指せる。D-252)
+    fn assert_like_absent_in(e: &AppError, absent: &AppError, scope: &str) {
         assert_eq!(e.kind, absent.kind, "{e}");
         assert_eq!(e.reason, absent.reason);
         assert_eq!(e.message, absent.message);
         assert_eq!(e.hint, absent.hint);
         assert_eq!(e.detail, absent.detail);
-        assert!(
-            e.message.ends_with(NAMED_WINDOW_SCOPE_NOTE),
-            "{}",
-            e.message
-        );
+        assert!(e.message.ends_with(scope), "{}", e.message);
     }
 
     /// focus (D-139): deny のクラスに当たる窓は名指しの候補に入らず、窓が無いときと同じ 11 の not_found で、
@@ -15460,6 +16516,7 @@ mod tests {
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
+            end_session: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -18790,6 +19847,7 @@ mod tests {
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
+            end_session: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: chars_left,
             trace_entries_left: entries_left,
@@ -23083,6 +24141,54 @@ mod tests {
         }
     }
 
+    /// 検証を通さずに、実行器の本体 (`execute_checked`) へ渡す (守りの重ねのテスト)
+    fn exec_unvalidated(
+        world: &Rc<RefCell<World>>,
+        p: &Policy,
+        s: &Script,
+    ) -> Result<RunReport, AppError> {
+        let plans = s
+            .actions
+            .iter()
+            .map(|a| crate::plan::plan(a).unwrap())
+            .collect();
+        let v = crate::validate::Validation {
+            issues: vec![],
+            plans,
+            key_repeats: vec![],
+            on_error: None,
+        };
+        let mut sink = MockSink(world.clone());
+        let desktop = MockDesktop(world.clone());
+        let mut clock = MockClock(world.clone());
+        let mut images = MemoryImages::default();
+        let mut stops = StopSet::new();
+        let screen = desktop.virtual_screen().unwrap();
+        let mut cleanup = Cleanup::default();
+        Executor {
+            policy: p,
+            sink: &mut sink,
+            desktop: &desktop,
+            clock: &mut clock,
+            stops: &mut stops,
+            images: &mut images,
+            indicator: &mut MockIndicator(world.clone()),
+            input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
+        }
+        .execute_checked(
+            screen,
+            &v,
+            s,
+            &opts(None, &[], Surface::Cli),
+            WaitBefore::default(),
+            true,
+            false,
+            &mut State::default(),
+            &mut cleanup,
+        )
+    }
+
     /// D-152 の守りの重ね: 検証を通さずに実行器の本体 (`execute_checked`) へ渡しても、title での名指しと close は
     /// 探す前に 4 で断る (入口の配線を撃つ)
     #[test]
@@ -23090,48 +24196,7 @@ mod tests {
         let p = policy(NO_CAPTURE);
         for json in TITLED_NAMING {
             let world = resize_world(Some(96)).shared();
-            let s = script(json);
-            let plans = s
-                .actions
-                .iter()
-                .map(|a| crate::plan::plan(a).unwrap())
-                .collect();
-            let v = crate::validate::Validation {
-                issues: vec![],
-                plans,
-                key_repeats: vec![],
-                on_error: None,
-            };
-            let mut sink = MockSink(world.clone());
-            let desktop = MockDesktop(world.clone());
-            let mut clock = MockClock(world.clone());
-            let mut images = MemoryImages::default();
-            let mut stops = StopSet::new();
-            let screen = desktop.virtual_screen().unwrap();
-            let mut cleanup = Cleanup::default();
-            let e = Executor {
-                policy: &p,
-                sink: &mut sink,
-                desktop: &desktop,
-                clock: &mut clock,
-                stops: &mut stops,
-                images: &mut images,
-                indicator: &mut MockIndicator(world.clone()),
-                input_lock: &mut MockInputLock(world.clone()),
-                carry: None,
-            }
-            .execute_checked(
-                screen,
-                &v,
-                &s,
-                &opts(None, &[], Surface::Cli),
-                WaitBefore::default(),
-                true,
-                false,
-                &mut State::default(),
-                &mut cleanup,
-            )
-            .unwrap_err();
+            let e = exec_unvalidated(&world, &p, &script(json)).unwrap_err();
             assert_eq!(e.kind, ErrorKind::PolicyDenied, "{json}: {e}");
             assert_eq!(e.action_index, Some(0), "{json}");
             assert_eq!(deny_rule(&e), Some("general.capture_enabled"), "{json}");

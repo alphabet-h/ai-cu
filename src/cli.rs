@@ -36,12 +36,12 @@ pub use crate::runner::{DeviceFactory, RealDevices};
 use crate::runner::{RunOptions, read_script_file, require_dpi};
 use crate::script::{
     Action, ActionKind, Button, CLIPBOARD_MAX_CHARS, ClickModifier, DEFAULT_DRAG_MS,
-    DEFAULT_DRAG_STEPS, DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE,
-    DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS,
-    DEFAULT_WATCH_THRESHOLD_MS, ElementFilter, ErrorShot, InputTarget, MAX_CLICK_HOLD_MS,
-    MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MAX_WATCH_THRESHOLD_MS,
-    MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, PROCESS_EMPTY_ISSUE, Pos, RESIZE_MAX, Region,
-    ResizeArea, SCRIPT_VERSION, Script, Settle, WindowTarget,
+    DEFAULT_DRAG_STEPS, DEFAULT_END_SESSION_TIMEOUT_MS, DEFAULT_KEY_INTERVAL_MS,
+    DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS,
+    DEFAULT_WAIT_FOR_TIMEOUT_MS, DEFAULT_WATCH_THRESHOLD_MS, ElementFilter, ErrorShot, InputTarget,
+    MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS,
+    MAX_WATCH_THRESHOLD_MS, MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, PROCESS_EMPTY_ISSUE,
+    Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION, Script, Settle, WindowTarget,
 };
 use crate::validate::{Validation, validate};
 
@@ -2489,6 +2489,26 @@ pub(crate) const TYPED_INTO_NOTE: &str = "結果の最上位の typed_into[] に
 /// (1 か所)
 pub(crate) const CLOSE_EXIT_NOTE: &str = "exited が true なら窓を持っていたプロセスも終わり、exit_code がその終了コード (符号なしの数。0 以外の意味はアプリが決める。3221225477 のような大きな値は落ちた印のことが多いが、3221225786 はコンソールが閉じられて終わった印)。同じ exe の別のプロセスは残りうる。false は返した時点でまだ動いていた (後で終わっても、その終了コードは読めない)、null は確かめられなかった。true でなければ、exe の入れ替えや再起動の前に人間に聞く。窓が消えてもプロセスが動いていれば、終わるのを 1 秒まで (窓を待った分を含む) 待って返る";
 
+/// `end_session` の説明 (D-252)。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
+pub(crate) const END_SESSION_NOTE: &str = "サインアウトのときにアプリへ届く知らせ (WM_QUERYENDSESSION で終わってよいかを問い合わせ、返事を見て WM_ENDSESSION で終わるかどうかを伝える) を送り、保存して終わるかを確かめる。使うのは、サインアウトのときの動きを確かめるよう頼まれたときだけ。close で残ったアプリや隠れたアプリを終わらせる代わりに使わない (終わらせ方は人間に聞く)。名指しの窓を持つプロセスの最上位の窓すべて (隠れた窓も) に届くので、同じプロセスの窓は全部閉じうる。保存していない中身が失われうる。入力は送らず、前面は変えない。許可は end_session、close、撮影 (screenshot) の 3 つが要る。cancel: true なら、問い合わせた後に「終わらない」と伝える。結果の end_session[] は、agreed が返事 (true は同意、false は拒んだ窓がある、null は分からない)、told が伝えたこと (ending は終わる、cancelled は終わらない、null は何も伝えていない)、exited がプロセスが終わったか (null は確かめられなかった。終わったなら exit_ms がそれまでの時間)、windows[] が窓ごとの返事と時間。拒まれても残っても成功で返るので、欄を読む。本当のサインアウトと違い、強制終了はしない";
+
+/// `end_session` の `process` の説明 (D-252)。窓は `hwnd` で決まるので、探す順は言わない。
+/// `ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
+pub(crate) const END_SESSION_PROCESS_NOTE: &str = "hwnd の窓の実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)。違う名前なら見つからないときと同じ (hwnd の取り違えの歯止め)";
+
+/// `end_session` の `hwnd` の説明 (D-252)。隠れた窓も名指せて省けないので、`HWND_NOTE` とは別に持つ。
+/// `ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
+pub(crate) const END_SESSION_HWND_NOTE: &str = "必須。windows か、include_hidden の hidden_windows が返した hwnd (1 以上の整数)。process にも合う窓だけに解き、合わなければ見つからないときと同じ";
+
+/// `end_session` の `timeout_ms` の説明の、待ちの合計に数える長さの 1 句 (D-252)。`ai-cu schema` と MCP の `run` の
+/// 操作の説明が使う (1 か所)。数は時間の予算 (`plan::time_budget_ms`) の定数から作る
+pub(crate) fn end_session_budget_note() -> String {
+    format!(
+        "待ちの合計には timeout_ms のほかに {} ms を数える",
+        crate::plan::CLOSE_AFTER_OWN_INPUT_MS + crate::plan::END_SESSION_GRACE_MS
+    )
+}
+
 /// 窓の名指しの `hwnd` の説明 (D-180)。`ai-cu schema` の focus / close / wait_for / resize と撮る対象の window が使う
 const HWND_NOTE: &str = "省略可。windows が返した hwnd (1 以上の整数。0 は 3)。process (と title) にも合う窓だけに解き、合わなければ見つからないときと同じ。同じ題名の窓が複数あるときに狙いを選ぶ";
 
@@ -2500,7 +2520,7 @@ pub(crate) const KEY_HOLD_NOTE: &str = "修飾キーを含まない 1 キー (�
 
 /// `key_down` で押したままの間に書けない操作の列 (D-189)。正は `validate` の `check_key_holds`。
 /// `ai-cu schema` の備考と MCP の `run` の `key_down` の説明が使う (1 か所)
-pub(crate) const KEY_HOLD_BLOCKED_NOTE: &str = "同じキーの押下 (key、type の改行・タブ)、Alt を含む key、focus・close・resize・minimize・restore・click・double_click・drag";
+pub(crate) const KEY_HOLD_BLOCKED_NOTE: &str = "同じキーの押下 (key、type の改行・タブ)、Alt を含む key、focus・close・resize・minimize・restore・end_session・click・double_click・drag";
 
 /// `click` / `double_click` の `modifiers` の但し書き (D-137)。`ai-cu schema` と MCP の `modifiers` の説明が使う (1 か所)
 pub(crate) const CLICK_MODIFIERS_NOTE: &str =
@@ -2559,6 +2579,7 @@ pub fn schema() -> Value {
             "resize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、resized の title は null", "hwnd": HWND_NOTE, "width": format!("幅 (1 以上 {RESIZE_MAX} 以下)"), "height": format!("高さ (1 以上 {RESIZE_MAX} 以下)"), "logical": "真偽 (既定 false = 物理ピクセル)。true なら論理の大きさで、窓が載っている画面の有効 DPI / 96 で物理に換算する (四捨五入)。換算後が上限を超えれば実行時に 3 (validate と dry_run では見えない)。DPI を読めなければ 8", "area": "client | frame (既定 client = 中身。frame は見えている枠)", "備考": "左上は動かさず、前面も Z 順も変えず、入力も送らない。最小化・最大化の窓は 7 (reason minimized / maximized。元に戻さない。最小化は restore で戻せる)、無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding。要求が後から効いて重なるので送らない)、対象が前面で人が操作中なら 10、見つからなければ 12、大きさの読みが壊れていれば (中身か枠が外側より大きい) 8。成功の出力の resized[] に frame と client (物理の矩形)、requested (物理の狙い)、dpi、exact (1 秒のうちに基準が狙いに届いたか。false なら frame と client が実際の大きさ) が入る", "例": { "type": "resize", "process": "notepad.exe", "width": 1280, "height": 720, "logical": true } },
             "minimize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、minimized の title は null", "hwnd": HWND_NOTE, "備考": "窓を最小化する (入力は送らない)。対象 (か対象が開いたダイアログ) が前面なら、人の最小化のボタンと同じく前面は次の窓に移る (許可の外の窓に移れば、続く入力は 7。そのときは focus する)。前面でなければ前面は変えない。前面だった窓なら、続く restore は、その後に人の入力が無く前面が替わらなければ通る。もう最小化なら何も送らず成功 (changed: false)。最大化の窓も最小化する。無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding)、対象が前面で人が操作中なら 10、見つからなければ 12。成功の出力の minimized[] に changed、reached (1 秒のうちに最小化に届いたか)、maximized が入る", "例": { "type": "minimize", "process": "notepad.exe" } },
             "restore": { "process": "実行ファイル名 (focus と同じ探し方。合う窓のうち最小化の窓を先に選ぶ)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最小化の窓 (無ければ最前のウィンドウ)。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、restored の title は null", "hwnd": HWND_NOTE, "備考": "最小化の窓を前面を変えずに戻す (入力は送らない。前面にするのは続く focus)。前面が ai-cu を起動した側 (端末) か対象と同じプロセスの窓のときだけ戻す。そうでなければ (前面が無いときも) 7 (reason front_elsewhere。error.detail に前面の window と foreground_is_host。人間に頼むか、端末か同じアプリが前面のときにやり直す)。ただし自分の minimize で前面が移っただけなら断らない (前面だった窓を同じ操作列 (MCP では前の呼び出しも) で最小化し、その後に人の入力が無く、前面が移った先のままのとき)。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding)、人が操作中なら前面によらず 10、見つからなければ 12、ロック中は 14。成功の出力の restored[] に changed、reached (1 秒のうちに最小化でなくなったか)、maximized (戻した後に最大化か) が入る", "例": { "type": "restore", "process": "notepad.exe" } },
+            "end_session": { "process": END_SESSION_PROCESS_NOTE, "hwnd": END_SESSION_HWND_NOTE, "cancel": "真偽 (既定 false)。true なら、返事によらず「終わらない」と伝える (サインアウトが取り消されたときの動きを確かめる)", "timeout_ms": format!("問い合わせ、知らせ、プロセスの終わりを待つ長さの合計の上限 (既定 {DEFAULT_END_SESSION_TIMEOUT_MS}、1 以上 {MAX_SINGLE_WAIT_MS} 以下。{wait_total}。{})。超えても失敗にせず、その時点の状態を返す", end_session_budget_note()), "備考": format!("{END_SESSION_NOTE}。操作列だけの操作 (一手ずつのサブコマンドは無い)。窓が見つからないか、プロセスを開けなければ 12、送らない相手 (シェルなど。error.message に理由) なら 7、同じプロセスの窓が前面で人が操作中 (capture.min_idle_ms) なら 10 で、どれも何も送らない。送り始めた後に止めると 6 で、結果の end_session[] に最後の状態が入る (伝えた「終わる」は取り消せない)"), "例": { "type": "end_session", "process": "app.exe", "hwnd": 1234 } },
             "clipboard": { "text": format!("置く文 (1 以上 {CLIPBOARD_MAX_CHARS} 以下の文字。数えるのは文字 (char) で UTF-16 の単位ではない。設定の limits.max_text_len も掛かり、超えれば 4。改行とタブ以外の制御文字は 3。改行 (LF・CR) を含めば enter、タブを含めば tab のキーの規則も掛かる (断られれば 4))"), "備考": "クリップボードに CF_UNICODETEXT で置く。単独の LF と CR は CRLF にそろえる。Win+V の履歴とクラウドの同期から外す印を付ける。元の中身は戻さない (失われる)。入力は送らず、前面も変えない。貼るのは続く key ctrl+v (届く先の判定とパスワード欄の判定は key が通す)。入力の前に置く ([clipboard, click 欄, key ctrl+v])。人が操作中 (capture.min_idle_ms。ai-cu 自身の入力の直後も含む) なら 10 で何も置かない。別のアプリがクリップボードを開いていて 1 秒試し直しても開けなければ 8 (reason clipboard_busy。中身は変わらない)。空にした後に置けなければ 8 (partial。クリップボードは空)。成功の出力の clipboard[] に chars (CRLF にそろえた後の文字数)、lines、history_excluded が入る (置いた文は出さない)。置いた文は他のアプリから読めるので、秘密を置かない", "例": { "type": "clipboard", "text": "1 行目\n2 行目" } }
         },
         "key_names": format!("{}。修飾: {}", usable_key_names(), usable_modifier_names()),
@@ -5759,6 +5780,53 @@ mod tests {
         // restore の項目の例も 1 操作として読める (D-182)
         let restore = json!({ "version": 1, "actions": [s["actions"]["restore"]["例"].clone()] });
         assert!(Script::from_json(&restore.to_string()).is_ok(), "{restore}");
+        // end_session の項目の例も 1 操作として読める (D-252)
+        let end = json!({ "version": 1, "actions": [s["actions"]["end_session"]["例"].clone()] });
+        assert!(Script::from_json(&end.to_string()).is_ok(), "{end}");
+    }
+
+    /// end_session の書式 (D-252): 備考が共有の定数を持ち、使ってよい場面と 3 つの許可を言う。`hwnd` は必須で、
+    /// 隠れた窓も名指せると言う。`timeout_ms` は予算に足す長さを言う。一手ずつのサブコマンドは無い
+    #[test]
+    fn schema_end_session_explains_scope_and_permissions() {
+        for word in [
+            "確かめるよう頼まれたときだけ",
+            "close で残ったアプリや隠れたアプリを終わらせる代わりに使わない",
+            "終わらせ方は人間に聞く",
+            "許可は end_session、close、撮影 (screenshot) の 3 つ",
+            "最上位の窓すべて (隠れた窓も)",
+            "保存していない中身が失われうる",
+            "強制終了はしない",
+            "agreed",
+            "told",
+            "exited",
+            "cancel: true",
+        ] {
+            assert!(
+                END_SESSION_NOTE.contains(word),
+                "{word}: {END_SESSION_NOTE}"
+            );
+        }
+        let s = schema();
+        let end = &s["actions"]["end_session"];
+        let text = |k: &str| end[k].as_str().unwrap();
+        assert!(text("備考").contains(END_SESSION_NOTE), "{end}");
+        assert!(text("hwnd").contains("hidden_windows"), "{end}");
+        assert!(text("hwnd").contains("必須"), "{end}");
+        assert!(!text("hwnd").contains("省略可"), "{end}");
+        assert_eq!(text("process"), END_SESSION_PROCESS_NOTE);
+        for word in ["前面に近い順", "windows に出る窓"] {
+            assert!(
+                !END_SESSION_PROCESS_NOTE.contains(word),
+                "{word}: {END_SESSION_PROCESS_NOTE}"
+            );
+        }
+        assert!(text("timeout_ms").contains("400 ms を数える"), "{end}");
+        assert!(text("timeout_ms").contains("既定 10000"), "{end}");
+        let cmd = Cli::command();
+        for name in ["end-session", "end_session"] {
+            assert!(cmd.find_subcommand(name).is_none(), "{name}");
+        }
     }
 
     /// key_down / key_up (D-189) は操作の種類 (ActionKind) に無い型の名前なので、別に見る。keys の説明は
@@ -6781,7 +6849,7 @@ mod tests {
         );
     }
 
-    /// 待ちの上限を書く所 (`schema()` の 5 つの欄と `wait-for` の `--timeout-ms` の help) は、1 つの待ちの上限に
+    /// 待ちの上限を書く所 (`schema()` の 6 つの欄と `wait-for` の `--timeout-ms` の help) は、1 つの待ちの上限に
     /// 加えて、待ちの合計の上限 (既定の設定で通る値) も言う。数は定数と既定の設定に合う (D-210)
     #[test]
     fn wait_limits_in_schema_and_help_say_value_that_fits_defaults() {
@@ -6804,6 +6872,7 @@ mod tests {
             "wait_for/timeout_ms",
             "wait_stable/timeout_ms",
             "wait_change/timeout_ms",
+            "end_session/timeout_ms",
         ] {
             let text = s["actions"].pointer(&format!("/{path}")).unwrap();
             check(path, text.as_str().unwrap());

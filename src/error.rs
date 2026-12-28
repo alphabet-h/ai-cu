@@ -171,7 +171,8 @@ pub struct AppError {
     /// 2 つを `Box` 1 つにまとめるのは、`detail` と同じく `Result<_, AppError>` を 128 バイト未満に保つため
     pub deny: Option<Box<DenyRule>>,
     /// 6 のうち、実行の時間の上限 (`limits.max_duration_ms`) によるものか (D-248)。前面の待ちの打ち直し
-    /// (`Executor::execute_foreground_wait`) だけが見る印で、`to_json` と `Display` には出さない
+    /// (`Executor::execute_foreground_wait`) と、`end_session` の待ち (`Executor::watch_ending`。D-252) だけが見る印で、
+    /// `to_json` と `Display` には出さない
     pub past_deadline: bool,
 }
 

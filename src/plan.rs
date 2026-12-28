@@ -23,12 +23,16 @@ pub const FOCUS_SETTLE_MS: u64 = 500;
 /// `scroll` のノッチとノッチの間の待ち (D-063)。本物のホイールに合わせて 1 ノッチずつ送る
 pub const SCROLL_NOTCH_INTERVAL_MS: u64 = 20;
 /// `close` で `WM_CLOSE` を置いた後、ウィンドウが消えるのを待つ上限 (D-062)。消えた後にプロセスが終わるのを待つ分も
-/// この中に収める (D-249)。時間の予算にも数える
+/// この中に収める (D-249)。時間の予算にも数える。`end_session` で「終わらない」を伝えた後に、それでも終わらないかを
+/// 見る長さにも使う (D-252。こちらは `timeout_ms` の内)
 pub const CLOSE_SETTLE_MS: u64 = 1000;
 /// 同じ実行で自分の入力を送った後の `close` が、`WM_CLOSE` を置く前に、送り終えた時刻から空ける間 (D-174)。
 /// 置いたメッセージは入力より先に取り出される (GetMessage の順) ので、配られていない打鍵を追い越さないように。
-/// 時間の予算にも数える
+/// 時間の予算にも数える。`end_session` も送る前に同じ間を空ける (D-252)
 pub const CLOSE_AFTER_OWN_INPUT_MS: u64 = 200;
+/// `end_session` の `timeout_ms` が過ぎた後、裏のスレッドが時間切れの答えを書き終えるのを待つ余裕 (D-252)。
+/// これを過ぎたら締めて返る。時間の予算にも数える
+pub const END_SESSION_GRACE_MS: u64 = 200;
 /// `resize` で大きさの要求を置いた後、狙いの大きさに届くのを読み直して待つ上限 (D-150)。時間の予算にも数える
 pub const RESIZE_SETTLE_MS: u64 = 1000;
 /// `minimize` (と `restore`) で表示の状態の要求を置いた後、目的の状態に届くのを読み直して待つ上限 (D-182)。
@@ -186,6 +190,14 @@ pub enum Step {
         /// 名指しの hwnd (D-180)。指定したときだけ出力に出す
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hwnd: Option<u64>,
+    },
+    /// 名指しの窓を持つプロセスの最上位の窓すべてに、サインアウトの知らせを送る (D-252)。入力は送らず、前面も
+    /// 変えない。`cancel` なら、問い合わせの後に「終わらない」を伝える
+    EndSession {
+        process: String,
+        hwnd: u64,
+        cancel: bool,
+        timeout_ms: u64,
     },
 }
 
@@ -690,6 +702,17 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             title: title.clone(),
             hwnd: *hwnd,
         }],
+        Action::EndSession {
+            process,
+            hwnd,
+            cancel,
+            timeout_ms,
+        } => vec![Step::EndSession {
+            process: process.clone(),
+            hwnd: *hwnd,
+            cancel: *cancel,
+            timeout_ms: *timeout_ms,
+        }],
     })
 }
 
@@ -739,7 +762,8 @@ pub fn total_sleep_ms(steps: &[Step]) -> u64 {
 /// 時間の予算 (ミリ秒): 待ちの合計に、`focus` が前面になるのを待つ上限、`close` で消えるのを待つ上限と
 /// 自分の入力の後に置く前の間 (`CLOSE_AFTER_OWN_INPUT_MS`。前に入力があるかによらず常に。D-174)、`resize` で狙いの大きさに届くのを待つ上限、
 /// `minimize` で最小化に届くのを待つ上限 (前面が移った先を読む待ちも含む。D-230) と `restore` で戻るのを待つ上限 (D-182)、`clipboard` を開き直す上限、
-/// `wait_for`、`wait_stable`、`wait_change` と screenshot の `settle` の `timeout_ms` (全額) を足したもの。実行時の期限の検証に使う。
+/// `wait_for`、`wait_stable`、`wait_change` と screenshot の `settle` の `timeout_ms` (全額)、`end_session` の `timeout_ms` (全額) と
+/// 送る前の間と締めの余裕 (`CLOSE_AFTER_OWN_INPUT_MS` と `END_SESSION_GRACE_MS`。D-252) を足したもの。実行時の期限の検証に使う。
 pub fn time_budget_ms(steps: &[Step]) -> u64 {
     steps
         .iter()
@@ -751,6 +775,9 @@ pub fn time_budget_ms(steps: &[Step]) -> u64 {
             Step::Minimize { .. } | Step::Restore { .. } => SHOW_SETTLE_MS,
             Step::Clipboard { .. } => CLIPBOARD_OPEN_MS,
             Step::WaitFor { timeout_ms, .. } | Step::WaitScreen { timeout_ms, .. } => *timeout_ms,
+            Step::EndSession { timeout_ms, .. } => {
+                timeout_ms + CLOSE_AFTER_OWN_INPUT_MS + END_SESSION_GRACE_MS
+            }
             Step::Capture {
                 settle: Some(s), ..
             } => s.timeout_ms,
@@ -790,7 +817,8 @@ mod tests {
             {"type":"resize","process":"a","width":800,"height":600},
             {"type":"clipboard","text":"a"},
             {"type":"minimize","process":"a"},
-            {"type":"restore","process":"a"}]}"#,
+            {"type":"restore","process":"a"},
+            {"type":"end_session","process":"a","hwnd":1}]}"#,
         )
         .unwrap();
         for a in &s.actions {
@@ -1558,6 +1586,32 @@ mod tests {
             CLOSE_SETTLE_MS + CLOSE_AFTER_OWN_INPUT_MS,
             "消えるのを待つ上限と、自分の入力の後に置く前の間 (D-174) を数える"
         );
+    }
+
+    /// end_session は入力のバッチにならず、点も待ちも持たない。予算には timeout_ms の全額と、送る前の間と、締めの余裕を
+    /// 数える (D-252)
+    #[test]
+    fn plan_end_session_is_single_step_and_counts_budget() {
+        let steps = plan(&Action::EndSession {
+            process: "notepad.exe".into(),
+            hwnd: 48,
+            cancel: true,
+            timeout_ms: 5000,
+        })
+        .unwrap();
+        assert_eq!(
+            steps,
+            vec![Step::EndSession {
+                process: "notepad.exe".into(),
+                hwnd: 48,
+                cancel: true,
+                timeout_ms: 5000,
+            }]
+        );
+        assert!(mouse_points(&steps).is_empty());
+        assert_eq!(total_sleep_ms(&steps), 0, "待ちではない");
+        assert_eq!(time_budget_ms(&steps), 5000 + 400);
+        assert_eq!(CLOSE_AFTER_OWN_INPUT_MS + END_SESSION_GRACE_MS, 400);
     }
 
     /// clipboard の改行は CRLF にそろう (単独の LF と CR だけを変え、既にある CRLF に CR を重ねない。D-157)

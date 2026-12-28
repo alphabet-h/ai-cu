@@ -181,10 +181,16 @@ pub enum Hint {
     WatchNotFound,
     /// watch_responding: 見張る窓が、問い合わせてよい相手でない (7。D-245)
     WatchDenied,
+    /// end_session: 名指しの窓が見つからないか、プロセスを開けない (12。D-252)。どれも送る前なので「知らせていない」と言う
+    EndSessionNotFound,
+    /// end_session: 対象が許可されていないか、設定にかかわらず送らないプロセス (7。D-252)
+    EndSessionDenied,
+    /// end_session: 前面の窓が同じプロセスのもので、人が操作中 (10。D-252)
+    EndSessionUserActive,
 }
 
 impl Hint {
-    pub const ALL: [Hint; 69] = [
+    pub const ALL: [Hint; 72] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -254,8 +260,22 @@ impl Hint {
         Hint::DragKeysMidway,
         Hint::WatchNotFound,
         Hint::WatchDenied,
+        Hint::EndSessionNotFound,
+        Hint::EndSessionDenied,
+        Hint::EndSessionUserActive,
     ];
 }
+
+/// end_session: 名指しの窓が無いか、プロセスを開けない (12。CLI。D-252)
+pub const END_SESSION_NOT_FOUND_HINT: &str = "終了は知らせていない。その実行ファイル名と hwnd に合うウィンドウが無い (もう閉じている場合を含む) か、対象のプロセスを開けなかった (どちらかは error.message)。`ai-cu windows --include-hidden` で名前と hwnd を確かめる";
+/// end_session: 名指しの窓が無いか、プロセスを開けない (12。MCP。D-252)
+const MCP_END_SESSION_NOT_FOUND_HINT: &str = "終了は知らせていない。その実行ファイル名と hwnd に合うウィンドウが無い (もう閉じている場合を含む) か、対象のプロセスを開けなかった (どちらかは error.message)。windows の道具 (隠れた窓なら include_hidden: true) で名前と hwnd を確かめる";
+/// end_session: 知らせてよい相手でない (7。D-252)。コマンドの書き方を含まないので CLI と MCP で同じ
+pub const END_SESSION_DENIED_HINT: &str = "終了は知らせていない。対象は、終わらせる知らせを送ってよい相手ではない (error.message に理由)。許可か、終わらせてよいアプリかは人間が決める。別の手で終わらせようとせず、何をしたいかを人間に伝える";
+/// end_session: 前面の窓が同じプロセスで、人が操作中 (10。CLI。D-252)。close の文 (D-172) の型
+pub const END_SESSION_USER_ACTIVE_HINT: &str = "終了は知らせていない。前面のウィンドウが対象と同じプロセスのもの (知らせると一緒に終わりうる) で、人がマウスやキーボードを使っている最中なので送らなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず end_session だけの操作列を別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
+/// end_session: 前面の窓が同じプロセスで、人が操作中 (10。MCP。D-252、D-186)
+const MCP_END_SESSION_USER_ACTIVE_HINT: &str = "終了は知らせていない。前面のウィンドウが対象と同じプロセスのもの (知らせると一緒に終わりうる) で、人がマウスやキーボードを使っている最中なので送らなかった。この MCP の ai-cu の入力 (前の呼び出しを含む) の後に人の入力が無ければ断らない (別のプロセスの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に人の入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず end_session だけの操作列を別の呼び出しで再試行する。人の入力の後 capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
 
 /// watch_responding: 見張る窓が無い (12。CLI。D-245)
 pub const WATCH_NOT_FOUND_HINT: &str = "何も送っていない。watch_responding で見張る窓が無いので、操作に入らなかった。`ai-cu windows` で実行ファイル名 (と hwnd) を確かめる。操作列の中でアプリの起動を待つつもりだったなら、起動を待つ run と測る run に分ける (窓は始めに在ること)";
@@ -630,6 +650,12 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::WatchNotFound if mcp => MCP_WATCH_NOT_FOUND_HINT,
         Hint::WatchNotFound => WATCH_NOT_FOUND_HINT,
         Hint::WatchDenied => WATCH_DENIED_HINT,
+        Hint::EndSessionNotFound if mcp => MCP_END_SESSION_NOT_FOUND_HINT,
+        Hint::EndSessionNotFound => END_SESSION_NOT_FOUND_HINT,
+        // コマンドの書き方を含まない文なので、CLI と MCP で同じ
+        Hint::EndSessionDenied => END_SESSION_DENIED_HINT,
+        Hint::EndSessionUserActive if mcp => MCP_END_SESSION_USER_ACTIVE_HINT,
+        Hint::EndSessionUserActive => END_SESSION_USER_ACTIVE_HINT,
     }
 }
 
@@ -1083,6 +1109,9 @@ mod tests {
                 Hint::WatchNotFound => 66,
                 Hint::WatchDenied => 67,
                 Hint::CaptureOccludedIme => 68,
+                Hint::EndSessionNotFound => 69,
+                Hint::EndSessionDenied => 70,
+                Hint::EndSessionUserActive => 71,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1151,6 +1180,8 @@ mod tests {
             Hint::RestoreNotResponding,
             Hint::RestoreFrontElsewhere,
             Hint::WatchNotFound,
+            Hint::EndSessionNotFound,
+            Hint::EndSessionUserActive,
         ] {
             assert_ne!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
@@ -1266,6 +1297,10 @@ mod tests {
                 hint(Hint::RestoreUserActive, Surface::Mcp),
                 hint(Hint::RestoreUserActive, Surface::Cli),
             ),
+            (
+                hint(Hint::EndSessionUserActive, Surface::Mcp),
+                hint(Hint::EndSessionUserActive, Surface::Cli),
+            ),
         ];
         for (mcp, cli) in pairs {
             assert!(mcp.contains("status"), "{mcp}");
@@ -1281,6 +1316,7 @@ mod tests {
             Hint::ClipboardUserActive,
             Hint::MinimizeUserActive,
             Hint::RestoreUserActive,
+            Hint::EndSessionUserActive,
         ] {
             assert!(hint(h, Surface::Mcp).contains("retry_after_ms"), "{h:?}");
         }
@@ -1559,10 +1595,53 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 69);
+        assert_eq!(Hint::ALL.len(), 72);
     }
 
-    /// close、resize、minimize、restore の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、
+    /// end_session の文 (D-252): どれも送る前なので、終了は知らせていないと言い、次の手を持つ。見つからない文は隠れた窓の
+    /// 出し方を、断った文は人間が決めることと、別の手で終わらせないことを言う
+    #[test]
+    fn end_session_hints_say_nothing_sent_and_next_steps() {
+        for s in SURFACES {
+            for h in [
+                Hint::EndSessionNotFound,
+                Hint::EndSessionDenied,
+                Hint::EndSessionUserActive,
+            ] {
+                assert!(hint(h, s).starts_with("終了は知らせていない。"), "{h:?}");
+            }
+            let missing = hint(Hint::EndSessionNotFound, s);
+            for word in ["hwnd", "windows", "プロセスを開けなかった"] {
+                assert!(missing.contains(word), "{word}: {missing}");
+            }
+            let denied = hint(Hint::EndSessionDenied, s);
+            for word in [
+                "許可か、終わらせてよいアプリかは人間が決める",
+                "別の手で終わらせようとせず",
+            ] {
+                assert!(denied.contains(word), "{word}: {denied}");
+            }
+            let active = hint(Hint::EndSessionUserActive, s);
+            for word in ["同じプロセス", "1 回だけ", "人間"] {
+                assert!(active.contains(word), "{word}: {active}");
+            }
+            // 前面にあるのは名指しの窓とは限らない
+            assert!(!active.contains("対象のウィンドウが前面にあり"), "{active}");
+        }
+        assert_eq!(
+            hint(Hint::EndSessionDenied, Surface::Cli),
+            hint(Hint::EndSessionDenied, Surface::Mcp)
+        );
+        assert!(
+            hint(Hint::EndSessionNotFound, Surface::Cli)
+                .contains("`ai-cu windows --include-hidden`")
+        );
+        let mcp = hint(Hint::EndSessionNotFound, Surface::Mcp);
+        assert!(mcp.contains("include_hidden: true"), "{mcp}");
+        assert!(!mcp.contains("ai-cu "), "{mcp}");
+    }
+
+    /// close、resize、minimize、restore、end_session の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、
     /// 前の wait を勧めない。残る 10 の次の手 (入力を打ち直さずにその手だけを別の呼び出しで) を書く。CLI は直前の
     /// 呼び出しの後は始まる前に待つと言い、MCP は前の呼び出しの自分の入力も数えないと言う (D-186)
     #[test]
@@ -1573,6 +1652,7 @@ mod tests {
                 (Hint::ResizeUserActive, "窓の大きさは変えていない。"),
                 (Hint::MinimizeUserActive, "窓は最小化していない。"),
                 (Hint::RestoreUserActive, "窓は戻していない。"),
+                (Hint::EndSessionUserActive, "終了は知らせていない。"),
             ] {
                 let text = hint(h, s);
                 assert!(text.starts_with(head), "{h:?}: {text}");
