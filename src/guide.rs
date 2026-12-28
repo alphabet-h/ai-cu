@@ -296,6 +296,43 @@ mod tests {
         assert!(!guide_summary().contains("typed_into"));
     }
 
+    /// `end_session` (D-252) は、操作列の節に、隠れた窓の名指し方、試すだけの `cancel`、頼まれたときだけ使うこと、
+    /// `close` の代わりにしないことを書く。要点版は、隠れた窓に「操作はできない」と言わず、使える操作の名前だけを言う
+    #[test]
+    fn guide_mentions_end_session_in_script_section() {
+        let s = guide_section("script").unwrap();
+        let line = s
+            .lines()
+            .find(|l| l.starts_with("- `end_session`"))
+            .expect("end_session の項がある");
+        for word in [
+            "頼まれたときだけ使う",
+            "`close` で残ったアプリや隠れたアプリを終わらせる代わりにしない",
+            "終わらせ方は人間に聞く",
+            "人が使っている窓があれば先に聞く",
+            "許可は `end_session`、`close`、撮影の 3 つ",
+            "`windows --include-hidden`",
+            "`cancel: true` (問い合わせた後に「終わらない」と伝える)",
+            "`agreed`",
+            "`told`",
+            "`exited`",
+            "`windows[].reply_ms`",
+        ] {
+            assert!(line.contains(word), "{word}: {line}");
+        }
+        let kinds = s
+            .lines()
+            .find(|l| l.starts_with("- 種類: "))
+            .expect("種類の項がある");
+        assert!(
+            kinds.contains("`end_session` (`process`、`hwnd`、"),
+            "{kinds}"
+        );
+        let summary = guide_summary();
+        assert!(!summary.contains("操作はできない"), "{summary}");
+        assert!(summary.contains("操作は`end_session`だけ"), "{summary}");
+    }
+
     #[test]
     fn guide_section_unknown_is_none() {
         for name in ["tree", "", "Resize"] {

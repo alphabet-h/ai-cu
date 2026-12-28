@@ -927,8 +927,8 @@ pub fn tools() -> Vec<Value> {
         tool(
             "windows",
             "ウィンドウの一覧",
-            "許可されたアプリの見えているウィンドウの一覧 (hwnd、process、class、title、rect、minimized、maximized、restores_maximized、normal_rect、foreground、content_point。restores_maximized は最小化の窓でだけ真になりうる (戻すと最大化になる)。normal_rect は元に戻したときの矩形で、見えない縁を含むので普通の窓でも rect と数ピクセル違う) と、いま前面のプロセスとクラス (最上位の foreground。許可の外でも。題名は出さない。操作で OS が開いた許可の外の窓 (エクスプローラのフォルダは CabinetWClass) は中身を読めないが、開いたことはこれで分かる) と、許可済みで窓が隠れたプロセス (hidden_allowed。一覧が空なら hint が理由を言う。ただし include_hidden で隠れた窓が出て hidden_allowed が空なら出さない)。include_hidden: true で、許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked。最大 200 件で、超えたら hidden_windows_truncated が true) も返す。見えているが題名の無い窓やツールウィンドウ、ai-cu 自身の窓は出ない。隠れた窓は操作の対象にならない。座標は物理ピクセル。撮影の許可 (capture_enabled) が要る。読むだけ",
-            json!({ "type": "object", "additionalProperties": false, "properties": { "include_hidden": { "type": "boolean", "description": "許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked) も返す。既定 false。読むだけで操作の対象にはならない" } } }),
+            "許可されたアプリの見えているウィンドウの一覧 (hwnd、process、class、title、rect、minimized、maximized、restores_maximized、normal_rect、foreground、content_point。restores_maximized は最小化の窓でだけ真になりうる (戻すと最大化になる)。normal_rect は元に戻したときの矩形で、見えない縁を含むので普通の窓でも rect と数ピクセル違う) と、いま前面のプロセスとクラス (最上位の foreground。許可の外でも。題名は出さない。操作で OS が開いた許可の外の窓 (エクスプローラのフォルダは CabinetWClass) は中身を読めないが、開いたことはこれで分かる) と、許可済みで窓が隠れたプロセス (hidden_allowed。一覧が空なら hint が理由を言う。ただし include_hidden で隠れた窓が出て hidden_allowed が空なら出さない)。include_hidden: true で、許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked。最大 200 件で、超えたら hidden_windows_truncated が true) も返す。見えているが題名の無い窓やツールウィンドウ、ai-cu 自身の窓は出ない。隠れた窓に使える操作は run の end_session だけ。座標は物理ピクセル。撮影の許可 (capture_enabled) が要る。読むだけ",
+            json!({ "type": "object", "additionalProperties": false, "properties": { "include_hidden": { "type": "boolean", "description": "許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked) も返す。既定 false。隠れた窓に使える操作は run の end_session だけ" } } }),
             read_only(),
         ),
         tool(
@@ -1763,7 +1763,7 @@ fn frame_value(f: &FrameState) -> Value {
 /// `status` の読み方 (固定の文)。どの道具が断られるかは列挙せず、終了コードと guide の表に任せる
 fn status_note() -> String {
     format!(
-        "user_active が真なら、無操作を求める道具が 10 (user_active) で断られる (どれかは guide の終了コードの表の 10)。cooldown も真なら、次の実入力も無操作が足りるまで 10。retry_after_ms だけ待ってから status で確かめ直す (下限。人が触り続けると延びる。ai-cu 自身の操作の直後も user_active になる。ただし close・resize・minimize・restore は、前の呼び出しを含む ai-cu 自身の入力の後に人の入力が無ければ 10 にしない (D-186))。keys_held が空でなければ、{}。desktop.state が available でない、stop_files に present: true がある、input_refused がある (code の意味は guide の終了コードの表) ときは、待っても直らないので人間に頼む。unreadable の項目は読めなかった (null)。indicator.frame.state が start_failed か rebuild_failed なら枠は出ていない (予告の間は待つ。error が理由。start_failed は retry_in_ms 後の次の画面を変える操作で立て直し、retry_in_ms が null なら、時間切れで止まった枠のスレッドが片付くまで立て直さない (片付かなければ MCP の再接続で戻る))。not_started はこのプロセスがまだ枠を出していないだけ (画面を変える道具を呼んでいないか、enabled が false)。前面を保ったかは foreground.since_ms (since_start が真なら MCP の起動より前から。少なくともこの長さ)、どこへ移ったかは foreground_history (MCP が立ってからの切り替わり、古い順に {cap} 件まで。題名は出さず、許可の外は process が null。前面が無い間が 500 ms より短いと見落としうる)。foreground_history が null (unreadable に foreground_history) なら見張りが止まっていて、読み直しても戻らない (MCP の再接続で戻る)。foreground_history があって since_ms が null なら、記録が今の前面に追いついていないので、少し待ってもう一度読む",
+        "user_active が真なら、無操作を求める道具が 10 (user_active) で断られる (どれかは guide の終了コードの表の 10)。cooldown も真なら、次の実入力も無操作が足りるまで 10。retry_after_ms だけ待ってから status で確かめ直す (下限。人が触り続けると延びる。ai-cu 自身の操作の直後も user_active になる。ただし close・resize・minimize・restore と run の end_session は、前の呼び出しを含む ai-cu 自身の入力の後に人の入力が無ければ 10 にしない (D-186))。keys_held が空でなければ、{}。desktop.state が available でない、stop_files に present: true がある、input_refused がある (code の意味は guide の終了コードの表) ときは、待っても直らないので人間に頼む。unreadable の項目は読めなかった (null)。indicator.frame.state が start_failed か rebuild_failed なら枠は出ていない (予告の間は待つ。error が理由。start_failed は retry_in_ms 後の次の画面を変える操作で立て直し、retry_in_ms が null なら、時間切れで止まった枠のスレッドが片付くまで立て直さない (片付かなければ MCP の再接続で戻る))。not_started はこのプロセスがまだ枠を出していないだけ (画面を変える道具を呼んでいないか、enabled が false)。前面を保ったかは foreground.since_ms (since_start が真なら MCP の起動より前から。少なくともこの長さ)、どこへ移ったかは foreground_history (MCP が立ってからの切り替わり、古い順に {cap} 件まで。題名は出さず、許可の外は process が null。前面が無い間が 500 ms より短いと見落としうる)。foreground_history が null (unreadable に foreground_history) なら見張りが止まっていて、読み直しても戻らない (MCP の再接続で戻る)。foreground_history があって since_ms が null なら、記録が今の前面に追いついていないので、少し待ってもう一度読む",
         crate::hint::MCP_KEYS_HELD_RETRY,
         cap = crate::foreground_log::CAP,
     )
@@ -5783,6 +5783,25 @@ mod tests {
         let d = w["description"].as_str().unwrap();
         assert!(d.contains("CabinetWClass"), "{d}");
         assert!(d.contains("クラス"), "{d}");
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
+    }
+
+    /// 道具 windows の説明と `include_hidden` の説明は、隠れた窓に使える操作が `run` の `end_session` だけだと言い、
+    /// 「操作の対象にならない」とは言わない (D-252)
+    #[test]
+    fn mcp_windows_tool_description_says_hidden_windows_accept_end_session_only() {
+        let t = tools();
+        let w = t.iter().find(|t| t["name"] == "windows").unwrap();
+        let hidden = &w["inputSchema"]["properties"]["include_hidden"];
+        for d in [&w["description"], &hidden["description"]] {
+            let d = d.as_str().unwrap();
+            assert!(
+                d.contains("隠れた窓に使える操作は run の end_session だけ"),
+                "{d}"
+            );
+            assert!(!d.contains("操作の対象に"), "{d}");
+        }
+        let d = w["description"].as_str().unwrap();
         assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 
