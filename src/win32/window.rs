@@ -742,28 +742,38 @@ const WALK_ATTEMPTS: usize = 5;
 /// 1 回のたどりの歩数の上限。窓の順が動き続けて終わらない場合の守りで、越えたら途中で切れたのと同じに扱う (D-251)
 const WALK_STEPS: usize = 65_536;
 
-/// 最上位の窓を頭から順にたどり、会った窓を会った順に返す (重複なし。純関数。D-251)。`next` は 1 歩進む口、`listed` は
-/// `EnumWindows` の一覧、`alive` は窓がまだあるか。
-/// 途中で切れたら頭から打ち直す (切れたまま返すと、残りの窓を黙って落とす)。最後まで進んでも、`listed` のうちまだある
-/// 窓に会っていなければ打ち直す (前の窓が途中で奥へ動くと、間の窓を飛ばす)。会った窓は打ち直しをまたいで足し合わせる。
+/// 最上位の窓を頭から順にたどり、会った窓を会った順に返す (重複なし。純関数。D-251)。`next` は 1 歩進む口、`list` は
+/// `EnumWindows` の一覧を読む口、`alive` は窓がまだあるか。
+/// 途中で切れたら頭から打ち直す (切れたまま返すと、残りの窓を黙って落とす)。最後まで進んでも、一覧のうちまだある
+/// 窓にその回で会っていなければ打ち直す (前の窓が途中で奥へ動くと、間の窓を飛ばす)。欠けは 1 回ごとに見る: 足し合わせで
+/// 見ると、別々の所を飛ばした回どうしで一覧の窓だけがそろい、どの回も飛ばした窓に気づかない。返す窓は、打ち直しを
+/// またいで足し合わせる。
+/// 一覧は打ち直しのたびに、たどりの直前で読み直す。最初の一覧のままだと、途中で別の窓の子になった窓 (`alive` は真のまま)
+/// が、落ち着いた後の回でも欠けに数えられ続ける。
 /// 同じ窓にもう一度会っても止まらない (前の窓が手前へ動くと同じ所をまた通る。止めると残りを落とす)。
-/// 欠けが続いても、`WALK_ATTEMPTS` 回とも最後まで進めたなら、集めた分を返す (たどりに出ない窓がある環境とみる。その窓は
-/// `listed` の側で一覧に入るので、判定からは漏れない)。1 回でも切れていれば、欠けは窓が動いて間を飛ばした印とみて `Err`
-/// (一緒に飛ばした一覧に無い窓を、黙って落とさない)。`Err` の値は最後に切れたときの誤り (歩数の上限なら 0)
+/// 欠けが続いても、`WALK_ATTEMPTS` 回とも最後まで進めて、毎回同じ窓が欠けたなら、集めた分を返す (たどりに出ない窓がある
+/// 環境とみる。その窓は `EnumWindows` の側で入るので、判定からは漏れない)。1 回でも切れたか、欠けた窓が回によって違えば、
+/// 窓が動いて間を飛ばした印とみて `Err` (一緒に飛ばした一覧に無い窓を、黙って落とさない)。`Err` の値は最後に切れたときの
+/// 誤り (歩数の上限と、欠けた窓が違っただけのときは 0)
 fn walk_top_windows(
-    listed: &[usize],
+    list: &dyn Fn() -> Vec<usize>,
     next: &mut dyn FnMut(Option<usize>) -> WalkStep,
     alive: &dyn Fn(usize) -> bool,
 ) -> Result<Vec<usize>, u32> {
-    let mut seen = std::collections::HashSet::new();
+    use std::collections::{BTreeSet, HashSet};
+    let mut seen = HashSet::new();
     let mut found = Vec::new();
     let mut cut = None;
+    let mut first_missing: Option<BTreeSet<usize>> = None;
     for _ in 0..WALK_ATTEMPTS {
+        let listed = list();
+        let mut met = HashSet::new();
         let mut after = None;
         let mut lost = Some(0);
         for _ in 0..WALK_STEPS {
             match next(after) {
                 WalkStep::Next(h) => {
+                    met.insert(h);
                     if seen.insert(h) {
                         found.push(h);
                     }
@@ -783,8 +793,16 @@ fn walk_top_windows(
             cut = lost;
             continue;
         }
-        if listed.iter().all(|&h| seen.contains(&h) || !alive(h)) {
+        // 集合で比べる (読み直すと並びが変わりうる)
+        let missing: BTreeSet<usize> = listed
+            .into_iter()
+            .filter(|&h| !met.contains(&h) && alive(h))
+            .collect();
+        if missing.is_empty() {
             return Ok(found);
+        }
+        if first_missing.get_or_insert_with(|| missing.clone()) != &missing {
+            cut = cut.or(Some(0));
         }
     }
     match cut {
@@ -813,7 +831,7 @@ fn stack_hwnds(
     next: &mut dyn FnMut(Option<usize>) -> WalkStep,
     alive: &dyn Fn(usize) -> bool,
 ) -> Result<Vec<(usize, bool)>, String> {
-    let walked = walk_top_windows(&list(), next, alive).map_err(|err| {
+    let walked = walk_top_windows(list, next, alive).map_err(|err| {
         format!(
             "最上位の窓の一覧を読み切れない ({WALK_ATTEMPTS} 回たどっても、途中で切れるか一覧の窓が欠けた。最後の誤り {err})"
         )
@@ -1364,7 +1382,7 @@ mod tests {
     ) -> (Result<Vec<usize>, u32>, Vec<Option<usize>>) {
         let mut asked = Vec::new();
         let found = walk_top_windows(
-            listed,
+            &|| listed.to_vec(),
             &mut |after| {
                 let step = script.get(asked.len()).or(script.last());
                 asked.push(after);
@@ -1405,7 +1423,7 @@ mod tests {
         use WalkStep::{Lost, Next};
         let mut asked = Vec::new();
         let found = walk_top_windows(
-            &[1],
+            &|| vec![1],
             &mut |after| {
                 asked.push(after);
                 if after.is_none() { Next(1) } else { Lost(1400) }
@@ -1450,8 +1468,81 @@ mod tests {
         assert_eq!(asked.len(), WALK_ATTEMPTS * WALK_STEPS);
     }
 
-    /// 最後まで進んでも、一覧の窓のうちまだあるものに会っていなければ打ち直す。閉じられた窓なら待たない。欠けが続くなら
-    /// 上限の回数で、集めた分を返す (D-251)
+    /// 欠けは 1 回のたどりごとに見る。1 回目が 2 と 9、2 回目が 9 と 3 を飛ばすと、一覧の窓 1、2、3 は足し合わせでそろうが、
+    /// 一覧に無い 9 にはどちらも会っていない。ここで終わらずに打ち直して 9 を拾う (D-251)
+    #[test]
+    fn walk_top_windows_judges_completeness_per_walk_not_by_the_union() {
+        use WalkStep::{End, Next};
+        let mut steps = vec![Next(1), Next(3), End, Next(1), Next(2), End];
+        steps.extend([Next(1), Next(2), Next(9), Next(3), End]);
+        let (found, asked) = walk(&[1, 2, 3], &steps, |_| true);
+        assert_eq!(found, Ok(vec![1, 3, 2, 9]));
+        assert_eq!(starts(&asked), 3);
+    }
+
+    /// 一覧は打ち直しのたびに読み直す。1 回目のたどりの途中で 2 が別の窓の子になると、2 はまだあるが一覧からもたどりからも
+    /// 消える。2 回目が落ち着いて最後まで進めば、それで終わる。欠けは集合で比べ、一覧の並びだけの違いは同じ欠けとみる
+    /// (D-251)
+    #[test]
+    fn walk_top_windows_rereads_the_list_for_each_walk() {
+        use WalkStep::{End, Next};
+        let reads = std::cell::Cell::new(0);
+        let read = |lists: [&[usize]; 2]| lists[reads.replace(reads.get() + 1) % 2].to_vec();
+        let mut steps = [Next(1), Next(2), End, Next(1), Next(9), Next(3), End].into_iter();
+        let found = walk_top_windows(
+            &|| read([&[1, 2, 3], &[1, 3]]),
+            &mut |_| steps.next().expect("2 回目で終わる"),
+            &|_| true,
+        );
+        assert_eq!(found, Ok(vec![1, 2, 9, 3]));
+        assert_eq!(reads.get(), 2);
+
+        let mut steps = [Next(1), End].repeat(WALK_ATTEMPTS).into_iter();
+        let found = walk_top_windows(
+            &|| read([&[1, 2, 3], &[1, 3, 2]]),
+            &mut |_| steps.next().expect("5 回で終わる"),
+            &|_| true,
+        );
+        assert_eq!(found, Ok(vec![1]));
+    }
+
+    /// 一覧はたどりの直前に読む。後で読むと、たどりが飛ばした一覧の窓 (2) がその間に別の窓の子になったとき、一覧から
+    /// 消えていて欠けに気づかず、一緒に飛ばした 9 を落とす (D-251)
+    #[test]
+    fn walk_top_windows_reads_the_list_before_each_walk() {
+        use WalkStep::{End, Next};
+        let walked = std::cell::Cell::new(false);
+        let mut steps = [Next(1), End, Next(1), Next(9), End].into_iter();
+        let found = walk_top_windows(
+            &|| if walked.get() { vec![1] } else { vec![1, 2] },
+            &mut |_| {
+                walked.set(true);
+                steps.next().expect("2 回目で終わる")
+            },
+            &|_| true,
+        );
+        assert_eq!(found, Ok(vec![1, 9]));
+    }
+
+    /// 5 回とも最後まで進んでも、欠けた窓が回によって違えば `Err` (たどりに出ない窓がある環境ではなく、窓が動いている)。
+    /// 切れた回もあれば、値はそのときの誤り (D-251)
+    #[test]
+    fn walk_top_windows_fails_when_the_missing_windows_differ_between_walks() {
+        use WalkStep::{End, Lost, Next};
+        let steps = [Next(1), Next(3), End, Next(1), Next(2), End].repeat(WALK_ATTEMPTS);
+        let (found, asked) = walk(&[1, 2, 3], &steps, |_| true);
+        assert_eq!(found, Err(0));
+        assert_eq!(starts(&asked), 5);
+
+        let mut cut_first = vec![Lost(5)];
+        cut_first.extend(steps);
+        let (found, asked) = walk(&[1, 2, 3], &cut_first, |_| true);
+        assert_eq!(found, Err(5));
+        assert_eq!(starts(&asked), 5);
+    }
+
+    /// 最後まで進んでも、一覧の窓のうちまだあるものに会っていなければ打ち直す。閉じられた窓なら待たない。毎回同じ窓が
+    /// 欠けるなら、上限の回数で、集めた分を返す (D-251)
     #[test]
     fn walk_top_windows_retries_when_a_live_listed_window_is_missing() {
         use WalkStep::{End, Next};
