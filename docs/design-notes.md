@@ -201,6 +201,9 @@
   (via: Microsoft Learn の SystemParametersInfoA と SystemParametersInfoW の `SPI_GETMOUSEWHEELROUTING` を読んだ。2 の説明と「Windows 10 からの既定は 2」は SystemParametersInfoA のページだけにあり、SystemParametersInfoW のページは 1 を既定と書いている)
 - 移動を含まないボタンとホイールのイベントは、判定した点ではなく、その時の実際のカーソルの位置に届く。束の頭に絶対座標の移動を足して 1 回の `SendInput` で送れば、間に他の入力が割り込まず、判定した点に届く。ただし、束ごとに戻すだけだと、人のマウスの見張りが見るずれも束の間隔 (`scroll` は 20 ms) ごとに 0 に戻り、ゆっくり動かし続ける人では止まらなくなる。戻す前のずれを向きつきで足し込み、「読んだカーソル + 足し込み」で距離を測る (D-240)
   (via: Microsoft Learn の `SendInput` の Remarks「not interspersed with other keyboard or mouse input events」。見張りの側は `src/run.rs` のモックのテスト `anchor_nudges_add_up_to_user_mouse_stop`。実機では `fixture_real_click_hold_release_returns_to_guarded_point` と `fixture_real_scroll_stops_on_slow_mouse_drift` が通り、戻しをやめた版では離しが 30 px ずれて届き、足し込みをやめた版では止まらずに最後まで送った)
+- 返りを待って送るメッセージ (`SendMessageTimeoutW`) の読み方 (`end_session`、D-252)。(1) 相手が処理の中でプロセスを終わらせると、`SMTO_ERRORONEXIT` が無ければ成功、結果 0 が返り、普通に 0 を返したのと見分けられない。付けると失敗で、`GetLastError` は 1400。窓が受け取る前に壊れたときも同じ 1400 なので、「処理の途中で終わった」とは言い切れない。処理の中で窓だけを壊し、スレッドが続くときは、付けても成功が返った。Microsoft Learn は、処理の間に窓が壊れても 0 を返すと書くが、当てはまらなかった。だから、成功が返っても、窓が残っているとは限らない。(2) 時間切れ (1460) になった送りは、相手がまだ受け取っていなければ OS が取り下げ、後でメッセージを汲み始めても届かない。必ず届けたい知らせ (「終わらない」の `WM_ENDSESSION`) は、待たずに置く `SendNotifyMessageW` で送る。処理の途中の窓には、処理が終わった直後に、汲んでいない窓には、汲み始めたときに届いた。(3) プロセスの最上位の窓には、アプリが作った覚えの無い `IME` クラスなどの隠れた窓も入り、同じ知らせを受ける。測った表は D-252
+  (via: 作者の手元の使い捨てのスクリプト。自前の子プロセスの隠した窓に `SendMessageTimeoutW` と `SendNotifyMessageW` で送り、返りと `GetLastError` と、窓が受けたメッセージを読んだ。入力は送っていない。Windows 11、2026-12-28)
+  (via: Microsoft Learn の SendMessageTimeoutW の `SMTO_ERRORONEXIT`「The function should return 0 if the receiving window is destroyed or its owning thread dies while the message is being processed.」と、Return value「If the function fails or times out, the return value is 0.」。時間切れの取り下げは、このページには書いていない)
 
 ## 実装して分かったこと (2026-10-07)
 

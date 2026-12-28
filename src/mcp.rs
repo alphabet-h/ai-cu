@@ -23,9 +23,10 @@ use serde_json::{Value, json};
 
 use crate::cli::{
     CLICK_MODIFIERS_NOTE, CLOSE_EXIT_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS,
-    DRAG_KEYS_NOTE, KEY_HOLD_BLOCKED_NOTE, KEY_HOLD_NOTE, KEY_SYMBOL_NOTE, Outcome,
-    PIXEL_MAX_POINTS, SettleOpt, ShotSpec, TYPE_IME_NOTE, TYPED_INTO_NOTE, click_modifier_names,
-    config_cmd, find_cmd, pixel, run_script, shot, step_with_shot, text_cmd, tree_cmd,
+    DRAG_KEYS_NOTE, END_SESSION_HWND_NOTE, END_SESSION_NOTE, END_SESSION_PROCESS_NOTE,
+    KEY_HOLD_BLOCKED_NOTE, KEY_HOLD_NOTE, KEY_SYMBOL_NOTE, Outcome, PIXEL_MAX_POINTS, SettleOpt,
+    ShotSpec, TYPE_IME_NOTE, TYPED_INTO_NOTE, click_modifier_names, config_cmd,
+    end_session_budget_note, find_cmd, pixel, run_script, shot, step_with_shot, text_cmd, tree_cmd,
     window_allowed, windows_cmd, with_policy,
 };
 use crate::config::{ConfigPaths, DefaultLocator, EnvLookup};
@@ -50,12 +51,12 @@ use crate::run::{ImageWriter, front_is_host};
 use crate::runner::{DeviceFactory, InputSession, load_policy, require_dpi, sentinel_paths};
 use crate::script::{
     Action, ActionKind, Button, ClickModifier, DEFAULT_DRAG_MS, DEFAULT_DRAG_STEPS,
-    DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS,
-    DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS, DEFAULT_WATCH_THRESHOLD_MS,
-    ElementFilter, InputTarget, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT,
-    MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MAX_TRACE_NAME_CHARS, MAX_TRACE_NAMES,
-    MAX_WATCH_THRESHOLD_MS, MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, Pos, Region,
-    ResizeArea, SCRIPT_VERSION, Script, WatchResponding, WindowTarget,
+    DEFAULT_END_SESSION_TIMEOUT_MS, DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS,
+    DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS,
+    DEFAULT_WATCH_THRESHOLD_MS, ElementFilter, InputTarget, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS,
+    MAX_KEY_REPEAT, MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MAX_TRACE_NAME_CHARS,
+    MAX_TRACE_NAMES, MAX_WATCH_THRESHOLD_MS, MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, Pos,
+    Region, ResizeArea, SCRIPT_VERSION, Script, WatchResponding, WindowTarget,
 };
 
 pub const SERVER_NAME: &str = "ai-cu";
@@ -767,6 +768,16 @@ fn schema_on_error() -> Value {
     })
 }
 
+/// `end_session` の `timeout_ms` (D-252)。時間切れが成功なので `schema_screen_timeout` は使わない
+fn schema_end_session_timeout() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_SINGLE_WAIT_MS,
+        "description": format!("問い合わせ、知らせ、プロセスの終わりを待つ長さの合計の上限 (ミリ秒。既定 {DEFAULT_END_SESSION_TIMEOUT_MS}、1 以上 {MAX_SINGLE_WAIT_MS} 以下。{})。超えても失敗にせず、その時点の状態を返す。クライアントの制限時間より短くする", end_session_budget_note()),
+    })
+}
+
 /// 操作列 (`run`) の 1 操作の書式。
 fn schema_action() -> Value {
     let point = json!({ "type": "object", "additionalProperties": false, "properties": { "x": schema_int("X"), "y": schema_int("Y") }, "required": ["x", "y"] });
@@ -795,6 +806,7 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "description": "クリップボードに文字を置く (CF_UNICODETEXT。改行は CRLF にそろえる。Win+V の履歴とクラウドの同期から外す。元の中身は戻さない。入力は送らない)。貼るのは key の ctrl+v。入力の前に置く ([clipboard, click 欄, key ctrl+v])。人が操作中なら user_active (ai-cu 自身の入力の直後も含む)。結果の clipboard[] に chars と lines (置いた文は出さない)。秘密を置かない", "properties": { "type": t("clipboard"), "text": schema_clipboard_text() }, "required": ["type", "text"] },
             { "type": "object", "additionalProperties": false, "description": "窓を最小化する (入力は送らない)。対象 (か対象が開いたダイアログ) が前面なら前面は次の窓に移り、前面でなければ前面は変えない。前面だった窓なら、続く restore は、その後に人の入力が無く前面が替わらなければ通る。もう最小化なら何も送らず成功 (changed: false)。結果の minimized[] に changed、reached (最小化に届いたか)、maximized", "properties": { "type": t("minimize"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
             { "type": "object", "additionalProperties": false, "description": "最小化の窓を前面を変えずに戻す (入力は送らない。前面にするのは続く focus。最大化のまま最小化された窓は最大化に戻り、OS が前面にもすることがある (同じアプリの別の窓が前面のときに確かめた))。合う窓のうち最小化の窓を先に選ぶ。前面があなたの端末か対象と同じアプリでなければ foreground_guard (reason front_elsewhere。人間に頼む。自分の minimize で前面が移っただけなら断らない)。人が操作中なら前面によらず user_active。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。結果の restored[] に changed、reached (最小化でなくなったか)、maximized", "properties": { "type": t("restore"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
+            { "type": "object", "additionalProperties": false, "description": END_SESSION_NOTE, "properties": { "type": t("end_session"), "process": { "type": "string", "description": END_SESSION_PROCESS_NOTE }, "hwnd": { "type": "integer", "minimum": 1, "description": END_SESSION_HWND_NOTE }, "cancel": { "type": "boolean", "description": "true なら、返事によらず「終わらない」と伝える (既定 false。サインアウトが取り消されたときの動きを確かめる)" }, "timeout_ms": schema_end_session_timeout() }, "required": ["type", "process", "hwnd"] },
         ]
     })
 }
@@ -915,8 +927,8 @@ pub fn tools() -> Vec<Value> {
         tool(
             "windows",
             "ウィンドウの一覧",
-            "許可されたアプリの見えているウィンドウの一覧 (hwnd、process、class、title、rect、minimized、maximized、restores_maximized、normal_rect、foreground、content_point。restores_maximized は最小化の窓でだけ真になりうる (戻すと最大化になる)。normal_rect は元に戻したときの矩形で、見えない縁を含むので普通の窓でも rect と数ピクセル違う) と、いま前面のプロセスとクラス (最上位の foreground。許可の外でも。題名は出さない。操作で OS が開いた許可の外の窓 (エクスプローラのフォルダは CabinetWClass) は中身を読めないが、開いたことはこれで分かる) と、許可済みで窓が隠れたプロセス (hidden_allowed。一覧が空なら hint が理由を言う。ただし include_hidden で隠れた窓が出て hidden_allowed が空なら出さない)。include_hidden: true で、許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked。最大 200 件で、超えたら hidden_windows_truncated が true) も返す。見えているが題名の無い窓やツールウィンドウ、ai-cu 自身の窓は出ない。隠れた窓は操作の対象にならない。座標は物理ピクセル。撮影の許可 (capture_enabled) が要る。読むだけ",
-            json!({ "type": "object", "additionalProperties": false, "properties": { "include_hidden": { "type": "boolean", "description": "許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked) も返す。既定 false。読むだけで操作の対象にはならない" } } }),
+            "許可されたアプリの見えているウィンドウの一覧 (hwnd、process、class、title、rect、minimized、maximized、restores_maximized、normal_rect、foreground、content_point。restores_maximized は最小化の窓でだけ真になりうる (戻すと最大化になる)。normal_rect は元に戻したときの矩形で、見えない縁を含むので普通の窓でも rect と数ピクセル違う) と、いま前面のプロセスとクラス (最上位の foreground。許可の外でも。題名は出さない。操作で OS が開いた許可の外の窓 (エクスプローラのフォルダは CabinetWClass) は中身を読めないが、開いたことはこれで分かる) と、許可済みで窓が隠れたプロセス (hidden_allowed。一覧が空なら hint が理由を言う。ただし include_hidden で隠れた窓が出て hidden_allowed が空なら出さない)。include_hidden: true で、許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked。最大 200 件で、超えたら hidden_windows_truncated が true) も返す。見えているが題名の無い窓やツールウィンドウ、ai-cu 自身の窓は出ない。隠れた窓に使える操作は run の end_session だけ。座標は物理ピクセル。撮影の許可 (capture_enabled) が要る。読むだけ",
+            json!({ "type": "object", "additionalProperties": false, "properties": { "include_hidden": { "type": "boolean", "description": "許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked) も返す。既定 false。隠れた窓に使える操作は run の end_session だけ" } } }),
             read_only(),
         ),
         tool(
@@ -1089,7 +1101,7 @@ pub fn tools() -> Vec<Value> {
             "run",
             "操作列を実行する",
             &format!(
-                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。exited はプロセスも終わったか、exit_code はその終了コード。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。type、key、key_down があれば typed_into (打ち始めにフォーカスがあった要素。意図した欄と違えば text で確かめる)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。watch_responding を書けば窓が応答しなかった区間が watch_responding に入る。{LEAD_NOTE}"
+                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、end_session、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。exited はプロセスも終わったか、exit_code はその終了コード。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。type、key、key_down があれば typed_into (打ち始めにフォーカスがあった要素。意図した欄と違えば text で確かめる)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。watch_responding を書けば窓が応答しなかった区間が watch_responding に入る。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "actions": { "type": "array", "minItems": 1, "items": schema_action() }, "on_error": schema_on_error(), "target": schema_target(), "watch_responding": schema_watch_responding(), "dry_run": schema_dry_run(), "inline": schema_inline() }, "required": ["actions"] }),
             input_tool(false),
@@ -1751,7 +1763,7 @@ fn frame_value(f: &FrameState) -> Value {
 /// `status` の読み方 (固定の文)。どの道具が断られるかは列挙せず、終了コードと guide の表に任せる
 fn status_note() -> String {
     format!(
-        "user_active が真なら、無操作を求める道具が 10 (user_active) で断られる (どれかは guide の終了コードの表の 10)。cooldown も真なら、次の実入力も無操作が足りるまで 10。retry_after_ms だけ待ってから status で確かめ直す (下限。人が触り続けると延びる。ai-cu 自身の操作の直後も user_active になる。ただし close・resize・minimize・restore は、前の呼び出しを含む ai-cu 自身の入力の後に人の入力が無ければ 10 にしない (D-186))。keys_held が空でなければ、{}。desktop.state が available でない、stop_files に present: true がある、input_refused がある (code の意味は guide の終了コードの表) ときは、待っても直らないので人間に頼む。unreadable の項目は読めなかった (null)。indicator.frame.state が start_failed か rebuild_failed なら枠は出ていない (予告の間は待つ。error が理由。start_failed は retry_in_ms 後の次の画面を変える操作で立て直し、retry_in_ms が null なら、時間切れで止まった枠のスレッドが片付くまで立て直さない (片付かなければ MCP の再接続で戻る))。not_started はこのプロセスがまだ枠を出していないだけ (画面を変える道具を呼んでいないか、enabled が false)。前面を保ったかは foreground.since_ms (since_start が真なら MCP の起動より前から。少なくともこの長さ)、どこへ移ったかは foreground_history (MCP が立ってからの切り替わり、古い順に {cap} 件まで。題名は出さず、許可の外は process が null。前面が無い間が 500 ms より短いと見落としうる)。foreground_history が null (unreadable に foreground_history) なら見張りが止まっていて、読み直しても戻らない (MCP の再接続で戻る)。foreground_history があって since_ms が null なら、記録が今の前面に追いついていないので、少し待ってもう一度読む",
+        "user_active が真なら、無操作を求める道具が 10 (user_active) で断られる (どれかは guide の終了コードの表の 10)。cooldown も真なら、次の実入力も無操作が足りるまで 10。retry_after_ms だけ待ってから status で確かめ直す (下限。人が触り続けると延びる。ai-cu 自身の操作の直後も user_active になる。ただし close・resize・minimize・restore と run の end_session は、前の呼び出しを含む ai-cu 自身の入力の後に人の入力が無ければ 10 にしない (D-186))。keys_held が空でなければ、{}。desktop.state が available でない、stop_files に present: true がある、input_refused がある (code の意味は guide の終了コードの表) ときは、待っても直らないので人間に頼む。unreadable の項目は読めなかった (null)。indicator.frame.state が start_failed か rebuild_failed なら枠は出ていない (予告の間は待つ。error が理由。start_failed は retry_in_ms 後の次の画面を変える操作で立て直し、retry_in_ms が null なら、時間切れで止まった枠のスレッドが片付くまで立て直さない (片付かなければ MCP の再接続で戻る))。not_started はこのプロセスがまだ枠を出していないだけ (画面を変える道具を呼んでいないか、enabled が false)。前面を保ったかは foreground.since_ms (since_start が真なら MCP の起動より前から。少なくともこの長さ)、どこへ移ったかは foreground_history (MCP が立ってからの切り替わり、古い順に {cap} 件まで。題名は出さず、許可の外は process が null。前面が無い間が 500 ms より短いと見落としうる)。foreground_history が null (unreadable に foreground_history) なら見張りが止まっていて、読み直しても戻らない (MCP の再接続で戻る)。foreground_history があって since_ms が null なら、記録が今の前面に追いついていないので、少し待ってもう一度読む",
         crate::hint::MCP_KEYS_HELD_RETRY,
         cap = crate::foreground_log::CAP,
     )
@@ -1875,8 +1887,8 @@ pub struct Server<'a> {
     initialized: bool,
     /// 直前の実行を人か停止の仕組みが止めた。人が離れる (無操作) まで実入力の道具を断る
     cooldown: bool,
-    /// 呼び出しをまたいで持ち越す自分の入力の記録と時計の基準 (D-186)。close・resize・minimize・restore の
-    /// 無操作の判定 (D-172) で、前の呼び出しの自分の入力を人の操作に数えないため。自分の minimize で前面が移った
+    /// 呼び出しをまたいで持ち越す自分の入力の記録と時計の基準 (D-186)。close・resize・minimize・restore・
+    /// end_session の無操作の判定 (D-172、D-252) で、前の呼び出しの自分の入力を人の操作に数えないため。自分の minimize で前面が移った
     /// 記録 (D-230) も持ち、restore の前面の条件で使う
     input_session: InputSession,
 }
@@ -5771,6 +5783,25 @@ mod tests {
         let d = w["description"].as_str().unwrap();
         assert!(d.contains("CabinetWClass"), "{d}");
         assert!(d.contains("クラス"), "{d}");
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
+    }
+
+    /// 道具 windows の説明と `include_hidden` の説明は、隠れた窓に使える操作が `run` の `end_session` だけだと言い、
+    /// 「操作の対象にならない」とは言わない (D-252)
+    #[test]
+    fn mcp_windows_tool_description_says_hidden_windows_accept_end_session_only() {
+        let t = tools();
+        let w = t.iter().find(|t| t["name"] == "windows").unwrap();
+        let hidden = &w["inputSchema"]["properties"]["include_hidden"];
+        for d in [&w["description"], &hidden["description"]] {
+            let d = d.as_str().unwrap();
+            assert!(
+                d.contains("隠れた窓に使える操作は run の end_session だけ"),
+                "{d}"
+            );
+            assert!(!d.contains("操作の対象に"), "{d}");
+        }
+        let d = w["description"].as_str().unwrap();
         assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 
@@ -9695,6 +9726,69 @@ mod tests {
         // 失敗の結果の mcp:inline の画像は捨てるクライアントがある (D-136)
         assert!(d.contains("失敗の結果では image を捨てる"), "{d}");
         assert!(d.chars().count() <= 2048, "{}", d.chars().count());
+    }
+
+    /// `run` の操作の書式の `end_session` を取り出す
+    fn end_session_schema() -> Value {
+        schema_action()["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["type"]["const"] == "end_session")
+            .expect("end_session が無い")
+            .clone()
+    }
+
+    /// end_session は操作列だけにある (D-252): run の書式と説明に在り、`process` と `hwnd` が必須で、同じ名前の
+    /// 道具は無い
+    #[test]
+    fn mcp_run_schema_lists_end_session() {
+        let v = end_session_schema();
+        assert_eq!(v["required"], json!(["type", "process", "hwnd"]));
+        assert_eq!(v["additionalProperties"], false);
+        let props = v["properties"].as_object().unwrap();
+        assert_eq!(
+            props.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["type", "process", "hwnd", "cancel", "timeout_ms"])
+        );
+        assert_eq!(props["hwnd"]["type"], "integer");
+        assert_eq!(props["hwnd"]["minimum"], 1);
+        assert_eq!(props["cancel"]["type"], "boolean");
+        assert_eq!(props["timeout_ms"]["minimum"], 1);
+        assert_eq!(props["timeout_ms"]["maximum"], MAX_SINGLE_WAIT_MS);
+        let t = tools();
+        let run = t.iter().find(|t| t["name"] == "run").unwrap();
+        let d = run["description"].as_str().unwrap();
+        assert!(d.contains("、end_session、"), "{d}");
+        assert!(t.iter().all(|t| t["name"] != "end_session"));
+        // 説明のとおりの形が操作列として読める
+        let s = json!({ "version": 1, "actions": [{ "type": "end_session", "process": "app.exe", "hwnd": 1, "cancel": true, "timeout_ms": 1 }] });
+        assert!(Script::from_json(&s.to_string()).is_ok());
+    }
+
+    /// end_session の説明は `ai-cu schema` と同じ定数で、`hwnd` は隠れた窓も名指せて省けないと言い、`timeout_ms` は
+    /// 予算に足す長さを言う (D-252。定数の中身は cli の同名のテストが見る)
+    #[test]
+    fn schema_end_session_explains_scope_and_permissions() {
+        let v = end_session_schema();
+        let d = v["description"].as_str().unwrap();
+        assert_eq!(d, END_SESSION_NOTE);
+        for word in [
+            "確かめるよう頼まれたときだけ",
+            "代わりに使わない",
+            "終わらせ方は人間に聞く",
+            "許可は end_session、close、撮影 (screenshot) の 3 つ",
+        ] {
+            assert!(d.contains(word), "{word}: {d}");
+        }
+        let text = |k: &str| v["properties"][k]["description"].as_str().unwrap();
+        assert!(text("hwnd").contains("hidden_windows"), "{v}");
+        assert!(text("hwnd").contains("必須"), "{v}");
+        assert!(!text("hwnd").contains("省略可"), "{v}");
+        // 名指しは hwnd で決まり、隠れた窓も名指せるので、共有の「windows に出る窓から前面に近い順」とは言わない
+        assert_eq!(text("process"), END_SESSION_PROCESS_NOTE);
+        assert!(text("timeout_ms").contains("400 ms を数える"), "{v}");
+        assert!(text("timeout_ms").contains("既定 10000"), "{v}");
     }
 
     /// focus の道具の説明に、常駐の MCP では端末が前面でも断られうることと、そのときの手を書く

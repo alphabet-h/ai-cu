@@ -5,6 +5,7 @@ use std::fmt;
 
 use serde::Serialize;
 
+use crate::end_session::SessionEnding;
 use crate::geometry::{Point, Rect};
 use crate::response_watch::ResponseWatch;
 use crate::script::Button;
@@ -436,11 +437,29 @@ pub trait Desktop {
     /// 起動の失敗や時間切れも結果として返す (前面化の失敗の経路なので、8 にはしない)
     fn set_foreground_by_helper(&self, hwnd: usize) -> Result<HelperOutcome, BackendError>;
     /// 窓の持ち主のプロセスを開いて、終わりを見る口を返す (D-249)。終わった後に開けるかは当てにできないので、
-    /// `post_close` の前に呼ぶ。開けないか、`hwnd` の持ち主がもう `pid` でなければ `Ok(None)`。読み取りだけ
+    /// `post_close` か `begin_end_session` の前に呼ぶ。開けないか、`hwnd` の持ち主がもう `pid` でなければ `Ok(None)`。
+    /// 返した口を持っている間は、`pid` が別のプロセスに使い回されない。読み取りだけ
     fn watch_exit(&self, hwnd: usize, pid: u32)
     -> Result<Option<Box<dyn ExitWatch>>, BackendError>;
     /// `WM_CLOSE` を 1 回置く (D-062)。戻り値は置けたか。入力は送らず、前面も変えない
     fn post_close(&self, hwnd: usize) -> Result<bool, BackendError>;
+    /// `hwnd` を持つプロセスの最上位の窓すべて (見えない窓と題名の無い窓を含む。`EnumWindows` の順。D-252)。許可では
+    /// 絞らない (絞るのは呼ぶ側)。`hwnd` が最上位の窓に無いか、ai-cu 自身の窓なら空。読み取りだけ
+    fn process_windows(&self, hwnd: usize) -> Result<Vec<WindowInfo>, BackendError>;
+    /// 裏のスレッドで、`windows` へサインアウトの知らせを送り始める (D-252)。送る順は `end_session` モジュールの決まりで、
+    /// 問い合わせと知らせの合計を `timeout_ms` までにする。`cancel` なら、全部が同意しても「終わらない」と伝える。
+    /// `named` の持ち主が `pid` でないか、`pid` が ai-cu 自身なら、何も送らずに `Ok(None)`。`windows` のうち、送る直前に
+    /// 持ち主が `pid` でなくなっていた窓には送らない。その確かめが効くのは pid が使い回されない間だけなので、呼ぶ側は先に
+    /// `watch_exit` の口を取り、返した口を締めた後まで持つ。スレッドを立てられなければ `Err(BackendError::Os)`。
+    /// 入力は送らないが、アプリが保存して終わりうる。返した口は、捨てるだけでも締まる (`SessionEnding::settle`)
+    fn begin_end_session(
+        &self,
+        named: usize,
+        pid: u32,
+        windows: &[usize],
+        cancel: bool,
+        timeout_ms: u64,
+    ) -> Result<Option<Box<dyn SessionEnding>>, BackendError>;
     /// 窓の大きさの読み (外側、DWM の枠、中身、最大化、画面の DPI。D-150)。窓が無ければ `Ok(None)` (呼ぶ側は 12)。
     /// 窓はあるのに読めない (API の失敗や壊れた矩形) なら `Err(BackendError::Os)` (8。「窓が無い」と混ぜない)。読み取りだけ
     fn window_geometry(&self, hwnd: usize) -> Result<Option<WindowGeometry>, BackendError>;

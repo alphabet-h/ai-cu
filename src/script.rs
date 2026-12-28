@@ -327,6 +327,13 @@ fn default_wait_for_timeout() -> u64 {
     DEFAULT_WAIT_FOR_TIMEOUT_MS
 }
 
+/// `end_session` の `timeout_ms` の既定 (D-252)。OS の目安は 1 つの返事に 5 秒で、問い合わせと知らせの 2 回ぶん
+pub const DEFAULT_END_SESSION_TIMEOUT_MS: u64 = 10_000;
+
+fn default_end_session_timeout() -> u64 {
+    DEFAULT_END_SESSION_TIMEOUT_MS
+}
+
 /// 画面の待ち (`wait_stable` と screenshot の settle) の `stable_ms` の既定 (D-081)。一手ずつの settle の既定と同じ長さ
 pub const DEFAULT_STABLE_MS: u64 = 300;
 /// 画面の待ちの `stable_ms` の下限 (D-081)。撮る間隔 (100 ms) より短い静けさは確かめられない
@@ -653,6 +660,21 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hwnd: Option<u64>,
     },
+    /// 名指しの窓を持つプロセスの最上位の窓すべてに、Windows のサインアウトと同じ知らせ (`WM_QUERYENDSESSION`、
+    /// `WM_ENDSESSION`) を送る (D-252)。入力は送らず、前面も変えない。終わるか (保存するか) は相手のアプリが決め、
+    /// 強制終了はしない。操作列だけの操作で、一手ずつのサブコマンドと MCP の道具は無い
+    EndSession {
+        /// 実行ファイル名 (例 `notepad.exe`。大文字小文字と `.exe` の有無は問わない)。`hwnd` の取り違えの歯止め
+        process: String,
+        /// `windows` か、`include_hidden` の `hidden_windows` の hwnd (必須)。process にも合う窓だけに解く
+        hwnd: u64,
+        /// true なら、問い合わせの後に「終わらない」を伝える (サインアウトが取り消されたときの動きを確かめる)
+        #[serde(default)]
+        cancel: bool,
+        /// 問い合わせ、知らせ、プロセスの終わりを待つ長さの合計の上限 (既定 10000、1 以上 600000 以下)
+        #[serde(default = "default_end_session_timeout")]
+        timeout_ms: u64,
+    },
 }
 
 /// 操作の種類。設定の `actions` リストで使う名前 (D-028)。
@@ -676,10 +698,11 @@ pub enum ActionKind {
     Clipboard,
     Minimize,
     Restore,
+    EndSession,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 18] = [
+    pub const ALL: [ActionKind; 19] = [
         ActionKind::Click,
         ActionKind::DoubleClick,
         ActionKind::Drag,
@@ -698,6 +721,7 @@ impl ActionKind {
         ActionKind::Clipboard,
         ActionKind::Minimize,
         ActionKind::Restore,
+        ActionKind::EndSession,
     ];
 
     pub fn name(self) -> &'static str {
@@ -720,6 +744,7 @@ impl ActionKind {
             ActionKind::Clipboard => "clipboard",
             ActionKind::Minimize => "minimize",
             ActionKind::Restore => "restore",
+            ActionKind::EndSession => "end_session",
         }
     }
 
@@ -735,8 +760,8 @@ impl ActionKind {
     }
 
     /// 本物のマウスかキーボードを動かすか (`focus` は前面を変え、`close` はウィンドウを閉じ、`resize` は窓の大きさを
-    /// 変え、`minimize` は窓を最小化し、`restore` は最小化を戻し、`clipboard` はクリップボードを書き換えるが、入力は
-    /// 送らない。`wait_for` は読むだけ。`wait_stable` と `wait_change` は撮るだけ)。
+    /// 変え、`minimize` は窓を最小化し、`restore` は最小化を戻し、`clipboard` はクリップボードを書き換え、`end_session` は
+    /// アプリにサインアウトの知らせを送るが、入力は送らない。`wait_for` は読むだけ。`wait_stable` と `wait_change` は撮るだけ)。
     /// 種類を足したときに黙って真にも偽にもならないよう、網羅の match で書く (D-226)
     pub fn is_input(self) -> bool {
         match self {
@@ -754,6 +779,7 @@ impl ActionKind {
             | ActionKind::Resize
             | ActionKind::Minimize
             | ActionKind::Restore
+            | ActionKind::EndSession
             | ActionKind::Clipboard
             | ActionKind::WaitFor
             | ActionKind::WaitStable
@@ -784,6 +810,7 @@ impl Action {
             Action::Clipboard { .. } => ActionKind::Clipboard,
             Action::Minimize { .. } => ActionKind::Minimize,
             Action::Restore { .. } => ActionKind::Restore,
+            Action::EndSession { .. } => ActionKind::EndSession,
         }
     }
 
@@ -1164,6 +1191,25 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                 ));
             }
             hwnd_issue(name, *hwnd)
+        }
+        Action::EndSession {
+            process,
+            hwnd,
+            timeout_ms,
+            ..
+        } => {
+            if process_name_is_empty(process) {
+                return Some(format!("end_session の process が{PROCESS_EMPTY_ISSUE}"));
+            }
+            if let Some(m) = hwnd_issue("end_session", Some(*hwnd)) {
+                return Some(m);
+            }
+            if !(1..=MAX_SINGLE_WAIT_MS).contains(timeout_ms) {
+                return Some(format!(
+                    "end_session の timeout_ms は 1 以上 {MAX_SINGLE_WAIT_MS} 以下"
+                ));
+            }
+            None
         }
         _ => None,
     }
@@ -1734,7 +1780,7 @@ mod tests {
         assert_eq!(ActionKind::Resize.name(), "resize");
         assert_eq!(ActionKind::parse("Resize"), Some(ActionKind::Resize));
         assert!(!ActionKind::Resize.is_input(), "入力は送らない");
-        assert_eq!(ActionKind::ALL.len(), 18);
+        assert_eq!(ActionKind::ALL.len(), 19);
         assert_eq!(ActionKind::ALL[14], ActionKind::Resize);
         let full = one_action(
             r#"{"type":"resize","process":"a","title":"メモ","width":1,"height":16384,"logical":true,"area":"frame"}"#,
@@ -1874,7 +1920,7 @@ mod tests {
     }
 
     /// restore (D-182): minimize と同じ形 (process・任意の title・任意の hwnd)。process と title は空にできず、
-    /// 未知のフィールドは読めない。入力は送らず、ALL の末尾に置く
+    /// 未知のフィールドは読めない。入力は送らず、ALL の minimize の次に置く
     #[test]
     fn script_parses_restore_and_rejects_bad_shapes() {
         let a = one_action(r#"{"type":"restore","process":"notepad.exe"}"#).unwrap();
@@ -1892,7 +1938,7 @@ mod tests {
         assert_eq!(ActionKind::Restore.name(), "restore");
         assert_eq!(ActionKind::parse("Restore"), Some(ActionKind::Restore));
         assert!(!ActionKind::Restore.is_input(), "入力は送らない");
-        assert_eq!(ActionKind::ALL.last(), Some(&ActionKind::Restore));
+        assert_eq!(ActionKind::ALL[17], ActionKind::Restore);
         let full =
             one_action(r#"{"type":"restore","process":"a","title":"メモ","hwnd":48}"#).unwrap();
         assert!(shape_issue(&full).is_none(), "{full:?}");
@@ -1930,6 +1976,97 @@ mod tests {
         ] {
             assert!(one_action(json).is_err(), "{json}");
         }
+    }
+
+    /// end_session (D-252): process と hwnd は必須で、cancel と timeout_ms は既定がある。title を含む未知の欄は読めない。
+    /// 入力は送らず、ALL の末尾に置く
+    #[test]
+    fn end_session_parses_with_defaults_and_requires_hwnd() {
+        let a = one_action(r#"{"type":"end_session","process":"notepad.exe","hwnd":48}"#).unwrap();
+        assert_eq!(
+            a,
+            Action::EndSession {
+                process: "notepad.exe".into(),
+                hwnd: 48,
+                cancel: false,
+                timeout_ms: DEFAULT_END_SESSION_TIMEOUT_MS,
+            }
+        );
+        assert_eq!(DEFAULT_END_SESSION_TIMEOUT_MS, 10_000);
+        assert!(shape_issue(&a).is_none());
+        assert_eq!(a.kind(), ActionKind::EndSession);
+        assert!(a.mouse_points().is_empty());
+        assert_eq!(ActionKind::EndSession.name(), "end_session");
+        assert_eq!(
+            ActionKind::parse("End-Session"),
+            Some(ActionKind::EndSession)
+        );
+        assert!(!ActionKind::EndSession.is_input(), "入力は送らない");
+        assert_eq!(ActionKind::ALL.last(), Some(&ActionKind::EndSession));
+        // 書き出すと、名前が type に戻り、全部の欄が出る
+        assert_eq!(
+            serde_json::to_value(&a).unwrap(),
+            serde_json::json!({
+                "type": "end_session", "process": "notepad.exe", "hwnd": 48,
+                "cancel": false, "timeout_ms": 10000
+            })
+        );
+        let full = one_action(
+            r#"{"type":"end_session","process":"a","hwnd":1,"cancel":true,"timeout_ms":600000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            full,
+            Action::EndSession {
+                process: "a".into(),
+                hwnd: 1,
+                cancel: true,
+                timeout_ms: MAX_SINGLE_WAIT_MS,
+            }
+        );
+        assert!(shape_issue(&full).is_none(), "{full:?}");
+        for json in [
+            r#"{"type":"end_session","process":"a"}"#,
+            r#"{"type":"end_session","process":"a","hwnd":null}"#,
+            r#"{"type":"end_session","process":"a","hwnd":-1}"#,
+            r#"{"type":"end_session","hwnd":48}"#,
+            r#"{"type":"end_session","process":"a","hwnd":48,"title":"t"}"#,
+            r#"{"type":"end_session","process":"a","hwnd":48,"force":true}"#,
+        ] {
+            assert!(one_action(json).is_err(), "{json}");
+        }
+    }
+
+    /// end_session の形の誤り (D-252): 正規化で空になる process、hwnd の 0、timeout_ms の範囲の外
+    #[test]
+    fn end_session_rejects_bad_shapes() {
+        for (bad, want) in [
+            (
+                r#"{"type":"end_session","process":" ","hwnd":48}"#,
+                "end_session の process が空",
+            ),
+            (
+                r#"{"type":"end_session","process":".exe","hwnd":48}"#,
+                "end_session の process が空",
+            ),
+            (
+                r#"{"type":"end_session","process":"a","hwnd":0}"#,
+                "end_session の hwnd は 1 以上",
+            ),
+            (
+                r#"{"type":"end_session","process":"a","hwnd":48,"timeout_ms":0}"#,
+                "end_session の timeout_ms は 1 以上 600000 以下",
+            ),
+            (
+                r#"{"type":"end_session","process":"a","hwnd":48,"timeout_ms":600001}"#,
+                "end_session の timeout_ms は 1 以上 600000 以下",
+            ),
+        ] {
+            let m = shape_issue(&one_action(bad).unwrap()).unwrap_or_else(|| panic!("{bad}"));
+            assert!(m.starts_with(want), "{bad}: {m}");
+        }
+        let one = r#"{"type":"end_session","process":"a","hwnd":48,"timeout_ms":1}"#;
+        assert_eq!(shape_issue(&one_action(one).unwrap()), None);
     }
 
     /// clipboard (D-157): 文字数は `char` の数で数える (絵文字 1 つは 1。UTF-16 では 2)。65536 個の絵文字は通り、
@@ -2184,7 +2321,7 @@ mod tests {
         assert_eq!(ActionKind::parse("wait-for"), Some(ActionKind::WaitFor));
         assert_eq!(ActionKind::parse("WAIT_FOR"), Some(ActionKind::WaitFor));
         assert!(!ActionKind::WaitFor.is_input(), "読むだけで何も送らない");
-        assert_eq!(ActionKind::ALL.len(), 18);
+        assert_eq!(ActionKind::ALL.len(), 19);
         // 出力 (serialize) では省いた項目を出さず、名前が type に戻る
         let v = serde_json::to_value(&s.actions[0]).unwrap();
         assert_eq!(

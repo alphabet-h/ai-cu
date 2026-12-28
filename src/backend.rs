@@ -4,6 +4,7 @@
 //! 作れず、送るたびにも確かめ直す。フィクスチャ専用のコンストラクタだけがこの変数の影響を受けず、
 //! 代わりにすべてのイベントがフィクスチャの矩形と前面の条件を満たすことを、送る前に確かめる (D-020)。
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::{EnvLookup, ProcessEnv, dev_forbid_active};
@@ -13,6 +14,7 @@ use crate::device::{
     ShowCmd, StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner, WindowPlacement,
     WindowPresence,
 };
+use crate::end_session::{EndSessionRun, SendOutcome, SessionEnding, SessionPort};
 use crate::geometry::{Point, Rect};
 use crate::response_watch::{Answer, ResponseWatch, Watcher};
 use crate::win32;
@@ -435,7 +437,8 @@ impl Desktop for Win32Desktop {
         hwnd: usize,
         pid: u32,
     ) -> Result<Option<Box<dyn ExitWatch>>, BackendError> {
-        // `close` の一部なので、門は post_close と同じ (D-249)
+        // `close` と `end_session` が使う。門は post_close と同じで、`end_session` は `end_session_allowed` を
+        // 通った後にだけ呼ぶので、「閉じる」と言う断りの文は出ない (D-249、D-252)
         close_allowed(self.fixture_hwnd, hwnd, &ProcessEnv)?;
         let Some(handle) = win32::process::ExitHandle::open(pid) else {
             return Ok(None);
@@ -451,6 +454,34 @@ impl Desktop for Win32Desktop {
     fn post_close(&self, hwnd: usize) -> Result<bool, BackendError> {
         close_allowed(self.fixture_hwnd, hwnd, &ProcessEnv)?;
         Ok(win32::window::post_close(hwnd))
+    }
+
+    fn process_windows(&self, hwnd: usize) -> Result<Vec<WindowInfo>, BackendError> {
+        end_session_allowed(self.fixture_hwnd, hwnd, &ProcessEnv)?;
+        Ok(win32::window::process_top_windows(hwnd))
+    }
+
+    /// 門が見るのは `named` だけ。フィクスチャ専用の装置では、`named` がフィクスチャのときに限り、同じプロセスの
+    /// ほかの窓にも届く
+    fn begin_end_session(
+        &self,
+        named: usize,
+        pid: u32,
+        windows: &[usize],
+        cancel: bool,
+        timeout_ms: u64,
+    ) -> Result<Option<Box<dyn SessionEnding>>, BackendError> {
+        end_session_allowed(self.fixture_hwnd, named, &ProcessEnv)?;
+        let presence = win32::window::presence_of(named, pid);
+        if !may_begin_end_session(pid, std::process::id(), presence) {
+            return Ok(None);
+        }
+        let port = Arc::new(Win32SessionPort { pid });
+        let run =
+            EndSessionRun::spawn(port, windows.to_vec(), cancel, timeout_ms).map_err(|e| {
+                BackendError::Os(format!("終了の知らせを送るスレッドを立てられない: {e}"))
+            })?;
+        Ok(Some(Box::new(run)))
     }
 
     fn window_geometry(&self, hwnd: usize) -> Result<Option<WindowGeometry>, BackendError> {
@@ -720,6 +751,72 @@ fn probe_answer(
         Some(false) => Answer::TimedOut,
         None if gone() => Answer::Gone,
         None => Answer::Unknown,
+    }
+}
+
+/// `end_session` の最下層の拒否 (D-252)。範囲は `close_allowed` と同じで、文だけが違う。純粋な判定なので単体でテストする。
+pub fn end_session_allowed(
+    fixture_hwnd: Option<usize>,
+    hwnd: usize,
+    env: &dyn EnvLookup,
+) -> Result<(), BackendError> {
+    match fixture_hwnd {
+        Some(f) if f == hwnd => Ok(()),
+        Some(f) => Err(BackendError::OutOfScope(format!(
+            "終了を知らせる対象 (hwnd {hwnd:#x}) がフィクスチャ (hwnd {f:#x}) ではない"
+        ))),
+        None if dev_forbid_active(env) => Err(BackendError::Forbidden(format!(
+            "開発シェル ({}) ではアプリに終了を知らせない。フィクスチャ限定のテストを使う",
+            crate::config::ENV_DEV_FORBID
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// 実の窓へサインアウトの知らせを送る口 (D-252)。`pid` の窓にだけ送る
+struct Win32SessionPort {
+    pid: u32,
+}
+
+impl SessionPort for Win32SessionPort {
+    fn ask(&self, hwnd: usize, limit_ms: u64) -> SendOutcome {
+        send_if_owned(
+            || win32::window::presence_of(hwnd, self.pid),
+            || win32::window::query_end_session(hwnd, limit_ms),
+        )
+    }
+
+    fn tell_ending(&self, hwnd: usize, limit_ms: u64) -> SendOutcome {
+        send_if_owned(
+            || win32::window::presence_of(hwnd, self.pid),
+            || win32::window::tell_session_ending(hwnd, limit_ms),
+        )
+    }
+
+    fn notify(&self, hwnd: usize, ending: bool) -> SendOutcome {
+        send_if_owned(
+            || win32::window::presence_of(hwnd, self.pid),
+            || win32::window::notify_end_session(hwnd, ending),
+        )
+    }
+}
+
+/// サインアウトの知らせを送り始めてよいか (D-252)。`named` は、門を通った名指しの窓を `pid` の窓として読んだもの。
+/// 送り先を決めるのは `pid` なので、その窓の持ち主でなければ始めない。自分のプロセスにも始めない: 自分の窓には
+/// 待たない送り方でも窓の手続きが直に呼ばれ、錠を持ったまま戻らないことがある
+fn may_begin_end_session(pid: u32, own_pid: u32, named: WindowPresence) -> bool {
+    pid != own_pid && named != WindowPresence::Destroyed
+}
+
+/// 送る直前に窓の持ち主を確かめ、壊れたか、ハンドルが別のプロセスの窓に使い回されていれば、送らずに `NotSent` と
+/// する (D-252)
+fn send_if_owned(
+    presence: impl FnOnce() -> WindowPresence,
+    send: impl FnOnce() -> SendOutcome,
+) -> SendOutcome {
+    match presence() {
+        WindowPresence::Destroyed => SendOutcome::NotSent,
+        WindowPresence::Visible | WindowPresence::Hidden => send(),
     }
 }
 
@@ -1777,6 +1874,84 @@ mod tests {
             desktop.watch_exit(0xDEAD, std::process::id()),
             Err(BackendError::OutOfScope(_))
         ));
+    }
+
+    /// end_session の最下層 (D-252): 開発シェルでは知らせない。フィクスチャ専用の装置は、名指しがフィクスチャのときだけ
+    #[test]
+    fn forbid_real_input_end_session_refused_in_dev_shell_and_limited_to_fixture() {
+        let dev = MapEnv::new(&[(ENV_DEV_FORBID, "1")]);
+        assert!(matches!(
+            end_session_allowed(None, 0x10, &dev),
+            Err(BackendError::Forbidden(m)) if m.contains("終了を知らせない")
+        ));
+        assert!(end_session_allowed(None, 0x10, &MapEnv::default()).is_ok());
+        assert!(end_session_allowed(Some(0x10), 0x10, &dev).is_ok());
+        assert!(matches!(
+            end_session_allowed(Some(0x10), 0x20, &MapEnv::default()),
+            Err(BackendError::OutOfScope(_))
+        ));
+        // フィクスチャ専用の装置は、フィクスチャ以外を名指すと、窓を数えも送りもしない (Win32 を呼ぶ前に断る)
+        let desktop = Win32Desktop::for_fixture(scope());
+        assert!(matches!(
+            desktop.process_windows(0xDEAD),
+            Err(BackendError::OutOfScope(_))
+        ));
+        let pid = std::process::id();
+        assert!(matches!(
+            desktop.begin_end_session(0xDEAD, pid, &[0xDEAD], false, 10),
+            Err(BackendError::OutOfScope(_))
+        ));
+    }
+
+    /// D-252: 名指しの窓の持ち主がその pid でなければ、送り始めない。0x10 は無効な窓
+    #[test]
+    fn begin_end_session_is_none_when_window_is_not_owned_by_pid() {
+        let desktop = Win32Desktop::for_fixture(scope());
+        assert_eq!(scope().hwnd, 0x10);
+        let other = std::process::id() ^ 4;
+        assert!(matches!(
+            desktop.begin_end_session(0x10, other, &[0x10], false, 10),
+            Ok(None)
+        ));
+    }
+
+    /// D-252: 自分のプロセスには、名指しの窓が在っても送り始めない
+    #[test]
+    fn may_begin_end_session_refuses_own_process_and_lost_window() {
+        use WindowPresence::{Destroyed, Hidden, Visible};
+        for (pid, named, want) in [
+            (20, Visible, true),
+            (20, Hidden, true),
+            (20, Destroyed, false),
+            (7, Visible, false),
+            (7, Hidden, false),
+        ] {
+            assert_eq!(
+                may_begin_end_session(pid, 7, named),
+                want,
+                "{pid} {named:?}"
+            );
+        }
+    }
+
+    /// D-252: 送る直前に、壊れたか別のプロセスの窓になっていれば送らない。隠れた窓には送る
+    #[test]
+    fn send_if_owned_sends_only_to_window_of_the_process() {
+        use WindowPresence::{Destroyed, Hidden, Visible};
+        let send = |presence| {
+            let mut sent = 0;
+            let outcome = send_if_owned(
+                || presence,
+                || {
+                    sent += 1;
+                    SendOutcome::Returned(3)
+                },
+            );
+            (sent, outcome)
+        };
+        assert_eq!(send(Destroyed), (0, SendOutcome::NotSent));
+        assert_eq!(send(Visible), (1, SendOutcome::Returned(3)));
+        assert_eq!(send(Hidden), (1, SendOutcome::Returned(3)));
     }
 
     /// D-249: プロセスを開けても、窓の持ち主がその pid でなければ口を返さない (別のプロセスの終了コードを返さない)。

@@ -162,7 +162,8 @@ impl Policy {
     }
 
     /// 操作の種類を、層ごとの総スイッチ、`deny.actions`、`allow.actions` で判定する。
-    /// 画面を読む待ち (`wait_for`、`wait_stable`、`wait_change`) は、通った後に撮影の許可も求める (D-153)
+    /// 画面を読む待ち (`wait_for`、`wait_stable`、`wait_change`) は、通った後に撮影の許可も求める (D-153)。
+    /// `end_session` は、通った後に `close` と撮影の許可も求める (D-252)
     pub fn check_action_kind(&self, kind: ActionKind) -> Check {
         // wait は何も動かさないので、総スイッチと actions の次元の対象外
         if kind == ActionKind::Wait {
@@ -251,6 +252,27 @@ impl Policy {
                 );
                 d
             });
+        }
+        // end_session は、アプリをプロセスごと終わらせうる。close を断った設定での回り道にならないよう、自分の名前の
+        // 許可に加えて close の許可を求め、題名を見ずに閉じる手を増やさないよう (D-152)、close と同じ強さで撮影の許可も
+        // 求める (D-252。D-153、D-157 と同じ形で、断った軸の rule と fix を写す)
+        if kind == ActionKind::EndSession {
+            self.check_action_kind(ActionKind::Close).map_err(|mut d| {
+                d.message = format!(
+                    "end_session はアプリを終わらせうるので close と同じ許可が要る: {}",
+                    d.message
+                );
+                d
+            })?;
+            return self
+                .check_action_kind(ActionKind::Screenshot)
+                .map_err(|mut d| {
+                    d.message = format!(
+                        "end_session は close と同じく撮影 (screenshot) の許可も要る: {}",
+                        d.message
+                    );
+                    d
+                });
         }
         Ok(())
     }
@@ -575,7 +597,7 @@ impl Policy {
                 "limits.max_duration_ms",
                 format!("を {need} 以上にする"),
                 format!(
-                    "待ちの合計 {total_sleep_ms} ms (focus、close、resize、minimize、restore、clipboard、wait_for、wait_stable、wait_change、screenshot の settle の待ちの上限を含む) と実行の余裕 {margin_ms} ms が limits.max_duration_ms ({limit}) を超える"
+                    "待ちの合計 {total_sleep_ms} ms (focus、close、resize、minimize、restore、clipboard、end_session、wait_for、wait_stable、wait_change、screenshot の settle の待ちの上限を含む) と実行の余裕 {margin_ms} ms が limits.max_duration_ms ({limit}) を超える"
                 ),
             ));
         }
@@ -1389,6 +1411,83 @@ mod tests {
             .unwrap_err();
         assert_eq!(d.rule, Some("deny.actions"));
         assert!(d.message.contains(head), "{}", d.message);
+    }
+
+    /// end_session は、自分の名前に加えて close と撮影の許可が要る (D-252)。通るのは allow.actions が空か、3 つが
+    /// そろうときだけ。断るときは、断った軸の rule と fix を写す
+    #[test]
+    fn end_session_needs_close_and_capture_permission() {
+        let kind = ActionKind::EndSession;
+        let close_head = "end_session はアプリを終わらせうるので close と同じ許可が要る: ";
+        let shot_head = "end_session は close と同じく撮影 (screenshot) の許可も要る: ";
+        let check = |toml: String| policy(&[&toml]).check_action_kind(kind);
+
+        assert!(check(ENABLED.to_string()).is_ok(), "allow.actions が空");
+        assert!(
+            check(format!(
+                "{ENABLED}[allow]\nactions = [\"end_session\", \"close\", \"screenshot\"]\n"
+            ))
+            .is_ok()
+        );
+
+        // 1 つを欠く allow.actions と、1 つを書いた deny.actions
+        for (missing, rest, head) in [
+            ("end_session", r#""close", "screenshot""#, None),
+            ("close", r#""end_session", "screenshot""#, Some(close_head)),
+            ("screenshot", r#""end_session", "close""#, Some(shot_head)),
+        ] {
+            let cases = [
+                (
+                    format!("{ENABLED}[allow]\nactions = [{rest}]\n"),
+                    "allow.actions",
+                    format!("に {missing} を足す"),
+                ),
+                (
+                    format!("{ENABLED}[deny]\nactions = [\"{missing}\"]\n"),
+                    "deny.actions",
+                    format!("から {missing} を外す"),
+                ),
+            ];
+            for (toml, rule, fix) in cases {
+                let d = check(toml).unwrap_err();
+                assert_eq!(d.rule, Some(rule), "{missing}");
+                assert!(
+                    d.fix.as_deref().unwrap().contains(&fix),
+                    "{missing}: {:?}",
+                    d.fix
+                );
+                match head {
+                    Some(h) => assert!(d.message.starts_with(h), "{missing}: {}", d.message),
+                    None => assert!(
+                        d.message.starts_with("操作 end_session は"),
+                        "{missing}: {}",
+                        d.message
+                    ),
+                }
+            }
+        }
+
+        let d = check("[general]\ncapture_enabled = true\n".into()).unwrap_err();
+        assert_eq!(d.rule, Some("general.input_enabled"));
+        let d = check("[general]\ninput_enabled = true\n".into()).unwrap_err();
+        assert_eq!(d.rule, Some("general.capture_enabled"));
+        assert!(d.message.starts_with(shot_head), "{}", d.message);
+
+        // 追加の層が close を外しても断る (層の合成は D-153 と同じ)
+        let d = policy(&[
+            ENABLED,
+            &format!("{ENABLED}[deny]\nactions = [\"close\"]\n"),
+        ])
+        .check_action_kind(kind)
+        .unwrap_err();
+        assert_eq!(d.rule, Some("deny.actions"));
+        assert!(d.message.starts_with(close_head), "{}", d.message);
+        // end_session を断っても、close は断らない
+        assert!(
+            policy(&[&format!("{ENABLED}[deny]\nactions = [\"end_session\"]\n")])
+                .check_action_kind(ActionKind::Close)
+                .is_ok()
+        );
     }
 
     /// 画面を読む待ちの撮影の判定 (D-153) は全ての層に掛かり、撮影を断った層の rule と fix を写す。

@@ -407,7 +407,7 @@
   - 環境変数は停止要因を足すことしかできない
 - 根拠: 低レベルフックは、メッセージポンプの維持と、時間内に返さないと黙って解除される性質があり、ウイルス対策ソフトの誤検知の恐れもある (docs/design-notes.md)。マウスを動かせば止まる方式は、利用者に分かりやすい
 - 覆る条件: ポーリングの間隔の間に起きる誤爆が問題になったとき (低レベルフックを足す)
-- 状態: 採用。一部置換 (枠の見えていない、待ちだけの実行では人のマウスで止めない形に D-233 で変えた)。人のマウスの距離には、束の頭でカーソルを戻した分も足す (D-240)。CLI の `wait-for --retry-for-ms` の待ちは、最大実行時間を 1 回分ごとに数え、PC のスリープなどで超えただけなら止めずに待ち続ける (D-248)。`close` で窓が壊れた後、プロセスの終わりを待つ間も、人のマウスを見ない。その間に最大実行時間が来たら、6 にせず待つのをやめる (D-249)
+- 状態: 採用。一部置換 (枠の見えていない、待ちだけの実行では人のマウスで止めない形に D-233 で変えた)。人のマウスの距離には、束の頭でカーソルを戻した分も足す (D-240)。CLI の `wait-for --retry-for-ms` の待ちは、最大実行時間を 1 回分ごとに数え、PC のスリープなどで超えただけなら止めずに待ち続ける (D-248)。`close` で窓が壊れた後、プロセスの終わりを待つ間も、人のマウスを見ない。その間に最大実行時間が来たら、6 にせず待つのをやめる (D-249)。`end_session` で「終わる」か「終わらない」を伝えた後に最大実行時間が来たときも、6 にせず待つのをやめて成功で返る。こちらは、停止の要求と人のマウスでは伝えた後も 6 になる (D-252)
 
 ### D-033 フォアグラウンドガードの判定対象
 - 日付: 2026-10-07
@@ -869,7 +869,7 @@
   - 画面領域 (`allow.regions` / `deny.regions`) は `close` に掛けない。`focus` と同じく領域はマウスの点と撮影の矩形の規則 (D-028) なので。領域で絞った設定で閉じさせたくなければ `deny.actions = ["close"]` (README に書いた)
   - `PostMessageW` の失敗はすべて 12 にしている (閉じられた場合と、置けない相手の場合を分けない)。見つけた直後の失敗はまれなので、分けるのは報告が来てから
   - ガード hook (`.claude/hooks/guard_real_input.py`) の `ACTIONS` に `close` が無い。未知の語は実入力として扱う (fail-safe) ので通常の経路では止まるが、実行ファイルを変数で渡す経路などは `ACTIONS` の語だけを見る。`.claude/` は AI が編集しないので、利用者が足した (同じコミット)
-- 状態: 採用 (ロック中の close だけの操作列のマウスの監視は D-066 で外した。隠れただけの窓を見分ける `hidden` は D-096 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。close で title がポップアップと本体の両方に当たると、今までのポップアップではなく本体に WM_CLOSE が届く (title は一意に当たるものにし、結果の closed で確かめる)。D-152 で、撮影の許可が無ければ close は 4 (title が必須のため、題名を見ずに閉じる手は足さない)。D-172 で、同じ実行の自分の入力の直後は断らない (実装レビューの追記の「判定は緩めず」を置き換えた。送り終えた後に人の入力があれば今までどおり 10)。D-174 で、同じ実行の自分の入力の後の close は、送り終えてから 200 ms 空けて WM_CLOSE を置く (Alt+F4 を入力として送る案は、この判断に拠って採らなかった)。同じ題名の窓の選び分けは D-180 で hwnd の任意の欄を足した (覆る条件の後半を採った)。覆る条件の後半「WM_CLOSE を無視するアプリで困る報告 (別の手段は足さない。人に閉じてもらう)」は、ダイアログ (クラス `#32770`) に限り D-232 で置き換えた: close に別の手段は足さないまま、次の手を「ボタンを読んで click、分からなければ人に聞く」にし、`closed[].note` に出す。D-234 で、上限まで見えて残った窓に応答の問い合わせ (`WM_NULL`) を 1 回送り、`closed[].responding` を返す。D-249 で、窓が消えるのを待つ 1 秒の残りで持ち主のプロセスが終わるのも待ち、`closed[].exited` と `exit_code` を返す。ほかの窓が残るアプリでは、窓が消えても 1 秒まで待って返る)
+- 状態: 採用 (ロック中の close だけの操作列のマウスの監視は D-066 で外した。隠れただけの窓を見分ける `hidden` は D-096 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。close で title がポップアップと本体の両方に当たると、今までのポップアップではなく本体に WM_CLOSE が届く (title は一意に当たるものにし、結果の closed で確かめる)。D-152 で、撮影の許可が無ければ close は 4 (title が必須のため、題名を見ずに閉じる手は足さない)。D-172 で、同じ実行の自分の入力の直後は断らない (実装レビューの追記の「判定は緩めず」を置き換えた。送り終えた後に人の入力があれば今までどおり 10)。D-174 で、同じ実行の自分の入力の後の close は、送り終えてから 200 ms 空けて WM_CLOSE を置く (Alt+F4 を入力として送る案は、この判断に拠って採らなかった)。同じ題名の窓の選び分けは D-180 で hwnd の任意の欄を足した (覆る条件の後半を採った)。覆る条件の後半「WM_CLOSE を無視するアプリで困る報告 (別の手段は足さない。人に閉じてもらう)」は、ダイアログ (クラス `#32770`) に限り D-232 で置き換えた: close に別の手段は足さないまま、次の手を「ボタンを読んで click、分からなければ人に聞く」にし、`closed[].note` に出す。D-234 で、上限まで見えて残った窓に応答の問い合わせ (`WM_NULL`) を 1 回送り、`closed[].responding` を返す。D-249 で、窓が消えるのを待つ 1 秒の残りで持ち主のプロセスが終わるのも待ち、`closed[].exited` と `exit_code` を返す。ほかの窓が残るアプリでは、窓が消えても 1 秒まで待って返る。D-252 で足した `end_session` は、サインアウトのときの動きを確かめるための操作で、`WM_CLOSE` を無視するアプリを閉じる別の手段ではない。閉じないアプリは今までどおり人に閉じてもらう)
 
 ### D-063 `scroll` は 1 ノッチずつ、間に 20 ミリ秒を空けて送る
 - 日付: 2026-10-10
@@ -1318,7 +1318,7 @@
 - 判断: A (○、利用者が /autopilot の ② で選んだ。上限 200 件と `hidden_windows_truncated` も利用者が ② で選んだ。それ以外の細部は自分で決めた)。1 件は `{hwnd, process, class, title, state}` で、`state` は `hidden` (`IsWindowVisible` が偽) か `cloaked` (見えるが cloaked)。rect と座標は出さない。窓ごとの許可は今の一覧と同じ (`window_allowed`)、許可されない隠れた窓は出さず数えない。毎スレッドの IME の窓 (クラス `IME`、`MSCTFIME UI`。クラス名は推定で、実機テストの出力で確かめる) は除く。上限 200 件で `hidden_windows_truncated`。旗が無ければキーを出さない。見える一覧が空でも、旗があり `hidden_windows` が空でなく `hidden_allowed` が空なら hint を出さない (D-074 の「一覧が空のときは hint が理由を言う」を、旗のある場合だけ狭める)。撮影の許可が要るのは今と同じ
 - 根拠: 今の `windows` 配列の要素の形 (rect、click_point、content_point) を崩さず、既存の呼び手が rect の無い要素を拾う恐れが無い。既定で出さないので結果も増えない。絞り込みは見える一覧と同じ許可 (`window_allowed`) で、D-074 の `hidden_allowed` (allow.processes に名前のあるものだけ) より広い (プロセスの制限が無い設定では、見える一覧と同じく許可に名前の無いプロセスの窓も出る)。ai-cu 自身の窓 (隠した枠など) は除く
 - 覆る条件: 見えているのに一覧から外れる窓 (題名なし、ツールウィンドウ) を探して困った事例 (state を足す)。200 件の上限が合わない事例。隠れた窓を操作したい要望 (別の判断)
-- 状態: 採用 (2026-11-03。見える窓の経路の題名の読みを D-105 で `InternalGetWindowText` にそろえた)
+- 状態: 採用 (2026-11-03。見える窓の経路の題名の読みを D-105 で `InternalGetWindowText` にそろえた。隠れた窓は読むだけだったが、覆る条件「隠れた窓を操作したい要望」に当たり、D-252 で操作列の `end_session` だけが `hidden_windows` の `hwnd` を名指せるようにした。ほかの操作は今も名指せない)
 - 追記 (2026-11-03、実装): 52a4ae9 (装置)、41742b4 (CLI と MCP)、bb4e538 (説明)、06c4f29 (win32-reviewer の指摘の直し)。変えた所は src/device.rs (`HiddenWindow`、`Desktop::hidden_windows`)、src/win32/window.rs (判定の元の純関数 `hidden_state`、読みをまとめた `visibility`、`shown`、`hidden_top_windows`、`window_pid`。`top_level_windows_detailed` と `stack_window` は `shown` を呼ぶ形にした)、src/win32/fixture_window.rs (実機テスト用の `set_cloak`)、src/backend.rs (`listing_allowed` の門)、src/testing.rs (`World::hidden_listing`)、src/cli.rs (`windows --include-hidden`、`hidden_windows_json`、hint の選び方)、src/mcp.rs (`include_hidden` の引数と説明)、src/hint.rs、src/guide.md、README.md。win32-reviewer の 1 回目の指摘で、隠れた窓の題名を `GetWindowTextW` (自プロセスの窓には時間切れなしの WM_GETTEXT を送る) から `InternalGetWindowText` (送らない) に替え、プロセスの読みを pid ごとに 1 回にし、読み終えた後の pid の読み直しを足した (2 回目は must-fix・should-fix なし。見える窓の経路の同じ恐れは別の課題)。雑音のクラスの推定 (`IME`、`MSCTFIME UI`) は実機テストの出力 `FIXTURE hidden_top_windows total=503 own=3 own_classes=["MSCTFIME UI", "IME"]` で当たっていたので一覧は直していない。テストは src/win32/window.rs の `hidden_state_splits_shown_hidden_and_cloaked`、src/backend.rs の `hidden_windows_refused_by_fixture_desktop_like_top_windows`、src/cli.rs の `windows_cli_include_hidden_lists_allowed_hidden_and_cloaked_windows`、`windows_cli_include_hidden_without_process_allow_list_lists_any_process`、`windows_cli_without_include_hidden_has_no_hidden_keys`、`windows_cli_include_hidden_truncates_at_200`、`windows_cli_include_hidden_still_needs_capture_permission`、`windows_cli_include_hidden_respects_window_rules`、src/hint.rs の `windows_hidden_allowed_hint_mentions_include_hidden`、src/mcp.rs の `mcp_windows_include_hidden_returns_hidden_windows`、`mcp_windows_rejects_bad_include_hidden`、実機 (`#[ignore]`) の tests/fixture_real.rs の `fixture_real_hidden_top_windows_include_hidden_fixture` (見えている間・cloak の間・戻した後・SW_HIDE の後で `stack_windows` と `hidden_top_windows` のちょうど一方に入る)。対照はどれも落ちた: `hidden_state` の cloaked の分岐、backend の門、自分の pid の除外、`OVERLAY_CLASS` の除外、hint の分岐、雑音のクラスの除外、`window_allowed` を 1 つずつ外すと対応するテストが exit 101。実機は見えているかの判定を外す (`visibility(h)?` を `unwrap_or(false)`) と「見えている間は見える列挙だけに入る」で落ちた (作業領域のスクリプト)。重い検査は `python scripts/verify.py --ignored` が HEAD 06c4f29 で全段 ok (fixture_real 38 passed)。手引きは `wc -c src/guide.md` で全文 31322 バイト、`target/release/ai-cu.exe guide > target/verify/guide-summary.md` の後の `wc -c target/verify/guide-summary.md` で要点版 19292 バイト (上限 45000 と 20000)。手動確認 (CHECKLIST) は足していない
 - 追記 (2026-11-04、D-105): 追記にある見える窓の経路の同じ恐れは、題名の読みを src/win32/window.rs の `window_title` 1 か所 (`InternalGetWindowText`) にまとめて扱う。`hidden_top_windows` も同じ関数を呼ぶ
 
@@ -2046,7 +2046,7 @@
 - 変わる表面: 終了コードは、クラスで断られる窓、起動した側の窓、TUI の端末を名指しすると 4 / 7 だったのが 12 (focus は 11 の `not_found`、TUI からの撮影は今まで撮れていたのが 12)。`wait_for` (`absent` が false) では同じ窓が待たずの 4 / 7 から時間切れの 15 に変わる。`find` / `tree` / `text` / 単独の `shot --window` で許可の外のプロセスを名指しすると、窓が無くても 4 (今までは窓が無ければ 12)。12 / 11 / 15 の message の末尾 (hint は変えない)
 - 限界: `wait_for` は許可の外と起動した側の窓を「無い」と数えるので、`absent: true` は最初の確認で満たされうる。`absent: false` は時間切れまで待って 15 になる (許可の外の窓の有無を答えると、それ自体が漏れになる)。述語は窓の判定 (設定のプロセスとクラス、起動した側) だけで、撮影の許可 (`capture_enabled`) は見ない。だから撮影を切って入力だけを許した設定では、`windows` は一覧を出さない (4) のに、`focus` と `close` は許可された窓を名前で見つけ、結果 (`focused`、`closed`) にその題名を返す (D-139 より前からの形。題名を返すのは部分一致の取り違えに気づくため。D-050)。入力の結果の題名に撮影の許可を求めるかは別に決める
 - 目標外: 名前だけの判定の 4 を 12 に寄せない。`windows` 自身の出力、撮影の機密の窓の判定 (D-077)、撮影の隠れの 7 (D-135)、入力のガードの 7 (座標の下の窓) は変えない
-- 状態: 採用 (D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。限界の撮影の許可の軸は D-152 で閉じた: 撮影の許可が無ければ focus / close / resize の題名を伏せ、title の名指しを 4 で断る。名指しの述語は D-180 で named_target_admitted (named_window_admitted に hwnd の一致を足したもの) にした。windows の述語は変えない)
+- 状態: 採用 (D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。限界の撮影の許可の軸は D-152 で閉じた: 撮影の許可が無ければ focus / close / resize の題名を伏せ、title の名指しを 4 で断る。名指しの述語は D-180 で named_target_admitted (named_window_admitted に hwnd の一致を足したもの) にした。windows の述語は変えない。D-252 の `end_session` は、`hwnd` で隠れた窓 (`hidden_windows` に出る窓) も名指せる。述語は同じ named_target_admitted で、違うのは候補の集め方と、見つからないときの文の結びだけ)
 
 ### D-140 `mcp --log` を `.log` のファイルに絞って各行をエスケープし、設定の TOML の誤りの文から元の行を外す
 - 日付: 2026-11-15
@@ -2347,7 +2347,7 @@
 - 覆る条件: 同じプロセスの複数の窓を題名で選び分けたい入力だけの使い方が出たとき。入力だけの設定で窓を閉じたい用途が出たとき。呼び出し側が `null` の title を扱えない報告。撮影の許可の軸が他に増えたとき
 - 限界: process だけの名指しの成否で「その実行ファイルの許可された窓があるか」は分かる (入力の許可の範囲で、題名ではない)
 - 目標外: 撮影の許可があるときの挙動、`windows`・`find`・`text`・`tree`・撮影 (既に撮影の許可が要る)、`wait_for` (総スイッチは見るが、actions の軸は `wait_for` の名。細部のとおり先送り)、入力のガードの 7 の文
-- 状態: 採用 (D-139 の限界の「入力の結果の題名に撮影の許可を求めるかは別に決める」をこれで決めた)。細部で先送りした `wait_for` は D-153 で決めた (`wait_stable` / `wait_change` とともに撮影の許可も求める)。hwnd の名指しは撮影の許可なしで使える (題名に依らない。D-180)
+- 状態: 採用 (D-139 の限界の「入力の結果の題名に撮影の許可を求めるかは別に決める」をこれで決めた)。細部で先送りした `wait_for` は D-153 で決めた (`wait_stable` / `wait_change` とともに撮影の許可も求める)。hwnd の名指しは撮影の許可なしで使える (題名に依らない。D-180)。`end_session` (D-252) も撮影の許可を求めるので、題名を見ずに閉じる手は増えない
 
 ### D-153 画面を読む待ち (`wait_for`、`wait_stable`、`wait_change`) に、自分の名前の許可に加えて撮影 (`screenshot`) の許可も求める
 - 日付: 2026-11-17
@@ -2800,7 +2800,7 @@
   - 束ごとの読みが遅さや失敗の元になる報告
   - 別の呼び出しの直後に close したい要望 (実行をまたいで時刻を持ち越す)
   - 呼び出し側が判定の中身 (免除したか) を知りたい報告
-- 状態: 採用 (D-062 の実装レビューの追記の「判定は緩めず」を、close と resize について置き換える。D-062・D-150・D-157 の状態に追記した。D-174 で、同じ実行の自分の入力の後の close は送り終えてから 200 ms 空けて WM_CLOSE を置くので、場面の「打った直後 (数十 ms 以内) に閉じる」間は作れなくなった (その間の close は配られていない入力を追い越しており、元から「打った字が保存されるか」を確かめられていなかった)。実機テストの doc もそれに合わせて直す。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すようにした (覆る条件「別の呼び出しの直後に close したい要望」に当たった))
+- 状態: 採用 (D-062 の実装レビューの追記の「判定は緩めず」を、close と resize について置き換える。D-062・D-150・D-157 の状態に追記した。D-174 で、同じ実行の自分の入力の後の close は送り終えてから 200 ms 空けて WM_CLOSE を置くので、場面の「打った直後 (数十 ms 以内) に閉じる」間は作れなくなった (その間の close は配られていない入力を追い越しており、元から「打った字が保存されるか」を確かめられていなかった)。実機テストの doc もそれに合わせて直す。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すようにした (覆る条件「別の呼び出しの直後に close したい要望」に当たった)。D-252 で、同じ免除を `end_session` にも掛けた。前面かどうかは、窓ではなくプロセスで見る)
 
 ### D-173 wait_change の実機テストは、隠すまでの待ちを撮影の所要から決める
 - 日付: 2026-12-06
@@ -2859,7 +2859,7 @@
   - 呼び出し側が待ったかを知りたい報告。手引きの `close` の段落を読んで取り違えた報告。説明を読んでも取り違えた報告
   - 実機テストの対照で落ちない、または直した後でも落ちるとき (眠りの長さを見直す)
   - D-062 が覆るとき (B を考え直す)
-- 状態: 採用 (D-062 と D-172 の状態に追記した。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すので、取り込んだときは別の呼び出しの後の close も送り終えてから 200 ms 空けて置く)
+- 状態: 採用 (D-062 と D-172 の状態に追記した。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すので、取り込んだときは別の呼び出しの後の close も送り終えてから 200 ms 空けて置く。D-252 で、同じ 200 ms の間を `end_session` にも掛けた (close と同じ関数))
 - 追記 (実機の確かめ、2026-12-06): 実装は d6cb9c1 (待ち)、3667411 (フィクスチャのキーを押したときの眠りと実機テスト)、4216d19 (説明文)。実機テストの見積もり (待ち 0 なら c が消える) を対照で確かめた: 待ちを一時的に 0 にすると `FIXTURE close_after_own_type_keys exit=0 downs=2 ups=1 chars=ab sleeps=2` で落ち (exit 101)、200 ms に戻すと `downs=3 ups=3 chars=abc sleeps=3` で通った (via: `cargo test --test fixture_real fixture_real_close_after_own_type_delivers_all_keys -- --ignored --nocapture --test-threads=1 --exact`。戻した後 `git diff` は空)。重い検査 (`python scripts/verify.py --ignored`) は HEAD 4216d19 で全手順 ok (実機 78 passed)。win32-reviewer のレビューは must-fix なし (should-fix の「眠りが効いたかを数える」と nit 2 つを 3667411 に反映)
 
 ### D-175 操作列の focus の直後のマウスの束は、点の下に前の前面の窓が残る間 500 ms まで解き直す
@@ -3089,7 +3089,7 @@
   - 表面 (引数、結果の形、`error.detail`、終了コード) は変えない。`status` の `user_active` と `retry_after_ms` も自分の入力を数えたまま。MCP の hint (close、resize、minimize、restore の 10) の文は、前の呼び出しの自分の入力を数えない形に直す。CLI の文は変えない
 - 根拠: 要望の場面 (操作の後に窓を閉じる) は MCP の常駐で起きていて、常駐のプロセスは前の呼び出しの送り終えた時刻を知っている。D-172 の式は「送り終えた後に入力が無いか」だけを見るので、同じ実行かどうかに依らずに成り立つ。B は 3 秒待つ手を残し、呼び出し側の回り道 (待ち) は減らない
 - 覆る条件: 前の呼び出しの後の人の入力を見落として人の窓を閉じた・大きさを変えた報告 (持ち越しを外す)。CLI の連続呼び出しでも困る報告 (持ち越しをファイルに残す案)。持ち越しで minimize・restore に困る報告。呼び出し側が判定の中身 (免除したか) を知りたい報告。前の呼び出しが人の入力を見た後の close が配られていない打鍵を追い越す報告 (取り込まない場合も D-174 の間を空ける)
-- 状態: 採用 (D-172 の「覚えるのは同じ実行の中だけ」と、D-174 の「別の呼び出しの後の close は待たない」を MCP について置き換える。D-172 と D-174 の状態に追記した。D-230 で、持ち越しに自分の `minimize` で前面が移った記録を足した。こちらは人の入力を見た実行の後でも取り込み、入力を送らない実行でも書き戻す)
+- 状態: 採用 (D-172 の「覚えるのは同じ実行の中だけ」と、D-174 の「別の呼び出しの後の close は待たない」を MCP について置き換える。D-172 と D-174 の状態に追記した。D-230 で、持ち越しに自分の `minimize` で前面が移った記録を足した。こちらは人の入力を見た実行の後でも取り込み、入力を送らない実行でも書き戻す。D-252 の `end_session` も、持ち越した時刻を無操作の判定と送る前の間に使う)
 
 ### D-187 `windows` の最上位の `foreground` に `class` を足し (`{process, class, allowed}`)、操作で OS が開いた許可の外の窓の確かめ方を guide の全文と MCP の `windows` の説明に書く
 - 日付: 2026-12-13
@@ -4033,7 +4033,7 @@
   - 前に削る案を退けた判断 (D-097 の C、D-114 の C、D-187) との関係: 退けたのは、機能を 1 つ足す帳尻合わせに、そのたびに削る手。今回は機能を足さない独立の見直しで、数回分の余白をまとめて作る。要点版の節も対象に含むが、落とすのは上の 3 種だけで、規則、節の選び方、上限は変えない。D-187 の覆る条件「先に全文の節を削る見直しをする」に沿う
   - 削った後の大きさは、全文 48883 バイト (via: `wc -c src/guide.md`)、要点版 20414 バイト (via: `cargo run --quiet -- guide > target/verify/guide-summary.md` の後に `wc -c target/verify/guide-summary.md`)。機能 1 つの書き足しは数百バイト (推定) なので、数回分になる
 - 覆る条件: 余白を使い切ったとき (C を本人に聞く)。次の 1 機能で余白を使い切ったとき、または同じ削りが機能ごとに要るようになったとき (この手を見直す)。細部はかっこの中のとおり
-- 状態: 一部置換 (選択肢 C を D-247 で採り、大きさの見張りを節ごとの上限に移して、全文の上限を 60000 にした。重なりを削ったことと、判断の番号を書かないことは採用のまま。D-249 で要点版が 20992 バイトになり、余白は 8 バイト。次に要点版へ書き足すときは、上限か削りかを本人に聞く)
+- 状態: 一部置換 (選択肢 C を D-247 で採り、大きさの見張りを節ごとの上限に移して、全文の上限を 60000 にした。重なりを削ったことと、判断の番号を書かないことは採用のまま。D-249 で要点版が 20992 バイトになり、余白は 8 バイト。D-252 で本人に聞いて 7 バイト足し、20999 バイト、余白は 1 バイト。次に要点版へ書き足すときも、上限か削りかを本人に聞く)
 - 追記 (2026-12-27、D-246): 覆る条件「余白を使い切ったとき」に当たったので本人に聞いた。本人の決定は「今回は手引きに書かず、余白の見直し (主題ごとに読む口を含む) は別にする」。上限と手引きはそのまま
 
 ### D-228 `find` が位置の無い要素だけ、`tree` が窓の枠だけを返したときも、500 ms 置いて 1 回読み直し、`note` の頭で伝える (D-185 の延長)
@@ -4379,6 +4379,7 @@
   - カーソルの動く範囲 (`ClipCursor`) が判定した点を外したまま掛かっていれば、次のマウスの束は送る前のガードが 7 の `cursor_clipped` で断る (D-151)。束の間に短く掛かって外れた範囲への、閾値の内の寄せは、人の動きと区別できず足し込まれる
 - 覆る条件: 計画だけを読む別の実行経路が出来たとき。触れていないのに 6 になる報告が来たとき。往復の動きで止まらず困った報告が来たとき。余分な移動で動きが変わるアプリの報告が来たとき。カーソルの読みが増えて遅くなった計測が出たとき。座標を省いた `scroll` がずれて困った報告が来たとき
 - 状態: 採用 (D-032、D-063、D-065、D-151、D-181、D-212 に追記した)。停止の文の字は D-243 で変えた (戻した分を添える条件は同じ)
+- 追記 (2026-12-29、実機テストの判定): `fixture_real_drag_sends_keys_before_release` (D-239) は「終点への最後の移動が、キーより前」を求めていて、`python scripts/verify.py --ignored` で 1 回落ちた。届いた順は、終点、Esc の押下と離し、終点と同じ点への移動、離し。後から届いた移動が、離しの束の頭に付く終点への戻し (この判断) か、Windows が足したものかは決められない。同じ回の `fixture_real_drag_interpolates_between_endpoints` では、戻しの付かない途中の点でも同じ点への移動が 2 回続けて届き、戻しを送った離しの前には余分な移動が届かなかった (Microsoft Learn の Mouse movement も、`WM_MOUSEMOVE` の間で座標が変わらないことがあると書く)。どちらでも、順は正しい。製品の動きは変えず、テストを、終点への**最初の**移動、キー、離しの順と、着いた後に別の点へ動いていないことを見る形 (`check_key_between_end_and_release`) に直した。直す前の形に戻すと、窓を使わない `key_between_end_and_release_ignores_only_moves_to_the_end` が落ちる
 
 ### D-241 ガード hook は、値が .py のパスだとコマンドの字面で決まる bash の変数を、python の引数の ai-cu のパスと読まない
 - 日付: 2026-12-27
@@ -4650,7 +4651,7 @@
   - 実機で通った。`close` の長さは、すぐ終わる子で 51 ミリ秒、300 ミリ秒後に終わる子で 354 ミリ秒、3 秒後に終わる子で 1010 ミリ秒 (via: `python scripts/verify.py --ignored` の `FIXTURE close exit` の行、2026-12-28、Windows 11)。対照: `watch_exit` が、窓が在るときに `Ok(None)` を返す形に壊すと、`fixture_real_close_reports_exit_code_of_child_process` が `exited` の断言で落ちた
 - 対照 (1 か所ずつ壊して `cargo test --lib -- run::tests::close_ exit_` が落ちるのを見て、sha256 の一致で書き戻した): 終了コードの 259 を「動いている」と読む → `exit_handle_reads_code_of_ended_process`、開いた後の持ち主の読み直しを外す → `watch_exit_is_none_when_window_is_not_owned_by_pid`、開くのを `WM_CLOSE` を置いた後に移す → `close_opens_exit_watch_before_posting`、窓が消えてから数え直す → `close_reports_still_running_after_shared_limit`、項目を積むのを待った後に移す → `close_stopped_while_waiting_for_exit_keeps_closed_entry`、待つ間に人のマウスも見る → `close_exit_wait_leaves_user_mouse_to_next_action`、待つ間の停止の要求を見ない → `close_stopped_while_waiting_for_exit_keeps_closed_entry`、待つ間の期限切れを 6 にする、期限が来ても待ち続ける → どちらも `close_exit_wait_ends_at_deadline_without_failing`。文は、手引きを前の 2 文に戻す → `guide_mentions_close_exit_code`、schema の `close` から `CLOSE_EXIT_NOTE` を外す、`CLOSE_EXIT_NOTE` から人間に聞く文を消す、`null` の説明を消す → どれも `schema_close_explains_hidden`、MCP の `close` から外す、`run` から `exited` と `exit_code` の句を外す → どちらも `close_and_run_tool_descriptions_explain_hidden` (3 つのテストの名前を渡した `cargo test --lib`)
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-032、D-062、D-096、D-227、D-234、D-244 の「状態」に追記した)
+- 状態: 採用 (D-032、D-062、D-096、D-227、D-234、D-244 の「状態」に追記した。D-252 で `end_session` も `watch_exit` を使うので、最下層の門の覆る条件 (`close` の外でも終わりを待つ機能) に当たり、見直した。`watch_exit` の門は `close_allowed` のまま変えない。`end_session` は、同じ `hwnd` で `end_session_allowed` を通った後にだけ呼ぶので、「閉じる」と言う断りの文は出ない。人のマウスを見ない待ちは `close` の 1 秒までのままで、`timeout_ms` の全額になりうる `end_session` の待ちには広げない)
 
 ### D-250 日本語の変換中に候補の窓が撮る対象を覆ったときは、隠れの 7 の `visible` をその窓から直接読み、MCP の hint で次の手を言い分ける (判定は変えない)
 - 日付: 2026-12-28
@@ -4768,3 +4769,137 @@
 - 文書: 動きと限界は docs/reference/safety.md の「機密のウィンドウを撮らない」 (docs/reference/config.md から指す)、`error.detail` の `visible` と `see_through` の定義は docs/reference/cli.md と docs/reference/exit-codes.md、たどり切れないときの 8 は docs/reference/exit-codes.md の `os_error`、実機テストは docs/reference/development.md、測った事実と `FindWindowExW` の落とし穴は docs/design-notes.md に書いた。手引き (src/guide.md) は変えていない
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (D-077、D-135、D-250 の「状態」に追記した)
+
+### D-252 許可したアプリに「サインアウト」の知らせを送る操作 `end_session` を足す
+- 日付: 2026-12-28
+- 場面: アプリがサインアウトのときに保存して終わるかを、実際にサインアウトせずに確かめる手が無い。取り消された (終わらない) ときの動きも、問い合わせへの返事に何秒かかるかも見えない。要望は、終わる知らせと取り消しの知らせを送れて、結果に、問い合わせへの返事、戻るまでの時間、プロセスが終わったかとその時間が出ること
+- 本人 (利用者) が決めたこと (どれも 2026-12-28):
+  - この件に着手する
+  - 使える場所は操作列だけ (CLI の `run` と MCP の道具 `run`)。一手ずつの CLI のサブコマンドも、MCP の専用の道具も足さない
+  - 許可は `end_session` と `close` の両方。`allow.actions` / `deny.actions` で両方が通るときだけ送る。設定の書式は変えない。`allow.actions` が空の設定では、更新しただけで使えるようになる (この点を示したうえでの選択)
+  - 届く範囲は、名指しの窓を持つプロセスの、最上位の窓すべて (題名の無い隠れた窓も)。`hwnd` は必須。同じ exe の別のプロセスには届かない。同じプロセスの窓は、人が使っている窓も一緒に終わる (この点を示したうえでの選択)
+  - 撮影 (`screenshot`) の許可も求める。`end_session`・`close`・撮影の 3 つが通るときだけ送り、無ければ 4。`close` は題名が必須なので、撮影の許可が無ければ使えない。同じ強さにそろえ、D-152 の「題名を見ずに閉じる手は足さない」を守る
+  - 設定のクラスの規則で送らなかった窓があることも、その数も、結果に返さない。文書の限界に書く (D-099、D-139 の約束を変えない)
+  - 手引きの要点版の「操作はできない」は、7 バイト増やして「操作は`end_session`だけ」に直す。上限 21000 バイトも、ほかの文も変えない
+- 選択肢: A 裏のスレッドで 1 つずつ送り、待てない分は置くだけにする / B 実行器のスレッドで、短い上限の `SendMessageTimeoutW` を繰り返す / C 全部を `SendNotifyMessageW` か `SendMessageCallbackW` で送る
+- 判断: A (◎)。結果の形は次のとおり
+
+  ```json
+  {
+    "ok": true, "executed": 1,
+    "end_session": [
+      {
+        "action_index": 0, "hwnd": 1234, "process": "app.exe", "title": "メモ",
+        "agreed": true, "told": "ending",
+        "windows": [
+          { "hwnd": 1234, "class": "AppMain", "reply": "agreed", "reply_ms": 0, "end": "returned", "end_ms": 0 },
+          { "hwnd": 5678, "class": "AppHidden", "reply": "agreed", "reply_ms": 1, "end": "gone", "end_ms": 2710 }
+        ],
+        "exited": true, "exit_code": 0, "exit_ms": 2750
+      }
+    ]
+  }
+  ```
+
+  | 欄 | 値 |
+  |---|---|
+  | `title` | 名指しの窓の題名。題名の無い窓なら空の文字列 |
+  | `agreed` | `true` 同意した窓があり、残りも同意したか壊れた / `false` 拒んだ窓がある / `null` 分からない (返事が時間切れ、送れない、途中で止めた、答える前に窓が全部壊れた) |
+  | `told` | `"ending"` 終わると伝えた / `"cancelled"` 終わらないと伝えた / `null` 何も伝えていない (1 枚にも問い合わせていないか、伝える窓が残っていなかったか、どの窓にも送れなかった) |
+  | `windows[].reply` | `"agreed"` / `"refused"` / `"timed_out"` / `"gone"` (窓が壊れた) / `"failed"` (送れない) / `null` (問い合わせていないか、返事を待つのをやめた。やめた窓は `end` が `"notified"`。置けなければ `"gone"` か `"failed"`) |
+  | `windows[].reply_ms` | 問い合わせてから返るまで。問い合わせていないか、途中か、送る前に窓が無くなっていたなら `null` |
+  | `windows[].end` | `"returned"` 処理が終わった / `"gone"` 送った後に、窓のスレッドが終わった (多くはプロセスが終わった) か、受け取られる前に窓が壊れた。`end_ms` が `null` なら、送る前に窓が無くなっていて、送っていない / `"timed_out"` / `"failed"` / `"notified"` 待たずに置いた (取り消しは、置ければいつもこれ) / `null` 送っていないか、「終わる」を送ったが返りを待つのをやめた (止められたか期限。`told` が `"ending"` で `reply` が `"gone"` でない窓。届いていることがある) |
+  | `windows[].end_ms` | `WM_ENDSESSION` を送ってから返るまで。待たなかったか送っていないなら `null` |
+  | `exited`、`exit_code` | `closed[]` と同じ (D-249) |
+  | `exit_ms` | 最初の問い合わせから、プロセスが終わったと分かるまで (50 ミリ秒刻み)。終わっていなければ `null` |
+  | `note` | 「終わる」を伝えたのにプロセスが残ったときだけ。伝えた窓 (`reply` が `"gone"` でない窓) が全部 `"returned"` か `"gone"` なら「知らせの処理は終わったが、プロセスは動いている。本当のサインアウトでは、ここで OS がプロセスを終わらせうる (裏で保存を続けていれば失われる)」、1 つでも違えば「知らせの処理が終わったと確かめられない。保存の途中かもしれないので、数秒おいて windows で見直す」 |
+
+  | 場面 | 終了コード |
+  |---|---|
+  | 書式の誤り (`hwnd` が無い・0、`timeout_ms` の範囲、押したままのキー) | 3 |
+  | `end_session`・`close`・`screenshot` のどれかの許可が無い、`process` の許可が無い、総スイッチ (`input_enabled`、`capture_enabled`) | 4 |
+  | 止められた (問い合わせの途中なら「終わらない」を、「終わる」を伝え始めた後なら残りの窓にも「終わる」を伝えてから) | 6 (`partial: true`、結果の `end_session` に最後の状態) |
+  | 送らないプロセス (シェル、`ApplicationFrameHost.exe`、TUI の端末の窓を持つプロセスの別の窓、管理者権限) | 7 |
+  | 裏のスレッドを立てられない | 8 |
+  | 前面が同じプロセスの窓で、人が操作中 | 10 |
+  | 窓が見つからない (許可の外、起動した側の窓、TUI の端末の窓そのものも同じ)、プロセスを開けないか、送る前に窓の持ち主が替わった | 12 |
+
+  細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - 書式は `{"type":"end_session","process":"app.exe","hwnd":N,"cancel":false,"timeout_ms":10000}`。`process` と `hwnd` は必須で、題名では名指さない。隠れた窓は題名が無いことが多い。`hwnd` が窓を 1 つに決め、`process` は取り違えの歯止め (題名でも絞りたいという要望)
+  - `hwnd` は、見える窓 (`windows`) でも隠れた窓 (`hidden_windows`) でもよい。許可の外か、起動した側の窓か、TUI の端末の窓そのものか、名前が合わないか、最上位の窓でなければ 12 で、無いのと同じに扱う。名指しの述語は D-139 と D-180 のもの (`named_target_admitted`) をそのまま使い、許可の外の窓の有無を漏らさない (覆る条件なし)
+  - 送る順は OS と同じ。窓ごとに `WM_QUERYENDSESSION` (wParam 0、lParam `ENDSESSION_LOGOFF`) を 1 つずつ送って返事を待ち、同意しない窓が出たらそこで問い合わせをやめる。全部が同意したら、窓ごとに `WM_ENDSESSION` (wParam 1) を 1 つずつ送って処理が終わるのを待つ。サインアウトの印にするのは、要望がサインアウトの確かめだから (シャットダウン (lParam 0) や Restart Manager (`ENDSESSION_CLOSEAPP`) の形も確かめたいという要望)
+  - 同意しない窓が出たか、返事が時間切れか、送れなかったか、`cancel: true` なら、問い合わせた窓に `WM_ENDSESSION` (wParam 0。終わらない) を送る。問い合わせだけして放っておくと、終わる支度をしたまま戻らないアプリがありうる。OS も結果を伝える (覆る条件なし)
+  - 「終わらない」の知らせは、待たずに置く `SendNotifyMessageW` で送り、「終わる」の知らせは `SendMessageTimeoutW` で待つ。待つ送り方は、時間切れになると、相手がまだ受け取っていない分を OS が取り下げる (下の表)。取り消しが取り下げられると、アプリは終わる支度のまま残る。「終わる」のほうは、処理が終わるまでの時間が要る (覆る条件なし)
+  - 「終わる」を 1 つの窓に伝えたら、時間切れや停止でも、まだ伝えていない残りの窓にも `SendNotifyMessageW` で伝える。一部の窓だけが終わると思っている、食い違った状態で残さない (覆る条件なし)
+  - 「終わる」は、同じ窓に 2 度は送らない。処理が時間切れになった窓にも送り直さない。処理の途中の窓に重ねて届くと、保存が 2 回走りうる (覆る条件なし)
+  - 止めた後に問い合わせが返ってきたら、窓が壊れていないかぎり、その窓に「終わらない」をもう 1 度送る。裏のスレッドが送る直前に止めると、「終わらない」が問い合わせより先に届き、アプリは終わる支度のまま残る。「終わらない」は重ねても害が無い。ただし、その間に同じ窓へ後の回が問い合わせていれば (常駐の MCP で、止めた直後に送り直したとき) 送らない。後の回の「終わる」の後に届くと、取り消したことになる。結論は後の回が伝える。窓ごとに最後の問い合わせの番号を持ち、確かめと送りを同じ錠の中で行う (覆る条件なし)
+  - `told` は、知らせを 1 枚にでも送れたときだけ付ける。同意した直後に窓が全部壊れると、「終わる」は 1 通も送っていない。それを `"ending"` と書くと、知らせを処理して終わったように見え、確かめたい不具合 (知らせを待たずに終わるアプリ) を見逃す (覆る条件なし)
+  - ai-cu 自身のプロセスには送り始めない (12)。窓を数えるところでも外しているが、装置の口でも断る。自分の窓には、待たない送り方でも窓の手続きが直に呼ばれ、錠を持ったまま戻らないことがある (覆る条件なし)
+  - 送るのは裏のスレッド。実行器は `STOP_POLL_MS` (50 ミリ秒) ごとに、進み具合と停止を見る。止まったら (6)、問い合わせの途中なら「終わらない」を伝えてから返る。返事には数秒かかりうる (OS の目安は 5 秒) ので、実行器のスレッドで待つと緊急停止が効かない (覆る条件なし)
+  - 人のマウスと停止の要求では、「終わる」を伝えた後の待ちの間も止まる (6)。伝えたことは取り消せないが、待つのをやめて、後ろの操作に進まない。実行の期限だけは、伝えた後か、もう送るものが無ければ (窓が全部壊れたか、どの窓にも送れなかった) 6 にせず、待つのをやめて成功で返る。停止の確かめの最中に期限が来ても同じになるように、伝えたかは期限を見た後で読む。待ち終わったのと同時に動いたマウスでは 6 にしない。枠の札と TUI は「マウスを動かすと止まる」と人に約束していて、枠が見えている間のマウスは止める決まり (D-093、D-233)。`close` が終わりの待ちで人のマウスを見ないのは 1 秒まで (D-249) だが、こちらは `timeout_ms` の全額になりうるので広げない。期限は人の合図ではなく、頼まれた知らせは済んでいる (人が触れただけで確かめの結果が取れずに困る報告)
+  - `timeout_ms` は、問い合わせ、知らせ、プロセスの終わりを待つ長さの合計の上限。既定 10000、1 以上 600000 以下。時間の予算 (`max_duration_ms` の検証) に全額と、自分の入力の後の間と、締めの余裕を足す。1 つの数で「どれだけ待つか」が決まる。OS の目安は 1 つの返事に 5 秒で、問い合わせと知らせの 2 回ぶん。`wait_for` の既定と同じ (段ごとに上限を分けたいという要望)
+  - 「終わらない」を伝えた後は、1 秒 (`CLOSE_SETTLE_MS`) か残りの短いほうまで、プロセスが終わらないかを見てから返る。取り消したのに終わるアプリを見つけるため。`timeout_ms` をまるごと待つと、普通の結果 (残る) で毎回 10 秒かかる (取り消しの 1 秒より後に終わったのを見落とした報告)
+  - 「終わる」を送る前に窓が全部壊れたときは、何も伝えていなくても (`told` は `null`)、「終わる」を伝えたときと同じに `timeout_ms` まで終わりを待つ。窓を閉じてから保存して終わるアプリの、終わりと時間を見届ける。どの窓にも送れなかっただけなら、終わる理由が無いので 1 秒だけ見る (窓を全部閉じて残るアプリで、待ちが長すぎる報告)
+  - 返事がどうでも (拒んだ、時間切れ、残った) `ok: true`、終了コード 0 で、結果の欄で言う。頼まれた知らせは送っている。`close` で窓が残ったときと同じ (結果を読み違えた報告)
+  - 同じプロセスの窓のうち、設定のクラスの規則 (`deny.classes`、`allow.classes`) で断られる窓には送らない。名指しの窓が断られるなら 12。許可の外の窓には何も送らない (deny が最優先)。全体を断ると、`allow.classes` を書いた設定では IME の窓などのせいで常に使えない (クラスの規則のある設定で、送られない窓のせいで確かめにならなかった報告)
+  - 次のプロセスには、設定にかかわらず送らない (7): シェル (窓に `Progman` か `Shell_TrayWnd` のクラスがある)、`ApplicationFrameHost.exe`、TUI の端末の窓を持つプロセス (名指すのは、その端末と別の窓)。管理者権限の窓は今の判定で 7。起動した側の窓、TUI の端末の窓そのもの、ai-cu 自身のプロセスの窓は、無いのと同じ (12。D-139)。シェルを終わらせるとデスクトップとタスクバーが消える。`ApplicationFrameHost.exe` はいくつものストアアプリの枠を持ち、名指しと違うアプリに及ぶ (推定。測っていない) (どちらかに送って確かめたいという要望)
+  - 許可の判定は `Policy::check_action_kind` の 1 か所に置き、自分の名前 → `close` → `screenshot` の順に見る。実行器の入口でも同じ判定を重ねる。結果の `title` は `close` と同じ型 (撮影の許可が要るので `null` は起きない)。画面の待ちに撮影の許可を求めた D-153 と同じ形で、検証を通らない経路ができても断る (D-152 と同じ重ね) (覆る条件なし)
+  - 無効な窓 (ダイアログを開いている) でも断らない。OS は無効な窓にも送る。ダイアログを開いたままのサインアウトは、確かめたい場面の 1 つ (覆る条件なし)
+  - 前面の窓が同じプロセスのもので、人が操作中 (`capture.min_idle_ms`) なら 10。そのプロセスの窓は全部終わりうるので、`close` より広く、プロセスで見る (覆る条件なし)
+  - 送る前に、プロセスを開いておく (`watch_exit`)。開けなければ 12 で送らない。持っている間は pid が使い回されず、各窓へ送る直前の「まだ同じプロセスの窓か」の確かめが確かになる。`close` は開けなくても続けるが、こちらは複数の窓に時間をかけて送る (開けないアプリに送りたいという要望)
+  - 同じ操作列 (MCP では前の呼び出しも) の自分の入力の後に人の入力が無ければ、人が操作中に数えない。`close` と同じ (D-172、D-186)。字を打った直後のサインアウトは、確かめたい場面そのもの。数えると `[type, end_session]` がいつも 10 になる (人の入力を自分のものと取り違えた報告)
+  - 自分の入力の後は、`close` と同じ 200 ミリ秒 (`CLOSE_AFTER_OWN_INPUT_MS`) を空けてから窓を数える。送ったメッセージは、配られていない打鍵を追い越す (D-174) (覆る条件なし)
+  - 画面を変える操作に数える (枠、予告の間、入力の排他)。押したままのキー (`key_down`) の間は書けない。画面のロック中でも通る。どれも `close` と同じ (覆る条件なし)
+  - 結果の配列の名前は `end_session` で、窓ごとの答えも全部返す。隠れた窓だけが受けるアプリでは、どの窓が時間をかけたかが確かめの中身になる。`clipboard` と同じく操作の名前をそのまま使う (`closed` のような過去形は、取り消しでも終わったように読める) (窓の多いアプリで出力が大きすぎる報告)
+  - 手引きの使い方は、新しい節を作らず「操作列 JSON」の節に書く。節を足すと、要点版の「要点版に無い節」の並びが延びて上限を越える (操作列の節が 8000 バイトに近づいたとき)
+  - 使うのは、サインアウトのときの動きを確かめるよう頼まれたときだけ、と手引きと書式の説明に書く。`close` で残ったアプリや、トレイに隠れたアプリを終わらせる代わりには使わない。「`WM_CLOSE` を無視するアプリに別の手段は足さない。人に閉じてもらう」(D-062) と、手引きの「アプリの終わらせ方は人間に聞く」の抜け道にしない。機械では見分けられないので、文で言う (アプリを終わらせる手として使いたいという要望)
+  - 最下層の門は `backend::end_session_allowed` を新しく作る。範囲は `close_allowed` と同じで、断りの文だけが違う (`responding_allowed` と同じ形。D-245)。見るのは名指しの窓だけなので、スレッドを立てる前に、その窓の持ち主が送り先の pid であることを確かめ、窓ごとにも送る直前に確かめる。終わりの待ち (`watch_exit`) は `close_allowed` のまま使う。同じ `hwnd` で新しい門を通った後にだけ呼ぶので、「閉じる」と言う断りの文は出ない (`end_session` より前に `watch_exit` を呼ぶ機能が出たとき)
+  - 送る順と締めの決まりは、Win32 に触れない `src/end_session.rs` に置き、送る口 (`SessionPort`) と時計を受け取る (`response_watch` と同じ流儀。D-245)。捨てるだけでも締まるが、スレッドの終わりは待たない。相手の返事を待っている間は、最長 `timeout_ms` 戻らないから (覆る条件なし)
+  - 締めた後に、進み具合とプロセスの状態をもう 1 度読んで、結果の項目を書き直す。止まって返るときも、返る直前の状態が残る。`exit_ms` は、終わったと最初に分かった時刻のまま (覆る条件なし)
+  - 強制終了はしない。応答しないアプリを終わらせる機能も足さない。要望に無く、相手を壊さない守りの約束に反する (覆る条件なし)
+- 根拠: A は、返事と時間が窓ごとに分かり、途中で止められ、取り消しが取り下げられない (CLI で止めた直後だけ、下の限界がある)。測ったことは次の表。自分で起こした子プロセスの、隠した窓 2 枚にだけ送った
+
+  | 相手の動き | 印 | 返り | `GetLastError` |
+  |---|---|---|---|
+  | `WM_ENDSESSION` の中で `ExitProcess` / `TerminateProcess` | `SMTO_NORMAL` | 成功、結果 0 (普通に返ったのと見分けられない) | 0 |
+  | 同じ | `SMTO_ERRORONEXIT` | 失敗 | 1400 |
+  | 処理の中で窓を壊し、スレッドは続く | どちらでも | 成功 | 0 |
+  | 問い合わせの処理が上限より長い | `SMTO_NORMAL` | 失敗 | 1460 |
+  | メッセージを汲んでいない | `SMTO_NORMAL` | 失敗 | 1460。汲み始めても、時間切れになった分は届かなかった |
+
+  問い合わせの処理の途中に `SendNotifyMessageW` で送った「終わらない」は、処理が終わった直後に届いた。メッセージを汲んでいない窓に送った分も、汲み始めたときに届いた。`EnumWindows` には、その子の `IME` クラスの窓も出た (同じプロセスの最上位の窓)。別に、同じプロセスの別のスレッドが持つメッセージ専用の窓で、受け取られる前に窓を壊すか、窓のスレッドを終わらせると、`SMTO_ERRORONEXIT` では失敗で 1400、`SMTO_NORMAL` では成功、結果 0 だった
+  (via: 作者の手元の使い捨てのスクリプト。自前の子プロセスの隠した窓 (最後の文だけは、自分のプロセスのメッセージ専用の窓) に `SendMessageTimeoutW` と `SendNotifyMessageW` で送り、返りと `GetLastError` と、窓が受けたメッセージを読んだ。入力は送っていない。Windows 11、2026-12-28)
+
+  Microsoft Learn から: WM_QUERYENDSESSION は、どれかのアプリが 0 を返したら、OS は問い合わせを送るのをやめる。`DefWindowProc` は TRUE を返す。lParam はビットの組。WM_ENDSESSION は、wParam が TRUE なら、すべてのアプリがこの処理から戻った後、いつセッションが終わってもよい。だから、終わるのに要る仕事は戻る前に済ませる。`DestroyWindow` や `PostQuitMessage` を呼ぶ必要は無い。SendMessageTimeoutW は、失敗と時間切れで 0 を返す。`SMTO_ERRORONEXIT` は、処理の間に相手の窓が壊れるかスレッドが終わると 0 を返す (窓だけが壊れてスレッドが続くときは、上の表のとおり成功が返り、当てはまらなかった)。呼んだスレッドと同じ列の窓では、時間切れが効かない
+- 却下した案: B は、スレッドが要らないが、時間切れのたびに、受け取られていない分が取り下げられ、受け取られた分は重ねて届く。返事に 1 秒かかるアプリで正しい返事が取れない。C は、待たないが、`SendNotifyMessageW` では返事が取れず、`SendMessageCallbackW` では実行器がメッセージを汲む作りになる
+- 限界:
+  - 本当のサインアウトそのものではない。OS は、5 秒を目安に応答しないアプリや、見える窓の無いアプリが拒んだときに、強制的に終わらせることがある。ai-cu はしない
+  - 送るのは、OS の窓の一覧 (`EnumWindows`) に出る最上位の窓だけ。一覧に出ない最上位の窓 (日本語入力の候補の窓など。D-251) には送らず、結果にも出ない
+  - コンソールのアプリが受ける `CTRL_LOGOFF_EVENT` は送らない。サービスにも何も送らない。メッセージ専用の窓は OS の窓の一覧に出ないので送らない (放送のメッセージを受けない窓なので、本当のサインアウトでも届かない見込み。測っていない)
+  - 届くのはそのプロセスだけ。同じアプリの別のプロセス (起動役、子、描画のプロセス) には送らない
+  - 本当のサインアウトと同じ結果になることまでは確かめていない (セッション全体が終わる途中の、ほかのプロセスやファイルの状態は再現しない)
+  - 「終わる」の知らせが時間切れになった窓が、まだそれを受け取っていなかったときは、OS が取り下げるので届いていない (`end` が `"timed_out"`)
+  - 1 つの窓に「終わる」を伝えた後に止めると、残りの窓にも「終わる」を伝えてから 6 で返る。伝えた「終わる」は取り消せない
+  - CLI では、止めた直後に ai-cu のプロセスが終わる。送りかけの問い合わせが「終わらない」より後に届いていると、送り直しが間に合わないことがある (常駐の MCP では送り直す)。「終わる」を送って待つ間に止めたときも、まだ受け取られていなければ OS がその 1 通を取り下げ、その窓にだけ届かない (残りの窓には置いてから返る)
+  - 送る直前に在った窓が、受け取る前に壊れたのか、処理の途中でスレッドが終わったのかは、OS の返りが同じ (1400) なので見分けられない。どちらも `"gone"` で、`end_ms` が付く
+  - 前の回の遅れた「終わらない」を送らないのは、同じ ai-cu のプロセスの中だけ。別の ai-cu (もう 1 つの MCP、MCP と CLI) が、止めた直後に同じ窓へ送ると、後の回の「終わる」の後に、前の回の「終わらない」が届きうる
+  - 前の回が問い合わせを送る直前で止まり、後の回が「終わらない」を伝えて済んだ後に、前の回の問い合わせが届くと、アプリは終わる支度のまま残る。前の回のスレッドが、後の回がまるごと済むまで動かないときだけ起きる (コードを追って見つけた順で、起こしてはいない)
+  - ai-cu のプロセスが強制終了されると (CLI の Ctrl+C、呼び出し側の制限時間での終了)、締めが走らない。問い合わせた窓に「終わらない」が届かず、アプリが終わる支度のまま残りうる。伝える途中なら、残りの窓に「終わる」が届かない。止めるときは、マウスか、停止の目印のファイルか、MCP の取り消しを使う
+  - 設定のクラスの規則に当たる窓には送らず、そのことを結果にも出さない。クラスの規則のある設定では、全部の窓に届いたとは限らない。送らなくても、同じプロセスが終わればその窓も消える。その窓を守りたいときは、`deny.processes` か、`deny.actions` の `end_session` で断る
+  - `reply_ms` と `end_ms` は、相手の処理の時間に、ほかのメッセージの処理が先に走った分を含む
+- テスト: `asks_every_window_then_tells_ending_in_order`、`refusal_stops_asking_and_cancels_asked_only`、`timed_out_or_failed_query_cancels`、`gone_window_is_skipped`、`cancel_asks_all_then_notifies_false`、`no_time_left_after_asking_cancels`、`no_time_left_between_windows_stops_asking`、`told_ending_reaches_every_window_even_when_time_runs_out`、`ending_continues_after_gone_or_failed`、`closing_skips_gone_window`、`settle_before_start_sends_nothing`、`settle_between_windows_stops_sending`、`settle_while_asking_cancels_every_asked_window`、`cancel_follows_a_query_sent_after_settle`、`settle_while_telling_notifies_the_rest`、`settle_after_done_sends_nothing`、`drop_settles_without_waiting_for_reply`、`query_not_sent_is_gone_without_time`、`cancel_is_told_only_when_placed`、`ending_is_told_only_when_sent`、`settle_while_telling_keeps_told_for_window_in_flight`、`late_reply_does_not_cancel_newer_run`、`asking_calls_last_only_for_newest_query_of_the_window` (src/end_session.rs。偽の口と模擬の時計)、`send_outcome_from_tells_gone_from_timeout`、`same_process_windows_keeps_order_and_excludes_self` (src/win32/window.rs)、`forbid_real_input_end_session_refused_in_dev_shell_and_limited_to_fixture`、`begin_end_session_is_none_when_window_is_not_owned_by_pid`、`may_begin_end_session_refuses_own_process_and_lost_window`、`send_if_owned_sends_only_to_window_of_the_process` (src/backend.rs)、`end_session_parses_with_defaults_and_requires_hwnd`、`end_session_rejects_bad_shapes` (src/script.rs)、`plan_end_session_is_single_step_and_counts_budget` (src/plan.rs)、`end_session_checks_process_and_permissions` (src/validate.rs)、`end_session_needs_close_and_capture_permission` (src/policy.rs)、`end_session_reaches_hidden_and_visible_windows_of_the_process`、`end_session_reports_replies_and_exit`、`end_session_not_found`、`end_session_refuses_without_permission_at_entry`、`end_session_never_starts_on_refused_process`、`end_session_skips_windows_refused_by_class`、`end_session_user_active_looks_at_whole_process`、`end_session_waits_after_own_input`、`end_session_right_after_own_input_in_same_run_sends`、`end_session_after_own_input_then_human_input_is_10`、`end_session_without_exit_handle_sends_nothing`、`end_session_user_mouse_cancels_while_asking`、`end_session_user_mouse_after_told_ending_is_6`、`end_session_stop_request_after_told_ending_is_6`、`end_session_finished_wins_over_mouse`、`end_session_deadline_after_told_ending_succeeds`、`end_session_deadline_during_stop_check_succeeds_once_told`、`end_session_waits_for_exit_after_windows_vanish`、`end_session_cancelled_returns_after_settle`、`end_session_notes_left_and_busy_process`、`end_session_sends_to_disabled_window`、`end_session_worker_failure_is_8_and_not_partial`、`end_session_gives_up_when_worker_is_stuck`、`end_session_only_shows_overlay_and_takes_input_lock`、`preflight_end_session_only_runs_unmonitored_while_locked` (src/run.rs。モックの装置)、`end_session_hints_say_nothing_sent_and_next_steps` (src/hint.rs)、`tui_confirm_and_result_describe_end_session` (src/tui.rs)、`schema_end_session_explains_scope_and_permissions` (src/cli.rs と src/mcp.rs)、`mcp_run_schema_lists_end_session`、`mcp_windows_tool_description_says_hidden_windows_accept_end_session_only` (src/mcp.rs)、`guide_mentions_end_session_in_script_section` (src/guide.rs)、`end_session_plan_answers_and_records_per_window` (src/win32/fixture_window.rs。窓を作らず、フィクスチャの答え方だけを見る)、`child_spec_and_lines_are_read` (tests/fixture_real.rs。子への指示と、子の知らせの行の読み)
+- 実機テスト (tests/fixture_real.rs、`#[ignore]`): 送るのは、テストが自分で起こした子 (D-249 の `fixture_child_window_process`) の窓だけで、入力は送らない。環境変数 `AI_CU_FIXTURE_CHILD_SESSION` があると、子は隠れた窓をもう 1 枚開き、その窓だけが `FixtureWindow::set_end_session` の計画で答える。見える窓は既定の処理のまま (同意して、終わらない)
+  - `fixture_real_end_session_reaches_hidden_window_and_reports_exit`: 子の見える窓を名指して 1 回ずつ送る。知らせの処理の中で 300 ミリ秒かけて 7 で終わる子は、`agreed: true`・`told: "ending"`・`exited: true`・`exit_code: 7` で、`end` が `"gone"`、`end_ms` が 300 以上の窓がある。同じ指示で起こし直した子に `cancel: true` で送ると、`told: "cancelled"`・`exited: false` で、隠れた窓に wParam 0 の `WM_ENDSESSION` が届く。隠れた窓が拒む子は、`agreed: false`・`told: "cancelled"`・`exited: false` で、同じく wParam 0 が届く
+  - 実機の対照 (`cargo test --test fixture_real -- --ignored --nocapture --test-threads=1 --exact fixture_real_end_session_reaches_hidden_window_and_reports_exit`。Windows 11、2026-12-28): 壊さなければ通る。`process_top_windows` を見える窓だけに絞る → 1 つ目の子の「隠れた窓にも送る」で落ちた。`notify_end_session` を何もせずに成功を返す形にする → 2 つ目の子の「隠れた窓に「終わらない」が届く」で落ちた。壊さない回の 1 つ目の子では、処理の中で眠って終わった窓が `end: gone` と `end_ms` 308 で、同じプロセスの残りの窓 (見える窓と、`IME` などの窓) は `end: gone` で `end_ms` が `null` だった (送る前に無くなった)
+- 対照 (1 か所ずつ壊して `cargo test --lib -- end_session send_outcome_from same_process_windows send_if_owned` が落ちるのを見て、sha256 の一致で書き戻した):
+  - 送る順と締め (src/end_session.rs): 締めで、返事を待っている窓を外す → `settle_while_asking_cancels_every_asked_window` など。全部に問い合わせた後の残り時間 0 の確かめを外す → `no_time_left_after_asking_cancels`。「終わる」の時間切れの後に締めない、伝える段の残り時間 0 の確かめを外す → どちらも `told_ending_reaches_every_window_even_when_time_runs_out`。問い合わせの段の残り時間 0 の確かめを外す → `no_time_left_between_windows_stops_asking`。拒まれた後も問い合わせを続ける → `refusal_stops_asking_and_cancels_asked_only`。締めた後の送り直しを外す → `cancel_follows_a_query_sent_after_settle` など。壊れた窓にも伝える → `gone_window_is_skipped`。伝える段の締めで、残りに伝えない → `settle_while_telling_notifies_the_rest` など。捨てたときに締めない → `drop_settles_without_waiting_for_reply`。締めた後も次の窓に送り始める → 問い合わせの段は `settle_before_start_sends_nothing` と `settle_between_windows_stops_sending`、伝える段は後のほう。締めで、壊れた窓を飛ばさない (どちらの段も) → `closing_skips_gone_window`。「終わる」の答えの `Gone` と `Failed` を取り違える、どちらかが返ったら締める → どれも `ending_continues_after_gone_or_failed`
+  - 伝えたことの記録と、回の重なり (src/end_session.rs): 「終わらない」を置けなくても `"notified"` と書く、置けた窓が無くても `told` を付ける → どちらも `cancel_is_told_only_when_placed`。「終わる」を 1 枚にも送れなくても `told` を残す、送っていない窓に `end_ms` を書く → どちらも `ending_is_told_only_when_sent`。返りを待っている窓を、送っていないと数える → `settle_while_telling_keeps_told_for_window_in_flight`。送っていない問い合わせに `reply_ms` を書く、送っていない窓に送り直す → どちらも `query_not_sent_is_gone_without_time`。後の回があっても送り直す、番号を取らない、返事の後に番号を残す → どれも `late_reply_does_not_cancel_newer_run`
+  - 窓の選び方と返りの読み (src/win32/window.rs): pid の比べを外す、自分のプロセスを外さない → どちらも `same_process_windows_keeps_order_and_excludes_self`。1400 を `Failed` にする → `send_outcome_from_tells_gone_from_timeout`
+  - 装置の口 (src/backend.rs): 送る直前の持ち主の確かめを外す → `send_if_owned_sends_only_to_window_of_the_process`。名指しの窓の持ち主の確かめを外す → `begin_end_session_is_none_when_window_is_not_owned_by_pid`。自分のプロセスを断らない → `may_begin_end_session_refuses_own_process_and_lost_window`。送らなかったのを、送った後に壊れたのと同じに返す → `send_if_owned_sends_only_to_window_of_the_process`
+  - 許可、実行器、確認の画面、書式 (対照ごとに、狙ったテストの名前で `cargo test --lib` を打った): `close` の許可の判定を外す、撮影の許可の判定を外す → どちらも `end_session_needs_close_and_capture_permission`。実行器の入口の許可の判定を外す → `end_session_refuses_without_permission_at_entry`。前面の比べを窓で見る → `end_session_user_active_looks_at_whole_process`。送らないプロセスの確かめを外す → `end_session_never_starts_on_refused_process`。クラスの絞りを外す → `end_session_skips_windows_refused_by_class`。隠れた窓を名指しの候補から外す → `end_session_reaches_hidden_and_visible_windows_of_the_process`。無効な窓を断る → `end_session_sends_to_disabled_window`。自分の入力の免除を外す → `end_session_right_after_own_input_in_same_run_sends`。自分の入力の後の間を外す → `end_session_waits_after_own_input`。出口の締めを外す → `end_session_user_mouse_cancels_while_asking`。期限の確かめに、待つ前に読んだ進み具合を使う → `end_session_deadline_after_told_ending_succeeds`。停止の確かめの前に読んだ進み具合を使う、期限を停止の確かめの前にも見る → どちらも `end_session_deadline_during_stop_check_succeeds_once_told`。窓が全部壊れても 1 秒しか待たない、送れなかっただけでも `timeout_ms` まで待つ → どちらも `end_session_waits_for_exit_after_windows_vanish`。もう送るものが無くても期限で 6 にする → `end_session_deadline_during_stop_check_succeeds_once_told`。「終わる」を伝えた後に人のマウスを見ない → `end_session_user_mouse_after_told_ending_is_6`。停止の確かめを終わりの判定より先にする → `end_session_finished_wins_over_mouse`。送り始める前に `partial` を立てる → `end_session_worker_failure_is_8_and_not_partial`。画面を変える操作に数えない → `end_session_only_shows_overlay_and_takes_input_lock`。入力デスクトップが要る操作に数える → `preflight_end_session_only_runs_unmonitored_while_locked`。確認の画面の最初の操作に数えない → `tui_confirm_and_result_describe_end_session`。説明の定数から、頼まれたときだけ使う文を消す、MCP の `process` に「windows に出る窓から前面に近い順」と言う共有の説明を使う → どちらも `schema_end_session_explains_scope_and_permissions`
+  - 実機テストの子 (対照ごとに、狙ったテストの名前で打った): 「終わらない」でも計画どおりに終わる、いつも同意する、受けた分を記録しない、別の窓の計画で答える、窓が壊れても終わる計画を外さない、付け替えで前の計画を外さない → どれも `end_session_plan_answers_and_records_per_window`。印を見ずに数を読む、返事を取り違える → どちらも `child_spec_and_lines_are_read`
+  - 手引きと道具の説明 (1 か所ずつ壊し、狙ったテストの名前で `cargo test --lib` を打った): 要点版の文を「操作はできない」に戻す、使い方の項から、頼まれたときだけ使う文を消す、`cancel` を「問い合わせるだけ」と書く、種類の並びから外す → どれも `guide_mentions_end_session_in_script_section`。`windows` の説明か `include_hidden` の説明を、隠れた窓は操作の対象にならないと言う元の文に戻す → どちらも `mcp_windows_tool_description_says_hidden_windows_accept_end_session_only`
+- 手引きの大きさ: 要点版は 20992 バイトから 20999 バイト (via: `cargo run --quiet -- guide > target/verify/guide-summary.md` の後に `wc -c target/verify/guide-summary.md`)、全文は 52472 バイトから 53536 バイト (via: `wc -c src/guide.md`)。「操作列 JSON」の節は 6906 バイトから 7963 バイト (上限 8000。節を `###` の前で切って数えた)。どの上限も変えていない。操作列の節の余白は 37 バイトなので、次にこの節へ書き足すときは、節を分ける
+- 文書: 使い方と結果の読み方と限界は docs/reference/actions.md の「サインアウトの知らせ」、許可は config.md、守りは safety.md、断りは exit-codes.md に書いた。隠れた窓は操作できない、名指しは `windows` に出る窓だけ、と言っていた文は、`end_session` だけが例外だと書き足した。手動確認は docs/manual-check/CHECKLIST.md の手順 50
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用 (D-032、D-062、D-099、D-139、D-152、D-172、D-174、D-186、D-227、D-249 の「状態」に追記した)

@@ -21,7 +21,7 @@ ai-cu は、Windows のデスクトップを操作する CLI。あなた (AI) �
    - 最上位の `foreground`: いま前面にいるプロセスと、それが許可対象か (`allowed`)。エラーではない
    - `other_windows`: 許可されていないウィンドウの数 (中身は出さない)
    - `hidden_allowed`: 許可済みで動いているが見える窓が無いプロセス (トレイなど。人間に出してもらう)。一覧が空なら `hint` が理由を言う
-   - 隠れた窓そのもの (hwnd、クラス、題名、hidden か cloaked) は `windows --include-hidden` (MCP は `include_hidden: true`) で読める (`hidden_windows`。最大 200 件)。見えているが題名の無い窓やツールウィンドウは出ない。操作はできない
+   - 隠れた窓そのもの (hwnd、クラス、題名、hidden か cloaked) は `windows --include-hidden` (MCP は `include_hidden: true`) で読める (`hidden_windows`。最大 200 件)。見えているが題名の無い窓やツールウィンドウは出ない。操作は`end_session`だけ
 
 ## 基本の流れ
 
@@ -146,7 +146,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 }
 ```
 
-- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`key_down` / `key_up` (`keys`。run の中だけ)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`or_host`、`trace`、`observe`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)
+- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`key_down` / `key_up` (`keys`。run の中だけ)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`end_session` (`process`、`hwnd`、`cancel`、`timeout_ms`)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`or_host`、`trace`、`observe`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)
 - Ctrl / Shift / Alt を押したままクリックする (Ctrl での複数選択など) には、`click` / `double_click` に `modifiers` (例 `["ctrl"]`) を書く。修飾キーは前面の窓に届くので、座標の下の窓に加えて前面の窓も許可された窓であること (違えば 7。先に `focus`)
 - `click` は押してすぐ離す。押した後に描き直す UI では `hold_ms` (例 400) で押して保つ
 - 詳しい書式は `ai-cu schema`。未知のフィールドは拒否される (終了コード 3)
@@ -165,6 +165,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 - 最上位に `"target": {"process": "notepad.exe"}` (窓まで絞るなら `hwnd` も) を書くと、違う窓に届く入力は送らずに 7 (`target_mismatch`)。別のアプリも操作するなら run を分ける
 - 最上位に `"watch_responding": {"process": "notepad.exe"}` (`hwnd` も書ける) を書くと、その窓が応答しなかった区間 (`threshold_ms` を超えたもの。既定 60 ms) を結果の `watch_responding` に返す (`probes` が 0 なら測れていない)。撮影の許可が要り、窓は始めに在ること (無ければ 12)。最後の操作の後の固まりまで測るなら後ろに `wait` を置く
 - 最上位に `"on_error": {"screenshot": {...}}` (`screenshot` と同じ項目) を書くと、操作に入った後の失敗で 1 枚撮り、結果の最上位の `error_shot` に入れる (撮れなければ `ok: false` と理由)。停止 (6)、人が操作中 (10)、ロック (14) では撮らない。一手ずつは `shot` に `on_error: true` (CLI は `--shot-on-error`)
+- `end_session` は、サインアウトの知らせ (終わってよいかの問い合わせと、その結論) を `hwnd` の窓のプロセスに送り、保存して終わるかを確かめる。サインアウトの動きを確かめるよう頼まれたときだけ使う (`close` で残ったアプリや隠れたアプリを終わらせる代わりにしない。終わらせ方は人間に聞く)。同じプロセスの窓は全部閉じうるので、人が使っている窓があれば先に聞く。許可は `end_session`、`close`、撮影の 3 つ。隠れた窓の `hwnd` は `windows --include-hidden` で知る。取り消されたときの動きを見るか、終わらせずに試すなら `cancel: true` (問い合わせた後に「終わらない」と伝える)。結果の `end_session[]` は `agreed` (同意したか)、`told` (`ending` か `cancelled`)、`exited` (終わったか) を読む。`windows[].reply_ms` が 5000 を超えたら OS の目安より遅い
 - 失敗の結果の `mcp:inline` の画像 (`run` の途中までの撮影、`on_error`、一手ずつの `shot.on_error`) はクライアントに届かないことがある (Claude Code は捨てる)。撮り直せない画面は `path` (一手ずつなら `shot.path`) に保存先を書くか、失敗しうる操作の前で run を分ける
 - JSON はファイルに書いて `ai-cu run <file>` で渡すのが確実 (シェルによっては複数行を標準入力に渡しにくい)
 

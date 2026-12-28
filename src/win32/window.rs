@@ -5,7 +5,8 @@ use std::os::windows::ffi::OsStringExt;
 
 use windows_sys::Win32::Foundation::LPARAM;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_TIMEOUT, GetLastError, HANDLE, HWND, POINT, RECT, SetLastError,
+    CloseHandle, ERROR_INVALID_WINDOW_HANDLE, ERROR_TIMEOUT, GetLastError, HANDLE, HWND, POINT,
+    RECT, SetLastError, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -24,23 +25,24 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
-    GetClassNameW, GetClientRect, GetForegroundWindow, GetLayeredWindowAttributes,
+    ENDSESSION_LOGOFF, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
+    GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetLayeredWindowAttributes,
     GetWindowDisplayAffinity, GetWindowLongW, GetWindowPlacement, GetWindowRect,
     GetWindowThreadProcessId, HTCAPTION, InternalGetWindowText, IsHungAppWindow, IsIconic,
     IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, LWA_COLORKEY, PostMessageW, SMTO_ABORTIFHUNG,
-    SMTO_NORMAL, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
-    WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WM_CLOSE, WM_NCHITTEST, WM_NULL,
-    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    SMTO_ERRORONEXIT, SMTO_NORMAL, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW, SendNotifyMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WM_CLOSE,
+    WM_ENDSESSION, WM_NCHITTEST, WM_NULL, WM_QUERYENDSESSION, WPF_RESTORETOMAXIMIZED, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 
 use crate::device::{
     CoverTraits, HiddenWindow, ShowCmd, StackWindow, TopWindow, WindowGeometry, WindowInfo,
     WindowOwner, WindowPlacement, WindowPresence,
 };
+use crate::end_session::SendOutcome;
 use crate::geometry::{Point, Rect};
 
 /// 閉じ忘れを防ぐハンドルの持ち主。
@@ -706,7 +708,7 @@ fn next_top_window(after: Option<usize>) -> WalkStep {
     let after = after.map_or(std::ptr::null_mut(), |v| v as HWND);
     // 最後まで進んだときの NULL は、誤りの値を 0 のまま残す (測定。文書には無い。D-251)。前の API が残した値で切れたと
     // 読まないように消しておく
-    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
     unsafe { SetLastError(0) };
     // SAFETY: クラス名と題名は NULL (省略可能な引数) で、ポインタは渡さない。ハンドルは値を渡すだけで、閉じられた
     // ハンドルなら NULL が返る (測定。D-251)。
@@ -915,6 +917,38 @@ fn window_pid(h: HWND) -> u32 {
     pid
 }
 
+/// `hwnd` を持つプロセスの最上位の窓すべて (見えるか、題名があるかで絞らない)。`EnumWindows` の順。`hwnd` が最上位の窓に
+/// 無いか、ai-cu 自身の窓なら空。読む途中で閉じられたか、持ち主が替わった窓は落とす。読み取りだけ (D-252)。
+/// `EnumWindows` に出ない窓 (IME の候補の窓など。D-251) は入らない
+pub fn process_top_windows(hwnd: usize) -> Vec<WindowInfo> {
+    let all: Vec<(usize, u32)> = top_level_hwnds()
+        .into_iter()
+        .map(|h| (h, window_pid(h as HWND)))
+        .collect();
+    let Some(&(_, pid)) = all.iter().find(|(h, _)| *h == hwnd) else {
+        return Vec::new();
+    };
+    same_process_windows(hwnd, std::process::id(), &all)
+        .into_iter()
+        .map(|h| info(h as HWND))
+        // `info` は pid を最初に読む。題名まで読み終えた後にも見て、間に再利用されたハンドルの題名を渡さない
+        .filter(|w| w.pid == pid && window_pid(w.hwnd as HWND) == pid)
+        .collect()
+}
+
+/// 最上位の窓とその持ち主の pid の一覧 `all` から、`hwnd` と同じ pid の窓を元の順で選ぶ (純関数。D-252)。
+/// `hwnd` が一覧に無いか、持ち主が分からない (pid 0) か、自分のプロセス (`own_pid`) なら空
+fn same_process_windows(hwnd: usize, own_pid: u32, all: &[(usize, u32)]) -> Vec<usize> {
+    match all.iter().find(|(h, _)| *h == hwnd) {
+        Some(&(_, pid)) if pid != 0 && pid != own_pid => all
+            .iter()
+            .filter(|(_, p)| *p == pid)
+            .map(|(h, _)| *h)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// トップレベルのウィンドウ (見えないもの、ツールウィンドウ、cloaked を含む。`IsWindowVisible` で絞らない) の
 /// 持ち主の pid と実行ファイル名。pid ごとに 1 つで、最初に見た順 (D-074)。名前が読めない持ち主 (昇格したプロセス
 /// など) は空の名前で入る。読み取りだけで、入力も撮影もしない。
@@ -976,7 +1010,7 @@ const RESPONDING_TIMEOUT_MS: u32 = 100;
 pub fn responding(hwnd: usize) -> Option<bool> {
     let mut result: usize = 0;
     // SendMessageTimeoutW は失敗時に SetLastError を呼ばないことがあるので、前の API の値を消しておく
-    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
     unsafe { SetLastError(0) };
     // SAFETY: ハンドルの値と、引数を持たないメッセージ (wParam と lParam は 0) を渡すだけ。無効なハンドルなら 0 が
     // 返る。result は呼び出しの間生きている書き込み可能な usize。
@@ -1002,6 +1036,82 @@ fn responding_from(ok: bool, err: u32) -> Option<bool> {
         (true, _) => Some(true),
         (false, ERROR_TIMEOUT) => Some(false),
         (false, _) => None,
+    }
+}
+
+/// サインアウトの知らせの lParam (D-252)。ポインタではなくビットの組なので、待たない送り方でも渡せる
+const SESSION_LPARAM: LPARAM = ENDSESSION_LOGOFF as LPARAM;
+
+/// サインアウトの問い合わせ (`WM_QUERYENDSESSION`) を 1 回送り、返事を `limit_ms` まで待つ (D-252)。`Returned(0)` は
+/// 拒んだ、ほかの値は同意した。呼んでよい窓は `send_session_message` のとおり
+pub fn query_end_session(hwnd: usize, limit_ms: u64) -> SendOutcome {
+    // wParam は予約 (0)
+    send_session_message(hwnd, WM_QUERYENDSESSION, 0, limit_ms)
+}
+
+/// 「終わる」の知らせ (`WM_ENDSESSION`、wParam 1) を 1 回送り、処理が終わるのを `limit_ms` まで待つ (D-252)。
+/// 呼んでよい窓は `send_session_message` のとおり
+pub fn tell_session_ending(hwnd: usize, limit_ms: u64) -> SendOutcome {
+    send_session_message(hwnd, WM_ENDSESSION, 1, limit_ms)
+}
+
+/// `WM_ENDSESSION` (`ending` が偽なら「終わらない」) を待たずに置く (`SendNotifyMessageW`。D-252)。`Returned` は置けた
+/// ことだけを言い、値に意味は無い。
+/// 待つ送り方は、時間切れになると、相手がまだ受け取っていない分を OS が取り下げる (測定。D-252) ので、取り消しには使えない。
+/// 呼んでよい窓は `send_session_message` と同じ
+pub fn notify_end_session(hwnd: usize, ending: bool) -> SendOutcome {
+    // SAFETY: ハンドルの値と、ポインタを含まない整数 (wParam は 0 か 1、lParam はビットの組) を渡すだけ。無効な
+    // ハンドルなら 0 が返り、メモリは参照しない。
+    let ok = unsafe {
+        SendNotifyMessageW(
+            hwnd as HWND,
+            WM_ENDSESSION,
+            WPARAM::from(ending),
+            SESSION_LPARAM,
+        )
+    } != 0;
+    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を読むだけ。
+    let err = unsafe { GetLastError() };
+    send_outcome_from(ok, err, 0)
+}
+
+/// サインアウトの知らせを 1 回送り、窓の手続きが返るのを `limit_ms` まで待つ (D-252)。
+/// - 呼ぶスレッドが持つ窓には使わない (窓の手続きが直に呼ばれ、上限が効かない。`responding` と同じ)
+/// - 呼ぶ側は、`presence_of` で持ち主を確かめた窓だけを渡す (`HWND_BROADCAST` の値は、すべてのアプリに届いてしまう)
+/// - `SMTO_ERRORONEXIT` が無いと、処理の中でプロセスが終わったのが、普通に返ったのと同じに見える (測定。D-252)
+/// - `SMTO_ABORTIFHUNG` を使わない理由は `responding` の doc のとおり
+fn send_session_message(hwnd: usize, msg: u32, wparam: WPARAM, limit_ms: u64) -> SendOutcome {
+    let mut result: usize = 0;
+    // SendMessageTimeoutW は失敗時に SetLastError を呼ばないことがあるので、前の API の値を消しておく
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
+    unsafe { SetLastError(0) };
+    // SAFETY: ハンドルの値と、ポインタを含まない整数 (wparam は 0 か 1、lParam はビットの組) を渡すだけ。無効な
+    // ハンドルなら 0 が返る。result は呼び出しの間生きている書き込み可能な usize。
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd as HWND,
+            msg,
+            wparam,
+            SESSION_LPARAM,
+            SMTO_NORMAL | SMTO_ERRORONEXIT,
+            u32::try_from(limit_ms).unwrap_or(u32::MAX),
+            &mut result,
+        )
+    } != 0;
+    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を読むだけ。
+    let err = unsafe { GetLastError() };
+    send_outcome_from(ok, err, result)
+}
+
+/// `SendMessageTimeoutW` (`SMTO_ERRORONEXIT` つき) か `SendNotifyMessageW` の成否、直後の `GetLastError`、窓の手続きの
+/// 返り値から、送った結果を決める (D-252)。1400 は、送る前に窓が壊れていたとき、送った後で受け取られる前に窓が壊れたか
+/// スレッドが終わったとき、処理の間にプロセスが終わったときに返る (測定)。この 3 つは見分けられない
+fn send_outcome_from(ok: bool, err: u32, result: usize) -> SendOutcome {
+    match (ok, err) {
+        (true, _) => SendOutcome::Returned(result),
+        (false, ERROR_TIMEOUT) => SendOutcome::TimedOut,
+        (false, ERROR_INVALID_WINDOW_HANDLE) => SendOutcome::Gone,
+        (false, err) => SendOutcome::Failed(err),
     }
 }
 
@@ -1071,7 +1181,7 @@ fn read_geometry(h: HWND) -> Result<WindowGeometry, String> {
     }
     // MapWindowPoints の 0 は「失敗」と「ずらしが 0 (画面の左上の窓)」の両方でありうるので、前に最後のエラーを 0 に
     // してから呼び、0 が返ったときだけ GetLastError で見分ける (Microsoft Learn の MapWindowPoints の Return value)。
-    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
     unsafe { SetLastError(0) };
     // SAFETY: RECT は POINT 2 つ (left/top と right/bottom) と同じ配置で、点の数に 2 を渡す (文書の RECT の使い方)。
     // 書き込み先は上の RECT の領域だけ。hWndTo の null は画面座標を意味する。
@@ -1219,7 +1329,7 @@ fn work_offset(normal: &RECT) -> Option<(i32, i32)> {
 /// 応答しない窓へは要求が列に残って後から効くので、呼ぶ側が `geometry` の `hung` を見てから呼ぶ。
 pub fn set_size(hwnd: usize, w: i32, h: i32) -> Result<(), u32> {
     let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
-    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
     unsafe { SetLastError(0) };
     // SAFETY: ハンドルの値と整数を渡すだけ。hWndInsertAfter の null は HWND_TOP と同じ値で、SWP_NOZORDER で無視される。
     // 無効なハンドルなら 0 が返り、メモリは参照しない。
@@ -1255,7 +1365,7 @@ pub fn show_window_async(hwnd: usize, cmd: ShowCmd) -> Result<bool, u32> {
         ShowCmd::MinimizeNoActivate => SW_SHOWMINNOACTIVE,
         ShowCmd::ShowNoActivate => SW_SHOWNOACTIVATE,
     };
-    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
     unsafe { SetLastError(0) };
     // SAFETY: ハンドルの値と SW_ の整数を渡すだけ。要求を窓の列に置いて戻り、無効なハンドルなら 0 が返り、メモリは
     // 参照しない。
@@ -1360,6 +1470,43 @@ mod tests {
         assert_eq!(responding_from(false, 1460), Some(false));
         assert_eq!(responding_from(false, 0), None);
         assert_eq!(responding_from(false, 1400), None);
+    }
+
+    /// 送った結果の読み (D-252)。窓が壊れたかプロセスが終わった (1400) のを、時間切れ (1460) やほかの失敗と分ける。
+    /// 返り値を見るのは成功のときだけ
+    #[test]
+    fn send_outcome_from_tells_gone_from_timeout() {
+        assert_eq!(send_outcome_from(true, 0, 1), SendOutcome::Returned(1));
+        assert_eq!(send_outcome_from(true, 1400, 0), SendOutcome::Returned(0));
+        assert_eq!(send_outcome_from(false, 1460, 1), SendOutcome::TimedOut);
+        assert_eq!(send_outcome_from(false, 1400, 1), SendOutcome::Gone);
+        assert_eq!(send_outcome_from(false, 5, 1), SendOutcome::Failed(5));
+        assert_eq!(send_outcome_from(false, 0, 0), SendOutcome::Failed(0));
+    }
+
+    /// 同じプロセスの窓の選び方 (D-252)。別のプロセスの窓が前後と間に挟まっても、同じ pid の窓だけを元の順で返す
+    #[test]
+    fn same_process_windows_keeps_order_and_excludes_self() {
+        let (own, app) = (7, 20);
+        let all = [
+            (0x50, 30),
+            (0x10, app),
+            (0x40, own),
+            (0x30, app),
+            (0x60, 0),
+            (0x20, app),
+            (0x70, 30),
+        ];
+        for named in [0x10, 0x30, 0x20] {
+            assert_eq!(
+                same_process_windows(named, own, &all),
+                [0x10, 0x30, 0x20],
+                "{named:#x}"
+            );
+        }
+        assert!(same_process_windows(0x99, own, &all).is_empty(), "無い窓");
+        assert!(same_process_windows(0x40, own, &all).is_empty(), "自分");
+        assert!(same_process_windows(0x60, own, &all).is_empty(), "pid 0");
     }
 
     /// たどりの 1 歩の結果 (D-251)。NULL は、誤りの値が 0 のときだけ「最後まで進んだ」とし、前の窓が閉じられた (1400)
