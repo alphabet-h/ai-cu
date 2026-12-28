@@ -3,7 +3,8 @@
 //! 1 つずつ伝えて処理が終わるのを待つ。返事に数秒かかりうるので裏のスレッドで送る。ここは Win32 に触れない部分で、
 //! 送る口 (`SessionPort`) と時計を受け取る。
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use serde::Serialize;
 
@@ -16,8 +17,10 @@ pub enum SendOutcome {
     Returned(usize),
     /// 上限まで待っても返らなかった
     TimedOut,
-    /// 窓が壊れたか、窓のスレッドが終わった (処理の間に終わったときも)
+    /// 送ったが、受け取られる前に窓が壊れたか、処理の間に窓のスレッドが終わった
     Gone,
+    /// 送る前に、窓が壊れたか別のプロセスの窓になっていたので、送っていない
+    NotSent,
     /// ほかの失敗。値は `GetLastError`
     Failed(u32),
 }
@@ -28,8 +31,8 @@ pub trait SessionPort: Send + Sync {
     fn ask(&self, hwnd: usize, limit_ms: u64) -> SendOutcome;
     /// 「終わる」の `WM_ENDSESSION` を送り、処理が終わるのを `limit_ms` まで待つ
     fn tell_ending(&self, hwnd: usize, limit_ms: u64) -> SendOutcome;
-    /// `WM_ENDSESSION` (`ending` が偽なら「終わらない」) を待たずに置く
-    fn notify(&self, hwnd: usize, ending: bool);
+    /// `WM_ENDSESSION` (`ending` が偽なら「終わらない」) を待たずに置く。`Returned` は置けたことだけを言い、値に意味は無い
+    fn notify(&self, hwnd: usize, ending: bool) -> SendOutcome;
 }
 
 /// 問い合わせへの返事
@@ -48,11 +51,12 @@ pub enum Reply {
 #[serde(rename_all = "snake_case")]
 pub enum EndResult {
     Returned,
-    /// 処理の間に窓が壊れた (多くはプロセスが終わった)
+    /// 処理の間に窓のスレッドが終わった (多くはプロセスが終わった) か、受け取られる前に窓が壊れた。
+    /// `Answer::end_ms` が無ければ、送る前に壊れていて、送っていない
     Gone,
     TimedOut,
     Failed,
-    /// 待たずに置いた (「終わらない」はいつもこれ)
+    /// 待たずに置いた (「終わらない」は、置ければいつもこれ)
     Notified,
 }
 
@@ -68,11 +72,23 @@ pub enum Told {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answer {
     pub reply: Option<Reply>,
-    /// 問い合わせてから返るまで
+    /// 問い合わせてから返るまで。送る前に窓が壊れていれば None
     pub reply_ms: Option<u64>,
     pub end: Option<EndResult>,
-    /// 「終わる」を送ってから返るまで
+    /// 「終わる」を送ってから返るまで。送っていないか、待たずに置いたなら None
     pub end_ms: Option<u64>,
+}
+
+impl Answer {
+    /// 伝える段を終えたときに、「終わる」を送ってあるか。返りを待つのをやめた窓 (`end` が None) には、もう送ってある
+    fn was_told_ending(&self) -> bool {
+        match self.end {
+            None => self.reply != Some(Reply::Gone),
+            Some(EndResult::Gone) => self.end_ms.is_some(),
+            Some(EndResult::Failed) => false,
+            Some(EndResult::Returned | EndResult::TimedOut | EndResult::Notified) => true,
+        }
+    }
 }
 
 /// ある時点の進み具合
@@ -80,7 +96,8 @@ pub struct Answer {
 pub struct SessionProgress {
     /// もう結果が変わらない
     pub done: bool,
-    /// None は、まだ伝えていないか、伝える窓が無かった
+    /// None は、まだ伝えていないか、伝える窓が残っていなかった。`Ending` は送り始める前に付け、1 枚にも送れずに
+    /// 済めば外す (送ってから付けると、1 枚目の処理を待つ間は、伝えていないように見える)
     pub told: Option<Told>,
     /// 渡した窓の順
     pub answers: Vec<Answer>,
@@ -108,6 +125,12 @@ impl SessionProgress {
             .all(|a| matches!(a.reply, Some(Reply::Agreed | Reply::Gone)));
         (rest_fine && has(Reply::Agreed)).then_some(true)
     }
+
+    /// この後にプロセスが終わるはずか。「終わる」を伝えたか、窓が全部壊れた (伝える前に、自分で終わりかけている)
+    pub fn exit_expected(&self) -> bool {
+        let gone = |a: &Answer| a.reply == Some(Reply::Gone) || a.end == Some(EndResult::Gone);
+        self.told == Some(Told::Ending) || self.answers.iter().all(gone)
+    }
 }
 
 /// 送り始めた知らせ (`Desktop::begin_end_session`)。捨てるだけでも締まる
@@ -120,11 +143,48 @@ pub trait SessionEnding {
     fn settle(&mut self) -> SessionProgress;
 }
 
+/// 返事を待っている問い合わせの、窓ごとの最後の番号。締めた回のスレッドは相手の返事まで残るので、その後に同じ窓へ
+/// 始まった回 (常駐の MCP) と重なる。前の回の遅れた「終わらない」が、後の回の「終わる」の後に届かないように見る
+#[derive(Debug, Default)]
+struct Asking(Mutex<(u64, BTreeMap<usize, u64>)>);
+
+impl Asking {
+    fn lock(&self) -> MutexGuard<'_, (u64, BTreeMap<usize, u64>)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// これから `hwnd` に問い合わせる。返すのはその番号
+    fn begin(&self, hwnd: usize) -> u64 {
+        let mut s = self.lock();
+        s.0 += 1;
+        let ticket = s.0;
+        s.1.insert(hwnd, ticket);
+        ticket
+    }
+
+    /// 返事を待ち終えた。その間に同じ窓へ後の回が問い合わせていなければ `last` を呼ぶ。錠の中で呼ぶので、`last` が
+    /// 送る知らせは、この後に始まる回の問い合わせより先に届く
+    fn finish(&self, hwnd: usize, ticket: u64, last: impl FnOnce()) {
+        let mut s = self.lock();
+        if s.1.get(&hwnd) == Some(&ticket) {
+            s.1.remove(&hwnd);
+            last();
+        }
+    }
+}
+
+/// このプロセスのすべての回が分け合う
+static ASKING: LazyLock<Arc<Asking>> = LazyLock::new(Arc::default);
+
 #[derive(Debug)]
 struct State {
     progress: SessionProgress,
+    /// 「終わる」を伝える段か。偽なら問い合わせの段
+    telling: bool,
     /// 今の段 (問い合わせか、伝えるか) で、`windows` の頭から何枚目まで手を付けたか。印は送る前に付ける
     sent: usize,
+    /// 最後の問い合わせの番号 (`Asking::begin`)
+    ticket: u64,
 }
 
 /// スレッドと締める側が分け合う状態。返りを待つ間は錠を持たない
@@ -133,16 +193,23 @@ struct Shared {
     windows: Vec<usize>,
     /// 全部が同意しても「終わらない」と伝える
     cancel: bool,
+    asking: Arc<Asking>,
     state: Mutex<State>,
 }
 
 impl Shared {
-    fn new(windows: Vec<usize>, cancel: bool) -> Self {
-        let progress = SessionProgress::new(windows.len());
+    fn new(windows: Vec<usize>, cancel: bool, asking: Arc<Asking>) -> Self {
+        let state = State {
+            progress: SessionProgress::new(windows.len()),
+            telling: false,
+            sent: 0,
+            ticket: 0,
+        };
         Shared {
             windows,
             cancel,
-            state: Mutex::new(State { progress, sent: 0 }),
+            asking,
+            state: Mutex::new(state),
         }
     }
 
@@ -171,16 +238,20 @@ impl Shared {
             return None;
         }
         s.sent = i + 1;
+        if !s.telling {
+            // 錠の中で番号を取る: 締めた後に始まる回より、必ず前の番号になる
+            s.ticket = self.asking.begin(self.windows[i]);
+        }
         Some((at, left))
     }
 
     /// 締めの本体 (`SessionEnding::settle`)。錠の中で伝えるので、`done` を見た側は、伝え終わったと分かる
     fn close(&self, s: &mut State, port: &dyn SessionPort) {
+        let ending = s.telling;
         let p = &mut s.progress;
         if p.done {
             return;
         }
-        let ending = p.told == Some(Told::Ending);
         let rest = if ending {
             s.sent..self.windows.len()
         } else {
@@ -190,11 +261,29 @@ impl Shared {
             if p.answers[i].reply == Some(Reply::Gone) {
                 continue;
             }
-            port.notify(self.windows[i], ending);
-            p.answers[i].end = Some(EndResult::Notified);
-            p.told.get_or_insert(Told::Cancelled);
+            let end = match port.notify(self.windows[i], ending) {
+                SendOutcome::Returned(_) => EndResult::Notified,
+                SendOutcome::Gone | SendOutcome::NotSent => EndResult::Gone,
+                SendOutcome::TimedOut | SendOutcome::Failed(_) => EndResult::Failed,
+            };
+            p.answers[i].end = Some(end);
+            // 置けた窓が 1 枚も無ければ、伝えたことにしない
+            if end == EndResult::Notified {
+                p.told.get_or_insert(Told::Cancelled);
+            }
+        }
+        if ending {
+            finish_telling(p);
         }
         p.done = true;
+    }
+}
+
+/// 伝える段を終える。同意した直後に窓が全部壊れたなどで、1 枚にも送っていなければ、伝えたことにしない (送っていない
+/// のに、アプリが知らせを処理して終わったように見えるため)
+fn finish_telling(p: &mut SessionProgress) {
+    if !p.answers.iter().any(Answer::was_told_ending) {
+        p.told = None;
     }
 }
 
@@ -207,24 +296,30 @@ fn run_session(shared: &Shared, port: &dyn SessionPort, now: &dyn Fn() -> u64, t
         let outcome = port.ask(hwnd, left);
         let took = now().saturating_sub(at);
         let mut s = shared.lock();
+        let ticket = s.ticket;
         if s.progress.done {
             // 印を付けてから送るまでの間に締められると、「終わらない」が問い合わせより先に届き、アプリは終わる
-            // 支度のまま残る。重ねて届いても害は無いので、もう 1 度送る
-            if outcome != SendOutcome::Gone {
-                port.notify(hwnd, false);
-            }
+            // 支度のまま残る。重ねて届いても害は無いので、もう 1 度送る。後の回が同じ窓に問い合わせていれば、その回が
+            // 結論を伝えるので送らない (その「終わる」の後に届くと、取り消したことになる。残る順は D-252 の限界)
+            shared.asking.finish(hwnd, ticket, || {
+                if !matches!(outcome, SendOutcome::Gone | SendOutcome::NotSent) {
+                    // 締めた後なので、置けなくても結果には書かない
+                    let _ = port.notify(hwnd, false);
+                }
+            });
             return;
         }
+        shared.asking.finish(hwnd, ticket, || {});
         let reply = match outcome {
             SendOutcome::Returned(0) => Reply::Refused,
             SendOutcome::Returned(_) => Reply::Agreed,
             SendOutcome::TimedOut => Reply::TimedOut,
-            SendOutcome::Gone => Reply::Gone,
+            SendOutcome::Gone | SendOutcome::NotSent => Reply::Gone,
             SendOutcome::Failed(_) => Reply::Failed,
         };
         let answer = &mut s.progress.answers[i];
         answer.reply = Some(reply);
-        answer.reply_ms = Some(took);
+        answer.reply_ms = (outcome != SendOutcome::NotSent).then_some(took);
         if !matches!(reply, Reply::Agreed | Reply::Gone) {
             shared.close(&mut s, port);
             return;
@@ -247,6 +342,7 @@ fn run_session(shared: &Shared, port: &dyn SessionPort, now: &dyn Fn() -> u64, t
             return;
         }
         s.progress.told = Some(Told::Ending);
+        s.telling = true;
         s.sent = 0;
         targets
     };
@@ -264,18 +360,22 @@ fn run_session(shared: &Shared, port: &dyn SessionPort, now: &dyn Fn() -> u64, t
         let end = match outcome {
             SendOutcome::Returned(_) => EndResult::Returned,
             SendOutcome::TimedOut => EndResult::TimedOut,
-            SendOutcome::Gone => EndResult::Gone,
+            SendOutcome::Gone | SendOutcome::NotSent => EndResult::Gone,
             SendOutcome::Failed(_) => EndResult::Failed,
         };
         let answer = &mut s.progress.answers[i];
         answer.end = Some(end);
-        answer.end_ms = Some(took);
+        answer.end_ms = (outcome != SendOutcome::NotSent).then_some(took);
         if end == EndResult::TimedOut {
             shared.close(&mut s, port);
             return;
         }
     }
-    shared.lock().progress.done = true;
+    let mut s = shared.lock();
+    if !s.progress.done {
+        finish_telling(&mut s.progress);
+        s.progress.done = true;
+    }
 }
 
 /// 裏のスレッドで送っている知らせ
@@ -293,7 +393,7 @@ impl EndSessionRun {
         timeout_ms: u64,
     ) -> std::io::Result<EndSessionRun> {
         let clock = SystemClock::new();
-        let shared = Arc::new(Shared::new(windows, cancel));
+        let shared = Arc::new(Shared::new(windows, cancel, Arc::clone(&ASKING)));
         let (thread_shared, thread_port) = (Arc::clone(&shared), Arc::clone(&port));
         std::thread::Builder::new()
             .name("ai-cu-end-session".into())
@@ -336,7 +436,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use Call::{Ask, End, Notify};
-    use SendOutcome::{Failed, Gone, Returned, TimedOut};
+    use SendOutcome::{Failed, Gone, NotSent, Returned, TimedOut};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Call {
@@ -355,7 +455,7 @@ mod tests {
     }
 
     /// 台本どおりに答え、呼ばれた順と上限を記録し、模擬の時計を進める口。台本に無ければ、問い合わせは 10 ms で同意し、
-    /// 「終わる」は 20 ms で返る
+    /// 「終わる」は 20 ms で返り、待たない知らせは置ける
     struct FakePort {
         shared: Shared,
         script: Vec<(Call, SendOutcome, u64)>,
@@ -365,19 +465,28 @@ mod tests {
         limits: Mutex<Vec<u64>>,
         /// 送る途中の締めが返った時点の、記録と進み具合
         settled: Mutex<Option<(Vec<Call>, SessionProgress)>>,
+        /// 送る途中の締めの直後に、同じ `Asking` で始めから終わりまで回す後の回
+        newer: Option<Box<FakePort>>,
     }
 
     impl FakePort {
         fn new(windows: &[usize], script: &[(Call, SendOutcome, u64)]) -> Self {
             FakePort {
-                shared: Shared::new(windows.to_vec(), false),
+                shared: Shared::new(windows.to_vec(), false, Arc::default()),
                 script: script.to_vec(),
                 settle_at: None,
                 clock: AtomicU64::new(0),
                 calls: Mutex::new(Vec::new()),
                 limits: Mutex::new(Vec::new()),
                 settled: Mutex::new(None),
+                newer: None,
             }
+        }
+
+        fn followed_by(mut self, mut newer: FakePort) -> Self {
+            newer.shared.asking = Arc::clone(&self.shared.asking);
+            self.newer = Some(Box::new(newer));
+            self
         }
 
         fn cancelling(mut self) -> Self {
@@ -412,6 +521,9 @@ mod tests {
                 if self.settle_at == Some((call, when)) {
                     let progress = self.settle();
                     *self.settled.lock().unwrap() = Some((self.calls(), progress));
+                    if let Some(newer) = &self.newer {
+                        newer.run(1000);
+                    }
                 }
             };
             settle_if(When::BeforeSend);
@@ -434,8 +546,11 @@ mod tests {
             self.send(End(hwnd), limit_ms, (Returned(0), 20))
         }
 
-        fn notify(&self, hwnd: usize, ending: bool) {
-            self.calls.lock().unwrap().push(Notify(hwnd, ending));
+        fn notify(&self, hwnd: usize, ending: bool) -> SendOutcome {
+            let call = Notify(hwnd, ending);
+            self.calls.lock().unwrap().push(call);
+            let scripted = self.script.iter().find(|(c, _, _)| *c == call);
+            scripted.map_or(Returned(0), |(_, o, _)| *o)
         }
     }
 
@@ -617,6 +732,117 @@ mod tests {
         );
     }
 
+    /// 送る前に窓が壊れていた問い合わせは、壊れた窓と同じに扱い、返るまでの時間を書かない
+    #[test]
+    fn query_not_sent_is_gone_without_time() {
+        let port = FakePort::new(&[1, 2], &[(Ask(1), NotSent, 0)]);
+        let p = port.run(1000);
+        assert_eq!(port.calls(), [Ask(1), Ask(2), End(2)]);
+        assert_eq!(p.agreed(), Some(true));
+        let not_sent = Answer {
+            reply: Some(Reply::Gone),
+            ..Answer::default()
+        };
+        assert_eq!(p.answers[0], not_sent);
+
+        let port =
+            FakePort::new(&[1], &[(Ask(1), NotSent, 0)]).settling_at(Ask(1), When::BeforeSend);
+        port.run(1000);
+        assert_eq!(port.calls(), [Notify(1, false), Ask(1)], "送り直さない");
+    }
+
+    /// 「終わらない」を 1 枚にも置けなければ、伝えたことにしない
+    #[test]
+    fn cancel_is_told_only_when_placed() {
+        for (outcome, end) in [
+            (NotSent, EndResult::Gone),
+            (Gone, EndResult::Gone),
+            (Failed(5), EndResult::Failed),
+        ] {
+            // 1 枚目は返事をした後に壊れ、2 枚目は問い合わせで壊れる
+            let script = [(Ask(2), Gone, 10), (Notify(1, false), outcome, 0)];
+            let p = FakePort::new(&[1, 2], &script).cancelling().run(1000);
+            assert_eq!((p.done, p.told), (true, None), "{outcome:?}");
+            assert_eq!(
+                p.answers[0],
+                answer(Some((Reply::Agreed, 10)), Some(end), None)
+            );
+
+            let p = FakePort::new(&[1, 3], &script).cancelling().run(1000);
+            assert_eq!(p.told, Some(Told::Cancelled), "{outcome:?}: 3 には置けた");
+            assert_eq!(p.answers[1].end, Some(EndResult::Notified));
+        }
+    }
+
+    /// 「終わる」を 1 枚にも送れなければ、伝えたことにしない。送った後に終わったのとは `end_ms` で見分けられる
+    #[test]
+    fn ending_is_told_only_when_sent() {
+        for (outcome, end) in [
+            (NotSent, (Some(EndResult::Gone), None)),
+            (Failed(5), (Some(EndResult::Failed), Some(10))),
+        ] {
+            let script = [(End(1), outcome, 10), (End(2), outcome, 10)];
+            let p = FakePort::new(&[1, 2], &script).run(1000);
+            assert_eq!((p.done, p.told), (true, None), "{outcome:?}");
+            assert_eq!(p.agreed(), Some(true));
+            for a in &p.answers {
+                assert_eq!((a.end, a.end_ms), end, "{outcome:?}");
+            }
+
+            let p = FakePort::new(&[1, 2, 3], &script).run(1000);
+            assert_eq!(p.told, Some(Told::Ending), "{outcome:?}: 3 には送った");
+        }
+        let p = FakePort::new(&[1], &[(End(1), Gone, 10)]).run(1000);
+        assert_eq!(p.told, Some(Told::Ending), "送った後に終わった");
+        assert_eq!(p.answers[0].end_ms, Some(10));
+    }
+
+    /// 伝える途中の締めで、残りの窓に置けなくても、返りを待っている窓には送ってある
+    #[test]
+    fn settle_while_telling_keeps_told_for_window_in_flight() {
+        let port = FakePort::new(&[1, 2], &[(Notify(2, true), NotSent, 0)])
+            .settling_at(End(1), When::AfterSend);
+        let p = port.run(1000);
+        assert_eq!((p.done, p.told), (true, Some(Told::Ending)));
+        let ends: Vec<_> = p.answers.iter().map(|a| (a.end, a.end_ms)).collect();
+        assert_eq!(ends, [(None, None), (Some(EndResult::Gone), None)]);
+    }
+
+    /// 締めた回の返事が遅れて返っても、その間に同じ窓へ始まった後の回があれば、「終わらない」を送り直さない
+    #[test]
+    fn late_reply_does_not_cancel_newer_run() {
+        for (newer, resent) in [(&[2_usize, 9][..], false), (&[9][..], true)] {
+            let port = FakePort::new(&[1, 2], &[])
+                .settling_at(Ask(2), When::AfterSend)
+                .followed_by(FakePort::new(newer, &[]));
+            port.run(1000);
+            let mut want = vec![Ask(1), Ask(2), Notify(1, false), Notify(2, false)];
+            if resent {
+                want.push(Notify(2, false));
+            }
+            assert_eq!(port.calls(), want, "{newer:?}");
+            let ran = port.newer.as_ref().unwrap();
+            assert_eq!(ran.shared.lock().progress.told, Some(Told::Ending));
+            assert!(port.shared.asking.lock().1.is_empty(), "番号を残さない");
+        }
+    }
+
+    /// 後の回が返事を待っている最中でも、前の回の番号では呼ばない。窓ごとに見る
+    #[test]
+    fn asking_calls_last_only_for_newest_query_of_the_window() {
+        let asking = Asking::default();
+        let (old, other, new) = (asking.begin(1), asking.begin(2), asking.begin(1));
+        let called = |hwnd, ticket| {
+            let mut called = false;
+            asking.finish(hwnd, ticket, || called = true);
+            called
+        };
+        assert!(!called(1, old));
+        assert!(called(2, other));
+        assert!(called(1, new));
+        assert!(!called(1, new), "2 度目");
+    }
+
     /// 締めるときも、壊れたと分かっている窓には置かず、伝えたことにもしない
     #[test]
     fn closing_skips_gone_window() {
@@ -660,6 +886,7 @@ mod tests {
             {
                 let mut s = port.shared.lock();
                 s.progress.told = told;
+                s.telling = told.is_some();
                 s.sent = 1;
             }
             port.settle();
@@ -767,8 +994,9 @@ mod tests {
             panic!("締めた後に「終わる」を伝えない: {hwnd}")
         }
 
-        fn notify(&self, hwnd: usize, ending: bool) {
+        fn notify(&self, hwnd: usize, ending: bool) -> SendOutcome {
             let _ = self.notified.send((hwnd, ending));
+            Returned(0)
         }
     }
 

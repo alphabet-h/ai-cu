@@ -1135,7 +1135,8 @@ pub struct EndSessionInfo {
     pub title: Option<String>,
     /// 同意した窓があり、残りも同意したか壊れたなら真、拒んだ窓があれば偽。ほか (時間切れなど) は分からないので None
     pub agreed: Option<bool>,
-    /// 伝えた結論。伝える窓が残っていないか、1 枚にも問い合わせていなければ None
+    /// 伝えた結論。何も伝えていなければ None (1 枚にも問い合わせていないか、伝える窓が残っていなかったか、どの窓にも
+    /// 送れなかった)
     pub told: Option<Told>,
     /// 知らせを送る相手にした窓ごとの答え。設定のクラスの規則で外した窓は、在ったことも書かない (D-139)
     pub windows: Vec<EndSessionWindow>,
@@ -4572,7 +4573,8 @@ impl Executor<'_> {
     /// `end_session` の待ち (D-252)。`STOP_POLL_MS` ごとに進み具合を項目に書き、待ち終わりか、止まるところで返る。
     /// 待ち終わりは停止の確かめより先に見る (終わったのと同時に動いたマウスで 6 にしない)。
     /// 結論 (`told`) を伝えた後も、停止の要求と人のマウスでは 6 になる (枠の札は、動かすと止まると約束している)。
-    /// 実行の期限だけは、伝えた後なら待つのをやめて成功で返る: 頼まれた知らせは済んでいる (`wait_exit` と同じ)。
+    /// 実行の期限だけは、伝えた後か、もう送るものが無ければ、待つのをやめて成功で返る: 頼まれた知らせは済んでいる
+    /// (`wait_exit` と同じ)。
     /// 期限を見るのは停止の確かめの 1 か所だけにし、伝えたかはその後で読む。2 か所で見るとその間に期限が来たとき、
     /// 先に読むとその後に伝え終えたときに、伝えたのに 6 になる
     fn watch_ending(
@@ -4593,8 +4595,9 @@ impl Executor<'_> {
                 let since_done = elapsed - *done_at.get_or_insert(elapsed);
                 exit != ExitState::Running
                     || elapsed >= timeout_ms
-                    // 終わると伝えていなければ残るのが普通なので、終わってしまわないかを短く見るだけにする
-                    || (progress.told != Some(Told::Ending) && since_done >= CLOSE_SETTLE_MS)
+                    // 終わるはずでなければ (取り消した、送れなかった) 残るのが普通なので、終わってしまわないかを短く
+                    // 見るだけにする
+                    || (!progress.exit_expected() && since_done >= CLOSE_SETTLE_MS)
             } else {
                 elapsed >= timeout_ms + END_SESSION_GRACE_MS
             };
@@ -4602,8 +4605,13 @@ impl Executor<'_> {
                 return Ok(());
             }
             if let Err(e) = self.check_stop(state, ctx) {
-                let told_in_time = e.past_deadline && ending.poll().told.is_some();
-                return if told_in_time { Ok(()) } else { Err(e) };
+                let now = ending.poll();
+                let sent_all = now.done || now.told.is_some();
+                return if e.past_deadline && sent_all {
+                    Ok(())
+                } else {
+                    Err(e)
+                };
             }
             self.clock.sleep_ms(STOP_POLL_MS);
         }
@@ -8839,6 +8847,12 @@ mod tests {
         }
     }
 
+    /// 同意した直後に、「終わる」を送る前に窓が全部壊れた
+    fn vanished_after_agreeing() -> SessionProgress {
+        let gone = (Some(Reply::Agreed), Some(EndResult::Gone));
+        session_progress(true, None, [gone; 2])
+    }
+
     /// 1 枚目に「終わる」を伝えて、処理が終わるのを待っている
     fn telling_ending() -> SessionProgress {
         let agreed = (Some(Reply::Agreed), None);
@@ -9312,8 +9326,9 @@ mod tests {
             ],
         );
         for (plan, told) in [
-            (telling_ending(), Told::Ending),
-            (cancelled, Told::Cancelled),
+            (telling_ending(), Some(Told::Ending)),
+            (cancelled, Some(Told::Cancelled)),
+            (vanished_after_agreeing(), None),
         ] {
             // 停止の確認は、1 回目が操作の頭、2 回目が送り始めた直後 (まだ伝えていない)、3 回目が 50 ミリ秒後
             for (nth, before) in [(2, 0), (3, STOP_POLL_MS)] {
@@ -9323,12 +9338,41 @@ mod tests {
                 stops.push(Box::new(JumpAt(world.clone(), nth, limit + 1)));
                 let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &script(END_A));
                 let info = r.unwrap().end_session.remove(0);
-                assert_eq!((info.told, info.exited), (Some(told), Some(false)));
+                assert_eq!((info.told, info.exited), (told, Some(false)));
                 let w = world.borrow();
                 assert_eq!(since_end_session(&w), before + limit + 1);
                 assert_eq!(w.end_session_settled_at_ms, vec![w.now_ms]);
             }
         }
+    }
+
+    /// D-252: 「終わる」を送る前に窓が全部壊れたら、伝えていなくても、終わるのを `timeout_ms` まで待つ。どの窓にも
+    /// 送れなかっただけなら、終わる理由が無いので 1 秒だけ見る
+    #[test]
+    fn end_session_waits_for_exit_after_windows_vanish() {
+        let gone_while_asking = session_progress(true, None, [(Some(Reply::Gone), None); 2]);
+        for plan in [vanished_after_agreeing(), gone_while_asking] {
+            let run = |exit_after: Option<u64>| {
+                let mut w = end_session_plan_world(vec![(0, plan.clone())]);
+                w.close_exit_after_ms = exit_after;
+                let world = w.shared();
+                let info = run_end_session(&world, END_A)
+                    .unwrap()
+                    .end_session
+                    .remove(0);
+                let since = since_end_session(&world.borrow());
+                assert_eq!((info.told, info.note), (None, None));
+                (info.exited, info.exit_ms, since)
+            };
+            assert_eq!(run(Some(3000)), (Some(true), Some(3000), 3000));
+            assert_eq!(run(None), (Some(false), None, 10_000));
+        }
+
+        let failed = (Some(Reply::Agreed), Some(EndResult::Failed));
+        let plan = session_progress(true, None, [failed; 2]);
+        let world = end_session_plan_world(vec![(0, plan)]).shared();
+        run_end_session(&world, END_A).unwrap();
+        assert_eq!(since_end_session(&world.borrow()), CLOSE_SETTLE_MS);
     }
 
     /// D-252: 「終わらない」を伝えた後 (拒まれた、cancel) は、終わってしまわないかを 1 秒だけ見て成功で返る。終わったら

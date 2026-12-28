@@ -708,7 +708,7 @@ fn next_top_window(after: Option<usize>) -> WalkStep {
     let after = after.map_or(std::ptr::null_mut(), |v| v as HWND);
     // 最後まで進んだときの NULL は、誤りの値を 0 のまま残す (測定。文書には無い。D-251)。前の API が残した値で切れたと
     // 読まないように消しておく
-    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
     unsafe { SetLastError(0) };
     // SAFETY: クラス名と題名は NULL (省略可能な引数) で、ポインタは渡さない。ハンドルは値を渡すだけで、閉じられた
     // ハンドルなら NULL が返る (測定。D-251)。
@@ -1010,7 +1010,7 @@ const RESPONDING_TIMEOUT_MS: u32 = 100;
 pub fn responding(hwnd: usize) -> Option<bool> {
     let mut result: usize = 0;
     // SendMessageTimeoutW は失敗時に SetLastError を呼ばないことがあるので、前の API の値を消しておく
-    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
     unsafe { SetLastError(0) };
     // SAFETY: ハンドルの値と、引数を持たないメッセージ (wParam と lParam は 0) を渡すだけ。無効なハンドルなら 0 が
     // 返る。result は呼び出しの間生きている書き込み可能な usize。
@@ -1055,20 +1055,24 @@ pub fn tell_session_ending(hwnd: usize, limit_ms: u64) -> SendOutcome {
     send_session_message(hwnd, WM_ENDSESSION, 1, limit_ms)
 }
 
-/// `WM_ENDSESSION` (`ending` が偽なら「終わらない」) を待たずに置く (`SendNotifyMessageW`。D-252)。戻り値は置けたか。
+/// `WM_ENDSESSION` (`ending` が偽なら「終わらない」) を待たずに置く (`SendNotifyMessageW`。D-252)。`Returned` は置けた
+/// ことだけを言い、値に意味は無い。
 /// 待つ送り方は、時間切れになると、相手がまだ受け取っていない分を OS が取り下げる (測定。D-252) ので、取り消しには使えない。
 /// 呼んでよい窓は `send_session_message` と同じ
-pub fn notify_end_session(hwnd: usize, ending: bool) -> bool {
+pub fn notify_end_session(hwnd: usize, ending: bool) -> SendOutcome {
     // SAFETY: ハンドルの値と、ポインタを含まない整数 (wParam は 0 か 1、lParam はビットの組) を渡すだけ。無効な
     // ハンドルなら 0 が返り、メモリは参照しない。
-    unsafe {
+    let ok = unsafe {
         SendNotifyMessageW(
             hwnd as HWND,
             WM_ENDSESSION,
             WPARAM::from(ending),
             SESSION_LPARAM,
-        ) != 0
-    }
+        )
+    } != 0;
+    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を読むだけ。
+    let err = unsafe { GetLastError() };
+    send_outcome_from(ok, err, 0)
 }
 
 /// サインアウトの知らせを 1 回送り、窓の手続きが返るのを `limit_ms` まで待つ (D-252)。
@@ -1079,7 +1083,7 @@ pub fn notify_end_session(hwnd: usize, ending: bool) -> bool {
 fn send_session_message(hwnd: usize, msg: u32, wparam: WPARAM, limit_ms: u64) -> SendOutcome {
     let mut result: usize = 0;
     // SendMessageTimeoutW は失敗時に SetLastError を呼ばないことがあるので、前の API の値を消しておく
-    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
     unsafe { SetLastError(0) };
     // SAFETY: ハンドルの値と、ポインタを含まない整数 (wparam は 0 か 1、lParam はビットの組) を渡すだけ。無効な
     // ハンドルなら 0 が返る。result は呼び出しの間生きている書き込み可能な usize。
@@ -1099,8 +1103,9 @@ fn send_session_message(hwnd: usize, msg: u32, wparam: WPARAM, limit_ms: u64) ->
     send_outcome_from(ok, err, result)
 }
 
-/// `SendMessageTimeoutW` (`SMTO_ERRORONEXIT` つき) の成否、直後の `GetLastError`、窓の手続きの返り値から、送った結果を
-/// 決める (D-252)。1400 は、送る前に窓が壊れていたときと、処理の間にプロセスが終わったとき (測定) に返る
+/// `SendMessageTimeoutW` (`SMTO_ERRORONEXIT` つき) か `SendNotifyMessageW` の成否、直後の `GetLastError`、窓の手続きの
+/// 返り値から、送った結果を決める (D-252)。1400 は、送る前に窓が壊れていたとき、送った後で受け取られる前に窓が壊れたか
+/// スレッドが終わったとき、処理の間にプロセスが終わったときに返る (測定)。この 3 つは見分けられない
 fn send_outcome_from(ok: bool, err: u32, result: usize) -> SendOutcome {
     match (ok, err) {
         (true, _) => SendOutcome::Returned(result),
@@ -1176,7 +1181,7 @@ fn read_geometry(h: HWND) -> Result<WindowGeometry, String> {
     }
     // MapWindowPoints の 0 は「失敗」と「ずらしが 0 (画面の左上の窓)」の両方でありうるので、前に最後のエラーを 0 に
     // してから呼び、0 が返ったときだけ GetLastError で見分ける (Microsoft Learn の MapWindowPoints の Return value)。
-    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
     unsafe { SetLastError(0) };
     // SAFETY: RECT は POINT 2 つ (left/top と right/bottom) と同じ配置で、点の数に 2 を渡す (文書の RECT の使い方)。
     // 書き込み先は上の RECT の領域だけ。hWndTo の null は画面座標を意味する。
@@ -1324,7 +1329,7 @@ fn work_offset(normal: &RECT) -> Option<(i32, i32)> {
 /// 応答しない窓へは要求が列に残って後から効くので、呼ぶ側が `geometry` の `hung` を見てから呼ぶ。
 pub fn set_size(hwnd: usize, w: i32, h: i32) -> Result<(), u32> {
     let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
-    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
     unsafe { SetLastError(0) };
     // SAFETY: ハンドルの値と整数を渡すだけ。hWndInsertAfter の null は HWND_TOP と同じ値で、SWP_NOZORDER で無視される。
     // 無効なハンドルなら 0 が返り、メモリは参照しない。
@@ -1360,7 +1365,7 @@ pub fn show_window_async(hwnd: usize, cmd: ShowCmd) -> Result<bool, u32> {
         ShowCmd::MinimizeNoActivate => SW_SHOWMINNOACTIVE,
         ShowCmd::ShowNoActivate => SW_SHOWNOACTIVATE,
     };
-    // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を書き換えるだけ。
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
     unsafe { SetLastError(0) };
     // SAFETY: ハンドルの値と SW_ の整数を渡すだけ。要求を窓の列に置いて戻り、無効なハンドルなら 0 が返り、メモリは
     // 参照しない。

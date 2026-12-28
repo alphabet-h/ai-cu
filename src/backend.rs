@@ -472,8 +472,8 @@ impl Desktop for Win32Desktop {
         timeout_ms: u64,
     ) -> Result<Option<Box<dyn SessionEnding>>, BackendError> {
         end_session_allowed(self.fixture_hwnd, named, &ProcessEnv)?;
-        // 送り先を決めるのは `pid` なので、門を通った `named` の持ち主であることをここで確かめる
-        if win32::window::presence_of(named, pid) == WindowPresence::Destroyed {
+        let presence = win32::window::presence_of(named, pid);
+        if !may_begin_end_session(pid, std::process::id(), presence) {
             return Ok(None);
         }
         let port = Arc::new(Win32SessionPort { pid });
@@ -793,23 +793,29 @@ impl SessionPort for Win32SessionPort {
         )
     }
 
-    fn notify(&self, hwnd: usize, ending: bool) {
-        // 置けなかったときにできることは無いので、結果は捨てる
-        let _ = send_if_owned(
+    fn notify(&self, hwnd: usize, ending: bool) -> SendOutcome {
+        send_if_owned(
             || win32::window::presence_of(hwnd, self.pid),
-            || SendOutcome::Returned(win32::window::notify_end_session(hwnd, ending).into()),
-        );
+            || win32::window::notify_end_session(hwnd, ending),
+        )
     }
 }
 
-/// 送る直前に窓の持ち主を確かめ、壊れたか、ハンドルが別のプロセスの窓に使い回されていれば、送らずに `Gone` とする
-/// (D-252)
+/// サインアウトの知らせを送り始めてよいか (D-252)。`named` は、門を通った名指しの窓を `pid` の窓として読んだもの。
+/// 送り先を決めるのは `pid` なので、その窓の持ち主でなければ始めない。自分のプロセスにも始めない: 自分の窓には
+/// 待たない送り方でも窓の手続きが直に呼ばれ、錠を持ったまま戻らないことがある
+fn may_begin_end_session(pid: u32, own_pid: u32, named: WindowPresence) -> bool {
+    pid != own_pid && named != WindowPresence::Destroyed
+}
+
+/// 送る直前に窓の持ち主を確かめ、壊れたか、ハンドルが別のプロセスの窓に使い回されていれば、送らずに `NotSent` と
+/// する (D-252)
 fn send_if_owned(
     presence: impl FnOnce() -> WindowPresence,
     send: impl FnOnce() -> SendOutcome,
 ) -> SendOutcome {
     match presence() {
-        WindowPresence::Destroyed => SendOutcome::Gone,
+        WindowPresence::Destroyed => SendOutcome::NotSent,
         WindowPresence::Visible | WindowPresence::Hidden => send(),
     }
 }
@@ -1902,10 +1908,30 @@ mod tests {
     fn begin_end_session_is_none_when_window_is_not_owned_by_pid() {
         let desktop = Win32Desktop::for_fixture(scope());
         assert_eq!(scope().hwnd, 0x10);
+        let other = std::process::id() ^ 4;
         assert!(matches!(
-            desktop.begin_end_session(0x10, std::process::id(), &[0x10], false, 10),
+            desktop.begin_end_session(0x10, other, &[0x10], false, 10),
             Ok(None)
         ));
+    }
+
+    /// D-252: 自分のプロセスには、名指しの窓が在っても送り始めない
+    #[test]
+    fn may_begin_end_session_refuses_own_process_and_lost_window() {
+        use WindowPresence::{Destroyed, Hidden, Visible};
+        for (pid, named, want) in [
+            (20, Visible, true),
+            (20, Hidden, true),
+            (20, Destroyed, false),
+            (7, Visible, false),
+            (7, Hidden, false),
+        ] {
+            assert_eq!(
+                may_begin_end_session(pid, 7, named),
+                want,
+                "{pid} {named:?}"
+            );
+        }
     }
 
     /// D-252: 送る直前に、壊れたか別のプロセスの窓になっていれば送らない。隠れた窓には送る
@@ -1923,7 +1949,7 @@ mod tests {
             );
             (sent, outcome)
         };
-        assert_eq!(send(Destroyed), (0, SendOutcome::Gone));
+        assert_eq!(send(Destroyed), (0, SendOutcome::NotSent));
         assert_eq!(send(Visible), (1, SendOutcome::Returned(3)));
         assert_eq!(send(Hidden), (1, SendOutcome::Returned(3)));
     }
