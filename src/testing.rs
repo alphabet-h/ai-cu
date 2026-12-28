@@ -13,6 +13,7 @@ use crate::device::{
     InputSink, ShowCmd, StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner,
     WindowPlacement, WindowPresence,
 };
+use crate::end_session::{Answer, EndResult, Reply, SessionEnding, SessionProgress, Told};
 use crate::geometry::{Point, Rect};
 use crate::response_watch::{ResponseWatch, WatchOutcome};
 use crate::run::ImageWriter;
@@ -121,7 +122,8 @@ pub struct World {
     /// Some(t) なら、模擬の時計が t 以上のときの `post_close` は、対象を `top` に残したまま置けなかった (false) と
     /// 返す (置く前に対象が閉じられたことを模す。D-174)。`close_calls` と `close_at_ms` には積む。既定は None
     pub close_post_fails_from_ms: Option<u64>,
-    /// 最後の `post_close` から何ミリ秒で、窓の持ち主のプロセスが終わるか (D-249)。None は終わらない。既定は `Some(0)`
+    /// 最後の `post_close` と `begin_end_session` の遅いほうから何ミリ秒で、窓の持ち主のプロセスが終わるか (D-249、
+    /// D-252)。None は終わらない。既定は `Some(0)`
     pub close_exit_after_ms: Option<u64>,
     /// 終わったプロセスの終了コード。None は「終わったが読めなかった」。既定は `Some(0)`
     pub close_exit_code: Option<u32>,
@@ -131,6 +133,23 @@ pub struct World {
     pub close_exit_unknown: bool,
     /// `watch_exit` に渡されたハンドルと pid と、そのときまでの `post_close` の回数 (呼ばれた順)
     pub exit_watches: Vec<(usize, u32, usize)>,
+    /// `process_windows` が返す窓 (D-252)。空なら、`top` と `hidden` から、渡された窓と同じ pid の窓を集める
+    /// (渡された窓が無ければ空)。既定は空
+    pub process_windows: Vec<WindowInfo>,
+    /// 送り始めてから何ミリ秒で、どの進み具合になるか (時刻の昇順。最初の時刻までは、まだ何も送っていない進み具合。
+    /// D-252)。既定は空で、0 ミリ秒で全部の窓が同意して「終わる」の処理から返る (`cancel` なら「終わらない」を置く)
+    pub end_session_plan: Vec<(u64, SessionProgress)>,
+    /// `begin_end_session` が `Err(BackendError::Os(..))` を返す (スレッドを立てられない。D-252)
+    pub end_session_fails: bool,
+    /// `begin_end_session` が `Ok(None)` を返す (窓の持ち主が替わった。D-252)
+    pub end_session_unowned: bool,
+    /// `begin_end_session` で送り始めた (名指しの窓, pid, 送る窓, cancel, timeout_ms) (送り始めた順。`Err` と
+    /// `Ok(None)` を返した呼びは積まない。D-252)
+    pub end_session_calls: Vec<(usize, u32, Vec<usize>, bool, u64)>,
+    /// `end_session_calls` の各呼びの、模擬の時計の時刻
+    pub end_session_at_ms: Vec<u64>,
+    /// 送り始めた知らせの `settle` が呼ばれた模擬の時計の時刻 (呼ばれた順。捨てられただけなら積まない。D-252)
+    pub end_session_settled_at_ms: Vec<u64>,
     /// `close_hides` で最後に窓を隠した時刻 (モックの時計。`post_close` が書く)
     pub hidden_at_ms: Option<u64>,
     /// Some(d) なら、隠してから d ミリ秒を過ぎた後の `window_presence` の読みで `hidden` から外す (隠れた後に壊れる)
@@ -498,6 +517,13 @@ impl World {
             close_exit_unopened: false,
             close_exit_unknown: false,
             exit_watches: Vec::new(),
+            process_windows: Vec::new(),
+            end_session_plan: Vec::new(),
+            end_session_fails: false,
+            end_session_unowned: false,
+            end_session_calls: Vec::new(),
+            end_session_at_ms: Vec::new(),
+            end_session_settled_at_ms: Vec::new(),
             hidden: Vec::new(),
             hidden_at_ms: None,
             hidden_then_destroyed_after_ms: None,
@@ -1048,6 +1074,64 @@ impl Desktop for MockDesktop {
         Ok(true)
     }
 
+    fn process_windows(&self, hwnd: usize) -> Result<Vec<WindowInfo>, BackendError> {
+        let w = self.0.borrow();
+        if !w.process_windows.is_empty() {
+            return Ok(w.process_windows.clone());
+        }
+        let all = || w.top.iter().chain(&w.hidden).map(|t| &t.info);
+        let pid = all().find(|i| i.hwnd == hwnd).map(|i| i.pid);
+        Ok(all().filter(|i| Some(i.pid) == pid).cloned().collect())
+    }
+
+    fn begin_end_session(
+        &self,
+        named: usize,
+        pid: u32,
+        windows: &[usize],
+        cancel: bool,
+        timeout_ms: u64,
+    ) -> Result<Option<Box<dyn SessionEnding>>, BackendError> {
+        let mut w = self.0.borrow_mut();
+        if w.end_session_fails {
+            return Err(BackendError::Os("模擬: スレッドを立てられない".into()));
+        }
+        if w.end_session_unowned {
+            return Ok(None);
+        }
+        w.end_session_calls
+            .push((named, pid, windows.to_vec(), cancel, timeout_ms));
+        let now = w.now_ms;
+        w.end_session_at_ms.push(now);
+        let mut plan = w.end_session_plan.clone();
+        if plan.is_empty() {
+            let (told, end, end_ms) = if cancel {
+                (Told::Cancelled, EndResult::Notified, None)
+            } else {
+                (Told::Ending, EndResult::Returned, Some(0))
+            };
+            let answer = Answer {
+                reply: Some(Reply::Agreed),
+                reply_ms: Some(0),
+                end: Some(end),
+                end_ms,
+            };
+            let progress = SessionProgress {
+                done: true,
+                told: Some(told),
+                answers: vec![answer; windows.len()],
+            };
+            plan.push((0, progress));
+        }
+        Ok(Some(Box::new(MockSessionEnding {
+            world: self.0.clone(),
+            started_ms: now,
+            windows: windows.len(),
+            plan,
+            settled: None,
+        })))
+    }
+
     fn window_geometry(&self, hwnd: usize) -> Result<Option<WindowGeometry>, BackendError> {
         let w = self.0.borrow();
         if w.geometry_broken {
@@ -1452,7 +1536,8 @@ impl Desktop for MockDesktop {
     }
 }
 
-/// `watch_exit` が返す口。終わったかは、最後の `post_close` の時刻と模擬の時計から決める (D-249)
+/// `watch_exit` が返す口。終わったかは、最後の `post_close` と `begin_end_session` の遅いほうの時刻と、模擬の時計から
+/// 決める (D-249、D-252)
 struct MockExitWatch(Rc<RefCell<World>>);
 
 impl ExitWatch for MockExitWatch {
@@ -1461,15 +1546,51 @@ impl ExitWatch for MockExitWatch {
         if w.close_exit_unknown {
             return ExitState::Unknown;
         }
+        let started = w.close_at_ms.last().max(w.end_session_at_ms.last());
         let ended = w
             .close_exit_after_ms
-            .zip(w.close_at_ms.last())
+            .zip(started)
             .is_some_and(|(after, at)| w.now_ms >= at + after);
         if ended {
             ExitState::Exited(w.close_exit_code)
         } else {
             ExitState::Running
         }
+    }
+}
+
+/// 送り始めた知らせのモック (D-252)。進み具合は `World::end_session_plan` と模擬の時計から決める
+struct MockSessionEnding {
+    world: Rc<RefCell<World>>,
+    started_ms: u64,
+    windows: usize,
+    plan: Vec<(u64, SessionProgress)>,
+    /// 締めた後は、時計が進んでも変わらない
+    settled: Option<SessionProgress>,
+}
+
+impl SessionEnding for MockSessionEnding {
+    fn poll(&self) -> SessionProgress {
+        if let Some(p) = &self.settled {
+            return p.clone();
+        }
+        let elapsed = self.world.borrow().now_ms - self.started_ms;
+        let due = self.plan.iter().rev().find(|(at, _)| *at <= elapsed);
+        due.map_or_else(|| SessionProgress::new(self.windows), |(_, p)| p.clone())
+    }
+
+    /// 終わっていなければ、「終わる」を伝え始めていないかぎり取り消したことにする。窓ごとの答えは変えない
+    fn settle(&mut self) -> SessionProgress {
+        let mut p = self.poll();
+        if !p.done {
+            p.told.get_or_insert(Told::Cancelled);
+            p.done = true;
+        }
+        let mut w = self.world.borrow_mut();
+        let now = w.now_ms;
+        w.end_session_settled_at_ms.push(now);
+        self.settled = Some(p.clone());
+        p
     }
 }
 

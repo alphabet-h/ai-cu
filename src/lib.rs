@@ -12,6 +12,7 @@ pub mod cli;
 pub mod config;
 pub mod device;
 pub mod elements;
+pub mod end_session;
 pub mod error;
 pub mod estop;
 pub mod focus_helper;
