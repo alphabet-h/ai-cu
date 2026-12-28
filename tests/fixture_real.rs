@@ -3193,7 +3193,7 @@ fn fixture_real_window_reads_do_not_wait_on_stalled_own_window() {
     // 撮影の判定の列挙 (D-077)。リージョンの読み (`GetWindowRgnBox`、D-112) を足したので、ここでも撃つ
     let mut stacked = 0;
     let stacked_d = measure("stack_windows", &mut || {
-        stacked = window::stack_windows().len()
+        stacked = window::stack_windows().expect("重なりの一覧").len()
     });
     // `windows` の各行の配置の読み (D-229)
     let mut placed = None;
@@ -3832,7 +3832,7 @@ fn fixture_real_uia_read_probe_stalled_before_tree_child() {
 fn fixture_real_stack_windows_report_fixture_frame_untitled() {
     let f = Fixture::open("stack");
     let hwnd = f.win.hwnd();
-    let stack = window::stack_windows();
+    let stack = window::stack_windows().expect("重なりの一覧");
     let me = stack
         .iter()
         .find(|w| w.info.hwnd == hwnd)
@@ -3876,7 +3876,7 @@ fn fixture_real_at_point_root_is_listed_in_stack_windows() {
     let center = frame.center();
     let at = window::at_point(center).expect("中央の点の窓");
     assert_eq!(at.hwnd, hwnd, "中央の点の窓はフィクスチャ");
-    let stack = window::stack_windows();
+    let stack = window::stack_windows().expect("重なりの一覧");
     let listed = stack
         .iter()
         .find(|w| w.info.hwnd == at.hwnd)
@@ -4173,7 +4173,7 @@ fn fixture_real_sensitive_window_check_refuses_rect_touching_denied_fixture() {
     let f = Fixture::open("sensitive");
     let hwnd = f.win.hwnd();
     let policy = deny_own_process_policy("sensitive");
-    let stack = window::stack_windows();
+    let stack = window::stack_windows().expect("重なりの一覧");
     let r = stack
         .iter()
         .find(|w| w.info.hwnd == hwnd)
@@ -4231,6 +4231,7 @@ fn fixture_real_ghost_of_hung_denied_fixture_is_refused() {
     let hwnd = f.win.hwnd();
     let policy = deny_own_process_policy("ghost");
     let r = window::stack_windows()
+        .expect("重なりの一覧")
         .iter()
         .find(|w| w.info.hwnd == hwnd)
         .map(|w| w.rect)
@@ -4239,7 +4240,7 @@ fn fixture_real_ghost_of_hung_denied_fixture_is_refused() {
     let start = Instant::now();
     // 待ちの条件に hung を入れない (対照で hung を偽にしたとき、判定の assert で落ちるように)
     let (stack, ghost) = loop {
-        let stack = window::stack_windows();
+        let stack = window::stack_windows().expect("重なりの一覧");
         if let Some(g) = ghost_over(&stack, &r) {
             break (stack, g);
         }
@@ -4344,7 +4345,7 @@ fn fixture_real_ghost_of_hung_denied_fixture_is_refused() {
     let mut gone_ms: Option<u128> = None;
     let mut gap_reads = 0u32;
     loop {
-        let stack = window::stack_windows();
+        let stack = window::stack_windows().expect("重なりの一覧");
         let left = ghost_over(&stack, &r);
         let hung = stack.iter().find(|w| w.info.hwnd == hwnd).map(|w| w.hung);
         let now = after.elapsed().as_millis();
@@ -4422,7 +4423,10 @@ fn fixture_real_hidden_top_windows_include_hidden_fixture() {
     // 見えている窓の列挙 (stack_windows。題名やツールウィンドウで絞らない) と隠れた窓の列挙の、ちょうど一方に入る
     // (判定の元が hidden_state 1 つであることの実機の確かめ。D-099)
     let in_lists = || {
-        let shown = window::stack_windows().iter().any(|s| s.info.hwnd == hwnd);
+        let shown = window::stack_windows()
+            .expect("重なりの一覧")
+            .iter()
+            .any(|s| s.info.hwnd == hwnd);
         let hidden = window::hidden_top_windows()
             .into_iter()
             .find(|h| h.info.hwnd == hwnd);
@@ -6520,7 +6524,7 @@ fn fixture_real_overlay_window_lists() {
         .filter(|w| w.info.class == OVERLAY_CLASS || own.contains(&w.info.hwnd))
         .map(|w| w.info.hwnd)
         .collect();
-    let stack = window::stack_windows();
+    let stack = window::stack_windows().expect("重なりの一覧");
     let in_stack: Vec<(usize, u32, bool)> = stack
         .iter()
         .filter(|w| w.info.class == OVERLAY_CLASS || own.contains(&w.info.hwnd))

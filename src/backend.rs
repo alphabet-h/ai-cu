@@ -331,7 +331,7 @@ impl Desktop for Win32Desktop {
             // プロセス名は画面上の情報に近いので、一覧 (top_windows) と同じ門を通す (開発シェルでは Forbidden)
             CaptureMode::General => {
                 self.listing_allowed("重なりの一覧")?;
-                Ok(win32::window::stack_windows())
+                win32::window::stack_windows().map_err(BackendError::Os)
             }
         }
     }

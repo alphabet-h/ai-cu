@@ -393,12 +393,14 @@ pub trait Desktop {
     fn window_owners(&self) -> Result<Vec<WindowOwner>, BackendError>;
     /// 見えていて cloaked でなく最小化していないトップレベルの窓すべて (題名の無いもの、ツールウィンドウを含む)。
     /// `listed` が偽の窓が先頭、続けて `listed` が真の窓が前面から奥へ (D-251)。題名は読まない (`info.title` は空)。
-    /// 撮影の判定 (D-077) に使う。読み取りだけ。
-    /// OS の窓の一覧 (`EnumWindows`) に出ない窓 (IME の候補の窓など。D-250) は入らない
+    /// OS の窓の一覧 (`EnumWindows`) に出ない窓 (IME の候補の窓など。D-250) も、最上位の窓をたどって見つけ、`listed` を
+    /// 偽にして入れる。たどり切れなければ `Err` (見落としたまま撮らない。D-251)。
+    /// 撮影の判定 (D-077) に使う。読み取りだけ
     fn stack_windows(&self) -> Result<Vec<StackWindow>, BackendError>;
-    /// 窓 1 つを、`stack_windows` の要素と同じ形で直接読む (D-250)。`EnumWindows` に出ないが点の下には当たる窓
-    /// (IME の候補の窓) が撮影の対象を覆ったとき、隠れの 7 の `error.detail` に使う。Z 順は分からず、一覧を見て
-    /// いないので `listed` は偽 (D-251)。見えない、最小化、閉じた窓は `Ok(None)`。読み取りだけ
+    /// 窓 1 つを、`stack_windows` の要素と同じ形で直接読む (D-250)。撮影の対象を覆う窓が `stack_windows` に無いとき
+    /// (たどりでも見つからなかった窓 (D-251 の限界) と、フィクスチャだけを返すフィクスチャ専用の装置)、隠れの 7 の
+    /// `error.detail` に使う。Z 順は分からず、一覧を見ていないので `listed` は偽 (D-251)。見えない、最小化、閉じた窓は
+    /// `Ok(None)`。読み取りだけ
     fn stack_window(&self, hwnd: usize) -> Result<Option<StackWindow>, BackendError>;
     /// 見えないトップレベルの窓 (`IsWindowVisible` が偽か、見えるが cloaked)。前面から奥へ (Z 順)。許可で絞らない
     /// (絞るのは呼ぶ側)。読み取りだけ (D-099)

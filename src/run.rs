@@ -709,9 +709,11 @@ fn target_shown(process: &str, title: Option<&str>, hwnd: Option<u64>) -> String
 /// 例外 (D-142) は偽のときだけ) を、見えている部分が残れば
 /// その外接矩形の `visible` (機密の 7 と同じ定義) を足す。読めなければ省き、7 のまま (D-135)。
 /// `see_through` は窓から読んだ値のまま入れる。`listed` が偽の窓は、`see_through` が偽でも覆いに数えない (D-251)。
-/// 一覧は読めたが覆う窓が無いとき (`EnumWindows` に出ない IME の候補の窓など) だけ、その窓を `stack_window` で
-/// 1 回直接読んで同じ 2 つを足す。Z 順が分からず手前の窓を引けないので、`visible` は枠と撮る矩形の重なりになり、
-/// 広めに出ることがある。一覧が読めない (門で断られた) ときは直接も読まない (D-250)。
+/// 一覧は読めたが覆う窓が無いときだけ、その窓を `stack_window` で 1 回直接読んで同じ 2 つを足す。`EnumWindows` に
+/// 出ない窓 (IME の候補の窓など) も一覧に入る (D-251) ので、直接の読みは、たどりにも出ない窓、たどる間に窓が動いて
+/// 落とした窓 (どちらも D-251 の限界) と、一覧がフィクスチャだけのフィクスチャ専用の装置のために残す。Z 順が分からず
+/// 手前の窓を引けないので、`visible` は枠と撮る矩形の重なりになり、広めに出ることがある。一覧が読めない (門で断られた、
+/// たどり切れない) ときは直接も読まない (D-250)。
 /// 覆う窓が IME の候補の窓とみられる (`is_ime_candidate_window`) なら、hint だけを専用の種類にする (D-250)
 fn occluded_error(
     desktop: &dyn Desktop,
@@ -996,7 +998,8 @@ pub fn check_sensitive_capture(
 
 /// 撮る矩形がいくつもあるときの、機密のウィンドウの判定 (D-077、D-146)。窓の重なり (`stack_windows`) は 1 回だけ読み、
 /// 矩形ごとに当て、最初に当たった矩形で `check_sensitive_capture` と同じ 7 (文、`error.detail`、`rule`) を返す。
-/// 次の手は `on_hit` の文。どの層にも deny のプロセスかクラスが無ければ窓を列挙しない
+/// 次の手は `on_hit` の文。どの層にも deny のプロセスかクラスが無ければ窓を列挙しない。一覧を読めなければ、見落とした
+/// まま撮らないよう、その失敗を返す (最上位の窓をたどり切れないなら 8 `os_error`。D-251)
 pub fn check_sensitive_capture_rects(
     desktop: &dyn Desktop,
     policy: &Policy,
@@ -12216,7 +12219,7 @@ mod tests {
         assert_eq!(world.borrow().stack_window_calls, 0);
     }
 
-    /// 覆う窓が一覧に無ければ、その窓だけを 1 回直接読む (D-250。`EnumWindows` に出ない IME の候補の窓など)。
+    /// 覆う窓が一覧に無ければ、その窓だけを 1 回直接読む (D-250。たどりでも見つからなかった窓。D-251)。
     /// visible は枠と撮る矩形の重なり (はみ出した分は切る)
     #[test]
     fn occluded_detail_reads_unlisted_cover_directly() {
@@ -12914,6 +12917,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(world.borrow().stack_calls, before + 1);
+    }
+
+    /// 窓の一覧を読めない (最上位の窓をたどり切れない) ときは、見落としたまま撮らずに 8。撮影も `pixel` の判定も同じ。
+    /// deny の窓の規則が無ければ一覧を読まないので、同じ世界でも撮れる (D-251)
+    #[test]
+    fn sensitive_capture_refuses_when_window_list_cannot_be_read() {
+        let world = || {
+            let mut w = World::new();
+            w.stack_err = true;
+            w.shared()
+        };
+        let s = script(
+            r#"{"type":"screenshot","path":"a.png","region":{"x":0,"y":0,"w":400,"h":400}}"#,
+        );
+        let refused = world();
+        let (r, images) = exec(&refused, &deny_zed(), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::OsError, "{e}");
+        assert_eq!(e.kind.exit_code(), 8);
+        assert_eq!(refused.borrow().stack_calls, 1);
+        assert_eq!(refused.borrow().capture_calls, 0, "撮らない");
+        assert!(images.written.is_empty(), "書かない");
+
+        let e = check_sensitive_capture_rects(
+            &MockDesktop(world()),
+            &deny_zed(),
+            &[Rect::new(0, 0, 1, 1)],
+            &[],
+            None,
+            Surface::Cli,
+            Hint::PixelSensitive,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::OsError, "{e}");
+
+        let passed = world();
+        let (r, images) = exec(&passed, &policy(ENABLED), &mut StopSet::new(), &s);
+        r.unwrap();
+        assert_eq!(passed.borrow().stack_calls, 0, "一覧を読まない");
+        assert_eq!(images.written.len(), 1);
     }
 
     /// 透けうる窓 (see_through) は覆いにしない。deny の窓より奥の窓は、どれだけ大きく不透明でも覆いにしない (D-077)
