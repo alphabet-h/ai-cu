@@ -34,8 +34,8 @@ use std::time::{Duration, Instant};
 use ai_cu::backend::{FixtureScope, RealIndicator, RealInputLock, RealSink, Win32Desktop};
 use ai_cu::config::{Config, IndicatorConfig, Layer};
 use ai_cu::device::{
-    BackendError, Desktop, HeldInputs, Indicator, InputDesktop, InputEvent, InputLock, InputSink,
-    NoIndicator, NoInputLock, StackWindow, SystemClock, WindowInfo, WindowPresence,
+    BackendError, Desktop, HeldInputs, Image, Indicator, InputDesktop, InputEvent, InputLock,
+    InputSink, NoIndicator, NoInputLock, StackWindow, SystemClock, WindowInfo, WindowPresence,
 };
 use ai_cu::elements::{
     ElementQuery, Elements, ReadError, TREE_DEPTH_DEFAULT, TREE_LIMIT_DEFAULT, TREE_MAX_NODES,
@@ -1335,6 +1335,12 @@ fn fixture_real_type_with_ime_on_measures_composition() {
 /// 撮れることを見る。撮影はフィクスチャ専用の装置なので、本番の装置の直接の読み (`stack_window`) も同じ窓で撃つ
 /// (読むだけ)。IME の無い環境と、候補の窓が重ならない環境では `FIXTURE ime_shot skipped` を出して通す
 /// (D-133 と同じ扱い。候補の窓は確かめていない)。hint の文は CLI の面なので見ない (run のモックのテストが見る)
+///
+/// 機密の判定 (D-251) も同じ候補の窓で撃つ: 本番の装置の `stack_windows` に、一覧に出ない窓が先に並んで入ること、
+/// deny に `explorer.exe` を書いた設定で、`visible` だけを撮る判定が候補の窓で 7 になることを見る。フィクスチャは最前面で
+/// `visible` をまるごと覆うので、同じ `explorer.exe` のデスクトップとタスクバーは当たらない (候補の窓を見つけなければ
+/// 判定は通る)。`region` だけの撮影に候補の窓が写る、という前提も、`visible` の下半分の画素で見る (メモリの中だけで、
+/// 保存しない)。この前提の断言が落ちたら、外して通さず、D-251 の場面と限界を測った結果に直して進め方を決め直す
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_shot_during_ime_composition_reports_visible_and_region_works() {
@@ -1355,8 +1361,12 @@ fn fixture_real_shot_during_ime_composition_reports_visible_and_region_works() {
         top_level: bool,
         /// 本番の装置の `stack_window`
         direct: Result<Option<StackWindow>, BackendError>,
-        /// 本番の装置の `stack_windows` に含まれるか
-        listed: Result<bool, BackendError>,
+        /// 本番の装置の `stack_windows` の全体
+        stack: Result<Vec<StackWindow>, BackendError>,
+        /// deny に `explorer.exe` を書いた設定と本番の装置で、`visible` だけを撮る判定をした結果。`visible` が無ければ None
+        guard: Option<Result<(), AppError>>,
+        /// `visible` の下半分を撮って数えた (塗りの色でない画素の数, 全体の数)。`visible` が無ければ None
+        foreign: Option<Result<(usize, usize), BackendError>>,
         /// `visible` の右を撮り直した範囲と結果。幅が足りなければ None
         beside: Option<(Rect, Result<RunReport, AppError>)>,
     }
@@ -1375,6 +1385,25 @@ fn fixture_real_shot_during_ime_composition_reports_visible_and_region_works() {
     }
     let shot =
         |region: Rect, tag: &str| f.execute(&window_region_shot("fixture ime-shot", region, tag));
+    // `visible` の下半分を `region` だけの撮影と同じ口で撮り、フィクスチャの塗りの色でない画素を数える (画像は保存しない)。
+    // 上の方には、既定の IME の窓が未確定の文字列を出しうる (フィクスチャは変換のメッセージを `DefWindowProcW` に渡す)
+    // ので使わない。変換の前後で差があるかだけでは、候補の窓が写ったと言えない
+    let foreign_in_lower_half = |visible: Rect| {
+        let upper = visible.h / 2;
+        let lower = Rect::new(
+            visible.x,
+            visible.y + upper as i32,
+            visible.w,
+            visible.h - upper,
+        );
+        Win32Desktop::for_fixture(f.scope())
+            .capture(lower)
+            .map(|img| {
+                let (matching, total) = count_fixture_color(&img);
+                (total - matching, total)
+            })
+    };
+    let deny_explorer = deny_process_policy("explorer.exe", "ime-shot");
     shot(f.client, "before").expect("変換の前は撮れる");
 
     f.execute(
@@ -1398,9 +1427,11 @@ fn fixture_real_shot_during_ime_composition_reports_visible_and_region_works() {
         let top_level = window::top_level_hwnds().contains(&hwnd);
         let real = Win32Desktop::new();
         let direct = real.stack_window(hwnd);
-        let listed = real
-            .stack_windows()
-            .map(|s| s.iter().any(|w| w.info.hwnd == hwnd));
+        let stack = real.stack_windows();
+        let guard = visible.map(|v| {
+            run::check_sensitive_capture(&real, &deny_explorer, &v, &[], None, Surface::Cli)
+        });
+        let foreign = visible.map(foreign_in_lower_half);
         // 許可の領域も撮影の範囲もクライアント領域なので、region はその中で作る (窓の枠まで広げると 4 で断られる)
         let beside = visible
             .and_then(|v| {
@@ -1423,7 +1454,9 @@ fn fixture_real_shot_during_ime_composition_reports_visible_and_region_works() {
             frame,
             top_level,
             direct,
-            listed,
+            stack,
+            guard,
+            foreign,
             beside,
         })
     });
@@ -1442,6 +1475,10 @@ fn fixture_real_shot_during_ime_composition_reports_visible_and_region_works() {
     );
     let _ = f.win.set_ime_open(false);
     let after = shot(f.client, "after");
+    let foreign_after = cover
+        .as_ref()
+        .and_then(|c| c.visible)
+        .map(foreign_in_lower_half);
     esc.expect("変換を消すキー");
 
     let Err(e) = &composing else {
@@ -1465,9 +1502,40 @@ fn fixture_real_shot_during_ime_composition_reports_visible_and_region_works() {
         Some((r, Ok(_))) => format!("{r}:ok"),
         Some((r, Err(e))) => format!("{r}:exit={}", e.kind.exit_code()),
     };
+    // 本番の装置の一覧にある、候補の窓の項
+    let in_stack = c
+        .stack
+        .as_ref()
+        .ok()
+        .and_then(|s| s.iter().find(|w| w.info.hwnd == c.info.hwnd));
+    let guard_hwnd = |e: &AppError| {
+        let d = e.detail.as_deref()?;
+        d["window"]["hwnd"].as_u64()
+    };
+    let guard = match &c.guard {
+        None => "none".to_string(),
+        Some(Ok(())) => "ok".to_string(),
+        Some(Err(e)) => format!(
+            "exit={} hwnd_match={}",
+            e.kind.exit_code(),
+            guard_hwnd(e) == Some(c.info.hwnd as u64)
+        ),
+    };
+    let share = |r: &Option<Result<(usize, usize), BackendError>>| match r {
+        None => "none".to_string(),
+        Some(Ok((n, total))) => format!("{n}/{total}"),
+        Some(Err(_)) => "err".to_string(),
+    };
     println!(
-        "FIXTURE ime_shot process={process} class={class} listed={:?} top_level={} visible={:?} see_through={:?} frame={:?} region={beside} composing={still_composing}",
-        c.listed, c.top_level, c.visible, c.see_through, c.frame
+        "FIXTURE ime_shot process={process} class={class} in_stack={} listed={:?} top_level={} visible={:?} see_through={:?} frame={:?} guard={guard} foreign={} foreign_after={} region={beside} composing={still_composing}",
+        in_stack.is_some(),
+        in_stack.map(|w| w.listed),
+        c.top_level,
+        c.visible,
+        c.see_through,
+        c.frame,
+        share(&c.foreign),
+        share(&foreign_after)
     );
 
     let visible = c
@@ -1493,6 +1561,62 @@ fn fixture_real_shot_during_ime_composition_reports_visible_and_region_works() {
         "visible は覆う窓の枠と撮る矩形の重なり: frame={frame} client={}",
         f.client
     );
+
+    // 本番の装置の重なりの一覧 (D-251)
+    let stack = c.stack.as_ref().expect("本番の装置で重なりの一覧を読める");
+    let me = in_stack.expect("候補の窓が、本番の装置の重なりの一覧にある");
+    assert_eq!(
+        me.listed, c.top_level,
+        "listed は EnumWindows に出たかどうかと一致する"
+    );
+    assert_eq!(me.rect, frame, "一覧の矩形が describe の枠と一致する");
+    assert!(
+        stack.iter().is_sorted_by_key(|w| w.listed),
+        "listed が偽の窓が、真の窓より先に並ぶ: {:x?}",
+        stack
+            .iter()
+            .map(|w| (w.info.hwnd, w.listed))
+            .collect::<Vec<_>>()
+    );
+    assert_no_repeated_hwnd(stack);
+    // deny に書けば、候補の窓が見えている矩形を断る (D-251)
+    let e = c
+        .guard
+        .as_ref()
+        .expect("visible があれば判定している")
+        .as_ref()
+        .expect_err("deny に explorer.exe を書けば、候補の窓が見えている矩形は断る");
+    assert_eq!(e.kind, ErrorKind::ForegroundGuard, "機密の 7: {e}");
+    assert_eq!(
+        guard_hwnd(e),
+        Some(c.info.hwnd as u64),
+        "断る窓は候補の窓: {:?}",
+        e.detail
+    );
+    assert_eq!(
+        e.deny.as_ref().map(|d| d.rule),
+        Some("deny.processes"),
+        "当たった設定のキー: {e}"
+    );
+    // 候補の窓が残った回は、ここで隠れの 7 として落とす。下の画素の断言を先に見ると、取り消しの失敗を
+    // 「候補の窓が写る前提」の崩れと読み違える
+    after.expect("変換を消した後は、窓の全体が撮れる");
+    // 前提: region だけの撮影に候補の窓が写る。取り消した後は同じ所がフィクスチャの塗りに戻る
+    let counted = |r: &Option<Result<(usize, usize), BackendError>>, when: &str| match r {
+        Some(Ok(v)) => *v,
+        other => panic!("{when}、visible の下半分を撮れる: {other:?}"),
+    };
+    let (foreign, total) = counted(&c.foreign, "変換中に");
+    let (left, left_total) = counted(&foreign_after, "変換を消した後に");
+    assert!(
+        foreign * 2 >= total,
+        "region だけの撮影に候補の窓が写る前提: 変換中は塗りの色でない画素が半分以上 ({foreign}/{total})"
+    );
+    assert!(
+        left * 20 <= left_total,
+        "region だけの撮影に候補の窓が写る前提: 変換を消した後は塗りの色でない画素が 5% 以下 ({left}/{left_total})"
+    );
+
     if let Some((r, result)) = &c.beside {
         if let Err(e) = result {
             panic!("visible を避けた region {r} は、変換を続けたまま撮れる: {e}");
@@ -1502,7 +1626,6 @@ fn fixture_real_shot_during_ime_composition_reports_visible_and_region_works() {
             "region {r} を撮り直した時点で変換が続いている"
         );
     }
-    after.expect("変換を消した後は、窓の全体が撮れる");
 }
 
 /// focus (D-050): 前面のプロセス (このテスト) が持つ、前面でないフィクスチャ B を `focus` で前面にしてからキーを送る。
@@ -3044,6 +3167,19 @@ fn fixture_real_restore_after_own_minimize() {
     // 最小化の窓は、ここでの drop で窓ごと壊れる (後ろのテストに残らない)
 }
 
+/// 画像のうち、フィクスチャの塗りの色 (`FIXTURE_RGB`) と一致する画素の数と、全体の画素の数
+fn count_fixture_color(img: &Image) -> (usize, usize) {
+    let (r, g, b) = FIXTURE_RGB;
+    let matching = img
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] == r && p[1] == g && p[2] == b)
+        .count();
+    (matching, (img.width * img.height) as usize)
+}
+
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_screenshot_of_fixture_region_only() {
@@ -3071,15 +3207,7 @@ fn fixture_real_screenshot_of_fixture_region_only() {
         .expect("撮影");
     assert_eq!(report.screenshots[0].width, inner.w);
     let img = decode_png(&std::fs::read(&out).unwrap()).unwrap();
-    let (r, g, b) = FIXTURE_RGB;
-    let matching = img
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|p| p[0] == r && p[1] == g && p[2] == b)
-        .count();
-    let total = (img.width * img.height) as usize;
+    let (matching, total) = count_fixture_color(&img);
     assert!(
         matching * 100 >= total * 99,
         "フィクスチャの色の画素が少ない: {matching}/{total}"
@@ -3824,15 +3952,34 @@ fn fixture_real_uia_read_probe_stalled_before_tree_child() {
     );
 }
 
+/// 重なりの一覧に、同じ窓が 2 度入っていないことを確かめる (`EnumWindows` の窓に、たどって見つけた窓を足す。D-251)
+fn assert_no_repeated_hwnd(stack: &[StackWindow]) {
+    let mut seen = std::collections::HashSet::new();
+    let repeated: Vec<usize> = stack
+        .iter()
+        .map(|w| w.info.hwnd)
+        .filter(|&h| !seen.insert(h))
+        .collect();
+    assert!(
+        repeated.is_empty(),
+        "重なりの一覧に同じ窓が 2 度入っている: {repeated:x?}"
+    );
+}
+
 /// 撮影の判定の重なりの一覧 (D-077): フィクスチャ (題名つきのツールウィンドウ) が `stack_windows` に、`describe` と同じ
 /// 枠の矩形で、題名なしで出る。フィクスチャ専用の装置の `stack_windows` は、一覧の門 (OutOfScope) で断らずに
-/// フィクスチャだけを返す。読み取りだけ (入力も撮影もしない)
+/// フィクスチャだけを返す。読み取りだけ (入力も撮影もしない)。
+/// 一覧に出ない窓を足しても (D-251)、フィクスチャは `listed` が真で、同じ窓は 2 度入らず、`listed` が真の窓は
+/// `EnumWindows` の並びのまま。候補の窓などを出していないときは足す窓が無い (`unlisted=0`) ことがあるので、一覧に出ない
+/// 窓が先に並ぶことは、ここでは確かめていない (変換中の撮影のテストが見る)
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_stack_windows_report_fixture_frame_untitled() {
     let f = Fixture::open("stack");
     let hwnd = f.win.hwnd();
     let stack = window::stack_windows().expect("重なりの一覧");
+    // 並びを比べるので、間を空けずに読む
+    let top_level = window::top_level_hwnds();
     let me = stack
         .iter()
         .find(|w| w.info.hwnd == hwnd)
@@ -3847,6 +3994,22 @@ fn fixture_real_stack_windows_report_fixture_frame_untitled() {
         me.info.title
     );
     assert_eq!(me.info.pid, std::process::id());
+    assert!(me.listed, "フィクスチャは EnumWindows の一覧の窓: {me:?}");
+    assert_no_repeated_hwnd(&stack);
+    // 2 回の読みの間に出た窓と閉じた窓を除くため、両方にある窓だけで比べる
+    let listed: Vec<usize> = stack
+        .iter()
+        .filter(|w| w.listed)
+        .map(|w| w.info.hwnd)
+        .collect();
+    let common = |from: &[usize], other: &[usize]| -> Vec<usize> {
+        from.iter().copied().filter(|h| other.contains(h)).collect()
+    };
+    assert_eq!(
+        common(&listed, &top_level),
+        common(&top_level, &listed),
+        "listed が真の窓の並びが EnumWindows の並びと同じ"
+    );
     let fixture_only = Win32Desktop::for_fixture(f.scope())
         .stack_windows()
         .expect("フィクスチャ専用の装置は断らない");
@@ -3854,12 +4017,13 @@ fn fixture_real_stack_windows_report_fixture_frame_untitled() {
     assert_eq!(fixture_only[0].info.hwnd, hwnd);
     assert!(fixture_only[0].info.title.is_empty());
     println!(
-        "FIXTURE stack {} windows, fixture rect={} see_through={} class={} fixture_only={}",
+        "FIXTURE stack {} windows, fixture rect={} see_through={} class={} fixture_only={} unlisted={}",
         stack.len(),
         me.rect,
         me.see_through,
         me.info.class,
-        fixture_only.len()
+        fixture_only.len(),
+        stack.len() - listed.len()
     );
 }
 
@@ -4149,14 +4313,13 @@ fn fixture_real_window_region_drops_partial_cover() {
 
 /// 撮影の判定の実機テスト (D-077、D-115) の設定: テストの実行ファイル名を deny.processes に書く (撮影は有効)
 fn deny_own_process_policy(source: &'static str) -> Policy {
-    let exe = std::env::current_exe().expect("実行ファイルのパス");
-    let exe_name = exe
-        .file_name()
-        .expect("ファイル名")
-        .to_string_lossy()
-        .into_owned();
+    deny_process_policy(&test_exe_name(), source)
+}
+
+/// 実行ファイル名 `process` を deny.processes に書いた設定 (撮影は有効。D-077)
+fn deny_process_policy(process: &str, source: &'static str) -> Policy {
     let cfg = Config::parse(&format!(
-        "version = 1\n[general]\ncapture_enabled = true\n[deny]\nprocesses = ['{exe_name}']\n"
+        "version = 1\n[general]\ncapture_enabled = true\n[deny]\nprocesses = ['{process}']\n"
     ))
     .expect("テストの設定");
     let policy = Policy::new(vec![Layer::from_config(&cfg, source).unwrap()]);
@@ -6469,7 +6632,6 @@ fn fixture_real_overlay_not_in_capture() {
     let c = f.client;
     let strips = [Rect::new(c.x, c.y, c.w, 4), Rect::new(c.x, c.y, 4, c.h)];
     let desktop = Win32Desktop::for_fixture(f.scope());
-    let (r, g, b) = FIXTURE_RGB;
     let mut results = Vec::new();
     for strip in strips {
         assert!(
@@ -6477,14 +6639,7 @@ fn fixture_real_overlay_not_in_capture() {
             "撮る矩形 {strip} が枠の帯に重ならない: {rects:?}"
         );
         let img = desktop.capture(strip).expect("撮影");
-        let matching = img
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|p| p[0] == r && p[1] == g && p[2] == b)
-            .count();
-        let total = (img.width * img.height) as usize;
+        let (matching, total) = count_fixture_color(&img);
         let first = img.rgba.get(..4).map(|p| p.to_vec());
         results.push((strip, matching, total, first));
     }
