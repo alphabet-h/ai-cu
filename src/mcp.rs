@@ -4847,6 +4847,7 @@ mod tests {
             let mut b2 = tree_el("取消", "button", Some(Rect::new(160, 60, 40, 20)));
             b2.automation_id = "1010".into();
             w.elements = vec![(0x20, b1), (0x20, ed), (0x20, b2)];
+            w.foreground = Some(w.top[0].info.clone());
         }
         let world = f.world.clone();
         let mut s = f.server(paths(&floor));
@@ -4867,9 +4868,14 @@ mod tests {
         assert_eq!(v["elements"].as_array().unwrap().len(), 1, "{v}");
         assert_eq!(v["elements"][0]["type"], "edit");
         assert_eq!(v["elements"][0]["focused"], true);
+        let unseen = crate::elements::FIND_FOCUS_UNSEEN_NOTE;
+        assert!(!v["note"].as_str().unwrap().contains(unseen), "{v}");
+        // 前面の窓で空なら、CLI と同じ文が note の頭に出る (D-253)
         let r = find(3, json!({ "focused": true, "type": "button" }));
         assert_eq!(r["result"]["isError"], false, "{r}");
-        assert_eq!(text_json(&r)["elements"], json!([]));
+        let v = text_json(&r);
+        assert_eq!(v["elements"], json!([]));
+        assert!(v["note"].as_str().unwrap().starts_with(unseen), "{v}");
         let calls = world.borrow().ui_element_calls;
         let r = find(4, json!({ "automation_id": "" }));
         assert_eq!(r["result"]["isError"], true, "{r}");

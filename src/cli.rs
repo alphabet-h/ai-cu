@@ -2241,7 +2241,8 @@ fn read_with_reread<T, Y: Copy>(
 /// `ai-cu find`: 要素を名前・種類・automation_id・フォーカスで探す (D-054、D-089)。
 /// 結果が空か、画面外で矩形の無い要素だけなら (focused の問い合わせを除き)、`read_with_reread` で 1 回だけ読み直し、
 /// 2 回目の結果を返す。読み直したか、何が取れたかを `note` の頭の文で伝える (種類の判定は `Elements::find_yield` と
-/// `FindYield::needs_hint`、文は `elements::find_note_head`。D-183、D-185、D-228)
+/// `FindYield::needs_hint`、文は `elements::find_note_head`。D-183、D-185、D-228)。focused の問い合わせは空でも読み直さず、
+/// 対象の窓が前面なら、アプリがフォーカスの場所を出していない場合があることを `note` の頭で伝える (D-253)
 pub(crate) fn find_cmd(
     policy: &Policy,
     target: &WindowTarget,
@@ -2275,9 +2276,13 @@ pub(crate) fn find_cmd(
         "rect と center は物理ピクセル。center はそのまま click X Y に渡せる。type は find --help の一覧の名前。skipped は一覧の後に消えて読めなかった要素の数。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (--focused で 0 件でも成功)。password はパスワードの要素 (UIA の IsPassword)。toggle / selected / expanded はそのパターンを持つ要素だけに出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)"
     );
     // 空の結果と枠のボタンだけの結果は「無い」と読み違えやすいので、頭に手がかりを置く (D-183、D-228)。
-    // 読み直したならそのことも (D-185)。focused には足さない (判定は find_note_head)
+    // 読み直したならそのことも (D-185)。focused の空には、窓が前面のときだけ別の文を置く (D-253)。前面を読むのは
+    // その場合だけで、読めなければ前面でないとみなす (文は助言なので、find を失敗にしない)
     let reread = reread.then(|| found.find_yield());
-    let note = format!("{}{note}", find_note_head(first, reread, query.focused));
+    let in_front = first.focus_unseen(query.focused)
+        && matches!(desktop.foreground_window(), Ok(Some(f)) if f.hwnd == w.info.hwnd);
+    let head = find_note_head(first, reread, query.focused, in_front);
+    let note = format!("{head}{note}");
     Ok(Outcome::ok(json!({
         "ok": true,
         "window": window_json(&w),
@@ -9293,7 +9298,7 @@ mod tests {
     }
 
     /// 空の find の note は、読み直しても空だった文と `FIND_EMPTY_NOTE` を頭に置き、残りは要素のある結果の
-    /// note と同じ (D-183、D-185)。focused の空には置かず、automation_id の空には置く
+    /// note と同じ (D-183、D-185)。focused の空 (前面でない窓) には置かず、automation_id の空には置く
     #[test]
     fn find_cli_empty_result_note_starts_with_hint() {
         use crate::elements::{FIND_EMPTY_NOTE, FIND_REREAD_EMPTY_NOTE};
@@ -9334,7 +9339,7 @@ mod tests {
             "{found}"
         );
         assert!(found.ends_with("(clipped は真のときだけ出る)"), "{found}");
-        // (3) focused の空は正常な結果なので置かない
+        // (3) 前面でない窓の focused の空は正常な結果なので置かない (前面の窓の文は D-253)
         let (n, focused) = find(&["find", "--window", "notepad", "--focused"]);
         assert_eq!(n, 0);
         assert!(!focused.contains(FIND_EMPTY_NOTE), "{focused}");
@@ -9414,6 +9419,98 @@ mod tests {
         assert_eq!(n, 0);
         assert_eq!(world.borrow().ui_element_calls, 1);
         assert_eq!(world.borrow().now_ms, 0, "focused の空は待たない");
+    }
+
+    /// focused の find の試験: `extra` を足して打ち、(要素の数, note, 前面を読んだ回数) を返す。成功でなければ落ちる
+    fn find_focused_run(
+        env: &MapEnv,
+        world: &std::rc::Rc<std::cell::RefCell<World>>,
+        extra: &[&str],
+    ) -> (usize, String, usize) {
+        let before = world.borrow().foreground_calls;
+        let args = [&["find", "--window", "notepad"], extra].concat();
+        let mut devices = MockDevices(world.clone());
+        match go(&args, env, "", &mut devices, (false, false)) {
+            Outcome::Json { code: 0, value, .. } => (
+                value["elements"].as_array().unwrap().len(),
+                value["note"].as_str().unwrap().to_string(),
+                world.borrow().foreground_calls - before,
+            ),
+            other => panic!("{args:?}: {other:?}"),
+        }
+    }
+
+    /// focused の試験の World: メモ帳の窓 0x20 が前面で、フォーカスの無いボタンが 1 つある
+    fn focused_world() -> World {
+        let mut w = reread_world();
+        w.foreground = Some(w.top[0].info.clone());
+        w.elements = vec![(
+            0x20,
+            element("保存", "button", Some(Rect::new(110, 60, 40, 20))),
+        )];
+        w
+    }
+
+    /// 前面の窓で focused の結果が空なら、アプリがフォーカスの場所を出していない場合があることを note の頭に置く。
+    /// 種類で絞っても同じ。残りは普通の結果の note と同じで、読み直さず待たない (D-253)
+    #[test]
+    fn find_cli_focused_empty_in_front_says_app_may_not_expose_focus() {
+        use crate::elements::FIND_FOCUS_UNSEEN_NOTE;
+        let dir = unique_temp_dir("cli-find-focus-unseen");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let (n, plain, _) = find_focused_run(&env, &focused_world().shared(), &["--name", "保存"]);
+        assert_eq!(n, 1);
+        for extra in [&["--focused"][..], &["--focused", "--type", "button"]] {
+            let world = focused_world().shared();
+            let (n, note, _) = find_focused_run(&env, &world, extra);
+            assert_eq!(n, 0, "{extra:?}");
+            assert_eq!(
+                note,
+                format!("{FIND_FOCUS_UNSEEN_NOTE}{plain}"),
+                "{extra:?}"
+            );
+            assert_eq!(world.borrow().ui_element_calls, 1, "{extra:?}");
+            assert_eq!(world.borrow().now_ms, 0, "待たない: {extra:?}");
+        }
+    }
+
+    /// 前面でない窓、前面が無い、前面を読めないときの focused の空は、文の無い成功のまま。フォーカスの要素が
+    /// 取れたときと、focused でない問い合わせでは、文が無く、前面も読まない (D-253)
+    #[test]
+    fn find_cli_focused_note_absent_when_not_in_front_or_found() {
+        use crate::elements::FIND_FOCUS_UNSEEN_NOTE;
+        let dir = unique_temp_dir("cli-find-focus-unseen-absent");
+        let floor = floor_file(&dir, ENABLED);
+        let env = MapEnv::new(&[(ENV_DEV_FORBID, "1"), (ENV_DEV_FLOOR, &floor)]);
+        let front = focused_world().foreground;
+        let mut other = front.clone();
+        other.as_mut().unwrap().hwnd = 0x21;
+        let failed = Some(BackendError::Os("GetForegroundWindow".into()));
+        for (name, foreground, err) in [
+            ("別の窓が前面", other, None),
+            ("前面が無い", None, None),
+            ("前面を読めない", front, failed),
+        ] {
+            let mut w = focused_world();
+            w.foreground = foreground;
+            w.foreground_err = err;
+            let (n, note, reads) = find_focused_run(&env, &w.shared(), &["--focused"]);
+            assert_eq!((n, reads), (0, 1), "{name}");
+            assert!(!note.contains(FIND_FOCUS_UNSEEN_NOTE), "{name}: {note}");
+        }
+        let mut w = focused_world();
+        w.elements[0].1.focused = true;
+        let world = w.shared();
+        for (extra, want) in [
+            (&["--focused"][..], 1),
+            (&["--name", "保存"], 1),
+            (&["--name", "存在しない名前"], 0),
+        ] {
+            let (n, note, reads) = find_focused_run(&env, &world, extra);
+            assert_eq!((n, reads), (want, 0), "{extra:?}");
+            assert!(!note.contains(FIND_FOCUS_UNSEEN_NOTE), "{extra:?}: {note}");
+        }
     }
 
     /// 窓の枠のボタン 3 つ (最小化・最大化・閉じる)。画面外で矩形が無い
