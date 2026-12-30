@@ -1290,6 +1290,62 @@ fn fixture_real_key_down_type_key_up_order() {
     );
 }
 
+/// key_repeat (D-256): 押したままの上矢印の押下を重ねると、直前も押されていた印の立った押下としてフィクスチャに届く。
+/// 受け手が遅いと OS が押下を 1 つのメッセージにまとめるので、続きの押下は件数でなく `count` の合計で数える
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_key_repeat_sets_previous_state_bit() {
+    const VK_UP: u16 = 0x26;
+    const DOWN: FixtureEvent = FixtureEvent::KeyDown { vk: VK_UP };
+    const UP: FixtureEvent = FixtureEvent::KeyUp { vk: VK_UP };
+    let f = Fixture::open("key-auto-repeat");
+    f.activate();
+    f.execute(
+        r#"{"type":"key_down","keys":"up"},{"type":"key_repeat","keys":"up","repeat":5,"interval_ms":60},{"type":"key_up","keys":"up"}"#,
+    )
+    .expect("key_down / key_repeat / key_up の操作列");
+    let ev = f.events_until(|e| e.contains(&UP));
+    let order: Vec<String> = ev
+        .iter()
+        .filter_map(|e| match e {
+            FixtureEvent::KeyDown { vk } => Some(format!("down:{vk:02x}")),
+            FixtureEvent::AutoRepeat { vk, count } => Some(format!("repeat:{vk:02x}x{count}")),
+            FixtureEvent::KeyUp { vk } => Some(format!("up:{vk:02x}")),
+            _ => None,
+        })
+        .collect();
+    // 失敗の回も順が残るように、断言の前に出す
+    println!("FIXTURE key_auto_repeat order={order:?}");
+    let first = ev.iter().position(|e| *e == DOWN);
+    let last = ev.iter().rposition(|e| *e == DOWN);
+    let (Some(first), Some(last)) = (first, last) else {
+        panic!("上矢印の押下が届いていない: {ev:?}");
+    };
+    assert!(
+        !ev[..first]
+            .iter()
+            .any(|e| matches!(e, FixtureEvent::AutoRepeat { .. })),
+        "最初の押下に、直前も押されていた印がある: {ev:?}"
+    );
+    let repeated: u32 = ev
+        .iter()
+        .filter_map(|e| match e {
+            FixtureEvent::AutoRepeat { vk: VK_UP, count } => Some(u32::from(*count)),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(
+        repeated, 5,
+        "直前も押されていた印の立った押下の数が、送った数と違う: {ev:?}"
+    );
+    let ups: Vec<usize> = (0..ev.len()).filter(|&i| ev[i] == UP).collect();
+    assert_eq!(ups.len(), 1, "上矢印の離しがちょうど 1 つでない: {ev:?}");
+    assert!(
+        ups[0] > last,
+        "上矢印の離しが最後の押下より後でない: {ev:?}"
+    );
+}
+
 /// IME のキー (D-131): 名前が vk に写り、`WM_KEYDOWN` としてフィクスチャに届く。フィクスチャは IME を外してあるので、
 /// IME の反応そのものはここでは見ない (手動確認の手順 33)
 #[test]
