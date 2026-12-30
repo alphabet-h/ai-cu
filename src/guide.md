@@ -81,6 +81,20 @@ ai-cu text --window notepad.exe --type document    # 文書の本文を読む
 - 対象のウィンドウが見つからない / 最小化なら 12。別のウィンドウに隠れていても読める (撮影と違う)
 - 窓の名指し (`--window`、`focus` / `close` / `resize` / `minimize` / `wait_for` の対象) は、`windows` に出る窓だけから探す。一致する窓のうち、ツールチップなどのポップアップらしい窓は後に回す。ポップアップの中身 (メニューなどの項目) を読むときと、狙いを確かにするときは `--window-title` (focus / close / resize / minimize / wait-for では `--title`、操作列では `title`。例 PopupHost) で絞り、同じ題名の窓が複数なら `windows` の hwnd を `hwnd` / `window_hwnd` (CLI は `--hwnd` / `--window-hwnd`) で渡す。許可の外と ai-cu を起動した側の窓は、あっても無いときと同じ 12 (`focus` は 11 の `not_found`) で、`wait_for` では無いと数える (待つと 15)。12 が続くなら `windows` に対象が出ているか確かめ、無ければ人間に許可を頼む。実行ファイル名が許可の外なら、窓が無くても 4
 - 起動の直後の窓や scroll・前面化の直後では、`find` が `ok: true` の空の結果を返し、待つか別の部分文字列で引き直すと取れた事例がある (原因は未確認)。起動の直後には、`find` が画面外で矩形の無い要素 (窓の最小化・最大化・閉じるなど) だけを、`tree` が窓とその枠だけを返した事例もある。`find` と `tree` は、こうした結果なら 500 ms 置いて 1 回読み直し、`note` の頭にその結果を書く (`focused` で絞った `find` は読み直さない。前面の窓で空なら、`note` の頭に次の手が出る)。それでも同じなら「無い」と決めず、`wait_for` の `element` で中身の要素の `name` を条件に待つか (種類だけだと窓の枠のボタンで満たされうる)、別の部分文字列や種類で引き直す
+- キーやクリックの一手ごとに要素を読むなら、操作列の間に `find` を並べる (`run` 1 回で済む。下は例)。書けるのは `process` (必須)、`title`、`hwnd`、`element` (`name`、`name_exact`、`type`、`automation_id`、`focused`)、`limit`。結果は最上位の `found[]` に操作の順で入り、`action_index` でどの `find` かが分かる。`elements` は上の `find` と同じ形で、空でも成功。同じ `note` は最初の件にだけ付く (上限に達した件には件ごとに付く)。同じ run で返すのは合計 1000 個までで、切れた件は `truncated` が true。直前の入力の反映は待たないので、反映が遅いアプリでは間に `wait` か `wait_for` を置く
+
+```json
+{
+  "version": 1,
+  "actions": [
+    { "type": "focus", "process": "notepad.exe" },
+    { "type": "key", "keys": "down" },
+    { "type": "find", "process": "notepad.exe", "element": { "focused": true } },
+    { "type": "key", "keys": "down" },
+    { "type": "find", "process": "notepad.exe", "element": { "type": "list_item" }, "limit": 20 }
+  ]
+}
+```
 
 ### 条件がそろうまで待つ (wait_for)
 
@@ -94,7 +108,7 @@ ai-cu wait-for notepad.exe --title "保存の確認" --absent                   
 - `ai-cu wait-for PROCESS [--title TEXT] [--hwnd N] [--name TEXT] [--name-exact TEXT] [--type TYPE] [--text TEXT] [--absent] [--foreground] [--or-host] [--trace NAME] [--observe] [--timeout-ms MS] [--retry-for-ms MS]`: 条件がそろうまで待つ (撮影の許可が要る)
 - 操作列では `{"type": "wait_for", "process": "notepad.exe", "element": {"name": "保存", "type": "button"}}`。条件は一番細かい指定で決まる (`text` > `element` > ウィンドウ)。`absent` は「無くなるまで」
 - `foreground: true` (CLI は `--foreground`) は対象の窓が前面になるまで待つ (`absent` なら前面でなくなるまで。対象が開いたダイアログが前面でも前面と数える)。`element` / `text` と使えない。focus が断られて人に前面にしてもらうときに使い、待つ間は人のマウスで止めない。時間切れ (`unmet` が `foreground`) なら同じ条件で待ち直してよい。`or_host: true` (CLI は `--or-host`) も付けると ai-cu を起動した側の端末が前面でも満たし、`waited[].front` が `target` / `host`。`host` なら対象は前面でないので、数秒空けて focus をやり直す。端末が前面なのに満たされないなら、その端末は起動した側に数えられていない。人がいつ戻るか分からないとき (MCP の呼び出しの制限時間を越えて待つときも) は、この待ちだけをシェルから `ai-cu wait-for <exe> --hwnd <n> --foreground --retry-for-ms 7200000` で裏で回す (時間切れになっても、合計の長さ (例は 2 時間。最大 24 時間) まで ai-cu の中で待ち直す。`<n>` は 15 の `error.detail.window.hwnd`。or_host で待っていたなら `--or-host` も付ける。道具 config の `paths.env_overlay` / `paths.cli_overlay` に値があれば、それぞれ `AI_CU_CONFIG` と `--config` で CLI にも付ける)。0 なら前面 (`--or-host` なら `waited[].front` で target / host を見る)、15 で `error.detail` の `unmet` が `foreground` なら長さを使い切ったので、人に頼んだかを確かめてから打ち直し、`window` なら窓が無いか最小化なので打ち直さず windows で見直す
-- 250 ミリ秒の待ちを挟んで確かめ、`timeout_ms` (既定 10 秒。MCP ではクライアントの制限時間より短く) を超えると終了コード 15。待ちだけの呼び出し (`screenshot` も `on_error` も無い) は、画面の縁に枠が出ていなければ人のマウスで止まらない。満たされると `waited[].element.center` をそのまま `click` に渡せる。`absent` が即時に満たされたら `note` を読む
+- 250 ミリ秒の待ちを挟んで確かめ、`timeout_ms` (既定 10 秒。MCP ではクライアントの制限時間より短く) を超えると終了コード 15。待ちと `find` だけの呼び出し (`screenshot` も `on_error` も無い) は、画面の縁に枠が出ていなければ人のマウスで止まらない。満たされると `waited[].element.center` をそのまま `click` に渡せる。`absent` が即時に満たされたら `note` を読む
 - 名前が別の要素の名前の一部になっているなら、`element.name_exact` (CLI は `--name-exact`) で完全一致にする。要素の条件が「ある」で満たされると `waited[].matches` に合う要素の数が出る (10 まで。超えたら `matches_truncated`。数が確かでない回は出ない)。複数なら `element` は最初の要素。`tree` の行と `trace` の名前で末尾が「…」のものは切られているので、`name_exact` には `find` の `name` を使う (それも切られていれば `name`)
 - `text` は値 (入力欄の値、文書の本文) を持つ要素だけを見る。名前に状態を出すアプリでは `text` を使わず、待つ字を `element.name` (CLI は `--name`) に入れる。値を持たない要素だけなら 15 の `unmet` は `text` で、message に数が出る
 - `trace` (語の配列) を付けると、名前がどれかの語を含む要素の名前の移り変わりを `waited[].trace` (15 なら `error.detail.trace`) に時刻つきで返す。終わりの条件は完了の印にする。変わる時刻を測るだけなら `observe: true` (CLI は `--observe`) で条件なしに `timeout_ms` まで記録し、成功で返す
@@ -146,7 +160,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 }
 ```
 
-- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`key_down` / `key_up` (`keys`。run の中だけ)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`end_session` (`process`、`hwnd`、`cancel`、`timeout_ms`)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`or_host`、`trace`、`observe`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)
+- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`key_down` / `key_up` (`keys`。run の中だけ)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`end_session` (`process`、`hwnd`、`cancel`、`timeout_ms`)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`or_host`、`trace`、`observe`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)、`find` (節 `find`)
 - Ctrl / Shift / Alt を押したままクリックする (Ctrl での複数選択など) には、`click` / `double_click` に `modifiers` (例 `["ctrl"]`) を書く。修飾キーは前面の窓に届くので、座標の下の窓に加えて前面の窓も許可された窓であること (違えば 7。先に `focus`)
 - `click` は押してすぐ離す。押した後に描き直す UI では `hold_ms` (例 400) で押して保つ
 - 詳しい書式は `ai-cu schema`。未知のフィールドは拒否される (終了コード 3)
@@ -249,9 +263,9 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 | 9 | forbidden_dev_env | ai-cu の開発用の環境で実行している。使う側では出ない。人間に伝える |
 | 10 | user_active | 何もしていない (撮影、色の読み取り、前面化、窓の操作、クリップボードのどれも)。人がマウスやキーボードを使っている最中 (自分の `run` の直後も)。数秒待って 1 回だけ再試行し、だめなら人間に確かめる。`reason` が `keys_held` なら、押されたままのキーやボタンを人間に確かめる |
 | 11 | focus_failed | 入力は送っていない。`focus` の対象を前面にできなかった (理由は `reason`。節 `focus`)。繰り返さず、人間に対象を前面に出してもらう |
-| 12 | window_not_found | 対象のウィンドウ (`--window`、`screenshot` の `window`、`find`、`tree`、`text`) が見つからない / 最小化 / 画面の外 / 窓の外の region。撮影も読み取りもしていない (`--shot` と操作列の `screenshot` では `executed` を見る)。`windows` で実行ファイル名と題名を確かめる。起動直後なら `wait_for` で待つ。最小化なら `restore` で戻す。`close` の 12 は、何も閉じていない (もう閉じている場合を含む) |
+| 12 | window_not_found | 対象のウィンドウ (`--window`、`screenshot` の `window`、`find`、`tree`、`text`) が見つからない / 最小化 / 画面の外 / 窓の外の region。撮影も読み取りもしていない (`--shot` と操作列では `executed` を見る)。`windows` で実行ファイル名と題名を確かめる。起動直後なら `wait_for` で待つ。最小化なら `restore` で戻す。`close` の 12 は、何も閉じていない (もう閉じている場合を含む) |
 | 13 | element_not_found | 何もしていない。`text` の条件で文字列を持つ要素が無い。`find` で要素の名前と種類を確かめる (name は部分一致) |
-| 14 | desktop_unavailable | 画面のロック (`reason` が `locked`)、スクリーンセーバー、UAC などの別の画面。待っても再試行しても直らない。人間に解除を頼み、解除されたと聞いてから状態を見直して続ける。撮影を付けない `close`、`resize`、`clipboard`、`wait_for` だけの操作列はロック中も使える |
+| 14 | desktop_unavailable | 画面のロック (`reason` が `locked`)、スクリーンセーバー、UAC などの別の画面。待っても再試行しても直らない。人間に解除を頼み、解除されたと聞いてから状態を見直して続ける。撮影を付けない `close`、`resize`、`clipboard`、`wait_for`、`find` だけの操作列はロック中も使える |
 | 15 | wait_timeout | `wait_for` (`wait_stable`、`wait_change`) の条件が時間内に満たされなかった。何も送っていない (それより前の操作は済んでいる。`executed` を見る)。同じ条件で繰り返し待たない。`windows`、`find`、`text`、`shot` で今の状態を見て、条件が実際の表示と合っているかと、画面が進まない原因を確かめてから次を決める。画面の待ちなら `hint` に従う |
 | 16 | input_busy | 何も送っていない。別の ai-cu が画面を変える操作の最中か、人が TUI を開いていて、30 秒待っても終わらなかった。数十秒待ってから 1 回だけやり直す。続けて断られるなら、人間に別の AI の動きを確かめてもらう |
 

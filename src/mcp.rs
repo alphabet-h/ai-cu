@@ -994,7 +994,7 @@ pub fn tools() -> Vec<Value> {
             "find",
             "要素を探す",
             &format!(
-                "対象のウィンドウの要素 (UI Automation) を名前 (name は部分一致、name_exact は完全一致)・種類・automation_id (完全一致)・フォーカスで探し、矩形と中心点 (center。そのまま click に渡せる) を返す。画像から座標を測る代わりに使う。絞らないと多いので name、type、automation_id のどれかで絞る (limit 既定 {FIND_LIMIT_DEFAULT}、超えると truncated)。撮影の許可が要る。読むだけ。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (0 件でも成功)。要素には focused と password (パスワードの要素。UIA の IsPassword) と、持つものだけ toggle / selected / expanded が出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)。親の矩形の外に描かれるが見えている要素 (引き出し、持ち主の窓の下に付け替えられたダイアログ) にも付きうる。矩形を出さない入れ物の下では付かない。offscreen はアプリが出す値"
+                "対象のウィンドウの要素 (UI Automation) を名前 (name は部分一致、name_exact は完全一致)・種類・automation_id (完全一致)・フォーカスで探し、矩形と中心点 (center。そのまま click に渡せる) を返す。画像から座標を測る代わりに使う。キーやクリックの一手ごとに読むなら run の操作 find。絞らないと多いので name、type、automation_id のどれかで絞る (limit 既定 {FIND_LIMIT_DEFAULT}、超えると truncated)。撮影の許可が要る。読むだけ。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (0 件でも成功)。要素には focused と password (パスワードの要素。UIA の IsPassword) と、持つものだけ toggle / selected / expanded が出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)。親の矩形の外に描かれるが見えている要素 (引き出し、持ち主の窓の下に付け替えられたダイアログ) にも付きうる。矩形を出さない入れ物の下では付かない。offscreen はアプリが出す値"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "name": schema_find_name(), "name_exact": schema_name_exact(), "type": schema_element_type(), "automation_id": schema_automation_id(), "focused": schema_find_focused(), "limit": schema_find_limit() }, "required": ["window"] }),
             read_only(),
@@ -1140,7 +1140,7 @@ pub fn tools() -> Vec<Value> {
             "run",
             "操作列を実行する",
             &format!(
-                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、end_session、clipboard、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。exited はプロセスも終わったか、exit_code はその終了コード。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。type、key、key_down があれば typed_into (打ち始めにフォーカスがあった要素。窓そのものなら note が付く。意図した欄と違えば text で確かめる)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio)。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。watch_responding を書けば窓が応答しなかった区間が watch_responding に入る。{LEAD_NOTE}"
+                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、end_session、clipboard、find、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。exited はプロセスも終わったか、exit_code はその終了コード。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。type、key、key_down があれば typed_into (打ち始めにフォーカスがあった要素。窓そのものなら note が付く。意図した欄と違えば text で確かめる)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio。find があれば found (その時点の要素の一覧))。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。watch_responding を書けば窓が応答しなかった区間が watch_responding に入る。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "actions": { "type": "array", "minItems": 1, "items": schema_action() }, "on_error": schema_on_error(), "target": schema_target(), "watch_responding": schema_watch_responding(), "dry_run": schema_dry_run(), "inline": schema_inline() }, "required": ["actions"] }),
             input_tool(false),
@@ -11253,6 +11253,24 @@ mod tests {
         }] });
         let s = Script::from_json(&example.to_string()).unwrap();
         assert_eq!(crate::script::shape_issue(&s.actions[0]), None);
+    }
+
+    /// 道具 run の説明は操作の並びに find、結果に found を挙げ、道具 find の説明は run の find を案内する。
+    /// どちらも 2048 字の上限に収まる (D-254)
+    #[test]
+    fn mcp_run_and_find_descriptions_mention_find_action() {
+        let list = tools();
+        for (name, words) in [
+            ("run", ["、find、", "find があれば found"]),
+            ("find", ["一手ごとに", "run の操作 find"]),
+        ] {
+            let t = list.iter().find(|t| t["name"] == name).unwrap();
+            let d = t["description"].as_str().unwrap();
+            for word in words {
+                assert!(d.contains(word), "{name}: {word}: {d}");
+            }
+            assert!(d.chars().count() <= 2048, "{name}: {}", d.chars().count());
+        }
     }
 
     /// 道具 run の find (D-254) は、道具 find と同じ要素を `found[]` に返し、何も送らない

@@ -1877,8 +1877,8 @@ mod tests {
         assert!(!mcp.contains("--"), "{mcp}");
         assert!(mcp.contains("executed が無ければ"), "{mcp}");
         assert!(mcp.contains("再試行しても直らない"), "{mcp}");
-        // ロック中でも使える操作に wait_for だけの操作列を含める (D-068)
-        assert!(mcp.contains("wait_for"), "{mcp}");
+        // ロック中でも使える操作に wait_for だけの操作列 (D-068) と find だけの操作列 (D-254) を含める
+        assert!(mcp.contains("wait_for か find だけの操作列"), "{mcp}");
     }
 
     /// 15 の既定の文 (D-068): CLI と MCP で同じ文で、コマンド名を含まない。何も送っていないこと、同じ条件で

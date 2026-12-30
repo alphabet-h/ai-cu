@@ -5787,6 +5787,51 @@ fn fixture_real_password_right_click_refused() {
     println!("FIXTURE password right_click refused=1 left_click=ok");
 }
 
+/// 操作列の `find` (D-254): 子つきのフィクスチャの窓で `find` を 2 つ並べると、絞らない方は根・ボタン・エディットの
+/// 3 要素、種類 `button` で絞った方はボタンだけを返し、矩形がボタンの窓の矩形と一致する。`found` は操作の順で
+/// `action_index` が 0 と 1。読むだけ (入力も撮影も前面化もしない)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_run_find_lists_children_twice() {
+    let f = Fixture::open_with_controls("run-find");
+    let button_rect = f.win.child_rect(FIXTURE_BUTTON_ID).expect("ボタンの矩形");
+    let exe = std::env::current_exe().unwrap();
+    let exe_name = exe.file_name().unwrap().to_string_lossy().into_owned();
+    // 題名は部分一致 (フィクスチャの題名は "ai-cu fixture run-find <pid>")
+    let process = serde_json::to_string(&exe_name).unwrap();
+    let title = serde_json::to_string("ai-cu fixture run-find").unwrap();
+    let actions = format!(
+        r#"{{"type":"find","process":{process},"title":{title}}},{{"type":"find","process":{process},"title":{title},"element":{{"type":"button"}}}}"#
+    );
+    let r = f.execute(&actions).expect("find を 2 つ");
+    assert_eq!(r.executed, 2);
+    assert_eq!(r.found.len(), 2, "{:?}", r.found);
+    for (i, found) in r.found.iter().enumerate() {
+        assert_eq!(found.action_index, i, "{found:?}");
+        assert_eq!(found.window.hwnd, f.win.hwnd(), "{found:?}");
+        assert!(!found.truncated, "{found:?}");
+        assert_eq!(found.skipped, 0, "{found:?}");
+        assert_eq!(found.note, None, "{found:?}");
+    }
+    let (all, buttons) = (&r.found[0].elements, &r.found[1].elements);
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert_eq!(buttons.len(), 1, "{buttons:?}");
+    assert_eq!(buttons[0]["type"], "button", "{buttons:?}");
+    assert_eq!(buttons[0]["name"], FIXTURE_BUTTON_TEXT, "{buttons:?}");
+    assert_eq!(
+        buttons[0]["rect"],
+        serde_json::to_value(button_rect).unwrap(),
+        "UIA の矩形がボタンの窓の矩形 {button_rect} と一致しない: {buttons:?}"
+    );
+    assert!(f.win.events().is_empty(), "{:?}", f.win.events());
+    println!(
+        "FIXTURE run find all={} buttons={} elapsed_ms={}",
+        all.len(),
+        buttons.len(),
+        r.elapsed_ms
+    );
+}
+
 /// `wait_for` の文字列の条件が満たされる側 (D-068、D-088): 子つきのフィクスチャの窓に `"text":"二行目"` を付けると、
 /// 1 回目の確認でエディットが満たし、`waited[0].element` の種類がエディットの種類、矩形がエディットの窓の矩形になる。
 /// 読むだけ (入力も撮影もしない)
