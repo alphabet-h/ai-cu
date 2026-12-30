@@ -25,9 +25,10 @@ use crate::cli::{
     CLICK_MODIFIERS_NOTE, CLOSE_EXIT_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS,
     DRAG_KEYS_NOTE, END_SESSION_HWND_NOTE, END_SESSION_NOTE, END_SESSION_PROCESS_NOTE,
     FIND_ACTION_NOTE, KEY_HOLD_BLOCKED_NOTE, KEY_HOLD_NOTE, KEY_SYMBOL_NOTE, Outcome,
-    PIXEL_MAX_POINTS, SettleOpt, ShotSpec, TYPE_IME_NOTE, TYPED_INTO_NOTE, click_modifier_names,
-    config_cmd, end_session_budget_note, find_cmd, find_fields_note_mcp, pixel, run_script, shot,
-    step_with_shot, text_cmd, tree_cmd, window_allowed, windows_cmd, with_policy,
+    PIXEL_MAX_POINTS, SCROLL_UNTIL_NOTE, SettleOpt, ShotSpec, TYPE_IME_NOTE, TYPED_INTO_NOTE,
+    click_modifier_names, config_cmd, end_session_budget_note, find_cmd, find_fields_note_mcp,
+    pixel, run_script, scroll_until_budget_note, shot, step_with_shot, text_cmd, tree_cmd,
+    window_allowed, windows_cmd, with_policy,
 };
 use crate::config::{ConfigPaths, DefaultLocator, EnvLookup};
 use crate::device::{BackendError, FrameState, HeldInputs, Image, InputDesktop, WindowInfo};
@@ -56,7 +57,7 @@ use crate::script::{
     DEFAULT_WATCH_THRESHOLD_MS, ElementFilter, InputTarget, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS,
     MAX_KEY_REPEAT, MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MAX_TRACE_NAME_CHARS,
     MAX_TRACE_NAMES, MAX_WATCH_THRESHOLD_MS, MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, Pos,
-    Region, ResizeArea, SCRIPT_VERSION, Script, WatchResponding, WindowTarget,
+    Region, ResizeArea, SCRIPT_VERSION, Script, ScrollUntil, WatchResponding, WindowTarget,
 };
 
 pub const SERVER_NAME: &str = "ai-cu";
@@ -533,7 +534,7 @@ fn schema_window_title() -> Value {
     json!({ "type": "string", "description": "対象の題名に含む文字列 (大文字小文字を無視)" })
 }
 
-/// 窓の名指しの hwnd (focus / close / resize / wait_for の道具と run の操作、撮る対象の window。D-180)
+/// 窓の名指しの hwnd (focus / close / resize / wait_for の道具と run の操作、scroll の until、撮る対象の window。D-180、D-255)
 fn schema_hwnd() -> Value {
     json!({ "type": "integer", "minimum": 1, "description": "windows が返した hwnd (10 進の整数)。process (と title) にも合う窓だけを対象にする。同じ題名の窓が複数あるときに狙いを選ぶ" })
 }
@@ -651,7 +652,7 @@ fn schema_find_filter() -> Value {
     })
 }
 
-/// `wait_for` の要素の絞り込み (D-068)。name・name_exact・type のどれかが要る (D-195)
+/// `wait_for` (D-068) と `scroll` の `until` (D-255) の要素の絞り込み。name・name_exact・type のどれかが要る (D-195)
 fn schema_element_filter() -> Value {
     json!({
         "type": "object",
@@ -662,6 +663,23 @@ fn schema_element_filter() -> Value {
             "name_exact": { "type": "string", "minLength": 1, "description": "要素の名前の完全一致 (大文字小文字を区別。find の結果の name をそのまま書く。切られた名前 (name_truncated) には使えない)" },
             "type": schema_element_type()
         }
+    })
+}
+
+/// `scroll` の `until` (D-255)。道具 `scroll` と `run` の scroll が使う。`element` は `wait_for` と同じ
+fn schema_scroll_until() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": SCROLL_UNTIL_NOTE,
+        "properties": {
+            "process": schema_window(),
+            "title": schema_window_title(),
+            "hwnd": schema_hwnd(),
+            "element": schema_element_filter(),
+            "timeout_ms": { "type": "integer", "minimum": 0, "maximum": MAX_SINGLE_WAIT_MS, "description": format!("見えるまでの時間の上限 (ミリ秒。既定 {DEFAULT_WAIT_FOR_TIMEOUT_MS}。{})。クライアントの制限時間より短くする。0 なら最初の 1 回だけ確かめて、回さない", scroll_until_budget_note()) }
+        },
+        "required": ["process", "element"]
     })
 }
 
@@ -828,7 +846,7 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "properties": { "type": t("double_click"), "x": schema_int("X"), "y": schema_int("Y"), "button": schema_button(), "modifiers": schema_modifiers() }, "required": ["type", "x", "y"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("drag"), "from": point, "to": point, "button": schema_button(), "steps": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "補間の回数 (既定 20)" }, "duration_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "description": "全体の時間 (既定 300)" }, "keys_before_release": schema_drag_keys() }, "required": ["type", "from", "to"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("move"), "x": schema_int("X"), "y": schema_int("Y") }, "required": ["type", "x", "y"] },
-            { "type": "object", "additionalProperties": false, "properties": { "type": t("scroll"), "clicks": schema_scroll_clicks(), "x": schema_int("省略可 (y と組)"), "y": schema_int("省略可 (x と組)"), "horizontal": { "type": "boolean" } }, "required": ["type", "clicks"] },
+            { "type": "object", "additionalProperties": false, "properties": { "type": t("scroll"), "clicks": schema_scroll_clicks(), "x": schema_int("省略可 (y と組)"), "y": schema_int("省略可 (x と組)"), "horizontal": { "type": "boolean" }, "until": schema_scroll_until() }, "required": ["type", "clicks"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("type"), "text": { "type": "string", "description": format!("改行は Enter、タブは Tab。{TYPE_IME_NOTE}") }, "interval_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "文字の間の待ち (既定 20)" } }, "required": ["type", "text"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("key"), "keys": { "type": "string", "description": format!("例 ctrl+s、alt+tab、enter、f5、kanji (半角/全角) (反応は IME とアプリに依る)。{KEY_SYMBOL_NOTE}。未知のキーの失敗の issues の message に使える名前が出る") }, "repeat": schema_key_repeat(), "interval_ms": schema_key_interval() }, "required": ["type", "keys"] },
             { "type": "object", "additionalProperties": false, "description": format!("キーを押したままにする (押下 1 つ、後の待ちなし)。許可は key と同じ。同時に {} キーまで。押したままの間は{KEY_HOLD_BLOCKED_NOTE} を書けず (閉じ忘れ・重ねとともに invalid_script)、キーは押した窓のプロセスにだけ送る (違えば foreground_guard の target_changed)。止まったら後始末で離し、released_keys に出る (続けるなら残りの先頭に key_down を足す)", crate::script::MAX_HELD_KEYS), "properties": { "type": t("key_down"), "keys": { "type": "string", "description": KEY_HOLD_NOTE } }, "required": ["type", "keys"] },
@@ -1068,9 +1086,9 @@ pub fn tools() -> Vec<Value> {
             "scroll",
             "スクロール",
             &format!(
-                "ホイールを回す (1 で 1 ノッチ。正で上 / 右。0 以外で絶対値 100 以下)。1 ノッチずつ 20 ミリ秒空けて送る (100 で約 2 秒)。x と y を組で書くと先にそこへ移動する。{STEP_NOTE}。{LEAD_NOTE}"
+                "ホイールを回す (1 で 1 ノッチ。正で上 / 右。0 以外で絶対値 100 以下)。1 ノッチずつ 20 ミリ秒空けて送る (100 で約 2 秒)。x と y を組で書くと先にそこへ移動する。until を書くと、要素が見えるまで 1 ノッチずつ回して止める (clicks は上限。結果の scrolled に回した数と見えた要素。撮影の許可も要る)。{STEP_NOTE}。{LEAD_NOTE}"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": input_step_props(json!({ "clicks": schema_scroll_clicks(), "x": schema_int("省略可 (y と組)"), "y": schema_int("省略可 (x と組)"), "horizontal": { "type": "boolean", "description": "横に回す (既定 false)" } })), "required": ["clicks"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": input_step_props(json!({ "clicks": schema_scroll_clicks(), "x": schema_int("省略可 (y と組)"), "y": schema_int("省略可 (x と組)"), "horizontal": { "type": "boolean", "description": "横に回す (既定 false)" }, "until": schema_scroll_until() })), "required": ["clicks"] }),
             input_tool(false),
         ),
         tool(
@@ -1140,7 +1158,7 @@ pub fn tools() -> Vec<Value> {
             "run",
             "操作列を実行する",
             &format!(
-                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、end_session、clipboard、find、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。exited はプロセスも終わったか、exit_code はその終了コード。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。type、key、key_down があれば typed_into (打ち始めにフォーカスがあった要素。窓そのものなら note が付く。意図した欄と違えば text で確かめる)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio。find があれば found (その時点の要素の一覧))。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。watch_responding を書けば窓が応答しなかった区間が watch_responding に入る。{LEAD_NOTE}"
+                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_up、wait、screenshot、focus、close、resize、minimize、restore、end_session、clipboard、find、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。exited はプロセスも終わったか、exit_code はその終了コード。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。type、key、key_down があれば typed_into (打ち始めにフォーカスがあった要素。窓そのものなら note が付く。意図した欄と違えば text で確かめる)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio。find があれば found (その時点の要素の一覧)。until つきの scroll があれば scrolled (回した数と見えた要素))。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。watch_responding を書けば窓が応答しなかった区間が watch_responding に入る。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "actions": { "type": "array", "minItems": 1, "items": schema_action() }, "on_error": schema_on_error(), "target": schema_target(), "watch_responding": schema_watch_responding(), "dry_run": schema_dry_run(), "inline": schema_inline() }, "required": ["actions"] }),
             input_tool(false),
@@ -1318,6 +1336,8 @@ struct ScrollArgs {
     y: Option<i32>,
     #[serde(default)]
     horizontal: bool,
+    /// 要素が見えるまで回す (D-255)。形の誤りは操作列と同じ検査 (3) が断る
+    until: Option<ScrollUntil>,
     /// 入力の届く先 (D-226)
     target: Option<InputTarget>,
     shot: Option<ShotArgs>,
@@ -2742,7 +2762,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         y: a.y,
                         clicks: a.clicks,
                         horizontal: a.horizontal,
-                        until: None,
+                        until: a.until,
                     },
                     a.target,
                     a.shot,
@@ -11254,6 +11274,115 @@ mod tests {
         }] });
         let s = Script::from_json(&example.to_string()).unwrap();
         assert_eq!(crate::script::shape_issue(&s.actions[0]), None);
+    }
+
+    /// scroll の until (D-255) の書式は道具 scroll と run の操作で同じ。必須は process と element で、欄を全部書いた例が
+    /// `ScrollUntil` として読める。足した説明に CLI の書き方は出さず (D-056)、道具の説明は 2048 字の上限に収まる
+    #[test]
+    fn mcp_scroll_until_in_schemas_and_descriptions() {
+        let list = tools();
+        let tool = |name: &str| list.iter().find(|t| t["name"] == name).unwrap();
+        let until = &tool("scroll")["inputSchema"]["properties"]["until"];
+        assert_eq!(until, &schema_scroll_until());
+        let run_scroll = tool("run")["inputSchema"]["properties"]["actions"]["items"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["type"]["const"] == "scroll")
+            .unwrap();
+        assert_eq!(&run_scroll["properties"]["until"], until);
+        assert_eq!(run_scroll["required"], json!(["type", "clicks"]));
+        assert_eq!(until["additionalProperties"], false);
+        assert_eq!(until["required"], json!(["process", "element"]));
+        let props = until["properties"].as_object().unwrap();
+        let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["element", "hwnd", "process", "timeout_ms", "title"]);
+        assert_eq!(props["element"], schema_element_filter());
+        assert_eq!(props["timeout_ms"]["minimum"], 0);
+        assert_eq!(props["timeout_ms"]["maximum"], MAX_SINGLE_WAIT_MS);
+        assert_eq!(until["description"], SCROLL_UNTIL_NOTE);
+        let text = until.to_string();
+        for word in ["--", "ai-cu "] {
+            assert!(!text.contains(word), "{word}: {text}");
+        }
+        let full = json!({
+            "process": "notepad.exe", "title": "a", "hwnd": 1, "timeout_ms": 500,
+            "element": { "name": "a", "name_exact": "a", "type": "button" }
+        });
+        let u: ScrollUntil = serde_json::from_value(full.clone()).unwrap();
+        assert_eq!(serde_json::to_value(u).unwrap(), full);
+        for (name, words) in [
+            ("scroll", ["until を書くと", "結果の scrolled"]),
+            ("run", ["until つきの scroll", "scrolled ("]),
+        ] {
+            let d = tool(name)["description"].as_str().unwrap();
+            for word in words {
+                assert!(d.contains(word), "{name}: {word}: {d}");
+            }
+            assert!(d.chars().count() <= 2048, "{name}: {}", d.chars().count());
+        }
+    }
+
+    /// 道具 scroll の until (D-255) は、要素が見えたら残りを回さずに止まり、`scrolled[]` を返す。要素の欄が無い until は
+    /// 操作列と同じ形の誤り (3)、until の未知の欄は usage (2) で、どちらも何も送らない
+    #[test]
+    fn mcp_scroll_until_stops_when_visible_and_returns_scrolled() {
+        let dir = unique_temp_dir("mcp-scroll-until");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let row = |y: i32, clipped: bool| {
+            let mut e = tree_el("保存", "button", Some(Rect::new(110, y, 40, 20)));
+            e.clipped = clipped;
+            vec![(0x20, e)]
+        };
+        {
+            let mut w = f.world.borrow_mut();
+            let mut info = crate::testing::window("notepad.exe", "TargetClass");
+            info.hwnd = 0x20;
+            w.top = vec![crate::device::TopWindow {
+                info,
+                rect: Some(Rect::new(0, 0, 800, 600)),
+                minimized: false,
+            }];
+            w.elements = row(700, true);
+        }
+        let world = f.world.clone();
+        // 2 ノッチ目で見える
+        for (n, y, clipped) in [(0, 600, true), (1, 500, false)] {
+            let elements = row(y, clipped);
+            let shared = world.clone();
+            let hook = move || shared.borrow_mut().elements = elements.clone();
+            world
+                .borrow_mut()
+                .hooks_after_sends
+                .push((n, crate::testing::SendHook(std::rc::Rc::new(hook))));
+        }
+        let mut s = f.server(paths(&floor));
+        for (id, until, code) in [
+            (1, json!({ "process": "notepad.exe", "element": {} }), 3),
+            (
+                2,
+                json!({ "process": "notepad.exe", "element": { "name": "保存" }, "limit": 1 }),
+                2,
+            ),
+        ] {
+            let args = json!({ "x": 10, "y": 20, "clicks": -30, "until": until });
+            let r = reply(&mut s, &call(id, "scroll", args));
+            assert_eq!(exit_code(&r), code, "{r}");
+        }
+        assert!(world.borrow().sent.is_empty());
+        let args = json!({ "x": 10, "y": 20, "clicks": -30, "until": { "process": "notepad.exe", "element": { "name": "保存" } } });
+        let r = reply(&mut s, &call(3, "scroll", args));
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["executed"], 1, "{v}");
+        let scrolled = v["scrolled"].as_array().unwrap();
+        assert_eq!(scrolled.len(), 1, "{v}");
+        assert_eq!(scrolled[0]["clicks"], -2, "{v}");
+        assert_eq!(scrolled[0]["window"]["hwnd"], 0x20, "{v}");
+        assert_eq!(scrolled[0]["element"]["center"]["y"], 510, "{v}");
+        assert_eq!(world.borrow().sent.len(), 2);
     }
 
     /// 道具 run の説明は操作の並びに find、結果に found を挙げ、道具 find の説明は run の find を案内する。
