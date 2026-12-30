@@ -10,8 +10,8 @@ use crate::device::{
     TopWindow, WindowInfo, WindowPresence,
 };
 use crate::elements::{
-    ElementQuery, Elements, FocusedElement, UiElement, WAIT_MATCHES_CAP, element_json, first_text,
-    normalize_newlines, parse_control_type, short_name, textless_note,
+    ElementQuery, Elements, FocusedElement, TYPED_INTO_WINDOW_NOTE, UiElement, WAIT_MATCHES_CAP,
+    element_json, first_text, normalize_newlines, parse_control_type, short_name, textless_note,
 };
 use crate::end_session::{EndResult, Reply, SessionEnding, SessionProgress, Told};
 use crate::error::{AppError, ErrorKind, reason};
@@ -1238,6 +1238,10 @@ pub struct TypedInto {
     pub action_index: usize,
     /// 読めなければ None。「読もうとしたが分からなかった」と分かるよう、キーは省かず `null` を出す
     pub element: Option<FocusedElement>,
+    /// 要素が前面の窓そのものだったときの文 (`TYPED_INTO_WINDOW_NOTE`。D-253)。1 回の実行で最初に当たった件だけに
+    /// 付け、ほかの件ではキーごと出さない
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2310,8 +2314,13 @@ impl Ctx<'_> {
 enum FocusCheck {
     /// 頼まなかった (結果に件を作らない)
     NotAsked,
-    /// 読んだ。None は分からなかった (件の `element` を `null` にする)
-    Read(Option<FocusedElement>),
+    /// 読んだ
+    Read {
+        /// None は分からなかった (件の `element` を `null` にする)
+        element: Option<FocusedElement>,
+        /// 要素が、判定した前面の窓そのものか (D-253)。分からなければ偽
+        is_window: bool,
+    },
 }
 
 /// パスワード欄で断るときの次の手と補足、時間切れで断るときの文の差し込み (`check_password`)
@@ -3272,10 +3281,13 @@ impl Executor<'_> {
                         ctx.partial = true;
                         ctx.batches_sent += 1;
                         // 名前が「打った先」なので、渡せなかった束の件は作らない (D-246)
-                        if let FocusCheck::Read(element) = focus {
+                        if let FocusCheck::Read { element, is_window } = focus {
+                            // 同じ文を繰り返さないよう、窓そのものだった最初の件にだけ付ける (D-253)
+                            let first = ctx.typed_into.iter().all(|t| t.note.is_none());
                             ctx.typed_into.push(TypedInto {
                                 action_index: i,
                                 element,
+                                note: (is_window && first).then_some(TYPED_INTO_WINDOW_NOTE),
                             });
                         }
                         state.apply(sending);
@@ -3649,8 +3661,8 @@ impl Executor<'_> {
 
     /// パスワード欄への入力の判定 (D-090)。最初のガードが通った後に呼ぶ。読んで通すときは、読む間に止まりうるので
     /// 停止の確認とガードを取り直し、前面の窓が変わっていれば読み直さずに 7 で断る (新しい前面は許可された窓でも
-    /// ありうるので、古い判定で送らない)。`describe` なら、同じ 1 回の読みで要素の種類・名前・automation_id も取って
-    /// 返す (D-246)。そのときは `general.password_input` を許す設定でも読む (読みの結果では断らない)
+    /// ありうるので、古い判定で送らない)。`describe` なら、同じ 1 回の読みで要素の種類・名前・automation_id も取って、
+    /// 要素が前面の窓 `fg` そのものか (D-253) と一緒に返す (D-246)。そのときは `general.password_input` を許す設定でも読む (読みの結果では断らない)
     fn recheck_after_password_read(
         &mut self,
         fg: &WindowInfo,
@@ -3693,7 +3705,10 @@ impl Executor<'_> {
             .with_detail(serde_json::json!({ "window": window_detail(&now) })));
         }
         Ok(if describe {
-            FocusCheck::Read(element)
+            let is_window = element
+                .as_ref()
+                .is_some_and(|e: &FocusedElement| e.is_window(fg.hwnd));
+            FocusCheck::Read { element, is_window }
         } else {
             FocusCheck::NotAsked
         })
@@ -17218,6 +17233,90 @@ mod tests {
                 world.borrow().focused_describe
             );
         }
+    }
+
+    /// フォーカスの要素の窓のハンドルが `hwnd` の world (D-253)
+    fn typed_world_with_window(hwnd: Option<usize>) -> Rc<RefCell<World>> {
+        let world = typed_world();
+        let el = world.borrow_mut().focused_element.take().unwrap();
+        world.borrow_mut().focused_element = Some(el.with_window(hwnd));
+        world
+    }
+
+    /// 前面の窓のハンドル
+    fn front_hwnd(world: &Rc<RefCell<World>>) -> usize {
+        world.borrow().foreground.as_ref().unwrap().hwnd
+    }
+
+    /// 要素が前面の窓そのものなら、最初の件にだけ `note` が付く。後の件はキーごと無い (D-253)
+    #[test]
+    fn typed_into_notes_window_itself_once() {
+        let front = front_hwnd(&typed_world());
+        let world = typed_world_with_window(Some(front));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"type","text":"ab"},{"type":"key","keys":"enter"}"#),
+        );
+        assert_eq!(
+            typed_json(&r.unwrap()),
+            serde_json::json!([
+                {"action_index": 0, "element": search_box(), "note": TYPED_INTO_WINDOW_NOTE},
+                {"action_index": 1, "element": search_box()},
+            ])
+        );
+    }
+
+    /// 別の窓 (子の窓など) の要素、ハンドルの無い要素、読めなかった件には `note` のキーが無い (D-253)
+    #[test]
+    fn typed_into_has_no_note_for_child_or_unknown() {
+        let child = front_hwnd(&typed_world()) + 1;
+        let unread = typed_world();
+        unread.borrow_mut().focused_element = None;
+        for (name, world, element) in [
+            (
+                "別のハンドル",
+                typed_world_with_window(Some(child)),
+                search_box(),
+            ),
+            ("ハンドル無し", typed_world_with_window(None), search_box()),
+            ("読めない", unread, serde_json::Value::Null),
+        ] {
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(r#"{"type":"type","text":"ab"}"#),
+            );
+            assert_eq!(
+                typed_json(&r.unwrap()),
+                serde_json::json!([{"action_index": 0, "element": element}]),
+                "{name}"
+            );
+        }
+    }
+
+    /// 打った後の操作が断られても、失敗の進み具合の件に `note` が出る (D-253)
+    #[test]
+    fn typed_into_window_note_in_failure_progress() {
+        let front = front_hwnd(&typed_world());
+        let world = typed_world_with_window(Some(front));
+        world.borrow_mut().password_after_calls = Some((1, Ok(Some(true))));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"type","text":"ab"},{"type":"key","keys":"enter"}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::PolicyDenied, "{e}");
+        assert_eq!(
+            typed_in_progress(&e),
+            Some(&serde_json::json!([
+                {"action_index": 0, "element": search_box(), "note": TYPED_INTO_WINDOW_NOTE}
+            ]))
+        );
     }
 
     // --- 右クリックとドロップの点のパスワード欄 (D-149) ---

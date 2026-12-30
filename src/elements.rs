@@ -290,6 +290,10 @@ pub const FIND_EMPTY_NOTE: &str = "一致する要素が今の木に無かった
 /// 読み違えないための手がかり。CLI と MCP で同じ文なので、コマンドの書き方を含まない
 pub const FIND_FOCUS_UNSEEN_NOTE: &str = "窓は前面だが、条件に合うフォーカスの要素を読めなかった。フォーカスが無いとは限らない。名前や種類などでも絞っているなら、focused だけで引き直す。それでも空なら、アプリがフォーカスの場所を UI Automation に出していないことがある (最小化して戻し、前面にし直すと出るようになったアプリの事例がある)。";
 
+/// `typed_into` の要素が前面の窓そのものだったとき、その件の `note` に入れる文 (D-253)。「ボタンや欄のフォーカスは
+/// 返らない」と読み違えないための手がかり。CLI と MCP で同じ文なので、コマンドの書き方を含まない
+pub const TYPED_INTO_WINDOW_NOTE: &str = "フォーカスの要素が窓そのものだった。中の欄やボタンにフォーカスが無いのか、アプリがその場所を UI Automation に出していないのかは、ここからは分からない。打った先は text か撮影で確かめる (最小化して戻し、前面にし直すと場所が出るようになったアプリの事例がある)。同じ結果の後の件には付けない";
+
 /// `find` の結果が位置の無い要素だけのとき (focused の問い合わせと、上限で切れた結果を除く)、`note` の頭に置く文
 /// (D-228)。枠のボタンだけの結果を「中身が無い」と読み違えないための手がかり
 pub const FIND_UNPLACED_NOTE: &str = "返した要素はどれも画面外で矩形が無く (窓の最小化・最大化・閉じるのボタンなど)、押せる位置が無い。求める要素が今の木に無いだけのことがあり、無いとは限らない。起動の直後にこうなり、後で引き直すと取れた事例がある (原因は未確認)。現れるのを待つなら wait_for (中身の要素の name を条件に。type だけだと窓の枠のボタンで満たされうる)、何があるかは tree で見る。一覧の画面外の項目なら scroll で送って引き直す。";
@@ -805,16 +809,40 @@ pub struct FocusedElement {
     control_type: String,
     name: String,
     automation_id: String,
+    /// 要素が窓を持つなら、そのハンドル (UIA の NativeWindowHandle)。窓そのものかの判定だけに使い、出力に出さない
+    /// (D-253)
+    #[serde(skip)]
+    window: Option<usize>,
+}
+
+/// 窓のハンドルが同じか。HWND の意味のある部分は下位 32 ビットなので、そこだけ比べる (符号拡張とゼロ拡張の違いで
+/// 同じ窓を見落とさない。D-176、D-253)
+pub fn same_hwnd(a: usize, b: usize) -> bool {
+    a as u32 == b as u32
 }
 
 impl FocusedElement {
-    /// 名前と automation_id を `short_name` で切って作る (切る所はここだけ)
+    /// 名前と automation_id を `short_name` で切って作る (切る所はここだけ)。窓のハンドルは無し (`with_window` で足す)
     pub fn new(control_type: String, name: &str, automation_id: &str) -> FocusedElement {
         FocusedElement {
             control_type,
             name: short_name(name),
             automation_id: short_name(automation_id),
+            window: None,
         }
+    }
+
+    /// 要素の窓のハンドルを足す (D-253)。0 は「窓を持たない」(UIA の既定の値) なので None にする
+    pub fn with_window(self, hwnd: Option<usize>) -> FocusedElement {
+        FocusedElement {
+            window: hwnd.filter(|h| *h != 0),
+            ..self
+        }
+    }
+
+    /// 要素が窓 `hwnd` そのものか (D-253)。ハンドルが無ければ (読めなかったときも) 偽
+    pub fn is_window(&self, hwnd: usize) -> bool {
+        self.window.is_some_and(|w| same_hwnd(w, hwnd))
     }
 }
 
@@ -950,6 +978,7 @@ mod tests {
             FIND_REREAD_HIT_UNPLACED_NOTE,
             FIND_REREAD_UNPLACED_NOTE,
             FIND_FOCUS_UNSEEN_NOTE,
+            TYPED_INTO_WINDOW_NOTE,
         ] {
             for not in ["--", "ai-cu "] {
                 assert!(!note.contains(not), "{not}: {note}");
@@ -1297,6 +1326,33 @@ mod tests {
                 "name": format!("{}…", "い".repeat(79)),
                 "automation_id": format!("{}…", "b".repeat(79)),
             })
+        );
+    }
+
+    /// 窓のハンドルは下位 32 ビットで比べる: 符号拡張された値は同じ、違う値は別 (D-253)
+    #[test]
+    fn same_hwnd_compares_low_32_bits() {
+        assert!(same_hwnd(0x20, 0x20));
+        let extended = 0x8000_0010_u32 as i32 as isize as usize;
+        assert_ne!(extended, 0x8000_0010);
+        assert!(same_hwnd(extended, 0x8000_0010));
+        assert!(!same_hwnd(0x20, 0x21));
+    }
+
+    /// 窓そのものと言うのは、同じハンドルを持つときだけ。0 は無しと同じで、相手が 0 でも偽。ハンドルは JSON に出ない
+    /// (D-253)
+    #[test]
+    fn focused_element_is_window_needs_handle() {
+        let el = |h| FocusedElement::new("pane".into(), "窓", "").with_window(h);
+        assert!(el(Some(0x20)).is_window(0x20));
+        assert!(!el(Some(0x21)).is_window(0x20));
+        assert!(!el(None).is_window(0x20));
+        assert!(!el(None).is_window(0));
+        assert!(!el(Some(0)).is_window(0x20));
+        assert!(!el(Some(0)).is_window(0));
+        assert_eq!(
+            serde_json::to_value(el(Some(0x20))).unwrap(),
+            serde_json::json!({ "type": "pane", "name": "窓", "automation_id": "" })
         );
     }
 

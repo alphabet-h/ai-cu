@@ -4518,7 +4518,7 @@
   - 全層が `general.password_input` を許す設定では、判定に要らない読みでもスレッドを立てる。UIA の時間切れを守らずに戻らないアプリへ続けて打つと、終わらないスレッドが上限の 4 本までたまる。以後は読まずに `null` で送るが、その間に `password_input` を許さない設定に戻すと、スレッドが終わるまで判定が 8 になる (D-104 の上限と同じ)
 - テスト: `focused_element_cuts_long_name_and_id` (src/elements.rs)、`describe_only_when_password_read_did_not_time_out`、`bounded_read_returns_early_value_when_rest_hangs` (src/win32/uia.rs)、`describe_focus_limited_to_fixture_foreground` (src/backend.rs)、`typed_into_*` (src/run.rs)、`mcp_type_key_and_run_return_typed_into`、`mcp_type_key_run_descriptions_mention_typed_into` (src/mcp.rs)、`type_and_key_help_mention_typed_into`、`schema_typed_into_shape_matches_result_keys` (src/cli.rs)、実機の `fixture_real_typed_into_reports_focused_child` (tests/fixture_real.rs)
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-054、D-090、D-104、D-227 に追記した。手引きの節 `steps` に項目を足した (D-247))
+- 状態: 採用 (D-054、D-090、D-104、D-227 に追記した。手引きの節 `steps` に項目を足した (D-247)。D-253 で、要素が前面の窓そのものだった最初の件に、任意のキー `note` を足した)
 - 追記 (2026-12-27、実機): `python scripts/verify.py --ignored` (HEAD a684f9c) の ignored の手順が `test result: ok. 103 passed; 0 failed`。`fixture_real_typed_into_reports_focused_child` は、パスワード欄で種類 `edit`・automation_id `103`、親の窓で種類 `pane` を返し、撮影の許可を切ると件が無かった。固まった窓では、種類などを頼んでも判定は `TimedOut` で断った。対照: 種類などをいつも読まない形にすると、要素が null になってこのテストが落ちた (exit 101。書き戻しは sha256 が前後で一致)
 
 ### D-247 手引きを節ごとに読む口 (`ai-cu guide --section NAME`、MCP の `guide` の `section`) を足し、大きさの見張りを節に移す
@@ -4934,5 +4934,7 @@
   - 報告のアプリそのものでは確かめていない
 - テスト (`find` の分): `find_note_head_for_focused_empty_only_when_in_front`、`find_cli_focused_empty_in_front_says_app_may_not_expose_focus`、`find_cli_focused_note_absent_when_not_in_front_or_found`、`mcp_find_filters_by_automation_id_and_focus`
 - 対照 (`find` の分。src/elements.rs を 1 か所ずつ壊して `cargo test --lib -- find` が落ちるのを見て、sha256 の一致で書き戻した): 前面かを見ずに文を出す → `find_cli_focused_note_absent_when_not_in_front_or_found` と `find_note_head_for_focused_empty_only_when_in_front` など。`focus_unseen` をいつも偽にする → `find_cli_focused_empty_in_front_says_app_may_not_expose_focus` と `mcp_find_filters_by_automation_id_and_focus` など
+- テスト (`typed_into` の分): `same_hwnd_compares_low_32_bits`、`focused_element_is_window_needs_handle` (src/elements.rs)、`typed_into_notes_window_itself_once`、`typed_into_has_no_note_for_child_or_unknown`、`typed_into_window_note_in_failure_progress` (src/run.rs)、`schema_typed_into_shape_matches_result_keys` (src/cli.rs)、実機の `fixture_real_typed_into_reports_focused_child` (tests/fixture_real.rs)
+- 対照 (`typed_into` の分。1 か所ずつ壊して `cargo test --lib -- typed_into` が落ちるのを見て、sha256 の一致で書き戻した): `is_window` をいつも真にする → `typed_into_has_no_note_for_child_or_unknown`。いつも偽にする → `typed_into_notes_window_itself_once` と `typed_into_window_note_in_failure_progress`。「まだ付いた件が無ければ」を外す → `typed_into_notes_window_itself_once`
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-089、D-183、D-228 の「状態」に追記した)。`find` の分を実装した。`typed_into` の分は続きで足す
+- 状態: 採用 (D-089、D-183、D-228、D-246 の「状態」に追記した)

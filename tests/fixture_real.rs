@@ -5633,7 +5633,8 @@ fn fixture_real_type_into_password_edit_refused_by_default_and_allowed_by_config
 
 /// 打ち始めにフォーカスがあった要素 (`typed_into`。D-246): パスワード欄をクリックしてから打つと、その欄の automation_id が
 /// 出て、欄の中身と打った字は結果のどこにも出ない。親の空いた所をクリックしてフォーカスを戻すと、同じ設定の `key` に
-/// 別の要素が出る。撮影の許可を切った設定では、同じ `key` を送っても欄ごと無い
+/// 別の要素 (窓そのもの) が出て、その件にだけ `note` が付く (D-253)。撮影の許可を切った設定では、同じ `key` を
+/// 送っても欄ごと無い
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_typed_into_reports_focused_child() {
@@ -5689,6 +5690,7 @@ fn fixture_real_typed_into_reports_focused_child() {
     assert_eq!(r.typed_into.len(), 1, "{r:?}");
     assert_eq!(r.typed_into[0].action_index, 0, "{r:?}");
     assert_eq!(automation_id(&r), id, "{r:?}");
+    assert_eq!(r.typed_into[0].note, None, "子の欄に窓の文が付いた: {r:?}");
     // 中身が無いことの断言が空回りしないよう、打った字が欄に入ったことを先に確かめる
     let after = wait_password_len(&f, FIXTURE_PASSWORD_TEXT.chars().count() + 1);
     assert!(after.contains('~'), "打った字が欄に届かない");
@@ -5715,6 +5717,11 @@ fn fixture_real_typed_into_reports_focused_child() {
     );
     assert_eq!(r.typed_into.len(), 1, "{r:?}");
     assert_ne!(automation_id(&r), id, "{r:?}");
+    assert_eq!(
+        r.typed_into[0].note,
+        Some(ai_cu::elements::TYPED_INTO_WINDOW_NOTE),
+        "窓そのものの件に文が無い: {r:?}"
+    );
 
     // (3) 撮影の許可を切ると、同じキーを送っても欄ごと無い
     let r = f

@@ -520,7 +520,7 @@ automation_id、フォーカス、状態 (D-089)。(a) はメモ帳が前面で�
 & $cu windows; $LASTEXITCODE
 & $cu find --window notepad.exe --focused; $LASTEXITCODE
 ```
-- [ ] `windows` でメモ帳の `foreground` が true。`find --focused` は終了コード `0` で、本文の要素 (`document`、`focused: true`) を 1 件返すかを見る (フォーカスを持つ要素がどれかは未確認。別の要素が返れば出た JSON を記録して D-089 に追記する。前面の窓で 0 件なら記録し、文面を見直して D-089 に追記する)
+- [ ] `windows` でメモ帳の `foreground` が true。`find --focused` は終了コード `0` で、本文の要素 (`document`、`focused: true`) を 1 件返すかを見る (フォーカスを持つ要素がどれかは未確認。別の要素が返れば出た JSON を記録して D-089 に追記する。前面の窓で 0 件なら記録し、文面を見直して D-089 に追記する。空なら `note` の頭の文も記録する。D-253)
 
 ## 19. MCP サーバーモード (ai-cu mcp)
 
@@ -1784,7 +1784,7 @@ target/release/ai-cu.exe validate target/manual-check/s47-d.json; echo "exit=$?"
 ```
 target/release/ai-cu.exe run target/manual-check/s48.json; echo "exit=$?"
 ```
-- [ ] 終了コード `0` で `executed` が 2。最上位の `typed_into` が 1 件で、`action_index` が 1
+- [ ] 終了コード `0` で `executed` が 2。最上位の `typed_into` が 1 件で、`action_index` が 1。`typed_into[0]` に `note` が無い (D-253)
 - [ ] `typed_into[0].element.type` が本文の欄の種類 (Windows 11 のメモ帳では `document`)。`name` と `automation_id` は値を記録するだけにする
 - [ ] メモ帳に `abc` が入る (人に聞くか、`target/release/ai-cu.exe text --window notepad.exe --type document` で読む)
 

@@ -530,7 +530,8 @@ pub trait Desktop {
     /// システム全体のキーボードフォーカスの要素を 1 回読み、パスワードの要素 (UIA の IsPassword) かと、`describe` が
     /// 真なら種類・名前・automation_id も返す (D-090、D-246)。`password` の None は読めなかった (フォーカスの要素が無い、
     /// IsPassword が読めない)。`describe` が偽なら `element` は必ず None。種類などを読めなくても Err にせず `element` を
-    /// None にするだけで、`password` の結論を変えない。名前は画面の情報なので、`describe` を真にする呼び手が撮影の
+    /// None にするだけで、`password` の結論を変えない。`element` には要素の窓のハンドルも持たせる (読めなければ無し。
+    /// 前面の窓そのものかの判定だけに使い、結果に出さない。D-253)。名前は画面の情報なので、`describe` を真にする呼び手が撮影の
     /// 許可を確かめる (`password` だけなら入力の判定の一部で、画面の情報を返さない)。読み取りだけ
     fn focused_element(&self, describe: bool)
     -> Result<crate::elements::FocusedRead, BackendError>;

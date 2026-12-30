@@ -2486,9 +2486,9 @@ pub(crate) fn config_cmd(action: ConfigCmd, paths: &ConfigPaths) -> Outcome {
 /// `type` の文字と IME の 1 句 (D-133)。`ai-cu schema` と MCP の `type` と `run` の `type` の説明が使う
 pub(crate) const TYPE_IME_NOTE: &str = "文字は Unicode で送る。IME がオンだと受け手によっては順が乱れたり変換の窓が出たりするので、先に key の imeoff で切り、打った後に text か shot で確かめる (改行とタブはキーとして送る)";
 
-/// `type` と `key` の結果の `typed_into` の説明 (D-246)。`ai-cu schema` と `ai-cu type` / `ai-cu key` の help と、MCP の
+/// `type` と `key` の結果の `typed_into` の説明 (D-246、D-253)。`ai-cu schema` と `ai-cu type` / `ai-cu key` の help と、MCP の
 /// `type` と `key` の説明が使う (1 か所)
-pub(crate) const TYPED_INTO_NOTE: &str = "結果の最上位の typed_into[] に、打ち始めにフォーカスがあった要素が {action_index, element: {type, name, automation_id}} で出る (分からなければ element は null。撮影の許可が無ければ typed_into ごと無い)。意図した欄と違えば text で確かめる";
+pub(crate) const TYPED_INTO_NOTE: &str = "結果の最上位の typed_into[] に、打ち始めにフォーカスがあった要素が {action_index, element: {type, name, automation_id}, note?} で出る (分からなければ element は null。note は要素が窓そのもののとき最初の件に付く。撮影の許可が無ければ typed_into ごと無い)。意図した欄と違えば text で確かめる";
 
 /// `close` の結果の `closed[]` の `exited` と `exit_code` の読み方 (D-249)。`ai-cu schema` と MCP の `close` の説明が使う
 /// (1 か所)
@@ -8597,6 +8597,7 @@ mod tests {
         let typed = serde_json::to_value(crate::run::TypedInto {
             action_index: 0,
             element: Some(crate::elements::FocusedElement::new("edit".into(), "", "")),
+            note: Some(crate::elements::TYPED_INTO_WINDOW_NOTE),
         })
         .unwrap();
         let element = typed["element"].as_object().unwrap();
