@@ -10,13 +10,14 @@ use crate::config::{
     ConfigPaths, DefaultLocator, EnvLookup, FloorSource, Layer, load_layers, process_name_is_empty,
     resolve_paths,
 };
-use crate::device::{BackendError, Desktop, HiddenWindow, TopWindow, WindowInfo, WindowOwner};
+use crate::device::{Desktop, HiddenWindow, TopWindow, WindowInfo, WindowOwner};
 use crate::elements::{
-    CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, Elements, REREAD_PAUSE_MS,
-    TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX, TREE_DEPTH_DEFAULT, TREE_DEPTH_MAX,
-    TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX, TREE_MAX_NODES, TREE_NOTE, TreeYield, UiTree,
-    control_type_names, element_json, find_note_head, first_text, name_exact_is_empty,
-    parse_control_type, render_tree, should_reread, textless_note, tree_note_head, truncate_chars,
+    CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, FIND_LIMIT_DEFAULT, FIND_LIMIT_MAX,
+    REREAD_PAUSE_MS, TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX, TREE_DEPTH_DEFAULT,
+    TREE_DEPTH_MAX, TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX, TREE_MAX_NODES, TREE_NOTE, TreeYield,
+    UiTree, automation_id_is_empty, control_type_names, element_json, first_text,
+    name_exact_is_empty, parse_control_type, render_tree, textless_note, tree_note_head,
+    truncate_chars,
 };
 use crate::error::{AppError, ErrorKind};
 use crate::estop::StopSource;
@@ -29,8 +30,8 @@ use crate::plan::Step;
 use crate::policy::Policy;
 use crate::response_watch::MAX_GAPS;
 use crate::run::{
-    ImageWriter, MAX_RETRY_FOR_MS, backend_error, check_ui_window, foreground_wait_round,
-    input_desktop_error, resolve_capture_window,
+    ImageWriter, MAX_RETRY_FOR_MS, backend_error, foreground_wait_round, input_desktop_error,
+    resolve_capture_window,
 };
 pub use crate::runner::{DeviceFactory, RealDevices};
 use crate::runner::{RunOptions, read_script_file, require_dpi};
@@ -43,6 +44,7 @@ use crate::script::{
     MAX_WATCH_THRESHOLD_MS, MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, PROCESS_EMPTY_ISSUE,
     Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION, Script, Settle, WindowTarget,
 };
+use crate::ui_read::{FindRead, read_find, read_with_reread, resolve_ui_window};
 use crate::validate::{Validation, validate};
 
 pub const ENV_NO_TUI: &str = "AI_CU_NO_TUI";
@@ -164,7 +166,7 @@ pub enum Command {
         #[arg(long)]
         focused: bool,
         /// 返す要素の上限 (超えた分は捨てて truncated を立てる)
-        #[arg(long, value_name = "N", default_value_t = 50, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        #[arg(long, value_name = "N", default_value_t = FIND_LIMIT_DEFAULT as u32, value_parser = clap::value_parser!(u32).range(1..=FIND_LIMIT_MAX as i64))]
         limit: u32,
     },
     /// 許可されたウィンドウの要素 (UI Automation) の木を、深さで切って 1 行 1 要素の字下げで出す (名前の無い入れ物と画面外は畳む)。読み取りだけ
@@ -2144,10 +2146,8 @@ pub(crate) fn pixel(
     Ok(Outcome::ok(json!({ "ok": true, "pixels": pixels })))
 }
 
-/// `find` と `text` の対象のウィンドウ (D-054): 要素の名前と文字列は画面上の情報なので撮影と同じ許可を求め、
-/// ウィンドウは `shot --window` と同じく、名前だけの判定 (`check_named_process`) の後に、`windows` に出る窓
-/// (`named_target_admitted`。hwnd の指定があればそれに合う窓。D-180) だけから探す (許可の外と起動した側の窓は
-/// 無いものとして 12。D-139)
+/// `find`、`tree`、`text` の許可 (D-054): 要素の名前と文字列は画面上の情報なので、撮影と同じ許可を求める。
+/// 窓の探し方は `ui_read::resolve_ui_window`
 fn require_ui_permission(policy: &Policy) -> Result<(), AppError> {
     policy
         .check_action_kind(ActionKind::Screenshot)
@@ -2171,78 +2171,12 @@ fn check_window_name(target: &WindowTarget) -> Result<(), AppError> {
     Ok(())
 }
 
-fn resolve_ui_window(
-    policy: &Policy,
-    desktop: &dyn Desktop,
-    target: &WindowTarget,
-    host_pids: &[u32],
-) -> Result<TopWindow, AppError> {
-    // 対象の表示は撮影と同じ組み立て (hwnd の指定があれば添える。D-180)
-    let shown = crate::run::capture_target_shown(target);
-    // 名前だけの判定は窓の有無に依らないので、探す前に掛ける (許可の外の名前は窓が無くても 4。D-139)
-    crate::run::check_named_process(policy, &target.process)?;
-    let w = desktop
-        .find_window(
-            &target.process,
-            target.title.as_deref(),
-            &|w| crate::run::named_target_admitted(policy, w, host_pids, None, target.hwnd),
-            false,
-        )
-        .map_err(backend_error)?
-        .ok_or_else(|| {
-            AppError::new(
-                ErrorKind::WindowNotFound,
-                format!(
-                    "対象のウィンドウが見つからない ({shown})。{}",
-                    crate::run::NAMED_WINDOW_SCOPE_NOTE
-                ),
-            )
-        })?;
-    if w.minimized {
-        return Err(AppError::new(
-            ErrorKind::WindowNotFound,
-            format!(
-                "対象のウィンドウは最小化されている ({shown})。読み取りは復元しない (restore で戻せる)"
-            ),
-        ));
-    }
-    // 起動した側 (D-055) と設定の判定は、wait_for と同じ関数 (D-068)。述語を通った窓には当たらない守りの重ね (D-139)
-    check_ui_window(policy, &w, host_pids, None, &shown)?;
-    Ok(w)
-}
-
 fn window_json(w: &TopWindow) -> Value {
     json!({ "hwnd": w.info.hwnd, "process": w.info.process, "title": w.info.title })
 }
 
-/// 読みを 1 回行い、薄い結果 (`thin`) なら `REREAD_PAUSE_MS` 置いて同じ読みを 1 回だけやり直す
-/// (1 回目が `REREAD_MAX_FIRST_MS` 以上かかったときは読み直さない。判定は `elements::should_reread`)。
-/// 戻り値は (1 回目の種類, 返す読み, 読み直したか)。起動・入力・前面化の直後の一時的な欠けを吸収する (D-185、D-228)。
-/// 2 回目の失敗はそのまま返す (窓が消えたのに 1 回目の成功を返さない)。待ちは停止を見ない短い間合いなので
-/// `Desktop::pause_ms`
-fn read_with_reread<T, Y: Copy>(
-    desktop: &dyn Desktop,
-    read: impl Fn() -> Result<T, BackendError>,
-    kind: impl Fn(&T) -> Y,
-    thin: impl Fn(Y) -> bool,
-) -> Result<(Y, T, bool), AppError> {
-    let started = std::time::Instant::now();
-    let found = read().map_err(backend_error)?;
-    let first_read_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let first = kind(&found);
-    if !should_reread(thin(first), first_read_ms) {
-        return Ok((first, found, false));
-    }
-    desktop.pause_ms(REREAD_PAUSE_MS);
-    let second = read().map_err(backend_error)?;
-    Ok((first, second, true))
-}
-
 /// `ai-cu find`: 要素を名前・種類・automation_id・フォーカスで探す (D-054、D-089)。
-/// 結果が空か、画面外で矩形の無い要素だけなら (focused の問い合わせを除き)、`read_with_reread` で 1 回だけ読み直し、
-/// 2 回目の結果を返す。読み直したか、何が取れたかを `note` の頭の文で伝える (種類の判定は `Elements::find_yield` と
-/// `FindYield::needs_hint`、文は `elements::find_note_head`。D-183、D-185、D-228)。focused の問い合わせは空でも読み直さず、
-/// 対象の窓が前面なら、アプリがフォーカスの場所を出していない場合があることを `note` の頭で伝える (D-253)
+/// 薄い結果の読み直しと、`note` の頭の文は `ui_read::read_find` (D-254)
 pub(crate) fn find_cmd(
     policy: &Policy,
     target: &WindowTarget,
@@ -2250,7 +2184,7 @@ pub(crate) fn find_cmd(
     ctx: &mut Context,
 ) -> Result<Outcome, AppError> {
     // 空の automation_id は使い方の誤り (D-089)。CLI と MCP はこの 1 か所を通る。許可の判定と装置より前
-    if query.automation_id.as_deref() == Some("") {
+    if automation_id_is_empty(query.automation_id.as_deref()) {
         return Err(AppError::new(
             ErrorKind::Usage,
             "automation_id は空にできない",
@@ -2264,24 +2198,17 @@ pub(crate) fn find_cmd(
     // 許可の判定は装置に触れる前に行う
     require_ui_permission(policy)?;
     let desktop = ctx.devices.desktop();
-    let w = resolve_ui_window(policy, desktop.as_ref(), target, &ctx.host_pids)?;
-    let (first, found, reread) = read_with_reread(
-        desktop.as_ref(),
-        || desktop.ui_elements(w.info.hwnd, query),
-        Elements::find_yield,
-        |y| y.needs_hint(query.focused),
-    )?;
+    let w = resolve_ui_window(policy, desktop.as_ref(), target, &ctx.host_pids, None)?;
+    // 一手の読み取りなので、読み直しの間は停止を見ない短い間合い
+    let FindRead { found, head } = read_find(desktop.as_ref(), w.info.hwnd, query, || {
+        desktop.pause_ms(REREAD_PAUSE_MS);
+        Ok(())
+    })?;
     let elements: Vec<Value> = found.elements.iter().map(element_json).collect();
     let note = format!(
         "rect と center は物理ピクセル。center はそのまま click X Y に渡せる。type は find --help の一覧の名前。skipped は一覧の後に消えて読めなかった要素の数。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (--focused で 0 件でも成功)。password はパスワードの要素 (UIA の IsPassword)。toggle / selected / expanded はそのパターンを持つ要素だけに出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)"
     );
-    // 空の結果と枠のボタンだけの結果は「無い」と読み違えやすいので、頭に手がかりを置く (D-183、D-228)。
-    // 読み直したならそのことも (D-185)。focused の空には、窓が前面のときだけ別の文を置く (D-253)。前面を読むのは
-    // その場合だけで、読めなければ前面でないとみなす (文は助言なので、find を失敗にしない)
-    let reread = reread.then(|| found.find_yield());
-    let in_front = first.focus_unseen(query.focused)
-        && matches!(desktop.foreground_window(), Ok(Some(f)) if f.hwnd == w.info.hwnd);
-    let head = find_note_head(first, reread, query.focused, in_front);
+    // 空の結果と枠のボタンだけの結果は「無い」と読み違えやすいので、頭に手がかりを置く (D-183、D-228)
     let note = format!("{head}{note}");
     Ok(Outcome::ok(json!({
         "ok": true,
@@ -2308,12 +2235,15 @@ pub(crate) fn tree_cmd(
     // 許可の判定は装置に触れる前に行う
     require_ui_permission(policy)?;
     let desktop = ctx.devices.desktop();
-    let w = resolve_ui_window(policy, desktop.as_ref(), target, &ctx.host_pids)?;
+    let w = resolve_ui_window(policy, desktop.as_ref(), target, &ctx.host_pids, None)?;
     let (first, t, reread) = read_with_reread(
-        desktop.as_ref(),
         || desktop.ui_tree(w.info.hwnd, depth, TREE_MAX_NODES),
         UiTree::tree_yield,
         TreeYield::needs_hint,
+        || {
+            desktop.pause_ms(REREAD_PAUSE_MS);
+            Ok(())
+        },
     )?;
     let head = tree_note_head(first, reread.then(|| t.tree_yield()));
     let r = render_tree(&t, limit, all, desktop.virtual_screen().ok());
@@ -2358,7 +2288,7 @@ pub(crate) fn text_cmd(
     check_window_name(target)?;
     require_ui_permission(policy)?;
     let desktop = ctx.devices.desktop();
-    let w = resolve_ui_window(policy, desktop.as_ref(), target, &ctx.host_pids)?;
+    let w = resolve_ui_window(policy, desktop.as_ref(), target, &ctx.host_pids, None)?;
     // for_text は引数を増やさず、完全一致は後から入れる (D-195)
     let query = ElementQuery {
         name_exact: name_exact.clone(),

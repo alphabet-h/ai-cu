@@ -4938,3 +4938,38 @@
 - 対照 (`typed_into` の分。1 か所ずつ壊して `cargo test --lib -- typed_into` が落ちるのを見て、sha256 の一致で書き戻した): `is_window` をいつも真にする → `typed_into_has_no_note_for_child_or_unknown`。いつも偽にする → `typed_into_notes_window_itself_once` と `typed_into_window_note_in_failure_progress`。「まだ付いた件が無ければ」を外す → `typed_into_notes_window_itself_once`
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (D-089、D-183、D-228、D-246 の「状態」に追記した)
+
+### D-254 操作列に、要素の一覧を `found[]` で返す操作 `find` を足す
+- 日付: 2026-12-30
+- 場面: 別のプロジェクトの受け入れで、一覧のキー操作を確かめるとき、キーを押すたびに「どの行が選ばれたか、どの行が見えているか、フォーカスはどこか」を読みたかった。操作列には `wait_for` と `screenshot` はあるが、要素の一覧を返す操作が無い。`run` だけでは途中の状態が読めず、`key` と `find` を交互に呼ぶと一手ごとに往復が倍になる。呼び出し側は CLI を順に起こす使い捨てのスクリプトで済ませた
+- 本人 (利用者) が決めたこと (どれも 2026-12-30):
+  - この件に着手する。`run` の操作列に `find` を足し、結果を `action_index` つきで返す
+  - 書式は `wait_for` にそろえる: `{type: "find", process, title?, hwnd?, element?: {name, name_exact, type, automation_id, focused}, limit? (既定 50、最大 1000)}`。`automation_id` と `focused` は `find` だけに足し、`wait_for` の `element` は変えない。結果は最上位の `found[]` に操作の順で入り、要素は道具の `find` と同じ形 (「窓を `window` にまとめる」と並べて聞いた)
+  - 許可は撮影 (`screenshot`) だけ。道具の `find` と同じ扱いで、`find` という操作の名前を設定に足さない (「`find` という名前も足す」と並べて聞いた)
+  - 待ちと `find` だけの操作列は、枠が見えないとき人のマウスで止めない。D-233 で決めた対象 (待ちだけ) に `find` を足す (「止める (撮影と同じ)」と並べて聞いた)
+  - 同じ run で `find` が返す要素は合計 1000 個まで。残りより大きい `limit` は残りに縮め、切れた件には `truncated` と、上限に達したことを言う `note` を付ける (「上限を置かない」と並べて聞いた)
+- 選択肢: A 操作列に `find` を足す / B `wait_for` の結果に、合う要素の一覧を入れる / C MCP の `key` などに、押した後の `find` を付ける欄を足す
+- 判断: A (○)。結果の形は `"found": [{ "action_index": 3, "window": { "hwnd", "process", "title" }, "elements": [ … ], "truncated": false, "skipped": 0, "note": "…" }]` で、`find` が無ければ `found` を、言うことが無ければ `note` をキーごと省く。合う要素が無くても成功。操作に入った後の失敗でも、そこまでの `found[]` を最上位に出す (D-065)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - `Action::Find` の `kind()` は `ActionKind::Screenshot`、`type_name()` は `find`。許可を撮影だけにする決定をそのまま表す。`key_down` / `key_up` が `key` に数えられる形 (D-189) と同じで、設定の書式も変わらない (操作列の中の `find` だけを止めたい事情が出たとき)
+  - 窓を探して要素を読む本体 (読み直しと `note` の頭の文を含む) は、道具の `find` と同じ関数を使う。置き場は新しいモジュール src/ui_read.rs。同じ判定を重ねて書かず、src/run.rs と src/cli.rs をこれ以上大きくしない (覆る条件なし)
+  - 結果が薄いときの読み直し (D-185、D-228) は操作列でもする。入力の直後の一時的な欠けこそ、操作列の `find` が当たりやすい。間の 500 ms は、操作列の約束どおり停止を見ながら待つ (読み直しの間が邪魔だという報告)
+  - 時間の予算には、`focused` でない `find` ごとに読み直しの間 (500 ms) を数える。要素を読む時間は `wait_for` と同じく数えない (予算だけで長い操作列が断られて困った報告)
+  - 欄の説明の長い `note` は `found[]` に入れず、書式の説明 (`ai-cu schema`、MCP の `run` の書式) に置く。一手ごとに同じ長い文を並べない (覆る条件なし)
+  - 薄い結果の `note` の文は道具の `find` と同じ。同じ文は同じ run の最初の件にだけ付け、書式の説明でそう言う (後の件に付かないことで読み違えた報告)
+  - 上限の残りが無ければ、窓だけ確かめて要素は読まず、`truncated: true` で返す。上限の `note` は当たった件ごとに付け、空の `elements` を「無い」と読ませない (上限に当たって困った報告)
+  - 入力デスクトップの判定 (ロック中の 14) は通さない。`wait_for` と道具の `find` と同じ (D-068。覆る条件なし)
+  - `key_down` で押したままの間にも書ける。何も送らないので `wait_for` と同じ (覆る条件なし)
+  - 直前の入力の反映は待たない。どれだけ待てばよいかはアプリしだいなので、待つなら間に `wait` か `wait_for` を置くと、書式の説明と手引きで言う (直前の状態を読んだ報告が続くとき。落ち着きを待つ欄を足す)
+  - `element` は省ける。`{}` も同じで、絞らない (覆る条件なし)
+  - 空白だけの `name`、空の `name_exact` と `automation_id`、知らない `type`、範囲の外の `limit` は形の誤り (3)。`wait_for` の `element` と同じ扱い。道具の `find` の動きは変えないので、空白だけの `name` を断るのは操作列だけ (覆る条件なし)
+  - 一手ずつのサブコマンドと MCP の道具は増やさない。今の `find` がそれに当たる (覆る条件なし)
+  - 手引きの使い方の項は節 `find` に書き、節 `script` は種類の並びに `find` の語を足すだけにする。要点版は変えず、新しい節も作らない。D-252 は「次に書き足すときは節を分ける」としたが、節を足すと要点版の断り書きに名前が増えて上限を超える (節 `find` の余白が尽きたとき)
+- 根拠: A は、押すことと読むことを 1 回の `run` に並べられ、往復が減る。B は待ちと読みの意味が混ざり、空の結果を返せない (合う要素が無ければ時間切れになる)。C は一手ずつの口ごとに欄が増え、続けて押すときの往復は減らない
+- 限界:
+  - `find` ごとに読む窓は 1 つだけ。同時に開いたダイアログは別の `find` で読む
+  - 要素の読みは最長 30 秒かかりうる (D-104)。その間は停止を見ない (`wait_for` と同じ)
+  - 要素を読んでいる間に画面が変わると、変わる前と後が混ざりうる
+- テスト (窓を探して読む本体の分。src/ui_read.rs): `resolve_ui_window_skips_self_window`、`read_find_returns_pause_error`、`read_find_does_not_pause_when_found_or_focused`。空の `automation_id` の判定は `automation_id_is_empty_only_for_empty_string` (src/elements.rs)。道具の `find` / `tree` / `text` の動きは、既存の `find_cli_*`、`mcp_find_*`、`tree_cli_*` などが期待を変えずに通ることで見た
+- 対照 (同じ分。src/ui_read.rs を 1 か所ずつ壊して `cargo test --lib -- ui_read` が落ちるのを見て、sha256 の一致で書き戻した): `resolve_ui_window` で `self_hwnd` を `None` に固定する → `resolve_ui_window_skips_self_window`。`pause` の結果を捨てる → `read_find_returns_pause_error`
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用

@@ -32,9 +32,9 @@ use crate::cli::{
 use crate::config::{ConfigPaths, DefaultLocator, EnvLookup};
 use crate::device::{BackendError, FrameState, HeldInputs, Image, InputDesktop, WindowInfo};
 use crate::elements::{
-    CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX,
-    TREE_DEPTH_DEFAULT, TREE_DEPTH_MAX, TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX, control_type_names,
-    parse_control_type,
+    CLIPPED_NOTE, ELEMENT_NAME_MAX_CHARS, ElementQuery, FIND_LIMIT_DEFAULT, FIND_LIMIT_MAX,
+    TEXT_MAX_CHARS_DEFAULT, TEXT_MAX_CHARS_MAX, TREE_DEPTH_DEFAULT, TREE_DEPTH_MAX,
+    TREE_LIMIT_DEFAULT, TREE_LIMIT_MAX, control_type_names, parse_control_type,
 };
 use crate::error::{AppError, ErrorKind, reason, stopped_by_user_json};
 use crate::estop::{StopReason, StopSource};
@@ -955,9 +955,9 @@ pub fn tools() -> Vec<Value> {
             "find",
             "要素を探す",
             &format!(
-                "対象のウィンドウの要素 (UI Automation) を名前 (name は部分一致、name_exact は完全一致)・種類・automation_id (完全一致)・フォーカスで探し、矩形と中心点 (center。そのまま click に渡せる) を返す。画像から座標を測る代わりに使う。絞らないと多いので name、type、automation_id のどれかで絞る (limit 既定 50、超えると truncated)。撮影の許可が要る。読むだけ。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (0 件でも成功)。要素には focused と password (パスワードの要素。UIA の IsPassword) と、持つものだけ toggle / selected / expanded が出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)。親の矩形の外に描かれるが見えている要素 (引き出し、持ち主の窓の下に付け替えられたダイアログ) にも付きうる。矩形を出さない入れ物の下では付かない。offscreen はアプリが出す値"
+                "対象のウィンドウの要素 (UI Automation) を名前 (name は部分一致、name_exact は完全一致)・種類・automation_id (完全一致)・フォーカスで探し、矩形と中心点 (center。そのまま click に渡せる) を返す。画像から座標を測る代わりに使う。絞らないと多いので name、type、automation_id のどれかで絞る (limit 既定 {FIND_LIMIT_DEFAULT}、超えると truncated)。撮影の許可が要る。読むだけ。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (0 件でも成功)。要素には focused と password (パスワードの要素。UIA の IsPassword) と、持つものだけ toggle / selected / expanded が出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)。親の矩形の外に描かれるが見えている要素 (引き出し、持ち主の窓の下に付け替えられたダイアログ) にも付きうる。矩形を出さない入れ物の下では付かない。offscreen はアプリが出す値"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "name": { "type": "string", "description": "要素の名前に含む文字列 (部分一致、大文字小文字を無視。完全一致は name_exact)" }, "name_exact": schema_name_exact(), "type": schema_element_type(), "automation_id": { "type": "string", "minLength": 1, "description": "要素の automation_id (完全一致。大文字小文字を区別)" }, "focused": { "type": "boolean", "description": "キーボードのフォーカスを持つ要素だけ (窓の中のフォーカス。前面でない窓でも当たり、複数ありうる。既定 false)" }, "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "返す要素の上限 (既定 50)" } }, "required": ["window"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "name": { "type": "string", "description": "要素の名前に含む文字列 (部分一致、大文字小文字を無視。完全一致は name_exact)" }, "name_exact": schema_name_exact(), "type": schema_element_type(), "automation_id": { "type": "string", "minLength": 1, "description": "要素の automation_id (完全一致。大文字小文字を区別)" }, "focused": { "type": "boolean", "description": "キーボードのフォーカスを持つ要素だけ (窓の中のフォーカス。前面でない窓でも当たり、複数ありうる。既定 false)" }, "limit": { "type": "integer", "minimum": 1, "maximum": FIND_LIMIT_MAX, "description": format!("返す要素の上限 (既定 {FIND_LIMIT_DEFAULT})") } }, "required": ["window"] }),
             read_only(),
         ),
         tool(
@@ -2485,16 +2485,16 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
             }
             "find" => {
                 let a: FindArgs = parse_args(args)?;
-                let limit = a.limit.unwrap_or(50);
-                if !(1..=1000).contains(&limit) {
-                    return Err(usage("limit は 1 から 1000"));
+                let limit = a.limit.map_or(FIND_LIMIT_DEFAULT, |l| l as usize);
+                if !(1..=FIND_LIMIT_MAX).contains(&limit) {
+                    return Err(usage(format!("limit は 1 から {FIND_LIMIT_MAX}")));
                 }
                 let target = required_window_target(a.window, a.window_title, a.window_hwnd)?;
                 let query = ElementQuery {
                     name: a.name,
                     name_exact: a.name_exact,
                     control_type: element_type(a.control_type)?,
-                    limit: limit as usize,
+                    limit,
                     automation_id: a.automation_id,
                     focused: a.focused.unwrap_or(false),
                     with_text: false,

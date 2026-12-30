@@ -80,11 +80,22 @@ pub struct ElementQuery {
     pub names_only: bool,
 }
 
+/// `find` が返す要素の上限 (`limit`) の既定。CLI と MCP で同じ値 (D-254)
+pub const FIND_LIMIT_DEFAULT: usize = 50;
+/// `find` の `limit` に書ける最大。CLI と MCP で同じ値 (D-254)
+pub const FIND_LIMIT_MAX: usize = 1000;
+
 /// `name_exact` が空文字か (D-195)。空の名前の完全一致は名前の無い要素に広く当たるので、使い方の誤りとして断る。
 /// 真は `Some("")` だけで、空白だけの文字列 (名前が空白だけの要素はありうる) と None は偽。
 /// 判定はここ 1 か所に置き、終了コードと文は呼び手が決める
 pub fn name_exact_is_empty(x: Option<&str>) -> bool {
     x == Some("")
+}
+
+/// `automation_id` が空文字か (D-089)。真は `Some("")` だけ。`name_exact_is_empty` と同じく、判定はここ 1 か所に
+/// 置き、終了コードと文は呼び手が決める
+pub fn automation_id_is_empty(automation_id: Option<&str>) -> bool {
+    automation_id == Some("")
 }
 
 impl ElementQuery {
@@ -1266,6 +1277,14 @@ mod tests {
         assert!(name_exact_is_empty(Some("")));
         assert!(!name_exact_is_empty(Some(" ")));
         assert!(!name_exact_is_empty(None));
+    }
+
+    /// automation_id の空の判定も空文字だけが真 (D-089)
+    #[test]
+    fn automation_id_is_empty_only_for_empty_string() {
+        assert!(automation_id_is_empty(Some("")));
+        assert!(!automation_id_is_empty(Some(" ")));
+        assert!(!automation_id_is_empty(None));
     }
 
     /// name_any はどれかの部分一致 (OR、大文字小文字を無視)。空なら判定しない。name とは AND (D-169)
