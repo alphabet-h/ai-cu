@@ -518,7 +518,7 @@ fn password_timed_out(read: Option<&PasswordRead>) -> bool {
 
 /// 取った要素の種類・名前・automation_id を、キャッシュの要求 1 回 (相手のアプリとの往復 1 回) でまとめて読む (D-246)。
 /// どれかの呼び出しが失敗すれば (時間切れを含む) 読み直さずに None。窓のハンドルも同じ要求に載せて読む (往復は
-/// 増えない) が、結果に添える文の判定だけに使うので、その値を読めなくても他の欄は返す (D-253)
+/// 増えない) が、結果に添える文の判定だけに使うので、それだけ載せられないか読めないときは、他の欄は返す (D-253)
 fn describe_focused(
     automation: &IUIAutomation,
     el: &IUIAutomationElement,
@@ -536,16 +536,18 @@ fn describe_focused(
         UIA_ControlTypePropertyId,
         UIA_NamePropertyId,
         UIA_AutomationIdPropertyId,
-        UIA_NativeWindowHandlePropertyId,
     ] {
         // SAFETY: request は有効なキャッシュの要求。プロパティの id を値で渡すだけで、知らない id なら Err になるだけ。
         unsafe { request.AddProperty(id) }.ok()?;
     }
+    // 窓のハンドルだけは、載せられなくても他の欄を返す (下の getter が Err になり、ハンドル無しになる)
+    // SAFETY: 上の AddProperty と同じ。
+    let _ = unsafe { request.AddProperty(UIA_NativeWindowHandlePropertyId) };
     // SAFETY: el と request は同じスレッドで得た有効なオブジェクト。元の el は変えず、同じ要素を指す新しい要素を返す
     //         (Microsoft Learn「IUIAutomationElement::BuildUpdatedCache」)。返った要素は drop で Release される。
     //         要素が消えていれば Err に、UIA の待ちが切れれば Err (UIA_E_TIMEOUT など) になるだけ。
     let cached = unsafe { el.BuildUpdatedCache(&request) }.ok()?;
-    // SAFETY: cached は有効な要素で、4 つのプロパティは上の request に載せてある。getter はキャッシュの値を複製して返し
+    // SAFETY: cached は有効な要素で、プロパティは上の request に載せてある (窓のハンドルは載っていないこともある)。getter はキャッシュの値を複製して返し
     //         (種類は i32 の newtype、BSTR は windows クレートが解放する、HWND は値で返るだけでハンドルの先には触れない。
     //         窓を持たない要素では 0)、載っていなければ Err になるだけ。
     let (ty, name, aid, window) = unsafe {
