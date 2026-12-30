@@ -334,6 +334,10 @@ pub const FIND_REREAD_HIT_UNPLACED_NOTE: &str = "1 回目の読みは画面外�
 pub const FIND_REREAD_UNPLACED_NOTE: &str =
     "500 ms 置いて 1 回読み直したが、返した要素に押せる位置のあるものは無かった。";
 
+/// 同じ run の `find` が返す要素の合計の上限に達したとき、その件の `note` の頭に置く文 (D-254)。数は
+/// `run::MAX_FOUND_ELEMENTS_PER_RUN` (テスト `found_run_cap_note_matches_limit` で照らす)
+pub const FOUND_RUN_CAP_NOTE: &str = "同じ run で返す要素の上限 (1000 個) に達したので、この結果は途中で切れている (elements が空でも、無いとは限らない)。limit を小さくするか、element で絞るか、run を分ける。";
+
 /// `find` の 1 回の読みの結果の種類 (D-228)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FindYield {

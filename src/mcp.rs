@@ -24,10 +24,10 @@ use serde_json::{Value, json};
 use crate::cli::{
     CLICK_MODIFIERS_NOTE, CLOSE_EXIT_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS,
     DRAG_KEYS_NOTE, END_SESSION_HWND_NOTE, END_SESSION_NOTE, END_SESSION_PROCESS_NOTE,
-    KEY_HOLD_BLOCKED_NOTE, KEY_HOLD_NOTE, KEY_SYMBOL_NOTE, Outcome, PIXEL_MAX_POINTS, SettleOpt,
-    ShotSpec, TYPE_IME_NOTE, TYPED_INTO_NOTE, click_modifier_names, config_cmd,
-    end_session_budget_note, find_cmd, pixel, run_script, shot, step_with_shot, text_cmd, tree_cmd,
-    window_allowed, windows_cmd, with_policy,
+    FIND_ACTION_NOTE, KEY_HOLD_BLOCKED_NOTE, KEY_HOLD_NOTE, KEY_SYMBOL_NOTE, Outcome,
+    PIXEL_MAX_POINTS, SettleOpt, ShotSpec, TYPE_IME_NOTE, TYPED_INTO_NOTE, click_modifier_names,
+    config_cmd, end_session_budget_note, find_cmd, find_fields_note_mcp, pixel, run_script, shot,
+    step_with_shot, text_cmd, tree_cmd, window_allowed, windows_cmd, with_policy,
 };
 use crate::config::{ConfigPaths, DefaultLocator, EnvLookup};
 use crate::device::{BackendError, FrameState, HeldInputs, Image, InputDesktop, WindowInfo};
@@ -613,6 +613,44 @@ fn schema_name_exact() -> Value {
     json!({ "type": "string", "minLength": 1, "description": "要素の名前の完全一致 (大文字小文字を区別。name とは AND。切られた名前 (name_truncated) には使えない)" })
 }
 
+/// `find` の `name`。道具の引数と、操作列の `find` の `element` (`schema_find_filter`) が使う
+fn schema_find_name() -> Value {
+    json!({ "type": "string", "description": "要素の名前に含む文字列 (部分一致、大文字小文字を無視。完全一致は name_exact)" })
+}
+
+/// `find` の `automation_id` (D-089。使う所は `schema_find_name` と同じ)
+fn schema_automation_id() -> Value {
+    json!({ "type": "string", "minLength": 1, "description": "要素の automation_id (完全一致。大文字小文字を区別)" })
+}
+
+/// `find` の `focused` (D-089。使う所は `schema_find_name` と同じ)
+fn schema_find_focused() -> Value {
+    json!({ "type": "boolean", "description": "キーボードのフォーカスを持つ要素だけ (窓の中のフォーカス。前面でない窓でも当たり、複数ありうる。既定 false)" })
+}
+
+/// `find` の `limit`。道具の引数と操作列の `find` が使う
+fn schema_find_limit() -> Value {
+    json!({ "type": "integer", "minimum": 1, "maximum": FIND_LIMIT_MAX, "description": format!("返す要素の上限 (既定 {FIND_LIMIT_DEFAULT})") })
+}
+
+/// 操作列の `find` の要素の絞り込み (D-254)。欄の説明は道具の `find` の引数と同じで、空の `name` を断る点だけ違う
+fn schema_find_filter() -> Value {
+    let mut name = schema_find_name();
+    name["minLength"] = json!(1);
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "要素の絞り込み (UI Automation)。書いた欄は AND。省くか {} なら絞らない",
+        "properties": {
+            "name": name,
+            "name_exact": schema_name_exact(),
+            "type": schema_element_type(),
+            "automation_id": schema_automation_id(),
+            "focused": schema_find_focused()
+        }
+    })
+}
+
 /// `wait_for` の要素の絞り込み (D-068)。name・name_exact・type のどれかが要る (D-195)
 fn schema_element_filter() -> Value {
     json!({
@@ -800,6 +838,7 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "properties": { "type": t("focus"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("close"), "process": schema_window(), "title": schema_close_title(), "hwnd": schema_hwnd() }, "required": ["type", "process", "title"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("wait_for"), "process": schema_window(), "title": schema_window_title(), "hwnd": schema_hwnd(), "element": schema_element_filter(), "text": schema_wait_text(), "absent": schema_wait_absent(), "foreground": schema_wait_foreground(), "or_host": schema_wait_or_host(), "trace": schema_wait_trace(), "observe": schema_wait_observe(), "timeout_ms": schema_wait_timeout() }, "required": ["type", "process"] },
+            { "type": "object", "additionalProperties": false, "description": format!("{FIND_ACTION_NOTE}。{}", find_fields_note_mcp()), "properties": { "type": t("find"), "process": schema_window(), "title": schema_window_title(), "hwnd": schema_hwnd(), "element": schema_find_filter(), "limit": schema_find_limit() }, "required": ["type", "process"] },
             { "type": "object", "additionalProperties": false, "description": "画面が落ち着くまで待つ (直前のフレームとの差が threshold 以下の比較が stable_ms 続けば満たす)", "properties": { "type": t("wait_stable"), "region": schema_region(), "window": schema_capture_window(), "stable_ms": schema_stable_ms(), "threshold": schema_threshold("直前のフレームとの差 (変わった点の割合) の許容 (既定 0)"), "timeout_ms": schema_screen_timeout(MIN_STABLE_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS) }, "required": ["type"] },
             { "type": "object", "additionalProperties": false, "description": "画面が変わるまで待つ (待ち始めの画像との差が threshold を超えれば満たす)", "properties": { "type": t("wait_change"), "region": schema_region(), "window": schema_capture_window(), "threshold": schema_threshold("待ち始めの画像 (基準) との差 (変わった点の割合) の下限 (既定 0.001)。狭い region ではキャレットの点滅でも超えうる"), "timeout_ms": schema_screen_timeout(1, DEFAULT_WAIT_FOR_TIMEOUT_MS) }, "required": ["type"] },
             { "type": "object", "additionalProperties": false, "description": "窓の大きさを変える (左上は動かさない。前面は変えず入力も送らない。最小化・最大化の窓は断る)。結果の resized[] に実際の frame と client、exact (狙いに届いたか)", "properties": { "type": t("resize"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd(), "width": schema_resize_size("幅"), "height": schema_resize_size("高さ"), "logical": schema_resize_logical(), "area": schema_resize_area() }, "required": ["type", "process", "width", "height"] },
@@ -957,7 +996,7 @@ pub fn tools() -> Vec<Value> {
             &format!(
                 "対象のウィンドウの要素 (UI Automation) を名前 (name は部分一致、name_exact は完全一致)・種類・automation_id (完全一致)・フォーカスで探し、矩形と中心点 (center。そのまま click に渡せる) を返す。画像から座標を測る代わりに使う。絞らないと多いので name、type、automation_id のどれかで絞る (limit 既定 {FIND_LIMIT_DEFAULT}、超えると truncated)。撮影の許可が要る。読むだけ。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (0 件でも成功)。要素には focused と password (パスワードの要素。UIA の IsPassword) と、持つものだけ toggle / selected / expanded が出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)。親の矩形の外に描かれるが見えている要素 (引き出し、持ち主の窓の下に付け替えられたダイアログ) にも付きうる。矩形を出さない入れ物の下では付かない。offscreen はアプリが出す値"
             ),
-            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "name": { "type": "string", "description": "要素の名前に含む文字列 (部分一致、大文字小文字を無視。完全一致は name_exact)" }, "name_exact": schema_name_exact(), "type": schema_element_type(), "automation_id": { "type": "string", "minLength": 1, "description": "要素の automation_id (完全一致。大文字小文字を区別)" }, "focused": { "type": "boolean", "description": "キーボードのフォーカスを持つ要素だけ (窓の中のフォーカス。前面でない窓でも当たり、複数ありうる。既定 false)" }, "limit": { "type": "integer", "minimum": 1, "maximum": FIND_LIMIT_MAX, "description": format!("返す要素の上限 (既定 {FIND_LIMIT_DEFAULT})") } }, "required": ["window"] }),
+            json!({ "type": "object", "additionalProperties": false, "properties": { "window": schema_window(), "window_title": schema_window_title(), "window_hwnd": schema_window_hwnd(), "name": schema_find_name(), "name_exact": schema_name_exact(), "type": schema_element_type(), "automation_id": schema_automation_id(), "focused": schema_find_focused(), "limit": schema_find_limit() }, "required": ["window"] }),
             read_only(),
         ),
         tool(
@@ -11155,5 +11194,111 @@ mod tests {
     fn shot_object_description_says_window_is_capture_target() {
         let d = schema_shot()["description"].as_str().unwrap().to_string();
         assert!(d.contains("この道具の操作の対象の指定ではない"), "{d}");
+    }
+
+    /// 操作列の find (D-254) の書式: 必須は type と process で、欄は書いたものだけ。欄を全部書いた例が操作列として読める。
+    /// 絞り込みの欄の説明は道具 find の引数と同じ。説明に CLI の書き方は出さない (D-056)
+    #[test]
+    fn mcp_run_schema_lists_find() {
+        let action = schema_action()["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["type"]["const"] == "find")
+            .expect("find が無い")
+            .clone();
+        let keys = |v: &Value| -> BTreeSet<String> {
+            v["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let set =
+            |names: &[&str]| -> BTreeSet<String> { names.iter().map(|n| n.to_string()).collect() };
+        assert_eq!(action["required"], json!(["type", "process"]));
+        assert_eq!(action["additionalProperties"], false);
+        assert_eq!(
+            keys(&action),
+            set(&["type", "process", "title", "hwnd", "element", "limit"])
+        );
+        let element = &action["properties"]["element"];
+        assert_eq!(element["additionalProperties"], false);
+        assert!(element.get("required").is_none(), "{element}");
+        assert_eq!(
+            keys(element),
+            set(&["name", "name_exact", "type", "automation_id", "focused"])
+        );
+        assert_eq!(action["properties"]["limit"]["minimum"], 1);
+        assert_eq!(action["properties"]["limit"]["maximum"], FIND_LIMIT_MAX);
+        let d = action["description"].as_str().unwrap();
+        assert!(d.starts_with(FIND_ACTION_NOTE), "{d}");
+        assert!(d.contains(&find_fields_note_mcp()), "{d}");
+        for word in ["--", "click X Y", "`ai-cu"] {
+            assert!(!d.contains(word), "{word}: {d}");
+        }
+        let list = tools();
+        let tool = list.iter().find(|t| t["name"] == "find").unwrap();
+        for k in keys(element) {
+            assert_eq!(
+                element["properties"][&k]["description"],
+                tool["inputSchema"]["properties"][&k]["description"],
+                "{k}"
+            );
+        }
+        let example = json!({ "version": 1, "actions": [{
+            "type": "find", "process": "notepad.exe", "title": "a", "hwnd": 1, "limit": 20,
+            "element": { "name": "a", "name_exact": "a", "type": "edit", "automation_id": "1", "focused": true }
+        }] });
+        let s = Script::from_json(&example.to_string()).unwrap();
+        assert_eq!(crate::script::shape_issue(&s.actions[0]), None);
+    }
+
+    /// 道具 run の find (D-254) は、道具 find と同じ要素を `found[]` に返し、何も送らない
+    #[test]
+    fn mcp_run_find_returns_found() {
+        let dir = unique_temp_dir("mcp-run-find");
+        let floor = floor_file(&dir, ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        {
+            let mut w = f.world.borrow_mut();
+            let mut info = crate::testing::window("notepad.exe", "TargetClass");
+            info.hwnd = 0x20;
+            w.top = vec![crate::device::TopWindow {
+                info,
+                rect: Some(Rect::new(100, 100, 800, 600)),
+                minimized: false,
+            }];
+            w.elements = vec![
+                (
+                    0x20,
+                    tree_el("保存", "button", Some(Rect::new(110, 60, 40, 20))),
+                ),
+                (
+                    0x20,
+                    tree_el("本文", "edit", Some(Rect::new(110, 100, 200, 20))),
+                ),
+            ];
+        }
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        let r = reply(&mut s, &call(1, "find", json!({ "window": "notepad.exe" })));
+        let tool = text_json(&r);
+        assert_eq!(tool["elements"].as_array().unwrap().len(), 2, "{tool}");
+        let r = reply(
+            &mut s,
+            &call(
+                2,
+                "run",
+                json!({ "actions": [{ "type": "find", "process": "notepad.exe" }] }),
+            ),
+        );
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v = text_json(&r);
+        assert_eq!(v["found"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["found"][0]["action_index"], 0);
+        assert_eq!(v["found"][0]["elements"], tool["elements"]);
+        assert!(world.borrow().sent.is_empty());
     }
 }

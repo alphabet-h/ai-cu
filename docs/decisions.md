@@ -4954,7 +4954,7 @@
   - 窓を探して要素を読む本体 (読み直しと `note` の頭の文を含む) は、道具の `find` と同じ関数を使う。置き場は新しいモジュール src/ui_read.rs。同じ判定を重ねて書かず、src/run.rs と src/cli.rs をこれ以上大きくしない (覆る条件なし)
   - 結果が薄いときの読み直し (D-185、D-228) は操作列でもする。入力の直後の一時的な欠けこそ、操作列の `find` が当たりやすい。間の 500 ms は、操作列の約束どおり停止を見ながら待つ (読み直しの間が邪魔だという報告)
   - 時間の予算には、`focused` でない `find` ごとに読み直しの間 (500 ms) を数える。要素を読む時間は `wait_for` と同じく数えない (予算だけで長い操作列が断られて困った報告)
-  - 欄の説明の長い `note` は `found[]` に入れず、書式の説明 (`ai-cu schema`、MCP の `run` の書式) に置く。一手ごとに同じ長い文を並べない (覆る条件なし)
+  - 欄の説明の長い `note` は `found[]` に入れず、書式の説明 (`ai-cu schema`、MCP の `run` の書式) に置く。MCP の側は CLI の書き方を出さない (D-056)。一手ごとに同じ長い文を並べない (覆る条件なし)
   - 薄い結果の `note` の文は道具の `find` と同じ。同じ文は同じ run の最初の件にだけ付け、書式の説明でそう言う (後の件に付かないことで読み違えた報告)
   - 上限の残りが無ければ、窓だけ確かめて要素は読まず、`truncated: true` で返す。上限の `note` は当たった件ごとに付け、空の `elements` を「無い」と読ませない (上限に当たって困った報告)
   - 入力デスクトップの判定 (ロック中の 14) は通さない。`wait_for` と道具の `find` と同じ (D-068。覆る条件なし)
@@ -4971,5 +4971,7 @@
   - 要素を読んでいる間に画面が変わると、変わる前と後が混ざりうる
 - テスト (窓を探して読む本体の分。src/ui_read.rs): `resolve_ui_window_skips_self_window`、`read_find_returns_pause_error`、`read_find_does_not_pause_when_found_or_focused`。空の `automation_id` の判定は `automation_id_is_empty_only_for_empty_string` (src/elements.rs)。道具の `find` / `tree` / `text` の動きは、既存の `find_cli_*`、`mcp_find_*`、`tree_cli_*` などが期待を変えずに通ることで見た
 - 対照 (同じ分。src/ui_read.rs を 1 か所ずつ壊して `cargo test --lib -- ui_read` が落ちるのを見て、sha256 の一致で書き戻した): `resolve_ui_window` で `self_hwnd` を `None` に固定する → `resolve_ui_window_skips_self_window`。`pause` の結果を捨てる → `read_find_returns_pause_error`
+- テスト (操作 `find` の分。モック): 書式 `script_parses_find_action_and_kind_is_screenshot`、`find_shape_issues`。計画と予算 `plan_find_is_single_step_and_budget_counts_reread_pause`。許可と時間 `validate_find_needs_only_screenshot_permission_and_checks_process`、`validate_find_counts_reread_pause_in_duration`。実行 `run_find_reports_elements_between_keys_in_order`、`run_find_applies_filter_and_limit`、`run_find_title_and_hwnd_pick_the_window`、`run_find_empty_is_success_with_note_once`、`run_find_rereads_once_and_stops_during_pause`、`run_find_missing_or_minimized_window_is_12_with_progress`、`run_find_never_reads_host_or_self_window`、`run_find_caps_elements_per_run`、`found_run_cap_note_matches_limit`、`run_find_only_script_is_not_stopped_by_mouse_without_frame`、`run_find_works_while_key_is_held`、`run_find_only_script_runs_while_locked`。TUI `tui_action_summary_shows_find_fields`、`tui_confirm_of_find_only_script_says_elements_are_read`。12 の hint `window_not_found_hint_fits_find_and_text_and_shot_after_action`。書式の出力 `schema_lists_every_action_type`、`schema_find_note_matches_result_keys`、`mcp_run_schema_lists_find`、`mcp_run_find_returns_found`
+- 対照 (同じ分。1 か所ずつ壊して `cargo test --lib -- find` が落ちるのを見て、sha256 の一致で書き戻した): `kind()` を `WaitFor` にする → `validate_find_needs_only_screenshot_permission_and_checks_process` と `script_parses_find_action_and_kind_is_screenshot`。run の残りの引き算を外す → `run_find_caps_elements_per_run`。`wait_only` から `find` を外す → `run_find_only_script_is_not_stopped_by_mouse_without_frame`。読み直しの間を、停止を見ない `pause_ms` にする → `run_find_rereads_once_and_stops_during_pause`。同じ `note` を最初の件だけに付ける判定を外す → `run_find_empty_is_success_with_note_once`。計画か実行器の写しで `title` か `hwnd` を `None` にする → `run_find_title_and_hwnd_pick_the_window`。MCP の `run` の書式に CLI 向けの欄の説明を置く → `mcp_run_schema_lists_find`
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用

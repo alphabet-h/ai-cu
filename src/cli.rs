@@ -2205,11 +2205,8 @@ pub(crate) fn find_cmd(
         Ok(())
     })?;
     let elements: Vec<Value> = found.elements.iter().map(element_json).collect();
-    let note = format!(
-        "rect と center は物理ピクセル。center はそのまま click X Y に渡せる。type は find --help の一覧の名前。skipped は一覧の後に消えて読めなかった要素の数。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる (--focused で 0 件でも成功)。password はパスワードの要素 (UIA の IsPassword)。toggle / selected / expanded はそのパターンを持つ要素だけに出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)"
-    );
     // 空の結果と枠のボタンだけの結果は「無い」と読み違えやすいので、頭に手がかりを置く (D-183、D-228)
-    let note = format!("{head}{note}");
+    let note = format!("{head}{}", find_fields_note());
     Ok(Outcome::ok(json!({
         "ok": true,
         "window": window_json(&w),
@@ -2424,6 +2421,31 @@ pub(crate) const TYPED_INTO_NOTE: &str = "結果の最上位の typed_into[] に
 /// (1 か所)
 pub(crate) const CLOSE_EXIT_NOTE: &str = "exited が true なら窓を持っていたプロセスも終わり、exit_code がその終了コード (符号なしの数。0 以外の意味はアプリが決める。3221225477 のような大きな値は落ちた印のことが多いが、3221225786 はコンソールが閉じられて終わった印)。同じ exe の別のプロセスは残りうる。false は返した時点でまだ動いていた (後で終わっても、その終了コードは読めない)、null は確かめられなかった。true でなければ、exe の入れ替えや再起動の前に人間に聞く。窓が消えてもプロセスが動いていれば、終わるのを 1 秒まで (窓を待った分を含む) 待って返る";
 
+/// 操作列の `find` の説明 (D-254)。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)。欄の読み方は
+/// `find_fields_note` (MCP は `find_fields_note_mcp`) を続けて置く。上限の数は `run::MAX_FOUND_ELEMENTS_PER_RUN` とテストで照らす
+pub(crate) const FIND_ACTION_NOTE: &str = "対象のウィンドウの要素の一覧を、操作の間で読む (読むだけで何も送らない)。許可は撮影 (screenshot) と同じで、設定の actions に find という名前は無い。結果は最上位の found[] に操作の順で {action_index, window, elements, truncated, skipped, note?} が入り、要素は道具の find の elements と同じ形。合う要素が無くても成功 (elements が空)。note は読み違えやすい結果にだけ付き、同じ note は同じ run の最初の件にだけ付く (上限に達した件には毎回)。直前の入力の反映は待たないので、待つなら間に wait か wait_for を置く。同じ run で返す要素は合計 1000 個まで";
+
+/// `find` の結果の要素の欄の読み方。`find` の `note` と、`ai-cu schema` の操作列の `find` の備考 (D-254) が使う
+pub(crate) fn find_fields_note() -> String {
+    find_fields_text("click X Y", "find --help の一覧の名前", "--focused")
+}
+
+/// `find_fields_note` の MCP 版。`run` の書式の操作列の `find` の説明が使う。CLI の書き方を出さない (D-056、D-254)
+pub(crate) fn find_fields_note_mcp() -> String {
+    find_fields_text(
+        "click の x と y",
+        "道具 find の引数 type に書ける名前",
+        "focused: true",
+    )
+}
+
+/// 欄の読み方の本文 (1 か所)。CLI と MCP で違う書き方だけを引数で受ける
+fn find_fields_text(click: &str, type_names: &str, focused: &str) -> String {
+    format!(
+        "rect と center は物理ピクセル。center はそのまま {click} に渡せる。type は {type_names}。skipped は一覧の後に消えて読めなかった要素の数。focused は窓の中のフォーカスで、前面でない窓でも真になり、複数の要素が真になりうる ({focused} で 0 件でも成功)。password はパスワードの要素 (UIA の IsPassword)。toggle / selected / expanded はそのパターンを持つ要素だけに出る。name は {ELEMENT_NAME_MAX_CHARS} 字で切り、切った要素にだけ name_truncated が出る (「…」は付けないので、そのまま name の絞り込みに渡せる。切った name は name_exact には当たらない)。{CLIPPED_NOTE} (clipped は真のときだけ出る)"
+    )
+}
+
 /// `end_session` の説明 (D-252)。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
 pub(crate) const END_SESSION_NOTE: &str = "サインアウトのときにアプリへ届く知らせ (WM_QUERYENDSESSION で終わってよいかを問い合わせ、返事を見て WM_ENDSESSION で終わるかどうかを伝える) を送り、保存して終わるかを確かめる。使うのは、サインアウトのときの動きを確かめるよう頼まれたときだけ。close で残ったアプリや隠れたアプリを終わらせる代わりに使わない (終わらせ方は人間に聞く)。名指しの窓を持つプロセスの最上位の窓すべて (隠れた窓も) に届くので、同じプロセスの窓は全部閉じうる。保存していない中身が失われうる。入力は送らず、前面は変えない。許可は end_session、close、撮影 (screenshot) の 3 つが要る。cancel: true なら、問い合わせた後に「終わらない」と伝える。結果の end_session[] は、agreed が返事 (true は同意、false は拒んだ窓がある、null は分からない)、told が伝えたこと (ending は終わる、cancelled は終わらない、null は何も伝えていない)、exited がプロセスが終わったか (null は確かめられなかった。終わったなら exit_ms がそれまでの時間)、windows[] が窓ごとの返事と時間。拒まれても残っても成功で返るので、欄を読む。本当のサインアウトと違い、強制終了はしない";
 
@@ -2509,6 +2531,7 @@ pub fn schema() -> Value {
             "focus": { "process": "実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回す。権限で断られれば 7) を SetForegroundWindow で前面にする。既に前面なら何もしない。最小化は復元しない (restore で戻してから focus する)。人が操作中 (capture.min_idle_ms) なら 10。できなければ終了コード 11 (何も送らない)。成功の出力の focused に、前面にしたウィンドウが入る。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、focused の title は null", "hwnd": HWND_NOTE },
             "close": { "process": "実行ファイル名 (focus と同じ探し方)", "title": format!("必須。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回すので、title がポップアップと本体の両方に当たると本体に届く。権限で断られれば 7) に WM_CLOSE を 1 回置く。前面は変えず、前面でなくても届く。対象が前面で人が操作中 (capture.min_idle_ms) なら 10。見つからなければ 12 (何もしない)。閉じるか (保存の確認を出すか) はアプリが決める。同じ操作列で自分の入力の後に置いた close は、送り終えてから 200 ミリ秒空けて WM_CLOSE を置く (待つ間も停止を見る。--dry-run の計画には出ない)。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理されるので、別の呼び出しの直後や応答の遅いアプリでは打った字が届く前に閉じうる (確かめるなら × の位置を click するか、前に wait を置く)。成功の出力の closed に、閉じようとしたウィンドウと gone (1 秒のうちに見える窓から消えたか。破棄とは限らない) と hidden (破棄されず隠れただけ。トレイに入るアプリで、プロセスは動いている) と exited と exit_code が入る。{CLOSE_EXIT_NOTE}。gone が false なら撮って確かめる。残った窓には responding (メッセージに応答しているか。確かめられなければキーごと省く) が付き、false なら処理の途中かもしれないので、数秒おいて windows で見直す (true でも閉じるのを断ったとは限らない)。残った相手がダイアログか、応答しないなら、理由と次の手が closed の note に入る (無ければキーごと省く)。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと close は 4"), "hwnd": HWND_NOTE },
             "wait_for": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "element": { "name": "省略可。要素の名前に含む文字列 (部分一致。完全一致は name_exact)", "name_exact": "省略可。要素の名前の完全一致 (大文字小文字を区別。find の結果の name をそのまま書く。切られた名前 (name_truncated) には使えない)", "type": "省略可。要素の種類 (find --help の一覧)" }, "text": "省略可。要素の文字列に含む文字列 (改行は LF にそろえる。大文字小文字を区別。パスワードの要素は読まずに飛ばす。値を持たない要素は読まない (名前の変化を待つなら text を外し、待つ字を element.name に入れる))", "absent": "真偽 (既定 false)。true なら無くなるまで待つ", "foreground": "真偽 (既定 false)。true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。対象が開いたダイアログが前面でも前面と数える。element / text と一緒に使えない。待つ間は人のマウスで止めない。満たされない段は unmet の foreground", "or_host": "真偽 (既定 false)。foreground: true と一緒に使う (無ければ 3。absent とは使えない)。対象の窓か、ai-cu を起動した側の端末のどちらかが前面になれば満たし、どちらだったかを waited[].front (target / host) に出す。host なら対象は前面でないので、waited[].note の次の手のとおり数秒空けて focus する。対象の窓が無い・最小化なら端末が前面でも満たさない (unmet の window)。端末が前面なのに満たされないなら、その端末は起動した側に数えられていない (D-199)", "trace": format!("省略可。文字列の配列 (1 以上 {} 個以下、各 1 以上 {} 文字以下、空白だけは不可)。待つ間、名前がどれかを含む要素 (大文字小文字を無視) を確かめるたびに読み (1 回 {} 要素まで)、名前の並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す (window_missing は窓が無い回、truncated は読みが上限で切れた回)。満たされると waited[].trace、時間切れ (15) なら error.detail.trace に入る。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方から捨て、捨てた数を trace_dropped に出す。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件 (element / text) は途中の名前で満たされない完了の印にする。時間まで記録するだけなら observe: true", crate::script::MAX_TRACE_NAMES, crate::script::MAX_TRACE_NAME_CHARS, crate::run::TRACE_READ_LIMIT, crate::run::MAX_TRACE_ENTRIES, crate::run::MAX_TRACE_ENTRIES_PER_RUN, crate::run::MAX_TRACE_CHARS), "observe": "真偽 (既定 false)。trace と一緒に使う (無ければ 3。element / text / absent / foreground とは使えない)。true なら終わりの条件なしで timeout_ms まで名前の移り変わりを記録し、成功で waited[].trace に返す (状態の変わる時刻を測る)。対象の窓を 1 度も読めなければ 15 (unmet の window)。trace の語に合う名前が 1 度も出なければ waited[].note に注意が付く", "timeout_ms": format!("上限 (observe なら記録する長さ。既定 10000、最大 600000。{wait_total})。超えたら終了コード 15 (何も送らない)"), "備考": format!("条件は一番細かい指定 (text > element > window)。foreground は窓の段の条件で element / text と使えない。250 ms ごとに確かめる。満たされると結果の waited[] に窓と要素 (center) が入る。{CLIPPED_NOTE} (waited[].element の clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。{}。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note に注意が付く", crate::elements::wait_matches_note()) },
+            "find": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "element": { "name": "省略可。要素の名前に含む文字列 (部分一致。大文字小文字を無視)", "name_exact": "省略可。要素の名前の完全一致 (大文字小文字を区別。切られた名前 (name_truncated) には使えない)", "type": "省略可。要素の種類 (find --help の一覧)", "automation_id": "省略可。要素の automation_id の完全一致 (大文字小文字を区別)", "focused": "真偽 (既定 false)。true ならキーボードのフォーカスを持つ要素だけ", "省略": "element を省くか {} なら絞らない" }, "limit": format!("返す要素の上限 (既定 {FIND_LIMIT_DEFAULT}、1 以上 {FIND_LIMIT_MAX} 以下。超えると truncated)"), "備考": format!("{FIND_ACTION_NOTE}。窓が見つからないか最小化なら 12。待ちの合計には、focused でない find ごとに {REREAD_PAUSE_MS} ms (薄い結果の読み直しの間) を数える。{}", find_fields_note()), "例": { "type": "find", "process": "notepad.exe", "element": { "focused": true } } },
             "wait_stable": { "region": "省略可。撮る矩形 (screenshot と同じ。window と一緒なら window の中の撮る範囲 (画面の座標)。窓に収まらなければ 12。両方省略は全画面で、既定の設定では拒否)", "window": { "process": "省略可。撮る対象のウィンドウ (screenshot と同じ探し方。撮るたびに矩形を解く)", "title": "省略可", "hwnd": HWND_NOTE }, "stable_ms": "静けさが続く長さ (既定 300、100 以上 60000 以下)", "threshold": "直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("上限 (既定 10000、stable_ms 以上 600000 以下。{wait_total})。超えたら終了コード 15 (unmet: stable。何も送らない)"), "備考": "100 ms ごとに撮り、長辺 256 に縮めて比べる。window だけのときは、窓が動けば変わったと数える。window と region の併用で窓が動いて region が窓から外れたら 12 で止まる。撮るたびに screenshot と同じ判定 (撮影の許可、deny の窓、ロック) を通す。満たされると結果の waited[] に rect が入る" },
             "wait_change": { "region": "省略可 (wait_stable と同じ)", "window": "省略可 (wait_stable と同じ)", "threshold": "待ち始めの画像 (基準) との差がこれを超えたら変わった (0 以上 1 未満。既定 0.001)", "timeout_ms": format!("上限 (既定 10000、1 以上 600000 以下。{wait_total})。超えたら終了コード 15 (unmet: change。何も送らない)"), "備考": "100 ms ごとに撮り、基準と比べる (直前ではない)。狭い region ではキャレットの点滅でも満たしうる。満たされると結果の waited[] に rect と changed_ratio が入る" },
             "resize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、resized の title は null", "hwnd": HWND_NOTE, "width": format!("幅 (1 以上 {RESIZE_MAX} 以下)"), "height": format!("高さ (1 以上 {RESIZE_MAX} 以下)"), "logical": "真偽 (既定 false = 物理ピクセル)。true なら論理の大きさで、窓が載っている画面の有効 DPI / 96 で物理に換算する (四捨五入)。換算後が上限を超えれば実行時に 3 (validate と dry_run では見えない)。DPI を読めなければ 8", "area": "client | frame (既定 client = 中身。frame は見えている枠)", "備考": "左上は動かさず、前面も Z 順も変えず、入力も送らない。最小化・最大化の窓は 7 (reason minimized / maximized。元に戻さない。最小化は restore で戻せる)、無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding。要求が後から効いて重なるので送らない)、対象が前面で人が操作中なら 10、見つからなければ 12、大きさの読みが壊れていれば (中身か枠が外側より大きい) 8。成功の出力の resized[] に frame と client (物理の矩形)、requested (物理の狙い)、dpi、exact (1 秒のうちに基準が狙いに届いたか。false なら frame と client が実際の大きさ) が入る", "例": { "type": "resize", "process": "notepad.exe", "width": 1280, "height": 720, "logical": true } },
@@ -5718,6 +5741,44 @@ mod tests {
         // end_session の項目の例も 1 操作として読める (D-252)
         let end = json!({ "version": 1, "actions": [s["actions"]["end_session"]["例"].clone()] });
         assert!(Script::from_json(&end.to_string()).is_ok(), "{end}");
+        // find は種類の名前 (ActionKind) に無いので別に見る。項目の例も 1 操作として読める (D-254)
+        let find = json!({ "version": 1, "actions": [s["actions"]["find"]["例"].clone()] });
+        let find = Script::from_json(&find.to_string()).unwrap();
+        assert_eq!(find.actions[0].type_name(), "find");
+    }
+
+    /// find の備考 (D-254) は、結果の件のキーをすべて書き、欄の読み方も持つ
+    #[test]
+    fn schema_find_note_matches_result_keys() {
+        let info = crate::run::FoundInfo {
+            action_index: 0,
+            window: crate::run::ShotWindow {
+                hwnd: 1,
+                process: String::new(),
+                title: String::new(),
+            },
+            elements: Vec::new(),
+            truncated: false,
+            skipped: 0,
+            note: Some(String::new()),
+        };
+        let v = serde_json::to_value(info).unwrap();
+        let (_, rest) = FIND_ACTION_NOTE
+            .split_once("found[] に操作の順で {")
+            .unwrap();
+        let (keys, _) = rest.split_once('}').unwrap();
+        let mut keys: Vec<&str> = keys.split(", ").map(|k| k.trim_end_matches('?')).collect();
+        keys.sort_unstable();
+        let mut want: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        want.sort_unstable();
+        assert_eq!(keys, want);
+        let s = schema();
+        let note = s["actions"]["find"]["備考"].as_str().unwrap();
+        assert!(note.starts_with(FIND_ACTION_NOTE), "{note}");
+        assert!(note.contains(&find_fields_note()), "{note}");
+        for word in ["何も送らない", "撮影 (screenshot)", "wait か wait_for"] {
+            assert!(FIND_ACTION_NOTE.contains(word), "{word}");
+        }
     }
 
     /// end_session の書式 (D-252): 備考が共有の定数を持ち、使ってよい場面と 3 つの許可を言う。`hwnd` は必須で、
