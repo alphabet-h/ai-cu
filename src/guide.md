@@ -74,6 +74,7 @@ ai-cu text --window notepad.exe --type document    # 文書の本文を読む
 ```
 
 - `elements[].center` は矩形の中心 (物理ピクセル) で、そのまま `click X Y` に渡せる。`rect` が null の要素 (画面外や大きさの無いもの) は押せない。`enabled` が false の要素は押しても効かない
+- `clipped: true` の要素は、器 (一覧やパネル) に切られて見えていない見込みで、`center` を押しても当たらない。`until` つきの `scroll` で見えるまで回す: `{"type": "scroll", "x": 800, "y": 600, "clicks": -30, "until": {"process": "notepad.exe", "element": {"name": "保存"}}}` (一手ずつは `scroll` の `--until-process` と `--until-name`)。`x` と `y` は器の上の点、`clicks` は符号が向き (負で下) で絶対値が上限。止まったら結果の `scrolled[].element.center` を押す。見えなければ 15 で、`detail.clicks_sent` のノッチだけ回した後なので、そのまま打ち直さない
 - `--name` は部分一致 (大文字小文字を無視)。`--name-exact` は完全一致 (大文字小文字を区別。切られた名前には使えない)。`--type` は種類の名前 (`button`、`edit`、`document`、`list_item`、`check_box` など。一覧は `ai-cu find --help`)。`--automation-id` は完全一致、`--focused` はフォーカスを持つ要素だけ (窓の中のフォーカス)。絞らないと `--limit` (既定 50) で打ち切られ `truncated` が true になる。一覧の後に消えた要素 (閉じたメニューなど) は `skipped` に数える。`name` は 500 字で切り、切った要素に `name_truncated` が付く (「…」は付けないので、先頭はそのまま `--name` に渡せる。`--name-exact` には当たらない)
 - `text` は、一致した要素のうち最初に文字列 (文書の本文、または入力欄の値) を持つものを返す。改行は LF。無ければ終了コード 13。入力の確認は撮るより `text` が確実。本文は既定 20000 字で切る (`--max-chars` は 1 から 1000000)。`truncated` が真なら `--max-chars` (MCP は `max_chars`) を上げて読み直す (元の字数は `total_chars`)
 - `tree` の行は `種類 "名前" @x,y` で `@x,y` は center。名前の無い入れ物と画面外は畳む (`--all` で全部)。数の読み方は出力の `note`
@@ -266,12 +267,12 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 | 12 | window_not_found | 対象のウィンドウ (`--window`、`screenshot` の `window`、`find`、`tree`、`text`) が見つからない / 最小化 / 画面の外 / 窓の外の region。撮影も読み取りもしていない (`--shot` と操作列では `executed` を見る)。`windows` で実行ファイル名と題名を確かめる。起動直後なら `wait_for` で待つ。最小化なら `restore` で戻す。`close` の 12 は、何も閉じていない (もう閉じている場合を含む) |
 | 13 | element_not_found | 何もしていない。`text` の条件で文字列を持つ要素が無い。`find` で要素の名前と種類を確かめる (name は部分一致) |
 | 14 | desktop_unavailable | 画面のロック (`reason` が `locked`)、スクリーンセーバー、UAC などの別の画面。待っても再試行しても直らない。人間に解除を頼み、解除されたと聞いてから状態を見直して続ける。撮影を付けない `close`、`resize`、`clipboard`、`wait_for`、`find` だけの操作列はロック中も使える |
-| 15 | wait_timeout | `wait_for` (`wait_stable`、`wait_change`) の条件が時間内に満たされなかった。何も送っていない (それより前の操作は済んでいる。`executed` を見る)。同じ条件で繰り返し待たない。`windows`、`find`、`text`、`shot` で今の状態を見て、条件が実際の表示と合っているかと、画面が進まない原因を確かめてから次を決める。画面の待ちなら `hint` に従う |
+| 15 | wait_timeout | `wait_for` (`wait_stable`、`wait_change`) の条件が時間内に満たされなかった。何も送っていない (前の操作は `executed` を見る)。`until` つきの `scroll` は回した後でも 15 (`detail.clicks_sent`)。同じ条件で繰り返さない。条件が今の表示と合っているかと、画面が進まない原因を確かめて次を決める。`hint` に従う |
 | 16 | input_busy | 何も送っていない。別の ai-cu が画面を変える操作の最中か、人が TUI を開いていて、30 秒待っても終わらなかった。数十秒待ってから 1 回だけやり直す。続けて断られるなら、人間に別の AI の動きを確かめてもらう |
 
 どこまで実行したか: 操作に入った後の失敗 (`run` と一手ずつの操作) には、最上位に成功と同じ `executed` (済んだ操作の数。`action_index` と等しい)、`screenshots`、`focused` などと、失敗した操作が入力や前面化を一部でも起こしたかの `partial` が付く。`executed` が無い失敗は、操作に入る前 (検証など) で、何も送っていない。`executed` が 1 以上か `partial` が true なら、`hint` の頭に実行済みの一文が付く。操作ごと打ち直さず (クリックが二重になる)、`windows` や `shot` で状態を見直してから残りを送る。
 
-`error.detail` の状況 (題名は入れない): 7 (入力のガード、`focus` と `close` の対象、撮影) は対象の `window` (`process`、`class`、`pid`、`hwnd`。無ければ null) と、マウスなら点の `point`。撮影の window は拒否された窓 (ゴーストなら class Ghost) か、隠れなら覆う窓 (`point`、`see_through` も) で、どちらも見えている部分の外接矩形の `visible`。6 のマウスの移動での停止は `cursor`、`from`、`expected`、`distance_px`。10 (`focus`、窓の操作、`clipboard`) は `idle_ms` と `min_idle_ms`、10 の `keys_held` は `keys` と `buttons`。14 は `input_desktop` (名前か null。`reason` は `screensaver`、`other_desktop`、`locked` のどれか)。15 は `timeout_ms`、`checks`、`unmet` (`window` / `element` / `text` / `foreground`、画面の待ちは `stable` / `change`)、`window` (題名なし。無ければ null)、画面の待ちは `rect` と `last_changed_ratio` も。16 は待った長さの `waited_ms`。
+`error.detail` の状況 (題名は入れない): 7 (入力のガード、`focus` と `close` の対象、撮影) は対象の `window` (`process`、`class`、`pid`、`hwnd`。無ければ null) と、マウスなら点の `point`。撮影の window は拒否された窓 (ゴーストなら class Ghost) か、隠れなら覆う窓 (`point`、`see_through` も) で、どちらも見えている部分の外接矩形の `visible`。6 のマウスの移動での停止は `cursor`、`from`、`expected`、`distance_px`。10 (`focus`、窓の操作、`clipboard`) は `idle_ms` と `min_idle_ms`、10 の `keys_held` は `keys` と `buttons`。14 は `input_desktop` (名前か null。`reason` は `screensaver`、`other_desktop`、`locked` のどれか)。15 は `timeout_ms`、`checks`、`unmet` (`window` / `element` / `text` / `foreground`、画面の待ちは `stable` / `change`)、`window`、画面の待ちは `rect` と `last_changed_ratio` も (`until` は `checks` と `unmet` の代わりに `stopped_by`、`clicks_sent`、`element`)。16 は待った長さの `waited_ms`。
 
 `error.fix` が無いときに許可を頼むなら、設定の書き方で伝える。アプリは実行ファイル名 (例 `notepad.exe`)、領域は `x,y,w,h`、キーは `ctrl+s` の形。
 

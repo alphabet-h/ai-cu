@@ -142,7 +142,7 @@ codex mcp add ai-cu -- C:\Users\<名前>\.cargo\bin\ai-cu.exe mcp    # Codex CLI
 | `click` / `double_click` | 座標へ移動してクリック / ダブルクリックする (`modifiers` で Ctrl / Shift / Alt を押したまま。`click` は `hold_ms` で押してから離すまで保つ) |
 | `drag` | 始点で押し、補間して移動し、終点で離す (`keys_before_release` で、離す直前に前面の窓へ `esc` などのキー 1 組を送る) |
 | `move` | カーソルを動かす |
-| `scroll` | ホイールを 1 ノッチずつ回す (縦か横) |
+| `scroll` | ホイールを 1 ノッチずつ回す (縦か横)。`until` を書くと、要素が見えるまで回して止める (結果の `scrolled`。許可は `scroll` と撮影の両方) |
 | `type` | 文字を 1 文字ずつ入れる (既定で文字の間を 20 ミリ秒空ける) |
 | `key` | キーの組み合わせ (`ctrl+s` など) を送る (`repeat` で回数分、`interval_ms` の間を空けて続けて送る) |
 | `key_down` / `key_up` | 修飾キーを含まない 1 キー (`enter` など) を押したままにし、間に別の打鍵 (`type` など) を送ってから離す。対と閉じ忘れ、押したままの間の `focus` や `click` は送る前に断る (3)。押したままの間のキーは押した窓のプロセスにだけ送り (違えば 7)、run の終わり・失敗・停止では必ず離す。許可は `key` と同じで、run の中だけ (D-189) |
@@ -265,7 +265,7 @@ sound = false             # 予告の間に入るときに通知音を 1 回鳴�
 | 12 | `window_not_found` | 対象のウィンドウが見つからない (許可の外と ai-cu を起動した側の窓は探さない)、最小化されている、画面の外、または撮影の `window` と一緒の `region` が窓に収まらない (`reason: region_outside_window`) |
 | 13 | `element_not_found` | `text` の条件で、文字列を持つ要素が無い |
 | 14 | `desktop_unavailable` | 画面のロック、スクリーンセーバー、UAC などの別の画面が前面にある |
-| 15 | `wait_timeout` | `wait_for`、`wait_stable`、`wait_change` の条件が時間内に満たされなかった |
+| 15 | `wait_timeout` | `wait_for`、`wait_stable`、`wait_change` の条件が時間内に満たされなかった。または `until` つきの `scroll` が、要素の見えないまま止まった (途中まで回した後でもこのコード) |
 | 16 | `input_busy` | 別の ai-cu が画面を変える操作の最中か、人が TUI を開いていて、30 秒待っても終わらなかった |
 
 コードごとの理由、何を送ったか、次の手は [docs/reference/exit-codes.md](docs/reference/exit-codes.md)。

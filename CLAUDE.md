@@ -20,6 +20,7 @@ git で管理しない調査結果やメモは .dev/ (gitignore 済み) に、�
 操作の種類は `script::ActionKind` のとおりで、`wait_for` (条件がそろうまで待つ。一手ずつの `wait-for` と MCP の道具 `wait_for` も) と、画面の画素の差で待つ操作列の `wait_stable` (落ち着くまで) と `wait_change` (変わるまで) まである (D-068、D-081。撮る前に落ち着きを待つ `screenshot.settle` と、一手ずつと MCP の `settle_ms: "auto"` も)。
 操作列だけの操作 `end_session` (CLI の `run` と MCP の `run`。一手ずつは無い) は、名指しの窓を持つプロセスの最上位の窓 (隠れた窓も) にサインアウトの知らせを送り、返事と、プロセスが終わったかを返す。許可は `end_session`、`close`、撮影の 3 つ (決まりは `src/end_session.rs`、口は trait `Desktop` の `process_windows` と `begin_end_session`、Win32 の境界は `src/win32/window.rs`。D-252)。
 操作列の `find` は、操作の間で要素の一覧を読み、結果の最上位の `found[]` に返す。許可は撮影だけで、`script::ActionKind` に `find` という種類は無い (D-254)。
+`scroll` の `until` (操作列、一手ずつ、MCP の道具 `scroll`) は、要素が見えるまで 1 ノッチずつ回して止め、結果の最上位の `scrolled[]` に返す。許可は `scroll` と撮影の両方で、見えたかと次の手の判定は `scroll_until` モジュールの純関数にある (D-255)。
 読み取りのサブコマンドと MCP の道具には、`find` と `text` の他に `tree` (要素の木を深さで切り、1 行 1 要素の字下げの文字列で返す。たどり方は `elements::walk_tree`) がある (D-084)。点の色を読む `pixel` (画面座標の点 1〜64 個の `#RRGGBB`) もあり、撮影と同じ許可と守りを点ごとの 1x1 に掛ける (`cli::pixel`。D-146)。
 常駐の MCP は前面の切り替わりを記録し、MCP だけの道具 `status` の `foreground.since_ms` と `foreground_history` で返す (記録は `foreground_log`、見張りのスレッドは `src/win32/foreground_hook.rs`。開発シェルでは立てない。D-166)。
 窓の操作には `focus`、`close`、`resize` のほか、窓を最小化する `minimize` と、最小化から前面を変えずに戻す `restore` (操作列、一手ずつ、MCP の道具) もあり、`ShowWindowAsync` に要求を置くだけで入力は送らない (restore は端末か同じアプリが前面のときと、自分の minimize で前面が移っただけのとき (D-230) だけで、他なら 7 `front_elsewhere`) (口は trait `Desktop` の `show_window`、Win32 の境界は `src/win32/window.rs`。D-182)。

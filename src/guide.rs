@@ -340,6 +340,58 @@ mod tests {
         }
     }
 
+    /// `until` つきの `scroll` (D-255) は、節 `find` の `clipped` の項に使い方と例を書く。例は操作列の 1 操作として読める。
+    /// 要点版に入る終了コードの節は、15 が回した後でも返ることと、`error.detail` の欄を言う
+    #[test]
+    fn guide_mentions_scroll_until_in_find_section_and_exit_15() {
+        let s = guide_section("find").unwrap();
+        let line = s
+            .lines()
+            .find(|l| l.starts_with("- `clipped: true`"))
+            .expect("clipped の項がある");
+        for word in [
+            "`until` つきの `scroll`",
+            "`--until-process`",
+            "`scrolled[].element.center`",
+            "`detail.clicks_sent`",
+        ] {
+            assert!(line.contains(word), "{word}: {line}");
+        }
+        let (_, rest) = line.split_once("回す: `").expect("例がある");
+        let (example, _) = rest.split_once('`').expect("例の終わりがある");
+        let script = format!(r#"{{"version": 1, "actions": [{example}]}}"#);
+        let script = crate::script::Script::from_json(&script).expect("例が操作列として読める");
+        let action = &script.actions[0];
+        assert!(
+            matches!(
+                action,
+                crate::script::Action::Scroll { clicks, until: Some(_), .. } if *clicks < 0
+            ),
+            "{action:?}"
+        );
+        assert_eq!(crate::script::shape_issue(action), None);
+
+        let summary = guide_summary();
+        let row = summary
+            .lines()
+            .find(|l| l.starts_with("| 15 | wait_timeout |"))
+            .expect("15 の行がある");
+        for word in [
+            "`until` つきの `scroll` は回した後でも 15",
+            "`detail.clicks_sent`",
+        ] {
+            assert!(row.contains(word), "{word}: {row}");
+        }
+        let detail = summary
+            .lines()
+            .find(|l| l.starts_with("`error.detail` の状況"))
+            .expect("error.detail の段落がある");
+        assert!(
+            detail.contains("`stopped_by`、`clicks_sent`、`element`"),
+            "{detail}"
+        );
+    }
+
     /// `end_session` (D-252) は、操作列の節に、隠れた窓の名指し方、試すだけの `cancel`、頼まれたときだけ使うこと、
     /// `close` の代わりにしないことを書く。要点版は、隠れた窓に「操作はできない」と言わず、使える操作の名前だけを言う
     #[test]
