@@ -281,9 +281,18 @@ pub fn wait_matches_note() -> String {
     )
 }
 
-/// `find` の結果が空のとき (focused の問い合わせを除く)、`note` の頭に置く文 (D-183)。
+/// `find` の結果が空のとき (focused の問い合わせを除く。focused の空は `FIND_FOCUS_UNSEEN_NOTE`。D-253)、`note` の頭に
+/// 置く文 (D-183)。
 /// 空を「要素が無い」と読み違えないための手がかり。CLI と MCP で同じ文なので、コマンドの書き方を含まない
 pub const FIND_EMPTY_NOTE: &str = "一致する要素が今の木に無かっただけで、無いとは限らない。起動・scroll・前面化の直後に空になり、待つか別の部分文字列や種類で引き直すと取れた事例がある (原因は未確認)。現れるのを待つなら wait_for (要素の name を条件に。type だけだと窓の枠のボタンで満たされうる)、何があるかは tree で見る。名前 (name) は大文字小文字だけを無視した部分一致、name_exact は完全一致。";
+
+/// focused で絞った `find` の結果が空で、対象の窓が前面のとき、`note` の頭に置く文 (D-253)。空を「フォーカスが無い」と
+/// 読み違えないための手がかり。CLI と MCP で同じ文なので、コマンドの書き方を含まない
+pub const FIND_FOCUS_UNSEEN_NOTE: &str = "窓は前面だが、条件に合うフォーカスの要素を読めなかった。フォーカスが無いとは限らない。名前や種類などでも絞っているなら、focused だけで引き直す。それでも空なら、アプリがフォーカスの場所を UI Automation に出していないことがある (最小化して戻し、前面にし直すと出るようになったアプリの事例がある)。";
+
+/// `typed_into` の要素が前面の窓そのものだったとき、その件の `note` に入れる文 (D-253)。「ボタンや欄のフォーカスは
+/// 返らない」と読み違えないための手がかり。CLI と MCP で同じ文なので、コマンドの書き方を含まない
+pub const TYPED_INTO_WINDOW_NOTE: &str = "フォーカスの要素が窓そのものだった。中の欄やボタンにフォーカスが無いのか、アプリがその場所を UI Automation に出していないのかは、ここからは分からない。打った先は text か撮影で確かめる (最小化して戻し、前面にし直すと場所が出るようになったアプリの事例がある)。同じ結果の後の件には付けない";
 
 /// `find` の結果が位置の無い要素だけのとき (focused の問い合わせと、上限で切れた結果を除く)、`note` の頭に置く文
 /// (D-228)。枠のボタンだけの結果を「中身が無い」と読み違えないための手がかり
@@ -344,10 +353,16 @@ impl Elements {
 
 impl FindYield {
     /// 薄い結果で、読み直しと手がかりの文が要るか。focused の問い合わせは対象にしない (空も、フォーカスの要素が
-    /// 画面外なのも正常な結果)。切れた結果は、他にも一致があると `truncated` で分かるので要らない
-    /// (D-183、D-185、D-228)
+    /// 画面外なのも正常な結果。空には、窓が前面のときだけ別の文を出す。`focus_unseen`、D-253)。切れた結果は、
+    /// 他にも一致があると `truncated` で分かるので要らない (D-183、D-185、D-228)
     pub fn needs_hint(self, focused: bool) -> bool {
         !focused && matches!(self, FindYield::Empty | FindYield::Unplaced)
+    }
+
+    /// focused の問い合わせで、フォーカスの要素が 1 つも読めなかったか (D-253)。真でも、文を出すのは対象の窓が
+    /// 前面のときだけ (`find_note_head`)
+    pub fn focus_unseen(self, focused: bool) -> bool {
+        focused && self == FindYield::Empty
     }
 }
 
@@ -358,10 +373,18 @@ pub fn should_reread(thin: bool, first_read_ms: u64) -> bool {
     thin && first_read_ms < REREAD_MAX_FIRST_MS
 }
 
-/// `find` の `note` の頭の文 (D-183、D-185、D-228)。`reread` は、読み直したなら 2 回目の種類、読み直さなければ
-/// `None`。1 回目に手がかりが要らなければ空の文字列。読み直して位置の無い要素だけなら、上限で切れていても
-/// 「取れた」と言わない
-pub fn find_note_head(first: FindYield, reread: Option<FindYield>, focused: bool) -> String {
+/// `find` の `note` の頭の文 (D-183、D-185、D-228、D-253)。`reread` は、読み直したなら 2 回目の種類、読み直さなければ
+/// `None`。`in_front` は対象の窓が前面か (focused の空にだけ効く。前面でない窓の空は正常な結果)。1 回目に手がかりが
+/// 要らなければ空の文字列。読み直して位置の無い要素だけなら、上限で切れていても「取れた」と言わない
+pub fn find_note_head(
+    first: FindYield,
+    reread: Option<FindYield>,
+    focused: bool,
+    in_front: bool,
+) -> String {
+    if first.focus_unseen(focused) && in_front {
+        return FIND_FOCUS_UNSEEN_NOTE.to_string();
+    }
     if !first.needs_hint(focused) {
         return String::new();
     }
@@ -786,16 +809,40 @@ pub struct FocusedElement {
     control_type: String,
     name: String,
     automation_id: String,
+    /// 要素が窓を持つなら、そのハンドル (UIA の NativeWindowHandle)。窓そのものかの判定だけに使い、出力に出さない
+    /// (D-253)
+    #[serde(skip)]
+    window: Option<usize>,
+}
+
+/// 窓のハンドルが同じか。HWND の意味のある部分は下位 32 ビットなので、そこだけ比べる (符号拡張とゼロ拡張の違いで
+/// 同じ窓を見落とさない。D-176、D-253)
+pub fn same_hwnd(a: usize, b: usize) -> bool {
+    a as u32 == b as u32
 }
 
 impl FocusedElement {
-    /// 名前と automation_id を `short_name` で切って作る (切る所はここだけ)
+    /// 名前と automation_id を `short_name` で切って作る (切る所はここだけ)。窓のハンドルは無し (`with_window` で足す)
     pub fn new(control_type: String, name: &str, automation_id: &str) -> FocusedElement {
         FocusedElement {
             control_type,
             name: short_name(name),
             automation_id: short_name(automation_id),
+            window: None,
         }
+    }
+
+    /// 要素の窓のハンドルを足す (D-253)。0 は「窓を持たない」(UIA の既定の値) なので None にする
+    pub fn with_window(self, hwnd: Option<usize>) -> FocusedElement {
+        FocusedElement {
+            window: hwnd.filter(|h| *h != 0),
+            ..self
+        }
+    }
+
+    /// 要素が窓 `hwnd` そのものか (D-253)。ハンドルが無ければ (読めなかったときも) 偽
+    pub fn is_window(&self, hwnd: usize) -> bool {
+        self.window.is_some_and(|w| same_hwnd(w, hwnd))
     }
 }
 
@@ -930,6 +977,8 @@ mod tests {
             FIND_UNPLACED_NOTE,
             FIND_REREAD_HIT_UNPLACED_NOTE,
             FIND_REREAD_UNPLACED_NOTE,
+            FIND_FOCUS_UNSEEN_NOTE,
+            TYPED_INTO_WINDOW_NOTE,
         ] {
             for not in ["--", "ai-cu "] {
                 assert!(!note.contains(not), "{not}: {note}");
@@ -1003,7 +1052,7 @@ mod tests {
     fn find_note_head_covers_every_case() {
         use FindYield::*;
         let all = [Empty, Unplaced, UnplacedCut, Ordinary];
-        let head = |first, reread| find_note_head(first, reread, false);
+        let head = |first, reread| find_note_head(first, reread, false, false);
         // 読み直さない: 普通の結果と切れた結果は無し、遅くて読み直さなかった薄い結果はその文だけ
         assert_eq!(head(Ordinary, None), "");
         assert_eq!(head(UnplacedCut, None), "");
@@ -1030,8 +1079,22 @@ mod tests {
             }
         }
         for first in all {
-            assert_eq!(find_note_head(first, None, true), "", "{first:?}");
+            assert_eq!(find_note_head(first, None, true, false), "", "{first:?}");
         }
+    }
+
+    /// focused の空の文は、窓が前面のときだけ出す。focused でない空の文は前面かに依らない (D-253)
+    #[test]
+    fn find_note_head_for_focused_empty_only_when_in_front() {
+        use FindYield::*;
+        assert_eq!(
+            find_note_head(Empty, None, true, true),
+            FIND_FOCUS_UNSEEN_NOTE
+        );
+        assert_eq!(find_note_head(Empty, None, true, false), "");
+        assert_eq!(find_note_head(Ordinary, None, true, true), "");
+        assert_eq!(find_note_head(Unplaced, None, true, true), "");
+        assert_eq!(find_note_head(Empty, None, false, true), FIND_EMPTY_NOTE);
     }
 
     #[test]
@@ -1263,6 +1326,33 @@ mod tests {
                 "name": format!("{}…", "い".repeat(79)),
                 "automation_id": format!("{}…", "b".repeat(79)),
             })
+        );
+    }
+
+    /// 窓のハンドルは下位 32 ビットで比べる: 符号拡張された値は同じ、違う値は別 (D-253)
+    #[test]
+    fn same_hwnd_compares_low_32_bits() {
+        assert!(same_hwnd(0x20, 0x20));
+        let extended = 0x8000_0010_u32 as i32 as isize as usize;
+        assert_ne!(extended, 0x8000_0010);
+        assert!(same_hwnd(extended, 0x8000_0010));
+        assert!(!same_hwnd(0x20, 0x21));
+    }
+
+    /// 窓そのものと言うのは、同じハンドルを持つときだけ。0 は無しと同じで、相手が 0 でも偽。ハンドルは JSON に出ない
+    /// (D-253)
+    #[test]
+    fn focused_element_is_window_needs_handle() {
+        let el = |h| FocusedElement::new("pane".into(), "窓", "").with_window(h);
+        assert!(el(Some(0x20)).is_window(0x20));
+        assert!(!el(Some(0x21)).is_window(0x20));
+        assert!(!el(None).is_window(0x20));
+        assert!(!el(None).is_window(0));
+        assert!(!el(Some(0)).is_window(0x20));
+        assert!(!el(Some(0)).is_window(0));
+        assert_eq!(
+            serde_json::to_value(el(Some(0x20))).unwrap(),
+            serde_json::json!({ "type": "pane", "name": "窓", "automation_id": "" })
         );
     }
 

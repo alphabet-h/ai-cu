@@ -2,7 +2,8 @@
 //! find の経路ではフォーカスと状態 (Toggle / SelectionItem / ExpandCollapse) とパスワードの要素か (IsPassword) も読む
 //! (D-089、D-090)。文字列を読む問い合わせでは IsPassword を先に読み、真の要素の文字列は読まずに飛ばす (D-090)。
 //! 入力の判定のために、システム全体のキーボードフォーカスの要素の IsPassword も読む (`focused_element`。D-090)。
-//! 頼まれたときは、同じ 1 回の読みで取った要素の種類・名前・automation_id も読む (D-246)。
+//! 頼まれたときは、同じ 1 回の読みで取った要素の種類・名前・automation_id も読む (D-246)。要素が前面の窓そのものかを
+//! 実行器が見分けられるよう、窓のハンドルも同じ要求で読む (D-253)。
 //! 右クリックとドロップの判定のために、点の下の要素の IsPassword も読む (`point_is_password`。D-149)。
 //! find と wait_for の要素の条件の読みでは、結果に入れる要素から問い合わせの窓まで祖先の矩形を上り、center が
 //! 祖先か仮想画面の外なら `clipped` を立てる (`read_clipped`。判定は `elements::clip_verdict`。D-176)。
@@ -32,7 +33,7 @@ use windows::core::{BSTR, HRESULT};
 use crate::elements::{
     CLIP_ANCESTORS_MAX, ElementQuery, Elements, FocusedElement, FocusedRead, ReadError, TreeSource,
     UiElement, UiTree, WalkStep, clip_verdict, control_type_name, expand_collapse_state_name,
-    skip_or_abort, toggle_state_name, walk_tree,
+    same_hwnd, skip_or_abort, toggle_state_name, walk_tree,
 };
 use crate::geometry::{Point, Rect};
 
@@ -516,7 +517,8 @@ fn password_timed_out(read: Option<&PasswordRead>) -> bool {
 }
 
 /// 取った要素の種類・名前・automation_id を、キャッシュの要求 1 回 (相手のアプリとの往復 1 回) でまとめて読む (D-246)。
-/// どれかの呼び出しが失敗すれば (時間切れを含む) 読み直さずに None
+/// どれかの呼び出しが失敗すれば (時間切れを含む) 読み直さずに None。窓のハンドルも同じ要求に載せて読む (往復は
+/// 増えない) が、結果に添える文の判定だけに使うので、それだけ載せられないか読めないときは、他の欄は返す (D-253)
 fn describe_focused(
     automation: &IUIAutomation,
     el: &IUIAutomationElement,
@@ -538,24 +540,28 @@ fn describe_focused(
         // SAFETY: request は有効なキャッシュの要求。プロパティの id を値で渡すだけで、知らない id なら Err になるだけ。
         unsafe { request.AddProperty(id) }.ok()?;
     }
+    // 窓のハンドルだけは、載せられなくても他の欄を返す (下の getter が Err になり、ハンドル無しになる)
+    // SAFETY: 上の AddProperty と同じ。
+    let _ = unsafe { request.AddProperty(UIA_NativeWindowHandlePropertyId) };
     // SAFETY: el と request は同じスレッドで得た有効なオブジェクト。元の el は変えず、同じ要素を指す新しい要素を返す
     //         (Microsoft Learn「IUIAutomationElement::BuildUpdatedCache」)。返った要素は drop で Release される。
     //         要素が消えていれば Err に、UIA の待ちが切れれば Err (UIA_E_TIMEOUT など) になるだけ。
     let cached = unsafe { el.BuildUpdatedCache(&request) }.ok()?;
-    // SAFETY: cached は有効な要素で、3 つのプロパティは上の request に載せてある。getter はキャッシュの値を複製して返し
-    //         (種類は i32 の newtype、BSTR は windows クレートが解放する)、載っていなければ Err になるだけ。
-    let (ty, name, aid) = unsafe {
+    // SAFETY: cached は有効な要素で、プロパティは上の request に載せてある (窓のハンドルは載っていないこともある)。getter はキャッシュの値を複製して返し
+    //         (種類は i32 の newtype、BSTR は windows クレートが解放する、HWND は値で返るだけでハンドルの先には触れない。
+    //         窓を持たない要素では 0)、載っていなければ Err になるだけ。
+    let (ty, name, aid, window) = unsafe {
         (
             cached.CachedControlType().ok()?,
             cached.CachedName().ok()?,
             cached.CachedAutomationId().ok()?,
+            cached.CachedNativeWindowHandle().ok(),
         )
     };
-    Some(FocusedElement::new(
-        control_type_name(ty.0),
-        &bstr_text(&name),
-        &bstr_text(&aid),
-    ))
+    Some(
+        FocusedElement::new(control_type_name(ty.0), &bstr_text(&name), &bstr_text(&aid))
+            .with_window(window.map(|h| h.0 as usize)),
+    )
 }
 
 /// 生の読みの本体 (D-108、D-149)。COM を MTA で初期化し、縮めた待ちの入口を作って、要素の取り方 `get`
@@ -1224,8 +1230,7 @@ fn read_clipped(
         let h = attr("CachedNativeWindowHandle", unsafe {
             parent.CachedNativeWindowHandle()
         })?;
-        // HWND の意味のある部分は下位 32 ビット。符号拡張とゼロ拡張の違いで根を見落とさないよう、そこだけ比べる。
-        if h.is_some_and(|h| h.0 as usize as u32 == reader.hwnd as u32) {
+        if h.is_some_and(|h| same_hwnd(h.0 as usize, reader.hwnd)) {
             reached_root = true;
             break;
         }
