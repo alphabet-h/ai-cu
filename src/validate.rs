@@ -134,16 +134,25 @@ impl Issue {
     }
 }
 
+/// 1 つの操作が送るキーの回数 (D-168、D-256)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySends {
+    /// 操作列の型の名前 (`Action::type_name`)
+    pub name: &'static str,
+    /// `key` と `key_repeat` なら `repeat`、それ以外は 0
+    pub repeat: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Validation {
     pub issues: Vec<Issue>,
     /// 各操作の手順 (ドライランの出力に使う)。形の誤りがある操作は空
     #[serde(skip)]
     pub plans: Vec<Vec<Step>>,
-    /// 各操作の key の回数 (D-168)。key なら `repeat`、それ以外は 0。`plans` と同じ長さ。
-    /// 失敗の進み具合の `keys_sent` を出すかを実行器が引く (添字で直に引かず `get`)
+    /// 各操作の名前とキーの回数 (D-168、D-256)。`plans` と同じ長さ。失敗の進み具合の `keys_sent` を出すかと、残りの操作に
+    /// `key_repeat` があるかを、実行器が引く (添字で直に引かず `get`)
     #[serde(skip)]
-    pub key_repeats: Vec<u32>,
+    pub key_repeats: Vec<KeySends>,
     /// 失敗のとき撮る 1 枚の計画 (D-158。`Step::Capture`)。on_error が無いか形の誤りなら None
     #[serde(skip)]
     pub on_error: Option<Step>,
@@ -189,9 +198,12 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
     let cwd = current_dir_or_empty();
     for (i, action) in script.actions.iter().enumerate() {
         // plans と同じく、形の誤りの枝でも積んで長さをそろえる
-        key_repeats.push(match action {
-            Action::Key { repeat, .. } => *repeat,
-            _ => 0,
+        key_repeats.push(KeySends {
+            name: action.type_name(),
+            repeat: match action {
+                Action::Key { repeat, .. } | Action::KeyRepeat { repeat, .. } => *repeat,
+                _ => 0,
+            },
         });
         let Some(mut steps) = check_one(i, action, policy, screen, &cwd, &mut issues) else {
             plans.push(Vec::new());
@@ -201,7 +213,7 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
         total_sleep = total_sleep.saturating_add(plan::time_budget_ms(&steps));
         plans.push(steps);
     }
-    // 押したまま (key_down / key_up) の対と、押したままの間に送れない操作 (D-189)。操作列を通しで 1 回見る
+    // 押したまま (key_down / key_repeat / key_up) の対と、押したままの間に送れない操作 (D-189)。操作列を通しで 1 回見る
     // 操作ごとの問題は添字の順に積んである。押したままの問題も添字の位置に差し込み、最初の問題 (first_issue) が
     // 操作列の前の側を指すようにする (D-189)
     let mut holds = Vec::new();
@@ -413,9 +425,9 @@ fn check_action_policy(
         }
     }
     match action {
-        // 組み合わせで 1 回判定する (repeat で変わらない。D-168)。key_down はその 1 キーの組み合わせとして同じ判定を
-        // 掛ける (押すことで初めて起きる作用に掛ける)。key_up には掛けない (離しを断ると押したままが残る。D-189)
-        Action::Key { keys, .. } | Action::KeyDown { keys } => {
+        // 組み合わせで 1 回判定する (repeat で変わらない。D-168)。key_down と key_repeat (D-256) はその 1 キーの組み合わせとして
+        // 同じ判定を掛ける (押すことで初めて起きる作用に掛ける)。key_up には掛けない (離しを断ると押したままが残る。D-189)
+        Action::Key { keys, .. } | Action::KeyDown { keys } | Action::KeyRepeat { keys, .. } => {
             if let Ok(combo) = keys.parse::<KeyCombo>()
                 && let Err(d) = policy.check_key(&combo)
             {
@@ -498,19 +510,20 @@ fn check_action_policy(
     }
 }
 
-/// 押したまま (`key_down` / `key_up`) の通しの検査 (D-189)。`plans` は `validate` が積む操作ごとの手順
+/// 押したまま (`key_down` / `key_repeat` / `key_up`) の通しの検査 (D-189、D-256)。`plans` は `validate` が積む操作ごとの手順
 /// (形の誤りの操作は空)。押したままの集合 (主キーの vk と、押した `key_down` の添字) をたどり、次を形の誤りにする:
 /// - `key_up` のキーが押したままに無い
+/// - `key_repeat` のキーが押したままに無い (送ると、離しの無い 1 打目になる。D-256)
 /// - 押したままが `MAX_HELD_KEYS` を超える `key_down` (断ったキーも集合に入れ、後の `key_up` と閉じ忘れの判定を
 ///   連鎖させない)
 /// - 押したままの間の `key` で Alt を含む組 (alt+tab など。前面を移しうる)
 /// - 押したままの間の、前面を変える・窓を消す・押した窓を移しうる操作 (focus、close、resize、minimize、restore、
 ///   end_session、click、double_click、drag)
 /// - 押したままの間の操作の手順に、押したままのキーの押下がある (key_down の重ね、key の主キー、type の改行と
-///   タブを 1 つの判定で見る)
+///   タブを 1 つの判定で見る)。押したままのキーの押下を重ねるのが意味の `key_repeat` は除く (D-256)
 /// - 操作列の終わりで押したままが残る (添字は残ったキーの `key_down`)
 ///
-/// 読めない keys の `key_down` / `key_up` (形の誤りは操作ごとの検査が出す) は飛ばす
+/// 読めない keys の `key_down` / `key_repeat` / `key_up` (形の誤りは操作ごとの検査が出す) は飛ばす
 fn check_key_holds(actions: &[Action], plans: &[Vec<Step>], issues: &mut Vec<Issue>) {
     let name = |vk: u16| Key { vk }.name();
     let mut held: Vec<(u16, usize)> = Vec::new();
@@ -549,11 +562,12 @@ fn check_key_holds(actions: &[Action], plans: &[Vec<Step>], issues: &mut Vec<Iss
                 }
                 _ => {}
             }
+            let repeats = matches!(action, Action::KeyRepeat { .. });
             let pressed = plans.get(i).into_iter().flatten().find_map(|s| match s {
                 Step::Batch {
                     target: Target::Keyboard,
                     events,
-                } => events.iter().find_map(|e| match *e {
+                } if !repeats => events.iter().find_map(|e| match *e {
                     InputEvent::Key { vk, down: true, .. }
                         if held.iter().any(|&(h, _)| h == vk) =>
                     {
@@ -594,6 +608,21 @@ fn check_key_holds(actions: &[Action], plans: &[Vec<Step>], issues: &mut Vec<Iss
                     ));
                 }
                 held.push((vk, i));
+            }
+            Action::KeyRepeat { keys, .. } => {
+                let Ok(combo) = keys.parse::<KeyCombo>() else {
+                    continue;
+                };
+                let vk = combo.key.vk;
+                if !held.iter().any(|&(h, _)| h == vk) {
+                    issues.push(Issue::shape(
+                        Some(i),
+                        format!(
+                            "key_repeat の {} は押したままでない (先に key_down が要る)",
+                            name(vk)
+                        ),
+                    ));
+                }
             }
             Action::KeyUp { keys } => {
                 let Ok(combo) = keys.parse::<KeyCombo>() else {
@@ -1148,7 +1177,13 @@ mod tests {
         let fits = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = {budget}\n"));
         let v = validate(&key, &fits, None);
         assert!(v.ok(), "{:?}", v.issues);
-        assert_eq!(v.key_repeats, vec![3]);
+        assert_eq!(
+            v.key_repeats,
+            vec![KeySends {
+                name: "key",
+                repeat: 3
+            }]
+        );
         let tight = policy(&format!(
             "{ENABLED}[limits]\nmax_duration_ms = {}\n",
             budget - 1
@@ -1162,7 +1197,8 @@ mod tests {
             r#"{"type":"key","keys":"a","repeat":0},{"type":"wait","ms":1},{"type":"key","keys":"b","repeat":2}"#,
         );
         let v = validate(&mixed, &policy(ENABLED), None);
-        assert_eq!(v.key_repeats, vec![0, 0, 2]);
+        let sends: Vec<(&str, u32)> = v.key_repeats.iter().map(|k| (k.name, k.repeat)).collect();
+        assert_eq!(sends, vec![("key", 0), ("wait", 0), ("key", 2)]);
         assert_eq!(v.key_repeats.len(), v.plans.len());
     }
 
@@ -2443,6 +2479,85 @@ mod tests {
         let with_key = policy(&format!("{ENABLED}[allow]\nactions = [\"key\"]\n"));
         let v = validate(&script(&format!("{KD_ENTER},{KU_ENTER}")), &with_key, None);
         assert!(v.ok(), "{:?}", v.issues);
+    }
+
+    /// key_repeat (D-256) は押したままのキーにだけ書ける。前に key_down が無い、key_up の後、別のキーは 3 で、添字は
+    /// key_repeat。挟んでも、同じキーを重ねる他の操作は断ったまま。deny.keys と deny.actions は key と同じに効く
+    #[test]
+    fn validate_key_repeat_needs_held_key() {
+        const KD: &str = r#"{"type":"key_down","keys":"up"}"#;
+        const KR: &str = r#"{"type":"key_repeat","keys":"up","repeat":3,"interval_ms":500}"#;
+        const KU: &str = r#"{"type":"key_up","keys":"up"}"#;
+        let ok = script(&format!("{KD},{KR},{KR},{KU}"));
+        let v = validate(&ok, &policy(ENABLED), None);
+        assert!(v.ok(), "{:?}", v.issues);
+        let sends: Vec<(&str, u32)> = v.key_repeats.iter().map(|k| (k.name, k.repeat)).collect();
+        assert_eq!(
+            sends,
+            vec![
+                ("key_down", 0),
+                ("key_repeat", 3),
+                ("key_repeat", 3),
+                ("key_up", 0)
+            ]
+        );
+        // 最後に押したキーでなくても繰り返せる
+        let two = format!(
+            r#"{KD},{{"type":"key_down","keys":"a"}},{KR},{{"type":"key_up","keys":"a"}},{KU}"#
+        );
+        let v = validate(&script(&two), &policy(ENABLED), None);
+        assert!(v.ok(), "{:?}", v.issues);
+
+        for (actions, index, word) in [
+            (KR.to_string(), 0, "key_repeat の up は押したままでない"),
+            (
+                format!("{KD},{KU},{KR}"),
+                2,
+                "key_repeat の up は押したままでない",
+            ),
+            (
+                format!(r#"{KD},{{"type":"key_repeat","keys":"down"}},{KU}"#),
+                1,
+                "key_repeat の down は押したままでない",
+            ),
+            (format!("{KD},{KR},{KD},{KU}"), 2, "key_down で同じキー"),
+            (
+                format!(r#"{KD},{KR},{{"type":"key","keys":"up"}},{KU}"#),
+                2,
+                "key で同じキー",
+            ),
+        ] {
+            let v = validate(&script(&actions), &policy(ENABLED), None);
+            assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript), "{actions}");
+            assert_eq!(v.issues.len(), 1, "{actions}: {:?}", v.issues);
+            assert_eq!(v.issues[0].action_index, Some(index), "{:?}", v.issues);
+            assert!(v.issues[0].message.contains(word), "{:?}", v.issues);
+        }
+
+        // 設定の拒否は key_repeat の添字にも出る
+        for deny in ["keys = [\"up\"]", "actions = [\"key\"]"] {
+            let p = policy(&format!("{ENABLED}[deny]\n{deny}\n"));
+            let v = validate(&ok, &p, None);
+            assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied), "{deny}");
+            for index in [1, 2] {
+                assert!(
+                    v.issues.iter().any(|i| i.action_index == Some(index)),
+                    "{deny}: {:?}",
+                    v.issues
+                );
+            }
+        }
+
+        // 待ちの合計 (押下の前の 6 回と key_up の後) は時間の上限に数える
+        let budget = 6 * 500 + crate::plan::KEY_SETTLE_MS + DEADLINE_MARGIN_MS;
+        for (max, fits) in [(budget, true), (budget - 1, false)] {
+            let p = policy(&format!("{ENABLED}[limits]\nmax_duration_ms = {max}\n"));
+            let v = validate(&ok, &p, None);
+            assert_eq!(v.ok(), fits, "{:?}", v.issues);
+            if !fits {
+                assert_eq!(v.issues[0].rule, Some("limits.max_duration_ms"));
+            }
+        }
     }
 
     /// find (D-254) の許可は撮影だけ: `allow.actions` は `screenshot` だけで通り、撮影の許可が無ければ、find と書いた文で
