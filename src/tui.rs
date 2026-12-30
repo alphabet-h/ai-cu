@@ -2576,7 +2576,7 @@ pub fn action_summary(a: &Action) -> String {
 
 /// `action_summary` の中身 (行の表示を割る文字を替える前)
 fn raw_summary(a: &Action) -> String {
-    // 押したまま (D-189) は許可の名前が key なので、型の名前 (key_down / key_up) を出す
+    // 押したまま (D-189) は許可の名前が key、find (D-254) は screenshot なので、型の名前 (key_down / key_up / find) を出す
     let kind = a.type_name();
     match a {
         Action::Click {
@@ -2732,6 +2732,42 @@ fn raw_summary(a: &Action) -> String {
             }
             if *observe {
                 s.push_str(" observe");
+            }
+            s
+        }
+        // 要素の並びは wait_for と同じで、後ろに automation_id と focused (D-254)
+        Action::Find {
+            process,
+            title,
+            hwnd,
+            element,
+            limit,
+        } => {
+            let mut s = format!("{kind} {process}");
+            if let Some(t) = title {
+                s.push_str(&format!(" \"{t}\""));
+            }
+            s.push_str(&hwnd_label(*hwnd));
+            if let Some(f) = element {
+                let parts: Vec<String> = [
+                    f.name.clone(),
+                    f.name_exact.as_ref().map(|x| format!("name_exact:\"{x}\"")),
+                    f.control_type.clone(),
+                    f.automation_id
+                        .as_ref()
+                        .map(|a| format!("automation_id:\"{a}\"")),
+                    f.focused.then(|| "focused".to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                // 欄の無い element は絞らないのと同じなので出さない
+                if !parts.is_empty() {
+                    s.push_str(&format!(" element={}", parts.join("/")));
+                }
+            }
+            if *limit as usize != crate::elements::FIND_LIMIT_DEFAULT {
+                s.push_str(&format!(" limit={limit}"));
             }
             s
         }
@@ -3060,9 +3096,11 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
         Some(FirstBatch::EndSession) => {
             "最初の操作は end_session: 前面は変えず、対象のアプリのプロセスの窓すべてに、サインアウトの知らせを送る (送らない相手なら 7、同じアプリを前面で人が使っていれば 10、見つからなければ 12 で止まる)".into()
         }
-        // clipboard はバッチを作らない (D-157)。clipboard を含むなら「待ちと撮影だけ」と書かない
-        None if r.clipboards > 0 => "入力のバッチは無い (待ち、撮影、clipboard だけ)".into(),
-        None => "入力のバッチは無い (待ちと撮影だけ)".into(),
+        // clipboard はバッチを作らない (D-157)。clipboard を含むなら、そう書く。find (D-254) は要素の読み取り
+        None if r.clipboards > 0 => {
+            "入力のバッチは無い (待ち、撮影、要素の読み取り、clipboard だけ)".into()
+        }
+        None => "入力のバッチは無い (待ち、撮影、要素の読み取りだけ)".into(),
     });
     if r.closes > 0 {
         lines.push(format!(
@@ -7329,6 +7367,7 @@ mod tests {
                 typed_into: Vec::new(),
                 closed: Vec::new(),
                 waited: Vec::new(),
+                found: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -7375,7 +7414,7 @@ mod tests {
         assert_eq!(apply_effect(&mut a, &Effect::Quit, &mut runner), Some(0));
     }
 
-    /// close (D-062): 確認の画面は「待ちと撮影だけ」と言わず、閉じることを警告する。結果の画面は消えたかを出す
+    /// close (D-062): 確認の画面は「要素の読み取りだけ」と言わず、閉じることを警告する。結果の画面は消えたかを出す
     #[test]
     fn tui_confirm_and_result_describe_close() {
         let r = report(
@@ -7387,7 +7426,7 @@ mod tests {
         let lines = confirm_lines(&r).join("\n");
         assert!(lines.contains("最初の操作は close"), "{lines}");
         assert!(lines.contains("close が 1 件"), "{lines}");
-        assert!(!lines.contains("待ちと撮影だけ"), "{lines}");
+        assert!(!lines.contains("要素の読み取りだけ"), "{lines}");
         let mut a = app();
         a.on_preflight(Ok(r));
         a.update(&press(KeyCode::Char('y')));
@@ -7413,6 +7452,7 @@ mod tests {
                 typed_into: Vec::new(),
                 closed: vec![c],
                 waited: Vec::new(),
+                found: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -7451,7 +7491,7 @@ mod tests {
         }
     }
 
-    /// end_session (D-252): 確認の画面は「待ちと撮影だけ」と言わず、プロセスごと終わりうることと取り消せないことを
+    /// end_session (D-252): 確認の画面は「要素の読み取りだけ」と言わず、プロセスごと終わりうることと取り消せないことを
     /// 警告する。結果の画面は、終わった、残った、取り消した、確かめられないを言い分ける
     #[test]
     fn tui_confirm_and_result_describe_end_session() {
@@ -7470,7 +7510,7 @@ mod tests {
         ] {
             assert!(lines.contains(word), "{word}: {lines}");
         }
-        assert!(!lines.contains("待ちと撮影だけ"), "{lines}");
+        assert!(!lines.contains("要素の読み取りだけ"), "{lines}");
         assert_eq!(
             action_summary(&r.script.actions[0]),
             "end_session notepad.exe hwnd=0x20"
@@ -7507,6 +7547,7 @@ mod tests {
                 typed_into: Vec::new(),
                 closed: Vec::new(),
                 waited: Vec::new(),
+                found: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -7566,7 +7607,7 @@ mod tests {
         let lines = confirm_lines(&r).join("\n");
         assert!(lines.contains("窓の大きさを変える"), "{lines}");
         assert!(lines.contains("resize が 1 件"), "{lines}");
-        assert!(!lines.contains("待ちと撮影だけ"), "{lines}");
+        assert!(!lines.contains("要素の読み取りだけ"), "{lines}");
         let mut a = app();
         a.on_preflight(Ok(r));
         a.update(&press(KeyCode::Char('y')));
@@ -7596,6 +7637,7 @@ mod tests {
                 typed_into: Vec::new(),
                 closed: Vec::new(),
                 waited: Vec::new(),
+                found: Vec::new(),
                 resized: vec![z],
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -7645,7 +7687,7 @@ mod tests {
         assert!(lines.contains("最初の操作は minimize"), "{lines}");
         assert!(lines.contains("前面は次の窓に移る"), "{lines}");
         assert!(lines.contains("minimize が 1 件"), "{lines}");
-        assert!(!lines.contains("待ちと撮影だけ"), "{lines}");
+        assert!(!lines.contains("要素の読み取りだけ"), "{lines}");
         let mut a = app();
         a.on_preflight(Ok(r));
         a.update(&press(KeyCode::Char('y')));
@@ -7668,6 +7710,7 @@ mod tests {
                 typed_into: Vec::new(),
                 closed: Vec::new(),
                 waited: Vec::new(),
+                found: Vec::new(),
                 resized: Vec::new(),
                 minimized: vec![m],
                 restored: Vec::new(),
@@ -7717,7 +7760,7 @@ mod tests {
         assert!(lines.contains("最初の操作は restore"), "{lines}");
         assert!(lines.contains("前面を変えずに戻す"), "{lines}");
         assert!(lines.contains("restore が 1 件"), "{lines}");
-        assert!(!lines.contains("待ちと撮影だけ"), "{lines}");
+        assert!(!lines.contains("要素の読み取りだけ"), "{lines}");
         let mut a = app();
         a.on_preflight(Ok(r));
         a.update(&press(KeyCode::Char('y')));
@@ -7740,6 +7783,7 @@ mod tests {
                 typed_into: Vec::new(),
                 closed: Vec::new(),
                 waited: Vec::new(),
+                found: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: vec![m],
@@ -7825,15 +7869,15 @@ mod tests {
         let summary = action_summary(&r.script.actions[0]);
         assert_eq!(summary, "clipboard 7 文字");
         assert!(!summary.contains(secret));
-        // clipboard だけの操作列はバッチが無い。「待ちと撮影だけ」と書かない
+        // clipboard だけの操作列はバッチが無い。「要素の読み取りだけ」と書かない
         let only = report(r#"{"type":"clipboard","text":"a"}"#, ENABLED);
         assert_eq!(only.first_batch, None);
         let only_lines = confirm_lines(&only).join("\n");
         assert!(
-            only_lines.contains("入力のバッチは無い (待ち、撮影、clipboard だけ)"),
+            only_lines.contains("入力のバッチは無い (待ち、撮影、要素の読み取り、clipboard だけ)"),
             "{only_lines}"
         );
-        assert!(!only_lines.contains("待ちと撮影だけ"), "{only_lines}");
+        assert!(!only_lines.contains("要素の読み取りだけ"), "{only_lines}");
 
         let mut a = app();
         a.on_preflight(Ok(r));
@@ -7850,6 +7894,7 @@ mod tests {
             typed_into: Vec::new(),
             closed: Vec::new(),
             waited: Vec::new(),
+            found: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
@@ -8123,6 +8168,7 @@ mod tests {
                 typed_into: Vec::new(),
                 closed: Vec::new(),
                 waited: Vec::new(),
+                found: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -8232,6 +8278,7 @@ mod tests {
             typed_into: Vec::new(),
             closed: Vec::new(),
             waited: Vec::new(),
+            found: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
@@ -9170,5 +9217,42 @@ mod tests {
             assert_eq!(broken.len(), 1, "{broken:?}");
             assert_eq!(read(&broken[0]), outside);
         }
+    }
+
+    /// find (D-254) の 1 行要約は `find` で始まり、書いた欄だけを出す。既定の limit と、欄の無い element は省く
+    #[test]
+    fn tui_action_summary_shows_find_fields() {
+        let line = |extra: &str| {
+            let s = crate::script::Script::from_json(&format!(
+                r#"{{"version":1,"actions":[{{"type":"find","process":"notepad.exe"{extra}}}]}}"#
+            ))
+            .unwrap();
+            action_summary(&s.actions[0])
+        };
+        assert_eq!(line(""), "find notepad.exe");
+        assert_eq!(line(r#","element":{},"limit":50"#), "find notepad.exe");
+        assert_eq!(
+            line(
+                r#","title":"メモ","hwnd":48,"element":{"name":"保","name_exact":"保存","type":"button","automation_id":"101","focused":true},"limit":20"#
+            ),
+            "find notepad.exe \"メモ\" hwnd=0x30 element=保/name_exact:\"保存\"/button/automation_id:\"101\"/focused limit=20"
+        );
+        assert_eq!(
+            line(r#","element":{"focused":true}"#),
+            "find notepad.exe element=focused"
+        );
+    }
+
+    /// find だけの操作列の確認の画面は、入力が無いことと、要素を読むことを言う (D-254)
+    #[test]
+    fn tui_confirm_of_find_only_script_says_elements_are_read() {
+        let r = report(r#"{"type":"find","process":"notepad.exe"}"#, ENABLED);
+        assert!(r.runnable());
+        assert_eq!((r.first_batch, r.batches, r.screenshots), (None, 0, 0));
+        let lines = confirm_lines(&r).join("\n");
+        assert!(
+            lines.contains("入力のバッチは無い (待ち、撮影、要素の読み取りだけ)"),
+            "{lines}"
+        );
     }
 }

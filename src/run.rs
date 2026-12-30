@@ -10,8 +10,9 @@ use crate::device::{
     TopWindow, WindowInfo, WindowPresence,
 };
 use crate::elements::{
-    ElementQuery, Elements, FocusedElement, TYPED_INTO_WINDOW_NOTE, UiElement, WAIT_MATCHES_CAP,
-    element_json, first_text, normalize_newlines, parse_control_type, short_name, textless_note,
+    ElementQuery, Elements, FOUND_RUN_CAP_NOTE, FocusedElement, REREAD_PAUSE_MS,
+    TYPED_INTO_WINDOW_NOTE, UiElement, WAIT_MATCHES_CAP, element_json, first_text,
+    normalize_newlines, parse_control_type, short_name, textless_note,
 };
 use crate::end_session::{EndResult, Reply, SessionEnding, SessionProgress, Told};
 use crate::error::{AppError, ErrorKind, reason};
@@ -26,9 +27,10 @@ use crate::plan::{
 use crate::policy::Policy;
 use crate::response_watch::WatchOutcome;
 use crate::script::{
-    Action, ActionKind, Button, ElementFilter, InputTarget, MAX_SINGLE_WAIT_MS, RESIZE_MAX,
-    ResizeArea, Script, Settle, WatchResponding, WindowTarget,
+    Action, ActionKind, Button, ElementFilter, FindFilter, InputTarget, MAX_SINGLE_WAIT_MS,
+    RESIZE_MAX, ResizeArea, Script, Settle, WatchResponding, WindowTarget,
 };
+use crate::ui_read::{FindRead, read_find, resolve_ui_window};
 use crate::validate::{validate, wait_cap_ms};
 
 /// フォアグラウンドガードの次の手 (マウス): 何も送っていない
@@ -199,7 +201,7 @@ const FRONT_MOVE_WAIT_MS: u64 = 500;
 /// 人のマウスの動きを見たときの扱い (`Executor::check_user_mouse`。D-184)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MouseMove {
-    /// 止める (6)。停止の確認 (`check_stop`)。待ちだけの実行 (`wait_only`) は、ai-cu の枠が見えているときだけ (D-233)
+    /// 止める (6)。停止の確認 (`check_stop`)。待つか読むだけの実行 (`wait_only`) は、ai-cu の枠が見えているときだけ (D-233)
     Stop,
     /// 止めずに基準を読んだ点に置き直し、動いたことを返す。予告の間
     Rebase,
@@ -245,7 +247,7 @@ pub struct ShotInfo {
     pub settle_ms: Option<u64>,
 }
 
-/// 撮った (D-053)、または `wait_for` で待った (D-068) ウィンドウ
+/// 撮った (D-053)、`wait_for` で待った (D-068)、または `find` で読んだ (D-254) ウィンドウ
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ShotWindow {
     pub hwnd: usize,
@@ -388,6 +390,8 @@ pub const MAX_TRACE_ENTRIES: usize = 100;
 pub const MAX_TRACE_ENTRIES_PER_RUN: usize = 200;
 /// 1 回の run 全体で `trace` に残す名前の文字数 (char) の合計の上限 (D-169)
 pub const MAX_TRACE_CHARS: usize = 20000;
+/// 1 回の run 全体で `find` が返す要素の合計の上限 (D-254)。残りより大きい `limit` は残りに縮める
+pub const MAX_FOUND_ELEMENTS_PER_RUN: usize = 1000;
 
 /// `wait_for` の `trace` の 1 件 (D-169)。名前の並び (木の順。`elements::short_name` で切ったもの) か、窓の有無か、
 /// 読みの打ち切りが前の件と違う回だけ立つ
@@ -1244,6 +1248,23 @@ pub struct TypedInto {
     pub note: Option<&'static str>,
 }
 
+/// 操作列の `find` で読んだ要素の一覧 (D-254)。1 つの操作に 1 件で、合う要素が無くても入る
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FoundInfo {
+    pub action_index: usize,
+    pub window: ShotWindow,
+    /// 道具の `find` の `elements` と同じ形 (`elements::element_json`)
+    pub elements: Vec<serde_json::Value>,
+    /// 上限 (`limit` か、同じ run の合計の `MAX_FOUND_ELEMENTS_PER_RUN`) で切れたか
+    pub truncated: bool,
+    /// 一覧の後に消えて読めなかった要素の数
+    pub skipped: usize,
+    /// 読み違えやすい結果にだけ付く文。run の上限に当たった件の `FOUND_RUN_CAP_NOTE` と、薄い結果の文
+    /// (`elements::find_note_head`。同じ文は最初の件だけ)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunReport {
     pub executed: usize,
@@ -1260,6 +1281,9 @@ pub struct RunReport {
     /// `wait_for` が満たされた記録 (操作の順。D-068)。無ければ出力に出さない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waited: Vec<WaitInfo>,
+    /// `find` で読んだ要素の一覧 (操作の順。D-254)。無ければ出力に出さない
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub found: Vec<FoundInfo>,
     /// `resize` で大きさを変えたウィンドウ (操作の順。D-150)。無ければ出力に出さない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resized: Vec<ResizeInfo>,
@@ -1894,19 +1918,23 @@ struct State {
     /// 得た前面の pid で、押したままが無くなれば None。操作の中の固定 (D-100) の初期値にして、押している間は
     /// 操作をまたいで固定を延ばす。マウスの束 (押して保つ修飾クリック。D-181) では入れない
     hold_pid: Option<u32>,
-    /// 人のマウスで止めるのは、ai-cu の枠が見えているときだけ (D-233)。待ちだけの実行 (`wait_only`) で、
+    /// 人のマウスで止めるのは、ai-cu の枠が見えているときだけ (D-233)。待つか読むだけの実行 (`wait_only`) で、
     /// TUI からの実行 (`skip_lead`) でないとき真。`execute_checked` の頭で決める
     mouse_stop_needs_frame: bool,
 }
 
-/// 待ちだけの実行か (D-233): `on_error` が無く、手順が `wait`、`wait_for`、`wait_stable`、`wait_change` のものだけ。
+/// 待つか読むだけの実行か (D-233、D-254): `on_error` が無く、手順が `wait`、`wait_for`、`wait_stable`、`wait_change`、
+/// `find` のものだけ (`find` も対象に入れるのは利用者の決定)。
 /// 許可リストで書くので、新しい種類の手順は人のマウスで止める側に倒れる
 fn wait_only(v: &crate::validate::Validation) -> bool {
     v.on_error.is_none()
         && v.plans.iter().flatten().all(|s| {
             matches!(
                 s,
-                Step::Sleep { .. } | Step::WaitFor { .. } | Step::WaitScreen { .. }
+                Step::Sleep { .. }
+                    | Step::WaitFor { .. }
+                    | Step::WaitScreen { .. }
+                    | Step::Find { .. }
             )
         })
 }
@@ -2226,7 +2254,7 @@ pub struct ExecOptions<'w> {
     pub surface: Surface,
     /// 実行の後に枠を残す時間 (ミリ秒)。止められた実行の後は 0 にする (D-093)
     pub linger_ms: u64,
-    /// 予告の間を省く (TUI。枠は出す。D-093)。待ちだけの実行でも、枠の見え方によらず人のマウスで止める (D-233)
+    /// 予告の間を省く (TUI。枠は出す。D-093)。待つか読むだけの実行でも、枠の見え方によらず人のマウスで止める (D-233)
     pub skip_lead: bool,
 }
 
@@ -2275,6 +2303,11 @@ struct Ctx<'h> {
     typed_into: Vec<TypedInto>,
     closed: Vec<CloseInfo>,
     waited: Vec<WaitInfo>,
+    found: Vec<FoundInfo>,
+    /// この run の `found` の件に付けた、薄い結果の文 (同じ文は最初の件にだけ付ける。D-254)
+    found_heads: Vec<String>,
+    /// run の残りの `found` の要素の数 (始めは `MAX_FOUND_ELEMENTS_PER_RUN`。D-254)
+    found_elements_left: usize,
     resized: Vec<ResizeInfo>,
     minimized: Vec<ShowInfo>,
     restored: Vec<ShowInfo>,
@@ -2297,6 +2330,7 @@ impl Ctx<'_> {
             typed_into: std::mem::take(&mut self.typed_into),
             closed: std::mem::take(&mut self.closed),
             waited: std::mem::take(&mut self.waited),
+            found: std::mem::take(&mut self.found),
             resized: std::mem::take(&mut self.resized),
             minimized: std::mem::take(&mut self.minimized),
             restored: std::mem::take(&mut self.restored),
@@ -2812,7 +2846,7 @@ impl Executor<'_> {
             linger_ms,
             skip_lead,
         } = *opts;
-        // 待ちだけの実行は、枠が見えているときだけ人のマウスで止める。TUI は「止めるにはマウスを大きく動かす」と
+        // 待つか読むだけの実行は、枠が見えているときだけ人のマウスで止める。TUI は「止めるにはマウスを大きく動かす」と
         // 人に約束しているので、枠が無くても止める (D-233)
         state.mouse_stop_needs_frame = wait_only(v) && !skip_lead;
         // 操作に入る前の読み取りの判定 (D-066)。順は ロック・セーバー (14) → 押されたままのキー (10) → カーソル。
@@ -2842,7 +2876,7 @@ impl Executor<'_> {
             Ok(cursor) => {
                 state.watch_from(Some(cursor));
             }
-            // close、resize、minimize、clipboard、end_session、wait、wait_for だけの操作列は、入力デスクトップが使えない (ロック中) ときもマウスの監視なしで進む。
+            // close、resize、minimize、clipboard、end_session、wait、wait_for、find だけの操作列は、入力デスクトップが使えない (ロック中) ときもマウスの監視なしで進む。
             // 読めるようになったら check_stop が監視を始める (D-066、D-068)
             Err(BackendError::DesktopUnavailable(_)) if !needs_desktop => {}
             Err(e) => return Err(backend_error(e)),
@@ -2916,6 +2950,9 @@ impl Executor<'_> {
             typed_into: Vec::new(),
             closed: Vec::new(),
             waited: Vec::new(),
+            found: Vec::new(),
+            found_heads: Vec::new(),
+            found_elements_left: MAX_FOUND_ELEMENTS_PER_RUN,
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
@@ -3450,6 +3487,22 @@ impl Executor<'_> {
                             self.check_keys_held(ctx.surface).map_err(|e| e.at(i))?;
                         }
                     }
+                    // wait_for と同じく読むだけなので、入力デスクトップの判定は通さない (D-254)
+                    Step::Find {
+                        process,
+                        title,
+                        hwnd,
+                        element,
+                        limit,
+                    } => {
+                        let target = WindowTarget {
+                            process: process.clone(),
+                            title: title.clone(),
+                            hwnd: *hwnd,
+                        };
+                        self.find(i, &target, element.as_ref(), *limit as usize, state, ctx)
+                            .map_err(|e| e.at(i))?
+                    }
                     // 撮るたびに grab が撮影と同じ判定 (入力デスクトップを含む) を通す (D-081)
                     Step::WaitScreen {
                         rect,
@@ -3512,7 +3565,7 @@ impl Executor<'_> {
     }
 
     /// 停止の確認: 停止の要求と期限 (`check_stop_without_mouse`)、続けて人のマウス (`check_user_mouse`。
-    /// 待ちだけの実行では、ai-cu の枠が見えているときだけ止める。D-233)
+    /// 待つか読むだけの実行では、ai-cu の枠が見えているときだけ止める。D-233)
     fn check_stop(&mut self, state: &mut State, ctx: &Ctx<'_>) -> Result<(), AppError> {
         self.check_stop_without_mouse(ctx)?;
         self.check_user_mouse(state, ctx.surface, MouseMove::Stop)
@@ -3545,7 +3598,7 @@ impl Executor<'_> {
     /// `MouseMove::Stop` で呼び、動いたら 6 (下の D-233 の例外を除く)。予告の間は `MouseMove::Rebase` で呼び、
     /// 動いても止めずに基準 (`prev`・`expected`) を読んだ点に置き直して `Ok(true)` を返す (置き直さないと動き始めた最初の確認で 6 になる)。
     /// 動いていなければ (監視を始めただけのときも) `Ok(false)`。
-    /// 待ちだけの実行 (`State::mouse_stop_needs_frame`) は `Stop` でも、動きを見た時点で ai-cu の枠 (自分のも他の
+    /// 待つか読むだけの実行 (`State::mouse_stop_needs_frame`) は `Stop` でも、動きを見た時点で ai-cu の枠 (自分のも他の
     /// プロセスのも) が見えていなければ、予告の間と同じく基準を置き直して続ける (D-233。枠が見えない人には止める
     /// 自覚が無い)。枠を読むのは閾値を超えたときだけ。
     /// `Stop` で閾値を超え、この実行で移動を送った後なら、カーソルの動く範囲 (ClipCursor) を読み、予定の点が範囲の外なら
@@ -3562,8 +3615,8 @@ impl Executor<'_> {
         surface: Surface,
         on_move: MouseMove,
     ) -> Result<bool, AppError> {
-        // 監視なしで始めた (ロック中の close、resize、minimize、clipboard、end_session、wait、wait_for だけの操作列。
-        // D-066、D-068、D-150、D-157、D-182、D-252) か、前面の待ちの後の置き直し (D-167): 読めるようになった時点の点から監視を始める
+        // 監視なしで始めた (ロック中の close、resize、minimize、clipboard、end_session、wait、wait_for、find だけの操作列。
+        // D-066、D-068、D-150、D-157、D-182、D-252、D-254) か、前面の待ちの後の置き直し (D-167): 読めるようになった時点の点から監視を始める
         if state.prev.is_none() && state.expected.is_none() {
             match self.desktop.cursor_pos() {
                 Ok(p) => {
@@ -3590,7 +3643,7 @@ impl Executor<'_> {
                 if on_move == MouseMove::Rebase
                     || (state.mouse_stop_needs_frame && self.indicator.shown_for_ms().is_none())
                 {
-                    // 予告の間 (D-184) と、枠の見えていない待ちだけの実行 (D-233): 止めずに、読んだ点から監視し直す
+                    // 予告の間 (D-184) と、枠の見えていない待つか読むだけの実行 (D-233): 止めずに、読んだ点から監視し直す
                     state.watch_from(Some(actual));
                     return Ok(true);
                 }
@@ -5332,6 +5385,60 @@ impl Executor<'_> {
             && (fg.hwnd == target.hwnd || self.desktop.owner_root(fg.hwnd) == target.hwnd)
     }
 
+    /// 要素の一覧を読んで `found` に積む (D-254)。読むだけで何も送らず、合う要素が無くても成功。窓の探し方、薄い結果の
+    /// 読み直し、`note` の頭の文は道具の `find` と同じ (`ui_read`)。読み直しの間は停止を見ながら待つ (`sleep`)。
+    /// 同じ run で返す要素は合計 `MAX_FOUND_ELEMENTS_PER_RUN` 個までで、残りが無ければ窓だけ確かめて要素は読まない
+    fn find(
+        &mut self,
+        i: usize,
+        target: &WindowTarget,
+        element: Option<&FindFilter>,
+        limit: usize,
+        state: &mut State,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), AppError> {
+        // 間を待つ手が `self` を借りるので、装置の参照は先に写す
+        let desktop = self.desktop;
+        let w = resolve_ui_window(self.policy, desktop, target, ctx.host_pids, ctx.self_hwnd)?;
+        let left = ctx.found_elements_left;
+        let FindRead { found, head } = if left == 0 {
+            FindRead {
+                found: Elements {
+                    truncated: true,
+                    ..Default::default()
+                },
+                head: String::new(),
+            }
+        } else {
+            let query = element
+                .cloned()
+                .unwrap_or_default()
+                .to_query(limit.min(left));
+            read_find(desktop, w.info.hwnd, &query, || {
+                self.sleep(REREAD_PAUSE_MS, state, ctx)
+            })?
+        };
+        ctx.found_elements_left = left.saturating_sub(found.elements.len());
+        let mut note = String::new();
+        // run の上限で切れた件には毎回付ける (空の elements を「無い」と読ませない)
+        if left < limit && found.truncated {
+            note.push_str(FOUND_RUN_CAP_NOTE);
+        }
+        if !head.is_empty() && !ctx.found_heads.contains(&head) {
+            note.push_str(&head);
+            ctx.found_heads.push(head);
+        }
+        ctx.found.push(FoundInfo {
+            action_index: i,
+            window: ShotWindow::of(&w.info),
+            elements: found.elements.iter().map(element_json).collect(),
+            truncated: found.truncated,
+            skipped: found.skipped,
+            note: (!note.is_empty()).then_some(note),
+        });
+        Ok(())
+    }
+
     /// 条件がそろうまで待つ (D-068)。読むだけで何も送らない。最初の判定は待たずに行い、満たされなければ
     /// `WAIT_FOR_POLL_MS` (残りが短ければ残り) だけ `sleep` (50 ms ごとに停止要因と期限) して確かめ直す。
     /// 経過が `timeout_ms` 以上なら 15 (期限の時点で最後に 1 回確かめる)。打ち直しの回 (D-248) は、経過、回数、期限を
@@ -5340,7 +5447,7 @@ impl Executor<'_> {
     /// 待って 15、`absent` なら満たされる。D-139)。名前だけの判定 (4) は検証 (validate) が先に掛ける。
     /// `foreground` の待ちは人のマウスを見ずに待ち (`sleep_unwatched`)、どの出口 (満たされた、15、判定の失敗、停止) でも
     /// 返る前にマウスの見張りの基準を外す。次の `check_user_mouse` (続く操作、失敗の撮影) が今のカーソルから見張りを
-    /// 始め直す (監視なしで始めた枝。D-167)。ほかの待ちは人のマウスも見るが、待ちだけの実行では ai-cu の枠が
+    /// 始め直す (監視なしで始めた枝。D-167)。ほかの待ちは人のマウスも見るが、待つか読むだけの実行では ai-cu の枠が
     /// 見えているときだけ止まる (`check_user_mouse`。D-233)。
     /// `trace` があれば、各回の判定の後に名前だけを 1 回読み (`trace_read`)、変わった回だけ件を足して、満たされたら
     /// `waited[].trace`、15 なら `error.detail.trace` に返す (他の失敗では返さない。D-169)。
@@ -12987,6 +13094,9 @@ mod tests {
                 typed_into: Vec::new(),
                 closed: Vec::new(),
                 waited: Vec::new(),
+                found: Vec::new(),
+                found_heads: Vec::new(),
+                found_elements_left: MAX_FOUND_ELEMENTS_PER_RUN,
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -16572,6 +16682,9 @@ mod tests {
             typed_into: Vec::new(),
             closed: Vec::new(),
             waited: Vec::new(),
+            found: Vec::new(),
+            found_heads: Vec::new(),
+            found_elements_left: MAX_FOUND_ELEMENTS_PER_RUN,
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
@@ -19987,6 +20100,9 @@ mod tests {
             typed_into: Vec::new(),
             closed: Vec::new(),
             waited: Vec::new(),
+            found: Vec::new(),
+            found_heads: Vec::new(),
+            found_elements_left: MAX_FOUND_ELEMENTS_PER_RUN,
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
@@ -25949,5 +26065,352 @@ mod tests {
         assert_eq!(w.lock_try_calls, 0);
         assert!(w.lock_events.is_empty() && w.indicator_calls.is_empty());
         assert_eq!(w.watch_finished, 1);
+    }
+
+    // ---- 操作列の find (D-254) ----
+
+    const FIND: &str = r#"{"type":"find","process":"notepad.exe"}"#;
+    const KEY_DOWN_ARROW: &str = r#"{"type":"key","keys":"down"}"#;
+
+    fn find_json(extra: &str) -> String {
+        format!(r#"{{"type":"find","process":"notepad.exe"{extra}}}"#)
+    }
+
+    /// メモ帳 (0x20) が前面の world。要素は無い
+    fn find_world() -> World {
+        let mut w = wait_world();
+        w.foreground = Some(w.top[0].info.clone());
+        w
+    }
+
+    /// 画面外で矩形の無い要素 (窓の枠のボタンなど)
+    fn unplaced(name: &str) -> (usize, UiElement) {
+        (0x20, el(name, "button", None, None))
+    }
+
+    fn run_find(world: &Rc<RefCell<World>>, json: &str) -> Result<RunReport, AppError> {
+        exec(world, &policy(ENABLED), &mut StopSet::new(), &script(json)).0
+    }
+
+    fn found_names(f: &FoundInfo) -> Vec<&str> {
+        f.elements
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect()
+    }
+
+    /// キーと find を並べると、`found` に操作の順で入り、要素は道具の find と同じ形。読みは次のキーの前に済む
+    #[test]
+    fn run_find_reports_elements_between_keys_in_order() {
+        let mut w = find_world();
+        w.elements = vec![named("1 行目")];
+        w.elements_seq = vec![(1, vec![named("2 行目")])];
+        let world = w.shared();
+        // 各キーの束を送った時点までの、要素の読みの回数
+        let reads = Rc::new(RefCell::new(Vec::new()));
+        for n in 0..2 {
+            let (reads, w) = (reads.clone(), world.clone());
+            let hook = SendHook(Rc::new(move || {
+                reads.borrow_mut().push(w.borrow().ui_element_calls)
+            }));
+            world.borrow_mut().hooks_after_sends.push((n, hook));
+        }
+        let r = run_find(
+            &world,
+            &format!("{KEY_DOWN_ARROW},{FIND},{KEY_DOWN_ARROW},{FIND}"),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.executed, 4);
+        assert_eq!(*reads.borrow(), vec![0, 1]);
+        let at: Vec<usize> = report.found.iter().map(|f| f.action_index).collect();
+        assert_eq!(at, vec![1, 3]);
+        assert_eq!(
+            report.found[0].elements,
+            vec![element_json(&named("1 行目").1)]
+        );
+        assert_eq!(
+            report.found[1].elements,
+            vec![element_json(&named("2 行目").1)]
+        );
+        let v = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            v["found"][0]["window"],
+            serde_json::json!({ "hwnd": 0x20, "process": "notepad.exe", "title": "a.txt - メモ帳" })
+        );
+        assert_eq!(v["found"][0]["truncated"], false);
+        assert_eq!(v["found"][0]["skipped"], 0);
+        assert!(v["found"][0].get("note").is_none(), "{v}");
+        // find の無い操作列の出力には出ない
+        let report = run_find(&world, r#"{"type":"wait","ms":1}"#).unwrap();
+        let v = serde_json::to_value(&report).unwrap();
+        assert!(v.get("found").is_none(), "{v}");
+    }
+
+    /// 絞り込みと limit が問い合わせに届く
+    #[test]
+    fn run_find_applies_filter_and_limit() {
+        let mut w = find_world();
+        w.elements = vec![named("a1"), named("b"), named("a2"), named("a3")];
+        w.elements[2].1.focused = true;
+        let world = w.shared();
+        let r = run_find(
+            &world,
+            &format!(
+                "{},{}",
+                find_json(r#","element":{"name":"A","type":"list_item"},"limit":2"#),
+                find_json(r#","element":{"focused":true}"#)
+            ),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(found_names(&report.found[0]), vec!["a1", "a2"]);
+        assert!(report.found[0].truncated);
+        assert_eq!(report.found[0].note, None, "limit で切れただけなら文は無い");
+        assert_eq!(found_names(&report.found[1]), vec!["a2"]);
+        assert!(!report.found[1].truncated);
+    }
+
+    /// 同じ exe の窓が 2 つあるとき、title と hwnd で名指した窓の要素だけを返す。書かなければ手前の窓
+    #[test]
+    fn run_find_title_and_hwnd_pick_the_window() {
+        let mut w = find_world();
+        w.top.push(top(0x21, "notepad.exe", "b.txt - メモ帳"));
+        let mut back = named("後ろ");
+        back.0 = 0x21;
+        w.elements = vec![named("手前"), back];
+        let world = w.shared();
+        let r = run_find(
+            &world,
+            &format!(
+                "{FIND},{},{}",
+                find_json(r#","title":"b.txt""#),
+                find_json(r#","hwnd":33"#)
+            ),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        let seen: Vec<(usize, Vec<&str>)> = report
+            .found
+            .iter()
+            .map(|f| (f.window.hwnd, found_names(f)))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (0x20, vec!["手前"]),
+                (0x21, vec!["後ろ"]),
+                (0x21, vec!["後ろ"]),
+            ]
+        );
+    }
+
+    /// 合う要素が無くても成功で、同じ文は最初の件にだけ付く。種類の違う薄い結果には、その文が付く
+    #[test]
+    fn run_find_empty_is_success_with_note_once() {
+        let mut w = find_world();
+        // 1 つの find が 2 回ずつ読む (薄い結果の読み直し)。3 つ目の find の間だけ、位置の無い要素がある
+        w.elements_seq = vec![(4, vec![unplaced("最小化")]), (6, vec![])];
+        let world = w.shared();
+        let report = run_find(&world, &format!("{FIND},{FIND},{FIND},{FIND}"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.executed, 4);
+        assert_eq!(world.borrow().ui_element_calls, 8);
+        let notes: Vec<Option<&str>> = report.found.iter().map(|f| f.note.as_deref()).collect();
+        let empty = format!(
+            "{}{}",
+            crate::elements::FIND_REREAD_EMPTY_NOTE,
+            crate::elements::FIND_EMPTY_NOTE
+        );
+        let bare = format!(
+            "{}{}",
+            crate::elements::FIND_REREAD_UNPLACED_NOTE,
+            crate::elements::FIND_UNPLACED_NOTE
+        );
+        assert_eq!(
+            notes,
+            vec![Some(empty.as_str()), None, Some(bare.as_str()), None]
+        );
+        assert!(report.found[1].elements.is_empty());
+        assert_eq!(found_names(&report.found[2]), vec!["最小化"]);
+    }
+
+    /// 薄い結果は 1 回だけ読み直す。その間に停止の要求が来たら 6 で、読み直さない
+    #[test]
+    fn run_find_rereads_once_and_stops_during_pause() {
+        let make = || {
+            let mut w = find_world();
+            w.elements_seq = vec![(1, vec![named("保存")])];
+            w.shared()
+        };
+        let world = make();
+        let report = run_find(&world, FIND).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(found_names(&report.found[0]), vec!["保存"]);
+        assert_eq!(
+            report.found[0].note.as_deref(),
+            Some(crate::elements::FIND_REREAD_HIT_NOTE)
+        );
+        assert_eq!(world.borrow().ui_element_read_at, vec![0, REREAD_PAUSE_MS]);
+
+        let world = make();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopAfterPolls(3)));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut stops, &script(FIND));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind.exit_code(), 6, "{e}");
+        assert_eq!(e.action_index, Some(0));
+        let w = world.borrow();
+        assert_eq!(w.ui_element_calls, 1, "読み直さない");
+        assert!(w.now_ms < REREAD_PAUSE_MS, "{}", w.now_ms);
+    }
+
+    /// 窓が無いか最小化なら 12。それまでの find の結果は進み具合に出る
+    #[test]
+    fn run_find_missing_or_minimized_window_is_12_with_progress() {
+        for minimized in [false, true] {
+            let mut w = find_world();
+            w.elements = vec![named("保存")];
+            let mut other = top(0x21, "calc.exe", "電卓");
+            other.minimized = true;
+            if minimized {
+                w.top.push(other);
+            }
+            let world = w.shared();
+            let r = run_find(
+                &world,
+                &format!(r#"{KEY_DOWN_ARROW},{FIND},{{"type":"find","process":"calc.exe"}}"#),
+            );
+            let e = r.unwrap_err();
+            assert_eq!(e.kind.exit_code(), 12, "{minimized}: {e}");
+            assert_eq!(e.message.contains("最小化されている"), minimized, "{e}");
+            assert_eq!(e.action_index, Some(2));
+            let p = progress(&e);
+            assert_eq!(p["executed"], 2, "{p}");
+            assert_eq!(p["partial"], false, "{p}");
+            assert_eq!(p["found"].as_array().unwrap().len(), 1, "{p}");
+            assert_eq!(p["found"][0]["action_index"], 1);
+            assert_eq!(p["found"][0]["elements"][0]["name"], "保存");
+            assert_eq!(world.borrow().ui_element_calls, 1);
+        }
+    }
+
+    /// 起動した側の窓と自分の端末 (TUI からの実行) は無いものとして 12 で、要素を読まない
+    #[test]
+    fn run_find_never_reads_host_or_self_window() {
+        let me = find_world().top[0].info.clone();
+        let cases: [(&str, Option<&WindowInfo>, &[u32]); 2] =
+            [("host", None, &[me.pid]), ("self", Some(&me), &[])];
+        for (label, self_window, host) in cases {
+            let mut w = find_world();
+            w.elements = vec![named("保存")];
+            let world = w.shared();
+            let (r, _) = exec_with(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(FIND),
+                self_window,
+                host,
+            );
+            let e = r.unwrap_err();
+            assert_eq!(e.kind.exit_code(), 12, "{label}: {e}");
+            assert_eq!(world.borrow().ui_element_calls, 0, "{label}");
+        }
+    }
+
+    /// 同じ run で返す要素は合計 1000 個まで。残りに縮めて切れた件と、残りが無くて読まなかった件には、毎回その文が付く
+    #[test]
+    fn run_find_caps_elements_per_run() {
+        let mut w = find_world();
+        w.elements = (0..700).map(|n| named(&format!("行 {n}"))).collect();
+        let world = w.shared();
+        let one = find_json(r#","limit":1000"#);
+        let report =
+            run_find(&world, &format!("{one},{one},{one}")).unwrap_or_else(|e| panic!("{e}"));
+        let seen: Vec<(usize, bool, Option<&str>)> = report
+            .found
+            .iter()
+            .map(|f| (f.elements.len(), f.truncated, f.note.as_deref()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (700, false, None),
+                (300, true, Some(FOUND_RUN_CAP_NOTE)),
+                (0, true, Some(FOUND_RUN_CAP_NOTE)),
+            ]
+        );
+        assert_eq!(world.borrow().ui_element_calls, 2, "残りが無ければ読まない");
+        // 残りより小さい limit で切れた件には付けない
+        let report = run_find(&world, &find_json(r#","limit":10"#)).unwrap();
+        assert!(report.found[0].truncated);
+        assert_eq!(report.found[0].note, None);
+    }
+
+    /// 文と書式の説明に書いた上限の数は、実行器の定数と同じ
+    #[test]
+    fn found_run_cap_note_matches_limit() {
+        for s in [FOUND_RUN_CAP_NOTE, crate::cli::FIND_ACTION_NOTE] {
+            assert!(
+                s.contains(&format!("{MAX_FOUND_ELEMENTS_PER_RUN} 個")),
+                "{s}"
+            );
+        }
+    }
+
+    /// 待ちと find だけの実行は、枠が見えていなければ人のマウスで止まらず、見えていれば 6 (D-233、D-254)。
+    /// どちらも錠を取らず、枠も出さない
+    #[test]
+    fn run_find_only_script_is_not_stopped_by_mouse_without_frame() {
+        for shown_for in [None, Some(1000)] {
+            let mut w = find_world();
+            w.elements = vec![named("保存")];
+            let world = moved_while_waiting(w, shown_for);
+            let r = run_find(&world, &format!("{FIND},{WAIT_500},{FIND}"));
+            match shown_for {
+                None => {
+                    let report = r.unwrap_or_else(|e| panic!("{e}"));
+                    assert_eq!(report.found.len(), 2);
+                }
+                Some(_) => {
+                    let e = r.unwrap_err();
+                    assert_eq!(e.kind.exit_code(), 6, "{e}");
+                    assert!(e.message.contains("マウスが予定の位置から"), "{e}");
+                }
+            }
+            let w = world.borrow();
+            assert_eq!(w.cursor, FAR, "人の移動が起きている");
+            assert_eq!(w.lock_try_calls, 0);
+            assert!(w.shows.is_empty());
+            assert!(w.sent.is_empty());
+        }
+    }
+
+    /// 読むだけなので、キーを押したままの間にも読める
+    #[test]
+    fn run_find_works_while_key_is_held() {
+        let mut w = find_world();
+        w.elements = vec![named("保存")];
+        let world = w.shared();
+        let r = run_find(
+            &world,
+            &format!(
+                r#"{{"type":"key_down","keys":"down"}},{FIND},{{"type":"key_up","keys":"down"}}"#
+            ),
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.executed, 3);
+        assert_eq!(found_names(&report.found[0]), vec!["保存"]);
+        assert_eq!(downs_and_ups(&world.borrow()), (1, 1));
+    }
+
+    /// 入力デスクトップの判定を通さないので、ロック中でも読める (`wait_for` と同じ)
+    #[test]
+    fn run_find_only_script_runs_while_locked() {
+        let mut w = find_world();
+        w.elements = vec![named("保存")];
+        w.input_desktop = Ok(winlogon());
+        w.cursor_fail_after_reads = Some((0, cursor_locked()));
+        let world = w.shared();
+        let report = run_find(&world, FIND).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(found_names(&report.found[0]), vec!["保存"]);
+        assert_eq!(world.borrow().input_desktop_reads, 0);
     }
 }

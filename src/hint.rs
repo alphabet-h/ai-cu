@@ -676,7 +676,7 @@ pub fn default_hint(kind: ErrorKind, surface: Surface) -> &'static str {
             "何も送っていない。入力が届く先のウィンドウが許可されていないか、前面にない。windows の道具で対象を確かめ、先に focus の道具で対象を前面にしてから再試行する (run なら先頭に focus)。focus が focus_failed なら、繰り返さず人間に前面に出してもらう"
         }
         ErrorKind::WindowNotFound => {
-            "対象のウィンドウが見つからない、最小化されている、または画面の外。撮影も読み取りもしていない (操作の後の shot オブジェクトや run の screenshot なら、それより前の操作は済んでいるので、やり直す前に状態を見る)。windows の道具で実行ファイル名と題名を確かめる。起動した直後なら数秒待つ。最小化なら restore の道具で前面を変えずに戻してからやり直す (foreground_guard の front_elsewhere なら人間に戻してもらう)"
+            "対象のウィンドウが見つからない、最小化されている、または画面の外。撮影も読み取りもしていない (操作の後の shot オブジェクトや run の screenshot か find なら、それより前の操作は済んでいるので、やり直す前に状態を見る)。windows の道具で実行ファイル名と題名を確かめる。起動した直後なら数秒待つ。最小化なら restore の道具で前面を変えずに戻してからやり直す (foreground_guard の front_elsewhere なら人間に戻してもらう)"
         }
         ErrorKind::ElementNotFound => {
             "何もしていない。その名前と種類で文字列を持つ要素が無い。find の道具で要素の名前と種類を確かめる (name は部分一致 (大文字小文字を無視)、name_exact は完全一致)"
@@ -1877,8 +1877,8 @@ mod tests {
         assert!(!mcp.contains("--"), "{mcp}");
         assert!(mcp.contains("executed が無ければ"), "{mcp}");
         assert!(mcp.contains("再試行しても直らない"), "{mcp}");
-        // ロック中でも使える操作に wait_for だけの操作列を含める (D-068)
-        assert!(mcp.contains("wait_for"), "{mcp}");
+        // ロック中でも使える操作に wait_for だけの操作列 (D-068) と find だけの操作列 (D-254) を含める
+        assert!(mcp.contains("wait_for か find だけの操作列"), "{mcp}");
     }
 
     /// 15 の既定の文 (D-068): CLI と MCP で同じ文で、コマンド名を含まない。何も送っていないこと、同じ条件で
@@ -2034,5 +2034,13 @@ mod tests {
             assert!(h.contains("撮影も読み取りもしていない"), "{h}");
             assert!(h.contains("それより前の操作は済んでいる"), "{h}");
         }
+        // 操作列の途中の find からも返る (D-254)
+        let cli = default_hint(ErrorKind::WindowNotFound, Surface::Cli);
+        assert!(
+            cli.contains("操作列の `screenshot` か `find` なら"),
+            "{cli}"
+        );
+        let mcp = default_hint(ErrorKind::WindowNotFound, Surface::Mcp);
+        assert!(mcp.contains("run の screenshot か find なら"), "{mcp}");
     }
 }

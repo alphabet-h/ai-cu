@@ -3,10 +3,11 @@
 use serde::Serialize;
 
 use crate::device::InputEvent;
+use crate::elements::REREAD_PAUSE_MS;
 use crate::geometry::{Point, Rect};
 use crate::keys::KeyCombo;
 use crate::script::{
-    Action, Button, ClickModifier, ElementFilter, ResizeArea, Settle, WindowTarget,
+    Action, Button, ClickModifier, ElementFilter, FindFilter, ResizeArea, Settle, WindowTarget,
 };
 
 const VK_RETURN: u16 = 0x0D;
@@ -137,6 +138,17 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         observe: bool,
         timeout_ms: u64,
+    },
+    /// 対象のウィンドウの要素を探して一覧を返す (D-254)。読むだけで何も送らない。無い欄は出力に出さない
+    Find {
+        process: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        element: Option<FindFilter>,
+        limit: u32,
     },
     /// 画面が落ち着く / 変わるまで待つ (D-081)。撮る対象は `Capture` と同じ (`window` は撮るたびに矩形を解く)。
     /// 撮るだけで何も送らない
@@ -634,6 +646,19 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             observe: *observe,
             timeout_ms: *timeout_ms,
         }],
+        Action::Find {
+            process,
+            title,
+            hwnd,
+            element,
+            limit,
+        } => vec![Step::Find {
+            process: process.clone(),
+            title: title.clone(),
+            hwnd: *hwnd,
+            element: element.clone(),
+            limit: *limit,
+        }],
         Action::WaitStable {
             region,
             window,
@@ -763,7 +788,9 @@ pub fn total_sleep_ms(steps: &[Step]) -> u64 {
 /// 自分の入力の後に置く前の間 (`CLOSE_AFTER_OWN_INPUT_MS`。前に入力があるかによらず常に。D-174)、`resize` で狙いの大きさに届くのを待つ上限、
 /// `minimize` で最小化に届くのを待つ上限 (前面が移った先を読む待ちも含む。D-230) と `restore` で戻るのを待つ上限 (D-182)、`clipboard` を開き直す上限、
 /// `wait_for`、`wait_stable`、`wait_change` と screenshot の `settle` の `timeout_ms` (全額)、`end_session` の `timeout_ms` (全額) と
-/// 送る前の間と締めの余裕 (`CLOSE_AFTER_OWN_INPUT_MS` と `END_SESSION_GRACE_MS`。D-252) を足したもの。実行時の期限の検証に使う。
+/// 送る前の間と締めの余裕 (`CLOSE_AFTER_OWN_INPUT_MS` と `END_SESSION_GRACE_MS`。D-252)、`focused` でない `find` の読み直しの間
+/// (`elements::REREAD_PAUSE_MS`。読み直すかによらず常に。要素を読む時間は `wait_for` と同じく数えない。D-254) を足したもの。
+/// 実行時の期限の検証に使う。
 pub fn time_budget_ms(steps: &[Step]) -> u64 {
     steps
         .iter()
@@ -775,6 +802,9 @@ pub fn time_budget_ms(steps: &[Step]) -> u64 {
             Step::Minimize { .. } | Step::Restore { .. } => SHOW_SETTLE_MS,
             Step::Clipboard { .. } => CLIPBOARD_OPEN_MS,
             Step::WaitFor { timeout_ms, .. } | Step::WaitScreen { timeout_ms, .. } => *timeout_ms,
+            // focused の問い合わせは空でも読み直さない (`ui_read::read_find`)
+            Step::Find { element, .. } if element.as_ref().is_some_and(|f| f.focused) => 0,
+            Step::Find { .. } => REREAD_PAUSE_MS,
             Step::EndSession { timeout_ms, .. } => {
                 timeout_ms + CLOSE_AFTER_OWN_INPUT_MS + END_SESSION_GRACE_MS
             }
@@ -2060,5 +2090,35 @@ mod tests {
             interpolate(Point::new(-10, -10), Point::new(10, 10), 2),
             vec![Point::new(0, 0), Point::new(10, 10)]
         );
+    }
+
+    /// find (D-254) は 1 手順で、入力のバッチも固定の待ちも持たない。予算には focused でなければ読み直しの間を数え、
+    /// focused なら数えない。ドライランの出力に無い欄は出ない
+    #[test]
+    fn plan_find_is_single_step_and_budget_counts_reread_pause() {
+        let step = |element: Option<FindFilter>| {
+            plan(&Action::Find {
+                process: "notepad.exe".into(),
+                title: None,
+                hwnd: None,
+                element,
+                limit: 50,
+            })
+            .unwrap()
+        };
+        let plain = step(None);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!([{ "step": "find", "process": "notepad.exe", "limit": 50 }])
+        );
+        assert!(mouse_points(&plain).is_empty());
+        assert_eq!(total_sleep_ms(&plain), 0);
+        assert_eq!(time_budget_ms(&plain), 500);
+        assert_eq!(time_budget_ms(&step(Some(FindFilter::default()))), 500);
+        let focused = step(Some(FindFilter {
+            focused: true,
+            ..Default::default()
+        }));
+        assert_eq!(time_budget_ms(&focused), 0);
     }
 }

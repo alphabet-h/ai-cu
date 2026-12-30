@@ -737,7 +737,7 @@
 - 覆る条件: `FindAll` で全部なめるのが遅いアプリ (ブラウザなど) が出たとき (`CreatePropertyCondition` に替える)。UIA の矩形が論理ピクセルで返ると分かったとき (換算を足す)。`find` の結果から直接クリックしたい声が出たとき (`click --element NAME` を足す)
 - 追記 (2026-10-09、win32 レビュー): 高は無し。中 1 件「取得の後に消えた要素 (UIA_E_ELEMENTNOTAVAILABLE) 1 つで全体が失敗する」を、ウィンドウ自身以外は飛ばして `skipped` に数える形で直した。低 5 件のうち、`FindAll` の条件を `ControlViewCondition` (レイアウト用の要素を除く) に替える、`enabled` が読めなければ false (安全側)、`CoUninitialize` を Drop のガードで対にする、`hwnd` が 0 なら入口で拒否する、`text` は文字列を持つ最初の要素で読み取りを打ち切る、の 5 つを反映した。残り: UIA の応答待ち (TransactionTimeout、既定 20 秒) を短くするには `CUIAutomation8` で `IUIAutomation2` を作る必要がある (応答の遅いアプリで止まって見えたら足す。覆る条件に加える)。確認済み: `CoInitializeEx` の S_FALSE の対、`GetCurrentPatternAs` の null は windows-core が Err にする、`CurrentBoundingRectangle` は物理座標 (Learn「Understanding Screen Scaling Issues」)、`FindAll` は木の順、スレッド設計、SAFETY の根拠、control type の表 41 件。反映後の再確認も問題なし (Drop の順序、skipped の数え方)。表記の指摘 (null の変換先は `E_POINTER` ではなく windows-core の `Error::empty`) と、ガードを `!Send` にする補強を反映した
 - 追記 (2026-10-09): 利用者の承認で、ガード hook の READ_ONLY に `find` と `text` を足した (D-048 の `guide` と同じ手順: hook のテストに 3 件を足して落ちることを見てから追加)。どちらも UI Automation で読むだけで入力は送らない。要素の名前と文字列は画面上の情報だが、`windows` の題名と同じ扱いにし、開発シェルでは最下層の `uia_allowed` (D-022) が拒否する。これで debug ビルドや `cargo run` からも `find` / `text` の動作を確かめられる (実際の要素はフィクスチャ限定のテストでしか読めない)
-- 状態: 採用 (UIA の門と `capture_enabled` の例外を D-090 で足した。本文と要素の名前の長さの上限を D-102 で足した。待ちの上限を D-104 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12、実行ファイル名が許可の外なら探す前に 4。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。点の下の要素の IsPassword を D-149 で足した。`windows` の版は D-236 で 0.101 に上げた)
+- 状態: 採用 (UIA の門と `capture_enabled` の例外を D-090 で足した。本文と要素の名前の長さの上限を D-102 で足した。待ちの上限を D-104 で足した。名指しは D-139 で許可を通る窓 (`windows` に出る窓) だけから探す。許可の外と起動した側の窓は 12、実行ファイル名が許可の外なら探す前に 4。D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。点の下の要素の IsPassword を D-149 で足した。`windows` の版は D-236 で 0.101 に上げた。操作列の間で要素の一覧を読む操作 `find` を D-254 で足した)
 - 追記 (2026-10-28、D-089): 絞り込みの判定 `ElementQuery::matches` (名前と種類) は、D-089 で `matches_except_focus` (名前・種類・automation_id) と、それに focused を足した `matches_element` になった。要素の出力には `focused` と、パターンを持つ要素だけ `toggle` / `selected` / `expanded` が増えた
 - 追記 (2026-10-28、D-090): フォーカスの要素の IsPassword の読み取り (`focused_is_password`) は、フィクスチャ専用の装置では hwnd で絞らずに読む例外にした (`GetFocusedElement` は hwnd を取らず、読むのは真偽 1 つ)。開発シェルでは今までどおり断る (門は `focused_password_allowed`)。type / key の前のこの読み取りは入力の判定の一部で画面の情報を返さないので、`capture_enabled` も見ない。`text` と `wait_for` の文字列の条件は IsPassword が真の要素を読まずに飛ばし、要素の出力に `password` が増えた
 - 追記 (2026-11-03、D-101): `regions` (D-028) は座標の規則で、UIA の読み取り (`find`、`tree`、`text`、`wait_for`) には掛けない。読めるのは許可したプロセスの文書全体 (画面外と、deny の領域に重なる部分を含む)。中身を隠したいアプリは `deny.processes` か `deny.classes` に書く。`text` の本文と `find` の `name` には長さの上限が無い (後の課題で `max_chars` を検討)
@@ -3072,7 +3072,7 @@
   - `FIND_EMPTY_NOTE` の文の「起動や scroll の直後」を「起動・scroll・前面化の直後」に広げる。手引きの `find` の行、設計メモの項、docs/reference/cli.md の `find` の段落も合わせる
 - 根拠: 報告者は D-183 の note を見たうえで「空でも無いと読み違えかけた」ので、文だけ (B) では効かない見込み。呼び手が毎回の空で `wait_for` を組むより、道具の側で 1 回だけ読み直すほうが読み違えの場を減らす。C は未確認の仮説 (find の `FindAll` と tree の歩きの違い) に掛け、unsafe の境界に読みの経路が 1 本増える。A で足りなければ次に考える。D は外に見える表面の変更で、`note` で足りる
 - 覆る条件: 読み直しても空のまま、後の `tree` では出る報告が来たとき (読み方の違い、案 C を考える)。本当に無いことの確かめで 500 ms の遅れが邪魔だと報告されたとき。500 ms で足りない事例が出たとき。遅い窓でも読み直しで取れた事例が出たとき (5000 ms の上限を見直す)。呼び手が読み直しの有無を機械で読みたい要望が来たとき (欄を足す。本人に聞く)。読み取りの道具が長く待つ (停止を見る) 必要が出たとき (`Clock` を `Context` に通す)
-- 状態: 採用。位置の無い要素だけの結果にも広げた (D-228)
+- 状態: 採用。位置の無い要素だけの結果にも広げた (D-228)。操作列の `find` でも同じ読み直しと `note` の文を使う (D-254)
 
 ### D-186 MCP の常駐の間、自分の入力の束を送り終えた時刻を呼び出しをまたいで持ち越し、close・resize・minimize・restore の無操作の判定で前の呼び出しの自分の入力を人の操作に数えない (D-172 の延長)
 - 日付: 2026-12-12
@@ -4056,7 +4056,7 @@
 - 根拠: A は取れる見込みの場で往復が消え、取れなくても文が残る。B は挙動が変わらないが、空のときの経験 (D-185) では文だけでは足りなかった。C は閉じるボタンを探す正当な問い合わせを壊す
 - 限界: 原因が「木がまだ出来ていない」ことかは未確認で、文でも断定しない。GPUI のアプリでの再現は測っていない (許可された窓が無い)。500 ms で足りるかも未確認
 - 覆る条件: 細部のかっこの中のとおり。読み直しても枠の要素だけのまま、少し後の読みでは中身が取れる報告が来たとき (待つ長さを見直す)
-- 状態: 採用 (2026-12-25)。`focused` の空にも、窓が前面のときだけ別の文を出す形にした (読み直さないのは変えない。D-253)
+- 状態: 採用 (2026-12-25)。`focused` の空にも、窓が前面のときだけ別の文を出す形にした (読み直さないのは変えない。D-253)。操作列の `find` でも同じ読み直しと `note` の文を使う (D-254)
 - 追記 (2026-12-25、実装 1): `find` の判定、読み直し、文を入れた (src/elements.rs の `FindYield`、`find_note_head`、src/cli.rs の `read_with_reread`)。`tree` の分と文書は続きで足す
 - 追記 (2026-12-25、実装 2): `tree` の判定、読み直し、文を入れた (src/elements.rs の `TreeYield`、`UiTree::tree_yield`、`tree_note_head`)。OS のタイトルバーのある窓で判定の前提を確かめる実機のテスト (`fixture_real_uia_tree_frame_only_for_title_bar_window`) と、そのためのフィクスチャ (`FixtureWindow::open_with_title_bar`) を足した。手引きと参照文書は続きで足す
 - 追記 (2026-12-25、実装 3): 手引き (全文だけ。要点版には足さない)、docs/reference/cli.md、docs/design-notes.md に書いた。実装 2 の実機のテストを主エージェントが走らせて通り、OS のタイトルバーだけの窓の木が枠だけ、子つきの窓の木が普通と判定されることを確かめた (出力は docs/design-notes.md のフィクスチャの UIA の項)。GPUI のアプリでの再現は測っていないまま
@@ -4206,7 +4206,7 @@
   - 待ってから撮る実行 (`screenshot`、`on_error`) は、枠が無くても今までどおりマウスで止まる。止まりたくないときは、待ちと撮影を別の呼び出しに分ける
 - テスト: `wait_only_run_without_frame_ignores_user_mouse`、`wait_only_run_with_frame_stops_on_user_mouse`、`wait_only_run_reads_frame_when_mouse_moves`、`wait_only_run_from_tui_stops_without_frame`、`screen_changing_run_without_frame_still_stops_on_user_mouse`、`wait_only_run_without_frame_honors_stop_request_and_deadline`、`capturing_run_without_frame_still_stops_on_user_mouse` (src/run.rs)、`mcp_wait_for_without_overlay_ignores_user_mouse`、`mcp_wait_only_run_without_overlay_sets_no_cooldown` (src/mcp.rs)。実の枠と実のカーソルでは、実機テスト `fixture_real_wait_only_run_stops_on_mouse_only_with_frame` (tests/fixture_real.rs)
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (2026-12-26。D-032、D-068、D-093、D-134、D-167、D-211 に追記した)
+- 状態: 採用 (2026-12-26。D-032、D-068、D-093、D-134、D-167、D-211 に追記した)。対象に操作列の `find` を足し、待ちと `find` だけの実行にした (利用者の決定。D-254)
 
 ### D-234 `close` で残った窓が、メッセージに応答しているかを `closed[].responding` で返す
 - 日付: 2026-12-26
@@ -4902,7 +4902,7 @@
 - 手引きの大きさ: 要点版は 20992 バイトから 20999 バイト (via: `cargo run --quiet -- guide > target/verify/guide-summary.md` の後に `wc -c target/verify/guide-summary.md`)、全文は 52472 バイトから 53536 バイト (via: `wc -c src/guide.md`)。「操作列 JSON」の節は 6906 バイトから 7963 バイト (上限 8000。節を `###` の前で切って数えた)。どの上限も変えていない。操作列の節の余白は 37 バイトなので、次にこの節へ書き足すときは、節を分ける
 - 文書: 使い方と結果の読み方と限界は docs/reference/actions.md の「サインアウトの知らせ」、許可は config.md、守りは safety.md、断りは exit-codes.md に書いた。隠れた窓は操作できない、名指しは `windows` に出る窓だけ、と言っていた文は、`end_session` だけが例外だと書き足した。手動確認は docs/manual-check/CHECKLIST.md の手順 50
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-032、D-062、D-099、D-139、D-152、D-172、D-174、D-186、D-227、D-249 の「状態」に追記した)
+- 状態: 採用 (D-032、D-062、D-099、D-139、D-152、D-172、D-174、D-186、D-227、D-249 の「状態」に追記した)。操作列に `find` を足したときは、手引きの操作列の節を分けず、使い方を節 `find` に書いた (D-254)
 
 ### D-253 フォーカスの場所が読めないとき、アプリが出していない場合があると `note` で伝える (`find` の `focused` の空と、窓そのものだった `typed_into`)
 - 日付: 2026-12-30
@@ -4937,4 +4937,43 @@
 - テスト (`typed_into` の分): `same_hwnd_compares_low_32_bits`、`focused_element_is_window_needs_handle` (src/elements.rs)、`typed_into_notes_window_itself_once`、`typed_into_has_no_note_for_child_or_unknown`、`typed_into_window_note_in_failure_progress` (src/run.rs)、`schema_typed_into_shape_matches_result_keys` (src/cli.rs)、実機の `fixture_real_typed_into_reports_focused_child` (tests/fixture_real.rs)
 - 対照 (`typed_into` の分。1 か所ずつ壊して `cargo test --lib -- typed_into` が落ちるのを見て、sha256 の一致で書き戻した): `is_window` をいつも真にする → `typed_into_has_no_note_for_child_or_unknown`。いつも偽にする → `typed_into_notes_window_itself_once` と `typed_into_window_note_in_failure_progress`。「まだ付いた件が無ければ」を外す → `typed_into_notes_window_itself_once`
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-089、D-183、D-228、D-246 の「状態」に追記した)
+- 状態: 採用 (D-089、D-183、D-228、D-246 の「状態」に追記した)。操作列の `find` でも、`focused` の空に同じ文を付ける (D-254)
+
+### D-254 操作列に、要素の一覧を `found[]` で返す操作 `find` を足す
+- 日付: 2026-12-30
+- 場面: 別のプロジェクトの受け入れで、一覧のキー操作を確かめるとき、キーを押すたびに「どの行が選ばれたか、どの行が見えているか、フォーカスはどこか」を読みたかった。操作列には `wait_for` と `screenshot` はあるが、要素の一覧を返す操作が無い。`run` だけでは途中の状態が読めず、`key` と `find` を交互に呼ぶと一手ごとに往復が倍になる。呼び出し側は CLI を順に起こす使い捨てのスクリプトで済ませた
+- 本人 (利用者) が決めたこと (どれも 2026-12-30):
+  - この件に着手する。`run` の操作列に `find` を足し、結果を `action_index` つきで返す
+  - 書式は `wait_for` にそろえる: `{type: "find", process, title?, hwnd?, element?: {name, name_exact, type, automation_id, focused}, limit? (既定 50、最大 1000)}`。`automation_id` と `focused` は `find` だけに足し、`wait_for` の `element` は変えない。結果は最上位の `found[]` に操作の順で入り、要素は道具の `find` と同じ形 (「窓を `window` にまとめる」と並べて聞いた)
+  - 許可は撮影 (`screenshot`) だけ。道具の `find` と同じ扱いで、`find` という操作の名前を設定に足さない (「`find` という名前も足す」と並べて聞いた)
+  - 待ちと `find` だけの操作列は、枠が見えないとき人のマウスで止めない。D-233 で決めた対象 (待ちだけ) に `find` を足す (「止める (撮影と同じ)」と並べて聞いた)
+  - 同じ run で `find` が返す要素は合計 1000 個まで。残りより大きい `limit` は残りに縮め、切れた件には `truncated` と、上限に達したことを言う `note` を付ける (「上限を置かない」と並べて聞いた)
+- 選択肢: A 操作列に `find` を足す / B `wait_for` の結果に、合う要素の一覧を入れる / C MCP の `key` などに、押した後の `find` を付ける欄を足す
+- 判断: A (○)。結果の形は `"found": [{ "action_index": 3, "window": { "hwnd", "process", "title" }, "elements": [ … ], "truncated": false, "skipped": 0, "note": "…" }]` で、`find` が無ければ `found` を、言うことが無ければ `note` をキーごと省く。合う要素が無くても成功。操作に入った後の失敗でも、そこまでの `found[]` を最上位に出す (D-065)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - `Action::Find` の `kind()` は `ActionKind::Screenshot`、`type_name()` は `find`。許可を撮影だけにする決定をそのまま表す。`key_down` / `key_up` が `key` に数えられる形 (D-189) と同じで、設定の書式も変わらない (操作列の中の `find` だけを止めたい事情が出たとき)
+  - 窓を探して要素を読む本体 (読み直しと `note` の頭の文を含む) は、道具の `find` と同じ関数を使う。置き場は新しいモジュール src/ui_read.rs。同じ判定を重ねて書かず、src/run.rs と src/cli.rs をこれ以上大きくしない (覆る条件なし)
+  - 結果が薄いときの読み直し (D-185、D-228) は操作列でもする。入力の直後の一時的な欠けこそ、操作列の `find` が当たりやすい。間の 500 ms は、操作列の約束どおり停止を見ながら待つ (読み直しの間が邪魔だという報告)
+  - 時間の予算には、`focused` でない `find` ごとに読み直しの間 (500 ms) を数える。要素を読む時間は `wait_for` と同じく数えない (予算だけで長い操作列が断られて困った報告)
+  - 欄の説明の長い `note` は `found[]` に入れず、書式の説明 (`ai-cu schema`、MCP の `run` の書式) に置く。MCP の側は CLI の書き方を出さない (D-056)。一手ごとに同じ長い文を並べない (覆る条件なし)
+  - 薄い結果の `note` の文は道具の `find` と同じ。同じ文は同じ run の最初の件にだけ付け、書式の説明でそう言う (後の件に付かないことで読み違えた報告)
+  - 上限の残りが無ければ、窓だけ確かめて要素は読まず、`truncated: true` で返す。上限の `note` は当たった件ごとに付け、空の `elements` を「無い」と読ませない (上限に当たって困った報告)
+  - 入力デスクトップの判定 (ロック中の 14) は通さない。`wait_for` と道具の `find` と同じ (D-068。覆る条件なし)
+  - `key_down` で押したままの間にも書ける。何も送らないので `wait_for` と同じ (覆る条件なし)
+  - 直前の入力の反映は待たない。どれだけ待てばよいかはアプリしだいなので、待つなら間に `wait` か `wait_for` を置くと、書式の説明と手引きで言う (直前の状態を読んだ報告が続くとき。落ち着きを待つ欄を足す)
+  - `element` は省ける。`{}` も同じで、絞らない (覆る条件なし)
+  - 空白だけの `name`、空の `name_exact` と `automation_id`、知らない `type`、範囲の外の `limit` は形の誤り (3)。`wait_for` の `element` と同じ扱い。道具の `find` の動きは変えないので、空白だけの `name` を断るのは操作列だけ (覆る条件なし)
+  - 一手ずつのサブコマンドと MCP の道具は増やさない。今の `find` がそれに当たる (覆る条件なし)
+  - 手引きの使い方の項は節 `find` に書き、節 `script` は種類の並びに `find` の語を足すだけにする。要点版は変えず、新しい節も作らない。D-252 は「次に書き足すときは節を分ける」としたが、節を足すと要点版の断り書きに名前が増えて上限を超える (節 `find` の余白が尽きたとき)
+- 根拠: A は、押すことと読むことを 1 回の `run` に並べられ、往復が減る。B は待ちと読みの意味が混ざり、空の結果を返せない (合う要素が無ければ時間切れになる)。C は一手ずつの口ごとに欄が増え、続けて押すときの往復は減らない
+- 限界:
+  - `find` ごとに読む窓は 1 つだけ。同時に開いたダイアログは別の `find` で読む
+  - 要素の読みは最長 30 秒かかりうる (D-104)。その間は停止を見ない (`wait_for` と同じ)
+  - 要素を読んでいる間に画面が変わると、変わる前と後が混ざりうる
+- テスト (窓を探して読む本体の分。src/ui_read.rs): `resolve_ui_window_skips_self_window`、`read_find_returns_pause_error`、`read_find_does_not_pause_when_found_or_focused`。空の `automation_id` の判定は `automation_id_is_empty_only_for_empty_string` (src/elements.rs)。道具の `find` / `tree` / `text` の動きは、既存の `find_cli_*`、`mcp_find_*`、`tree_cli_*` などが期待を変えずに通ることで見た
+- 対照 (同じ分。src/ui_read.rs を 1 か所ずつ壊して `cargo test --lib -- ui_read` が落ちるのを見て、sha256 の一致で書き戻した): `resolve_ui_window` で `self_hwnd` を `None` に固定する → `resolve_ui_window_skips_self_window`。`pause` の結果を捨てる → `read_find_returns_pause_error`
+- テスト (操作 `find` の分。モック): 書式 `script_parses_find_action_and_kind_is_screenshot`、`find_shape_issues`。計画と予算 `plan_find_is_single_step_and_budget_counts_reread_pause`。許可と時間 `validate_find_needs_only_screenshot_permission_and_checks_process`、`validate_find_counts_reread_pause_in_duration`。実行 `run_find_reports_elements_between_keys_in_order`、`run_find_applies_filter_and_limit`、`run_find_title_and_hwnd_pick_the_window`、`run_find_empty_is_success_with_note_once`、`run_find_rereads_once_and_stops_during_pause`、`run_find_missing_or_minimized_window_is_12_with_progress`、`run_find_never_reads_host_or_self_window`、`run_find_caps_elements_per_run`、`found_run_cap_note_matches_limit`、`run_find_only_script_is_not_stopped_by_mouse_without_frame`、`run_find_works_while_key_is_held`、`run_find_only_script_runs_while_locked`。TUI `tui_action_summary_shows_find_fields`、`tui_confirm_of_find_only_script_says_elements_are_read`。12 の hint `window_not_found_hint_fits_find_and_text_and_shot_after_action`。書式の出力 `schema_lists_every_action_type`、`schema_find_note_matches_result_keys`、`mcp_run_schema_lists_find`、`mcp_run_find_returns_found`
+- 対照 (同じ分。1 か所ずつ壊して `cargo test --lib -- find` が落ちるのを見て、sha256 の一致で書き戻した): `kind()` を `WaitFor` にする → `validate_find_needs_only_screenshot_permission_and_checks_process` と `script_parses_find_action_and_kind_is_screenshot`。run の残りの引き算を外す → `run_find_caps_elements_per_run`。`wait_only` から `find` を外す → `run_find_only_script_is_not_stopped_by_mouse_without_frame`。読み直しの間を、停止を見ない `pause_ms` にする → `run_find_rereads_once_and_stops_during_pause`。同じ `note` を最初の件だけに付ける判定を外す → `run_find_empty_is_success_with_note_once`。計画か実行器の写しで `title` か `hwnd` を `None` にする → `run_find_title_and_hwnd_pick_the_window`。MCP の `run` の書式に CLI 向けの欄の説明を置く → `mcp_run_schema_lists_find`
+- テスト (手引きと道具の説明の分): `guide_find_section_shows_find_action`、`mcp_run_and_find_descriptions_mention_find_action`。実機 (`#[ignore]`): `fixture_real_run_find_lists_children_twice` (子のボタンと欄を持つフィクスチャの窓で `find` を 2 つ並べ、要素、矩形、`action_index` を見る)
+- 対照 (同じ分。1 か所ずつ壊して `cargo test --lib -- find` が落ちるのを見て、sha256 の一致で書き戻した): 節 `find` の項と例を消す、節 `script` の種類の並びから `find` を消す → `guide_find_section_shows_find_action`。道具 `run` の説明の操作の並びから `find` を消す、結果の説明から `found` を消す → `mcp_run_and_find_descriptions_mention_find_action`
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用 (D-054、D-185、D-228、D-233、D-252、D-253 の「状態」に追記した)

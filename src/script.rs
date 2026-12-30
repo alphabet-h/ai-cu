@@ -3,6 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::process_name_is_empty;
+use crate::elements::{
+    ElementQuery, FIND_LIMIT_DEFAULT, FIND_LIMIT_MAX, automation_id_is_empty, name_exact_is_empty,
+    parse_control_type,
+};
 use crate::geometry::{Point, Rect};
 use crate::keys::{KeyCombo, Modifier};
 
@@ -399,6 +403,54 @@ pub struct ElementFilter {
     pub control_type: Option<String>,
 }
 
+/// 操作列の `find` の要素の絞り込み (D-254)。欄の意味は道具の `find` の引数と同じで、書いた欄は AND。`wait_for` の
+/// `ElementFilter` と違い、`automation_id` と `focused` があり、1 つも書かなくてよい (絞らない)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FindFilter {
+    /// 名前の部分一致 (大文字小文字を無視)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 名前の完全一致 (大文字小文字を区別。切る前の名前と比べる)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_exact: Option<String>,
+    /// 種類の名前 (`elements::parse_control_type` で正規化)
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub control_type: Option<String>,
+    /// automation_id の完全一致 (大文字小文字を区別)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+    /// キーボードのフォーカスを持つ要素だけ
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub focused: bool,
+}
+
+impl FindFilter {
+    /// 要素の問い合わせに直す。種類の名前は正規の名前にする (知らない名前は `shape_issue` が先に断る)
+    pub fn to_query(&self, limit: usize) -> ElementQuery {
+        ElementQuery {
+            name: self.name.clone(),
+            name_exact: self.name_exact.clone(),
+            control_type: self
+                .control_type
+                .as_deref()
+                .and_then(parse_control_type)
+                .map(str::to_string),
+            automation_id: self.automation_id.clone(),
+            focused: self.focused,
+            limit,
+            with_text: false,
+            name_any: Vec::new(),
+            names_only: false,
+        }
+    }
+}
+
+/// `find` の `limit` の既定 (道具の `find` と同じ `FIND_LIMIT_DEFAULT`)
+fn default_find_limit() -> u32 {
+    FIND_LIMIT_DEFAULT as u32
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -574,6 +626,25 @@ pub enum Action {
         /// 待つ上限 (既定 10000、最大 600000)。0 は 1 回だけ確かめる。`observe` なら記録する長さ
         #[serde(default = "default_wait_for_timeout")]
         timeout_ms: u64,
+    },
+    /// 対象のウィンドウの要素を探し、一覧を結果の `found[]` に返す (D-254)。読むだけで何も送らない。合う要素が無くても
+    /// 成功。許可は撮影 (`kind` が `Screenshot`)。直前の入力の反映は待たない
+    Find {
+        /// 実行ファイル名 (`focus` と同じ探し方)
+        process: String,
+        /// 題名に含む文字列 (大文字小文字を無視)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// `windows` の hwnd。process (と title) にも合う窓だけに解く (D-180)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
+        /// 要素の絞り込み。省略と `{}` は絞らない
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        element: Option<FindFilter>,
+        /// 返す要素の上限 (既定 `FIND_LIMIT_DEFAULT`、1 以上 `FIND_LIMIT_MAX` 以下)。同じ run の合計の上限
+        /// (`run::MAX_FOUND_ELEMENTS_PER_RUN`) も掛かる
+        #[serde(default = "default_find_limit")]
+        limit: u32,
     },
     /// 画面が落ち着くまで待つ (D-081)。直前のフレームとの差が `threshold` 以下の比較が `stable_ms` 以上続けば満たす。
     /// 撮る対象は `screenshot` と同じ (`region` / `window`。両方省略は全画面)。100 ms ごとに撮り、時間切れは 15
@@ -789,6 +860,8 @@ impl ActionKind {
 }
 
 impl Action {
+    /// 操作の種類 (設定の `actions` で使う名前)。`key_down` / `key_up` は `key` (D-189)、`find` は `screenshot` (D-254) に
+    /// 数える
     pub fn kind(&self) -> ActionKind {
         match self {
             Action::Click { .. } => ActionKind::Click,
@@ -800,7 +873,8 @@ impl Action {
             // 押したまま (D-189) も許可の名前は key に数える (利用者の決定)
             Action::Key { .. } | Action::KeyDown { .. } | Action::KeyUp { .. } => ActionKind::Key,
             Action::Wait { .. } => ActionKind::Wait,
-            Action::Screenshot { .. } => ActionKind::Screenshot,
+            // 要素を読む find も、許可は撮影だけ (道具の find と同じ。利用者の決定。D-254)
+            Action::Screenshot { .. } | Action::Find { .. } => ActionKind::Screenshot,
             Action::Focus { .. } => ActionKind::Focus,
             Action::Close { .. } => ActionKind::Close,
             Action::WaitFor { .. } => ActionKind::WaitFor,
@@ -815,11 +889,12 @@ impl Action {
     }
 
     /// 操作列の JSON の型の名前 (`type`)。押したまま (D-189) は許可の名前 (`kind`) が key なので、
-    /// `key_down` / `key_up` を返す。他は `kind().name()` と同じ
+    /// `key_down` / `key_up` を、`find` (D-254) は許可の名前が screenshot なので `find` を返す。他は `kind().name()` と同じ
     pub fn type_name(&self) -> &'static str {
         match self {
             Action::KeyDown { .. } => "key_down",
             Action::KeyUp { .. } => "key_up",
+            Action::Find { .. } => "find",
             other => other.kind().name(),
         }
     }
@@ -1069,23 +1144,13 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                         "wait_for の element には name・name_exact・type のどれかが要る".into(),
                     );
                 }
-                // 空の完全一致は名前の無い要素に広く当たるので断る。空白だけは通す (D-195)
-                if crate::elements::name_exact_is_empty(f.name_exact.as_deref()) {
-                    return Some(
-                        "wait_for の element.name_exact は省略するか、空でない文字列にする".into(),
-                    );
-                }
-                if let Some(t) = &f.control_type
-                    && crate::elements::parse_control_type(t).is_none()
-                {
-                    return Some(format!(
-                        "wait_for の element.type が未知: {t:?} (種類の名前は ai-cu find --help)"
-                    ));
-                }
-                if f.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
-                    return Some(
-                        "wait_for の element.name は省略するか、空でない文字列にする".into(),
-                    );
+                if let Some(m) = element_fields_issue(
+                    "wait_for",
+                    f.name.as_deref(),
+                    f.name_exact.as_deref(),
+                    f.control_type.as_deref(),
+                ) {
+                    return Some(m);
                 }
             }
             if text.as_deref().is_some_and(|t| t.is_empty()) {
@@ -1114,6 +1179,43 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                 return Some(format!(
                     "wait_for の timeout_ms は {MAX_SINGLE_WAIT_MS} 以下"
                 ));
+            }
+            None
+        }
+        Action::Find {
+            process,
+            title,
+            hwnd,
+            element,
+            limit,
+        } => {
+            if process_name_is_empty(process) {
+                return Some(format!("find の process が{PROCESS_EMPTY_ISSUE}"));
+            }
+            if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                return Some("find の title は省略するか、空でない文字列にする".into());
+            }
+            if let Some(m) = hwnd_issue("find", *hwnd) {
+                return Some(m);
+            }
+            // wait_for と違い、欄の無い element も通す (絞らない。D-254)
+            if let Some(f) = element {
+                if let Some(m) = element_fields_issue(
+                    "find",
+                    f.name.as_deref(),
+                    f.name_exact.as_deref(),
+                    f.control_type.as_deref(),
+                ) {
+                    return Some(m);
+                }
+                if automation_id_is_empty(f.automation_id.as_deref()) {
+                    return Some(
+                        "find の element.automation_id は省略するか、空でない文字列にする".into(),
+                    );
+                }
+            }
+            if !(1..=FIND_LIMIT_MAX as u32).contains(limit) {
+                return Some(format!("find の limit は 1 以上 {FIND_LIMIT_MAX} 以下"));
             }
             None
         }
@@ -1213,6 +1315,34 @@ pub fn shape_issue(action: &Action) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// 要素の絞り込みの、`wait_for` (D-068) と `find` (D-254) に共通の欄の形の検査。`action` は文の主語にする操作の名前
+fn element_fields_issue(
+    action: &str,
+    name: Option<&str>,
+    name_exact: Option<&str>,
+    control_type: Option<&str>,
+) -> Option<String> {
+    // 空の完全一致は名前の無い要素に広く当たるので断る。空白だけは通す (D-195)
+    if name_exact_is_empty(name_exact) {
+        return Some(format!(
+            "{action} の element.name_exact は省略するか、空でない文字列にする"
+        ));
+    }
+    if let Some(t) = control_type
+        && parse_control_type(t).is_none()
+    {
+        return Some(format!(
+            "{action} の element.type が未知: {t:?} (種類の名前は ai-cu find --help)"
+        ));
+    }
+    if name.is_some_and(|n| n.trim().is_empty()) {
+        return Some(format!(
+            "{action} の element.name は省略するか、空でない文字列にする"
+        ));
+    }
+    None
 }
 
 /// `type` と `clipboard` の文に使えない制御文字か (改行 LF・CR とタブ以外の制御文字。D-157 で共有にした)
@@ -3547,6 +3677,121 @@ mod tests {
                 None,
                 "{a}"
             );
+        }
+    }
+
+    /// find (D-254): 各欄を書いた形と、process だけの形 (limit は 50)。種類は撮影で、型の名前は find。未知の欄は拒み、
+    /// `wait_for` の element には find だけの欄を足していない
+    #[test]
+    fn script_parses_find_action_and_kind_is_screenshot() {
+        let s = Script::from_json(
+            r#"{"version":1,"actions":[
+                {"type":"find","process":"notepad.exe","title":"メモ","hwnd":48,"element":{"name":"保","name_exact":"保存","type":"Button","automation_id":"101","focused":true},"limit":20},
+                {"type":"find","process":"notepad.exe"}
+            ]}"#,
+        )
+        .unwrap();
+        let filter = FindFilter {
+            name: Some("保".into()),
+            name_exact: Some("保存".into()),
+            control_type: Some("Button".into()),
+            automation_id: Some("101".into()),
+            focused: true,
+        };
+        assert_eq!(
+            s.actions,
+            vec![
+                Action::Find {
+                    process: "notepad.exe".into(),
+                    title: Some("メモ".into()),
+                    hwnd: Some(48),
+                    element: Some(filter.clone()),
+                    limit: 20,
+                },
+                Action::Find {
+                    process: "notepad.exe".into(),
+                    title: None,
+                    hwnd: None,
+                    element: None,
+                    limit: 50,
+                },
+            ]
+        );
+        for a in &s.actions {
+            assert_eq!(shape_issue(a), None, "{a:?}");
+            assert_eq!(a.kind(), ActionKind::Screenshot);
+            assert_eq!(a.type_name(), "find");
+            assert!(a.mouse_points().is_empty());
+        }
+        assert_eq!(ActionKind::parse("find"), None, "設定の名前は足さない");
+        assert_eq!(
+            serde_json::to_value(&s.actions[1]).unwrap(),
+            serde_json::json!({ "type": "find", "process": "notepad.exe", "limit": 50 })
+        );
+        // 問い合わせ: 種類は正規の名前になり、上限は渡した値
+        assert_eq!(
+            filter.to_query(7),
+            ElementQuery {
+                name: Some("保".into()),
+                name_exact: Some("保存".into()),
+                control_type: Some("button".into()),
+                automation_id: Some("101".into()),
+                focused: true,
+                limit: 7,
+                ..Default::default()
+            }
+        );
+        for bad in [
+            r#"{"type":"find","process":"notepad.exe","text":"a"}"#,
+            r#"{"type":"find","process":"notepad.exe","element":{"foo":1}}"#,
+            r#"{"type":"find"}"#,
+            r#"{"type":"wait_for","process":"notepad.exe","element":{"name":"a","focused":true}}"#,
+            r#"{"type":"wait_for","process":"notepad.exe","element":{"name":"a","automation_id":"1"}}"#,
+        ] {
+            let json = format!(r#"{{"version":1,"actions":[{bad}]}}"#);
+            assert!(Script::from_json(&json).is_err(), "{bad}");
+        }
+    }
+
+    /// find の形の誤り (D-254)。欄の無い element と、limit の両端は通る
+    #[test]
+    fn find_shape_issues() {
+        let issue = |extra: &str| {
+            let json = format!(r#"{{"version":1,"actions":[{{"type":"find"{extra}}}]}}"#);
+            shape_issue(&Script::from_json(&json).unwrap().actions[0])
+        };
+        let named = |extra: &str| issue(&format!(r#","process":"notepad.exe"{extra}"#));
+        for (got, want) in [
+            (issue(r#","process":" ""#), "find の process が空"),
+            (named(r#","title":"""#), "find の title"),
+            (named(r#","hwnd":0"#), "find の hwnd は 1 以上"),
+            (
+                named(r#","element":{"name":" "}"#),
+                "find の element.name は",
+            ),
+            (
+                named(r#","element":{"name_exact":""}"#),
+                "find の element.name_exact は",
+            ),
+            (
+                named(r#","element":{"automation_id":""}"#),
+                "find の element.automation_id は",
+            ),
+            (
+                named(r#","element":{"type":"zzz"}"#),
+                "find の element.type が未知",
+            ),
+            (named(r#","limit":0"#), "find の limit は 1 以上 1000 以下"),
+            (
+                named(r#","limit":1001"#),
+                "find の limit は 1 以上 1000 以下",
+            ),
+        ] {
+            let m = got.unwrap_or_else(|| panic!("通った: {want}"));
+            assert!(m.starts_with(want), "{m} / {want}");
+        }
+        for ok in [r#","element":{}"#, r#","limit":1"#, r#","limit":1000"#] {
+            assert_eq!(named(ok), None, "{ok}");
         }
     }
 }

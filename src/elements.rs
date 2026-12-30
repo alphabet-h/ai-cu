@@ -80,11 +80,22 @@ pub struct ElementQuery {
     pub names_only: bool,
 }
 
+/// `find` が返す要素の上限 (`limit`) の既定。CLI と MCP で同じ値 (D-254)
+pub const FIND_LIMIT_DEFAULT: usize = 50;
+/// `find` の `limit` に書ける最大。CLI と MCP で同じ値 (D-254)
+pub const FIND_LIMIT_MAX: usize = 1000;
+
 /// `name_exact` が空文字か (D-195)。空の名前の完全一致は名前の無い要素に広く当たるので、使い方の誤りとして断る。
 /// 真は `Some("")` だけで、空白だけの文字列 (名前が空白だけの要素はありうる) と None は偽。
 /// 判定はここ 1 か所に置き、終了コードと文は呼び手が決める
 pub fn name_exact_is_empty(x: Option<&str>) -> bool {
     x == Some("")
+}
+
+/// `automation_id` が空文字か (D-089)。真は `Some("")` だけ。`name_exact_is_empty` と同じく、判定はここ 1 か所に
+/// 置き、終了コードと文は呼び手が決める
+pub fn automation_id_is_empty(automation_id: Option<&str>) -> bool {
+    automation_id == Some("")
 }
 
 impl ElementQuery {
@@ -322,6 +333,10 @@ pub const FIND_REREAD_HIT_UNPLACED_NOTE: &str = "1 回目の読みは画面外�
 /// 「500 ms」は `REREAD_PAUSE_MS` の値
 pub const FIND_REREAD_UNPLACED_NOTE: &str =
     "500 ms 置いて 1 回読み直したが、返した要素に押せる位置のあるものは無かった。";
+
+/// 同じ run の `find` が返す要素の合計の上限に達したとき、その件の `note` の頭に置く文 (D-254)。数は
+/// `run::MAX_FOUND_ELEMENTS_PER_RUN` (テスト `found_run_cap_note_matches_limit` で照らす)
+pub const FOUND_RUN_CAP_NOTE: &str = "同じ run で返す要素の上限 (1000 個) に達したので、この結果は途中で切れている (elements が空でも、無いとは限らない)。limit を小さくするか、element で絞るか、run を分ける。";
 
 /// `find` の 1 回の読みの結果の種類 (D-228)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1266,6 +1281,14 @@ mod tests {
         assert!(name_exact_is_empty(Some("")));
         assert!(!name_exact_is_empty(Some(" ")));
         assert!(!name_exact_is_empty(None));
+    }
+
+    /// automation_id の空の判定も空文字だけが真 (D-089)
+    #[test]
+    fn automation_id_is_empty_only_for_empty_string() {
+        assert!(automation_id_is_empty(Some("")));
+        assert!(!automation_id_is_empty(Some(" ")));
+        assert!(!automation_id_is_empty(None));
     }
 
     /// name_any はどれかの部分一致 (OR、大文字小文字を無視)。空なら判定しない。name とは AND (D-169)

@@ -296,6 +296,50 @@ mod tests {
         assert!(!guide_summary().contains("typed_into"));
     }
 
+    /// 操作列の `find` (D-254) は、節 `script` では種類の並びに名前だけを挙げ、使い方と例は節 `find` に書く。
+    /// 例は操作列として読め、`find` が 2 つある
+    #[test]
+    fn guide_find_section_shows_find_action() {
+        let script = guide_section("script").unwrap();
+        let kinds = script
+            .lines()
+            .find(|l| l.starts_with("- 種類: "))
+            .expect("種類の項がある");
+        assert!(kinds.contains("`find` (節 `find`)"), "{kinds}");
+
+        let s = guide_section("find").unwrap();
+        let line = s
+            .lines()
+            .find(|l| l.contains("`found[]`"))
+            .expect("操作列の find の項がある");
+        for word in [
+            "`run`",
+            "`action_index`",
+            "`automation_id`",
+            "`focused`",
+            "`limit`",
+            "空でも成功",
+            "同じ `note` は最初の件にだけ付く",
+            "合計 1000 個まで",
+            "`truncated`",
+            "`wait` か `wait_for`",
+        ] {
+            assert!(line.contains(word), "{word}: {line}");
+        }
+        let (_, rest) = s.split_once("```json\n").expect("操作列の例がある");
+        let (example, _) = rest.split_once("```").expect("例の終わりがある");
+        let script = crate::script::Script::from_json(example).expect("例が操作列として読める");
+        let finds: Vec<_> = script
+            .actions
+            .iter()
+            .filter(|a| a.type_name() == "find")
+            .collect();
+        assert_eq!(finds.len(), 2, "{example}");
+        for a in &script.actions {
+            assert_eq!(crate::script::shape_issue(a), None, "{a:?}");
+        }
+    }
+
     /// `end_session` (D-252) は、操作列の節に、隠れた窓の名指し方、試すだけの `cancel`、頼まれたときだけ使うこと、
     /// `close` の代わりにしないことを書く。要点版は、隠れた窓に「操作はできない」と言わず、使える操作の名前だけを言う
     #[test]

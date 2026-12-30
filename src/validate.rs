@@ -237,7 +237,8 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
     }
     // 実行には待ち以外の時間もかかる。検証を通った操作列が実行時の期限で必ず止まることのないよう、余裕を見る
     // (focus が前面になるのを待つ上限、close で消えるのを待つ上限と自分の入力の後に置く前の間 (D-174)、resize と minimize と restore の読み直しの上限、clipboard を開き直す上限、
-    // wait_for、wait_stable、wait_change、screenshot の settle の timeout_ms、end_session の timeout_ms と送る前の間と締めの余裕 (D-252) も数える)
+    // wait_for、wait_stable、wait_change、screenshot の settle の timeout_ms、end_session の timeout_ms と送る前の間と締めの余裕 (D-252)、
+    // find の読み直しの間 (D-254) も数える)
     if let Err(d) = policy.check_duration(total_sleep, DEADLINE_MARGIN_MS) {
         let mut issue = Issue::denied(None, d);
         issue.hint = Some(duration_hint(total_sleep, policy.max_duration_ms()));
@@ -331,7 +332,16 @@ fn check_one(
         }
     };
     match policy.check_action_kind(action.kind()) {
-        Err(d) => issues.push(Issue::denied(Some(i), d)),
+        Err(mut d) => {
+            // find の種類は撮影に数えるので、書いた操作の名前と、撮影の許可が要るわけを足す (D-254)
+            if matches!(action, Action::Find { .. }) {
+                d.message = format!(
+                    "find は画面を読むので撮影 (screenshot) と同じ許可が要る: {}",
+                    d.message
+                );
+            }
+            issues.push(Issue::denied(Some(i), d));
+        }
         // 修飾キーつきのクリック (D-137) と drag の離す直前のキー (D-239): 操作の種類が通ったときだけ見る
         // (input_enabled が偽の設定で、同じ理由の issue を 2 つ出さない)
         Ok(()) => {
@@ -442,11 +452,12 @@ fn check_action_policy(
         )),
         // 前面にする対象のプロセス (D-050)、閉じる対象のプロセス (D-062)、待つ対象のプロセス (D-068)、
         // 大きさを変える対象のプロセス (D-150)、最小化する対象と戻す対象のプロセス (D-182)、
-        // サインアウトの知らせを送る対象のプロセス (D-252)。
+        // サインアウトの知らせを送る対象のプロセス (D-252)、要素を読む対象のプロセス (D-254)。
         // クラスと起動した側は実行時に、探す候補を絞る述語で判定する (通らない窓は無いと数える。D-139)。権限は見つけた窓で判定する
         Action::Focus { process, .. }
         | Action::Close { process, .. }
         | Action::WaitFor { process, .. }
+        | Action::Find { process, .. }
         | Action::Resize { process, .. }
         | Action::Minimize { process, .. }
         | Action::Restore { process, .. }
@@ -455,7 +466,7 @@ fn check_action_policy(
                 issues.push(Issue::denied(Some(i), d));
             }
             // 題名での名指し (focus / resize / minimize / restore の title、close は title が必須) は撮影と同じ許可が要る (D-152)。
-            // wait_for と end_session はここで見ない。撮影の許可そのものが要り、無ければ操作の種類の判定で断る (D-153、D-252)
+            // wait_for と end_session と find はここで見ない。撮影の許可そのものが要り、無ければ操作の種類の判定で断る (D-153、D-252、D-254)
             let named_by_title = match action {
                 Action::Focus { title, .. }
                 | Action::Resize { title, .. }
@@ -2419,5 +2430,71 @@ mod tests {
         let with_key = policy(&format!("{ENABLED}[allow]\nactions = [\"key\"]\n"));
         let v = validate(&script(&format!("{KD_ENTER},{KU_ENTER}")), &with_key, None);
         assert!(v.ok(), "{:?}", v.issues);
+    }
+
+    /// find (D-254) の許可は撮影だけ: `allow.actions` は `screenshot` だけで通り、撮影の許可が無ければ、find と書いた文で
+    /// 4 (rule は断った軸のまま)。許可の外の process も 4
+    #[test]
+    fn validate_find_needs_only_screenshot_permission_and_checks_process() {
+        let find = script(r#"{"type":"find","process":"Notepad.exe"}"#);
+        for ok in [
+            "[general]\ncapture_enabled = true\n".to_string(),
+            format!("{ENABLED}[allow]\nactions = [\"screenshot\"]\nprocesses = [\"notepad\"]\n"),
+        ] {
+            let v = validate(&find, &policy(&ok), None);
+            assert!(v.ok(), "{ok}: {:?}", v.issues);
+        }
+        for (toml, rule) in [
+            (
+                "[general]\ninput_enabled = true\n".to_string(),
+                "general.capture_enabled",
+            ),
+            (
+                format!("{ENABLED}[deny]\nactions = [\"screenshot\"]\n"),
+                "deny.actions",
+            ),
+            (
+                format!("{ENABLED}[allow]\nactions = [\"wait_for\"]\n"),
+                "allow.actions",
+            ),
+        ] {
+            let v = validate(&find, &policy(&toml), None);
+            assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied), "{toml}");
+            assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+            let issue = &v.issues[0];
+            assert!(
+                issue
+                    .message
+                    .starts_with("find は画面を読むので撮影 (screenshot) と同じ許可が要る: "),
+                "{issue:?}"
+            );
+            assert_eq!(issue.rule, Some(rule));
+        }
+        // 他の操作の文には足さない
+        let shot =
+            script(r#"{"type":"screenshot","path":"a.png","region":{"x":0,"y":0,"w":1,"h":1}}"#);
+        let v = validate(&shot, &policy("[general]\ninput_enabled = true\n"), None);
+        assert!(!v.issues[0].message.contains("find"), "{:?}", v.issues);
+
+        let other = policy(&format!("{ENABLED}[allow]\nprocesses = [\"chrome\"]\n"));
+        let v = validate(&find, &other, None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
+        assert_eq!(v.issues[0].rule, Some("allow.processes"));
+    }
+
+    /// find の読み直しの間も時間の予算に数え、超えたときの文に find が出る (D-254)
+    #[test]
+    fn validate_find_counts_reread_pause_in_duration() {
+        let one = r#"{"type":"find","process":"notepad.exe"}"#;
+        let two = script(&format!("{one},{one}"));
+        let limit = |ms: u64| policy(&format!("{ENABLED}[limits]\nmax_duration_ms = {ms}\n"));
+        assert!(validate(&two, &limit(2000), None).ok());
+        let v = validate(&two, &limit(1999), None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
+        assert!(
+            v.issues[0].message.contains("find の読み直しの間"),
+            "{:?}",
+            v.issues
+        );
     }
 }
