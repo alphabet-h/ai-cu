@@ -2634,16 +2634,26 @@ fn raw_summary(a: &Action) -> String {
             y,
             clicks,
             horizontal,
+            until,
         } => {
             // 先に移る座標があれば添える (届く先。D-213)
             let at = match (x, y) {
                 (Some(x), Some(y)) => format!(" ({x}, {y})"),
                 _ => String::new(),
             };
-            format!(
+            let mut line = format!(
                 "{kind}{at} {clicks} ノッチ{}",
                 if *horizontal { " (横)" } else { "" }
-            )
+            );
+            // 見えるまで回す要素 (D-255)。ノッチ数は上限になる
+            if let Some(u) = until {
+                line.push_str(&format!(
+                    " until {}{}",
+                    named_window_label(&u.process, u.title.as_deref(), u.hwnd),
+                    element_filter_label(&u.element)
+                ));
+            }
+            line
         }
         Action::Type { text, .. } => {
             format!(
@@ -2693,26 +2703,12 @@ fn raw_summary(a: &Action) -> String {
             observe,
             ..
         } => {
-            let mut s = format!("{kind} {process}");
-            if let Some(t) = title {
-                s.push_str(&format!(" \"{t}\""));
-            }
-            s.push_str(&hwnd_label(*hwnd));
+            let mut s = format!(
+                "{kind} {}",
+                named_window_label(process, title.as_deref(), *hwnd)
+            );
             if let Some(f) = element {
-                // 完全一致の名前は name と見分けがつくように name_exact:"…" の形で出す (D-195)
-                let exact = f
-                    .name_exact
-                    .as_deref()
-                    .map(|x| format!("name_exact:\"{x}\""));
-                let parts: Vec<&str> = [
-                    f.name.as_deref(),
-                    exact.as_deref(),
-                    f.control_type.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                s.push_str(&format!(" element={}", parts.join("/")));
+                s.push_str(&element_filter_label(f));
             }
             if let Some(t) = text {
                 s.push_str(&format!(" text=\"{t}\""));
@@ -2883,6 +2879,30 @@ fn capture_target_summary(
 /// 要約に添える名指しの hwnd (D-180)。Some なら ` hwnd=0x..` (実行器の文と同じ 16 進)、None なら空
 fn hwnd_label(hwnd: Option<u64>) -> String {
     hwnd.map(|h| format!(" hwnd={h:#x}")).unwrap_or_default()
+}
+
+/// 要約に出す窓の名指し: `<process> "<title>" hwnd=0x..` (無い欄は省く。`wait_for` と scroll の `until` が共有する)
+fn named_window_label(process: &str, title: Option<&str>, hwnd: Option<u64>) -> String {
+    let title = title.map(|t| format!(" \"{t}\"")).unwrap_or_default();
+    format!("{process}{title}{}", hwnd_label(hwnd))
+}
+
+/// 要約に添える要素の条件 ` element=<name>/<type>` (`wait_for` と scroll の `until` が共有する)
+fn element_filter_label(f: &crate::script::ElementFilter) -> String {
+    // 完全一致の名前は name と見分けがつくように name_exact:"…" の形で出す (D-195)
+    let exact = f
+        .name_exact
+        .as_deref()
+        .map(|x| format!("name_exact:\"{x}\""));
+    let parts: Vec<&str> = [
+        f.name.as_deref(),
+        exact.as_deref(),
+        f.control_type.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    format!(" element={}", parts.join("/"))
 }
 
 /// 結果の行に出す窓の題名 (close、resize、minimize、restore、end_session)。撮影の許可が無く実行器が伏せた (None) なら「(題名は伏せた)」(D-152)
@@ -7368,6 +7388,7 @@ mod tests {
                 closed: Vec::new(),
                 waited: Vec::new(),
                 found: Vec::new(),
+                scrolled: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -7453,6 +7474,7 @@ mod tests {
                 closed: vec![c],
                 waited: Vec::new(),
                 found: Vec::new(),
+                scrolled: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -7548,6 +7570,7 @@ mod tests {
                 closed: Vec::new(),
                 waited: Vec::new(),
                 found: Vec::new(),
+                scrolled: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -7638,6 +7661,7 @@ mod tests {
                 closed: Vec::new(),
                 waited: Vec::new(),
                 found: Vec::new(),
+                scrolled: Vec::new(),
                 resized: vec![z],
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -7711,6 +7735,7 @@ mod tests {
                 closed: Vec::new(),
                 waited: Vec::new(),
                 found: Vec::new(),
+                scrolled: Vec::new(),
                 resized: Vec::new(),
                 minimized: vec![m],
                 restored: Vec::new(),
@@ -7784,6 +7809,7 @@ mod tests {
                 closed: Vec::new(),
                 waited: Vec::new(),
                 found: Vec::new(),
+                scrolled: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: vec![m],
@@ -7895,6 +7921,7 @@ mod tests {
             closed: Vec::new(),
             waited: Vec::new(),
             found: Vec::new(),
+            scrolled: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
@@ -8169,6 +8196,7 @@ mod tests {
                 closed: Vec::new(),
                 waited: Vec::new(),
                 found: Vec::new(),
+                scrolled: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -8279,6 +8307,7 @@ mod tests {
             closed: Vec::new(),
             waited: Vec::new(),
             found: Vec::new(),
+            scrolled: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
@@ -8549,6 +8578,19 @@ mod tests {
         }
         assert!(action_summary(&drag.actions[0]).contains("(1, 2)"));
         assert!(action_summary(&drag.actions[1]).contains("-2"));
+        // until つきの scroll (D-255) は、末尾に wait_for と同じ並びの条件
+        let until = crate::script::Script::from_json(
+            r#"{"version":1,"actions":[{"type":"scroll","x":1,"y":2,"clicks":-30,"until":{"process":"notepad.exe","element":{"name":"保存","type":"button"}}},{"type":"scroll","clicks":3,"horizontal":true,"until":{"process":"notepad.exe","title":"メモ","hwnd":48,"element":{"name_exact":"保存"}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            action_summary(&until.actions[0]),
+            "scroll (1, 2) -30 ノッチ until notepad.exe element=保存/button"
+        );
+        assert_eq!(
+            action_summary(&until.actions[1]),
+            "scroll 3 ノッチ (横) until notepad.exe \"メモ\" hwnd=0x30 element=name_exact:\"保存\""
+        );
         // wait_for の要約: 題名、要素 (name/type)、文字列、absent の順。None の項目と absent=false は省く
         let full = action_summary(&drag.actions[5]);
         assert_eq!(

@@ -66,16 +66,42 @@ pub(crate) fn read_with_reread<T, Y: Copy>(
     thin: impl Fn(Y) -> bool,
     pause: impl FnOnce() -> Result<(), AppError>,
 ) -> Result<(Y, T, bool), AppError> {
+    reread_once(|| read().map_err(backend_error), kind, thin, pause)
+}
+
+/// `read_with_reread` の本体。読みの失敗を `AppError` に直すのは呼び手 (失敗したときに窓を探し直す読みを渡せるように。D-255)
+fn reread_once<T, Y: Copy>(
+    read: impl Fn() -> Result<T, AppError>,
+    kind: impl Fn(&T) -> Y,
+    thin: impl Fn(Y) -> bool,
+    pause: impl FnOnce() -> Result<(), AppError>,
+) -> Result<(Y, T, bool), AppError> {
     let started = std::time::Instant::now();
-    let found = read().map_err(backend_error)?;
+    let found = read()?;
     let first_read_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let first = kind(&found);
     if !should_reread(thin(first), first_read_ms) {
         return Ok((first, found, false));
     }
     pause()?;
-    let second = read().map_err(backend_error)?;
+    let second = read()?;
     Ok((first, second, true))
+}
+
+/// 窓 `hwnd` の要素を 1 回読む。読みが失敗したら `window_gone` で窓を探し直し、真なら None (読む直前に閉じられた競合)、
+/// 偽なら元の失敗 (多くは 8) を返す。窓が無いことを失敗にしたい呼び手は、`window_gone` からその失敗を返す
+/// (`wait_for` は無いと数え、scroll の `until` は 12。D-068、D-255)
+pub(crate) fn read_elements_or_gone(
+    desktop: &dyn Desktop,
+    hwnd: usize,
+    query: &ElementQuery,
+    window_gone: impl FnOnce() -> Result<bool, AppError>,
+) -> Result<Option<Elements>, AppError> {
+    match desktop.ui_elements(hwnd, query) {
+        Ok(f) => Ok(Some(f)),
+        Err(_) if window_gone()? => Ok(None),
+        Err(e) => Err(backend_error(e)),
+    }
 }
 
 /// `read_find` の結果
@@ -97,8 +123,21 @@ pub(crate) fn read_find(
     query: &ElementQuery,
     pause: impl FnOnce() -> Result<(), AppError>,
 ) -> Result<FindRead, AppError> {
-    let (first, found, reread) = read_with_reread(
-        || desktop.ui_elements(hwnd, query),
+    let read = || desktop.ui_elements(hwnd, query).map_err(backend_error);
+    read_find_by(desktop, hwnd, query, read, pause)
+}
+
+/// `read_find` の、1 回の読み `read` を呼び手が渡す形 (scroll の `until` は、読みの失敗のときだけ窓を探し直す。間を待つ
+/// `pause` の失敗はそのまま返る。D-255)
+pub(crate) fn read_find_by(
+    desktop: &dyn Desktop,
+    hwnd: usize,
+    query: &ElementQuery,
+    read: impl Fn() -> Result<Elements, AppError>,
+    pause: impl FnOnce() -> Result<(), AppError>,
+) -> Result<FindRead, AppError> {
+    let (first, found, reread) = reread_once(
+        read,
         Elements::find_yield,
         |y| y.needs_hint(query.focused),
         pause,

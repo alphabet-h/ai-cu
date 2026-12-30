@@ -403,6 +403,61 @@ pub struct ElementFilter {
     pub control_type: Option<String>,
 }
 
+impl ElementFilter {
+    /// 要素の問い合わせに直す。種類の名前は正規の名前にする (知らない名前は `shape_issue` が先に断る)
+    pub fn to_query(&self, limit: usize) -> ElementQuery {
+        ElementQuery {
+            name: self.name.clone(),
+            name_exact: self.name_exact.clone(),
+            control_type: self
+                .control_type
+                .as_deref()
+                .and_then(parse_control_type)
+                .map(str::to_string),
+            limit,
+            automation_id: None,
+            focused: false,
+            with_text: false,
+            name_any: Vec::new(),
+            names_only: false,
+        }
+    }
+
+    /// 失敗の message に書く条件 (書いた欄だけ)
+    pub(crate) fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(n) = &self.name {
+            parts.push(format!("name={n:?}"));
+        }
+        if let Some(x) = &self.name_exact {
+            parts.push(format!("name_exact={x:?}"));
+        }
+        if let Some(t) = &self.control_type {
+            parts.push(format!("type={t:?}"));
+        }
+        format!("element={{{}}}", parts.join(", "))
+    }
+}
+
+/// `scroll` の `until` (D-255): 名指しの窓の、条件に合う要素のどれかが見えるまで回す。窓の探し方と `element` の欄は
+/// `wait_for` と同じで、`element` は要る
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScrollUntil {
+    /// 実行ファイル名 (`focus` と同じ探し方)
+    pub process: String,
+    /// 題名に含む文字列 (大文字小文字を無視)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `windows` の hwnd。process (と title) にも合う窓だけに解く (D-180)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwnd: Option<u64>,
+    pub element: ElementFilter,
+    /// 見えるまでの時間の上限 (既定 10000、最大 600000)。0 なら最初の読みだけで決める
+    #[serde(default = "default_wait_for_timeout")]
+    pub timeout_ms: u64,
+}
+
 /// 操作列の `find` の要素の絞り込み (D-254)。欄の意味は道具の `find` の引数と同じで、書いた欄は AND。`wait_for` の
 /// `ElementFilter` と違い、`automation_id` と `focused` があり、1 つも書かなくてよい (絞らない)
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,6 +561,10 @@ pub enum Action {
         clicks: i32,
         #[serde(default)]
         horizontal: bool,
+        /// 要素が見えるまで 1 ノッチずつ回して止める (D-255)。`clicks` の符号が向き、絶対値が上限のノッチ数。
+        /// 無ければ出力に出さない
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<ScrollUntil>,
     },
     Type {
         text: String,
@@ -987,7 +1046,13 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                 _ => None,
             }
         }
-        Action::Scroll { x, y, clicks, .. } => {
+        Action::Scroll {
+            x,
+            y,
+            clicks,
+            until,
+            ..
+        } => {
             if x.is_some() != y.is_some() {
                 return Some("scroll の x と y は両方指定するか、両方省略する".into());
             }
@@ -997,7 +1062,7 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                     "scroll の clicks は 0 以外で、絶対値 {MAX_SCROLL_CLICKS} 以下"
                 ));
             }
-            None
+            until.as_ref().and_then(scroll_until_issue)
         }
         Action::Type { text, .. } if text.is_empty() => Some("type の text が空".into()),
         Action::Type { interval_ms, .. } if *interval_ms > MAX_TYPE_INTERVAL_MS => Some(format!(
@@ -1104,8 +1169,8 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             timeout_ms,
             ..
         } => {
-            if process_name_is_empty(process) {
-                return Some(format!("wait_for の process が{PROCESS_EMPTY_ISSUE}"));
+            if let Some(m) = process_issue("wait_for", process) {
+                return Some(m);
             }
             if *foreground && (element.is_some() || text.is_some()) {
                 return Some(
@@ -1132,26 +1197,17 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                         .into(),
                 );
             }
-            if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
-                return Some("wait_for の title は省略するか、空でない文字列にする".into());
+            if let Some(m) = title_issue("wait_for", title.as_deref()) {
+                return Some(m);
             }
             if let Some(m) = hwnd_issue("wait_for", *hwnd) {
                 return Some(m);
             }
-            if let Some(f) = element {
-                if f.name.is_none() && f.name_exact.is_none() && f.control_type.is_none() {
-                    return Some(
-                        "wait_for の element には name・name_exact・type のどれかが要る".into(),
-                    );
-                }
-                if let Some(m) = element_fields_issue(
-                    "wait_for",
-                    f.name.as_deref(),
-                    f.name_exact.as_deref(),
-                    f.control_type.as_deref(),
-                ) {
-                    return Some(m);
-                }
+            if let Some(m) = element
+                .as_ref()
+                .and_then(|f| element_filter_issue("wait_for", f))
+            {
+                return Some(m);
             }
             if text.as_deref().is_some_and(|t| t.is_empty()) {
                 return Some("wait_for の text は省略するか、空でない文字列にする".into());
@@ -1175,12 +1231,7 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                     ));
                 }
             }
-            if *timeout_ms > MAX_SINGLE_WAIT_MS {
-                return Some(format!(
-                    "wait_for の timeout_ms は {MAX_SINGLE_WAIT_MS} 以下"
-                ));
-            }
-            None
+            wait_timeout_issue("wait_for", *timeout_ms)
         }
         Action::Find {
             process,
@@ -1317,7 +1368,50 @@ pub fn shape_issue(action: &Action) -> Option<String> {
     }
 }
 
-/// 要素の絞り込みの、`wait_for` (D-068) と `find` (D-254) に共通の欄の形の検査。`action` は文の主語にする操作の名前
+/// `scroll` の `until` の形の検査 (D-255)。どの判定も `wait_for` と同じ
+fn scroll_until_issue(u: &ScrollUntil) -> Option<String> {
+    let subject = "scroll の until";
+    process_issue(subject, &u.process)
+        .or_else(|| title_issue(subject, u.title.as_deref()))
+        .or_else(|| hwnd_issue(subject, u.hwnd))
+        .or_else(|| element_filter_issue(subject, &u.element))
+        .or_else(|| wait_timeout_issue(subject, u.timeout_ms))
+}
+
+/// 名指しの `process` の形の検査。`subject` は文の主語 (`wait_for` と `scroll の until` が共有する。D-255)
+fn process_issue(subject: &str, process: &str) -> Option<String> {
+    process_name_is_empty(process).then(|| format!("{subject} の process が{PROCESS_EMPTY_ISSUE}"))
+}
+
+/// 省ける `title` の形の検査 (`process_issue` と同じ 2 つが共有する)
+fn title_issue(subject: &str, title: Option<&str>) -> Option<String> {
+    title
+        .is_some_and(|t| t.trim().is_empty())
+        .then(|| format!("{subject} の title は省略するか、空でない文字列にする"))
+}
+
+/// 待つ上限 `timeout_ms` の検査 (`process_issue` と同じ 2 つが共有する)
+fn wait_timeout_issue(subject: &str, timeout_ms: u64) -> Option<String> {
+    (timeout_ms > MAX_SINGLE_WAIT_MS)
+        .then(|| format!("{subject} の timeout_ms は {MAX_SINGLE_WAIT_MS} 以下"))
+}
+
+/// `ElementFilter` の形の検査: 欄がどれか要り、書いた欄は `element_fields_issue` を通る
+fn element_filter_issue(subject: &str, f: &ElementFilter) -> Option<String> {
+    if f.name.is_none() && f.name_exact.is_none() && f.control_type.is_none() {
+        return Some(format!(
+            "{subject} の element には name・name_exact・type のどれかが要る"
+        ));
+    }
+    element_fields_issue(
+        subject,
+        f.name.as_deref(),
+        f.name_exact.as_deref(),
+        f.control_type.as_deref(),
+    )
+}
+
+/// 要素の絞り込みの、`wait_for` (D-068) と `find` (D-254) と `scroll` の `until` (D-255) に共通の欄の形の検査。`action` は文の主語にする操作の名前
 fn element_fields_issue(
     action: &str,
     name: Option<&str>,
@@ -3413,6 +3507,7 @@ mod tests {
             y: None,
             clicks,
             horizontal: false,
+            until: None,
         };
         for clicks in [
             i32::MIN,
@@ -3460,6 +3555,95 @@ mod tests {
         }
     }
 
+    const SCROLL_UNTIL: &str = r#"{"type":"scroll","x":1,"y":2,"clicks":-30,"until":{"process":"notepad.exe","element":{"name":"保存"}}}"#;
+
+    fn one(action: &str) -> Result<Script, ScriptError> {
+        Script::from_json(&format!(r#"{{"version":1,"actions":[{action}]}}"#))
+    }
+
+    /// scroll の until (D-255): 往復し、`timeout_ms` は `wait_for` と同じ既定、書かない欄は出力に出ない。until の無い
+    /// scroll の JSON は今までと同じ
+    #[test]
+    fn script_scroll_until_roundtrips_and_is_omitted_when_absent() {
+        let s = one(SCROLL_UNTIL).unwrap();
+        assert_eq!(shape_issue(&s.actions[0]), None);
+        assert_eq!(s.actions[0].kind(), ActionKind::Scroll);
+        assert_eq!(
+            serde_json::to_value(&s.actions[0]).unwrap(),
+            serde_json::json!({
+                "type": "scroll", "x": 1, "y": 2, "clicks": -30, "horizontal": false,
+                "until": {
+                    "process": "notepad.exe",
+                    "element": { "name": "保存" },
+                    "timeout_ms": DEFAULT_WAIT_FOR_TIMEOUT_MS,
+                },
+            })
+        );
+        let full = one(
+            r#"{"type":"scroll","clicks":3,"until":{"process":"a","title":"t","hwnd":48,"element":{"name_exact":"x","type":"Button"},"timeout_ms":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(shape_issue(&full.actions[0]), None);
+        let json = serde_json::to_string(&full).unwrap();
+        assert_eq!(Script::from_json(&json).unwrap(), full, "{json}");
+        let Action::Scroll { until: Some(u), .. } = &full.actions[0] else {
+            panic!("{:?}", full.actions[0]);
+        };
+        assert_eq!((u.title.as_deref(), u.hwnd), (Some("t"), Some(48)));
+        let q = u.element.to_query(7);
+        assert_eq!(q.control_type.as_deref(), Some("button"));
+        assert_eq!((q.name_exact.as_deref(), q.limit), (Some("x"), 7));
+
+        let plain = one(r#"{"type":"scroll","clicks":-3}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&plain.actions[0]).unwrap(),
+            r#"{"type":"scroll","x":null,"y":null,"clicks":-3,"horizontal":false}"#
+        );
+    }
+
+    /// scroll の until の書式と形の誤り (D-255)。知らない欄と、process か element の無いものは読めない。文の主語は
+    /// `scroll の until`
+    #[test]
+    fn scroll_until_bad_shapes_are_refused() {
+        let until = |u: &str| {
+            one(&format!(
+                r#"{{"type":"scroll","clicks":1,"until":{{{u}}}}}"#
+            ))
+        };
+        for bad in [
+            r#""process":"a","element":{"name":"x"},"text":"y""#,
+            r#""process":"a","element":{"name":"x","focused":true}"#,
+            r#""process":"a""#,
+            r#""element":{"name":"x"}"#,
+        ] {
+            assert!(matches!(until(bad), Err(ScriptError::Parse(_))), "{bad}");
+        }
+        for (bad, word) in [
+            (r#""process":" ","element":{"name":"x"}"#, "process"),
+            (
+                r#""process":"a","title":" ","element":{"name":"x"}"#,
+                "title",
+            ),
+            (r#""process":"a","hwnd":0,"element":{"name":"x"}"#, "hwnd"),
+            (r#""process":"a","element":{}"#, "どれかが要る"),
+            (r#""process":"a","element":{"name":" "}"#, "element.name "),
+            (r#""process":"a","element":{"name_exact":""}"#, "name_exact"),
+            (
+                r#""process":"a","element":{"type":"nosuch"}"#,
+                "element.type",
+            ),
+            (
+                r#""process":"a","element":{"name":"x"},"timeout_ms":600001"#,
+                "timeout_ms",
+            ),
+        ] {
+            let s = until(bad).unwrap();
+            let m = shape_issue(&s.actions[0]).unwrap_or_else(|| panic!("{bad} が通った"));
+            assert!(m.starts_with("scroll の until の "), "{m}");
+            assert!(m.contains(word), "{word}: {m}");
+        }
+    }
+
     #[test]
     fn shape_issues() {
         let bad = [
@@ -3476,12 +3660,14 @@ mod tests {
                 y: None,
                 clicks: 1,
                 horizontal: false,
+                until: None,
             },
             Action::Scroll {
                 x: None,
                 y: None,
                 clicks: 0,
                 horizontal: false,
+                until: None,
             },
             Action::Type {
                 text: String::new(),

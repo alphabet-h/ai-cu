@@ -851,6 +851,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
                 y,
                 clicks: *clicks,
                 horizontal: *horizontal,
+                until: None,
             }
         }
         Command::Type {

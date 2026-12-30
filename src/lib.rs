@@ -30,6 +30,7 @@ pub mod response_watch;
 pub mod run;
 pub mod runner;
 pub mod script;
+mod scroll_until;
 #[doc(hidden)]
 pub mod testing;
 mod text;

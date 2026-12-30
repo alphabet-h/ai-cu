@@ -187,10 +187,13 @@ pub enum Hint {
     EndSessionDenied,
     /// end_session: 前面の窓が同じプロセスのもので、人が操作中 (10。D-252)
     EndSessionUserActive,
+    /// scroll の until: 要素が見えないまま止まった (15、`reason: limit_reached` / `not_moving` / `timeout`。D-255)。
+    /// 途中まで回した後にも返るので、「何も送っていない」と言う 15 の既定の文は使わない。CLI と MCP で同じ文
+    ScrollUntil,
 }
 
 impl Hint {
-    pub const ALL: [Hint; 72] = [
+    pub const ALL: [Hint; 73] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -263,9 +266,12 @@ impl Hint {
         Hint::EndSessionNotFound,
         Hint::EndSessionDenied,
         Hint::EndSessionUserActive,
+        Hint::ScrollUntil,
     ];
 }
 
+/// scroll の until: 要素が見えないまま止まった (15。D-255)。コマンドの書き方を含まないので CLI と MCP で同じ
+pub const SCROLL_UNTIL_HINT: &str = "要素が見えないまま scroll を止めた。error.detail.clicks_sent のノッチだけ途中まで回してある (0 なら何も送っていない) ので、同じ操作をそのまま打ち直さず、find か shot で今の位置を見てから次を決める。error.reason が limit_reached なら、clicks の向き (符号) と上限 (絶対値) を見直す。not_moving なら、回す点 (x と y) がスクロールする器の上にあるか、もう端に着いていないかを確かめる。timeout なら timeout_ms を見直す。error.detail.element が null なら、合う要素が木に無いので、要素の名前と種類を確かめる";
 /// end_session: 名指しの窓が無いか、プロセスを開けない (12。CLI。D-252)
 pub const END_SESSION_NOT_FOUND_HINT: &str = "終了は知らせていない。その実行ファイル名と hwnd に合うウィンドウが無い (もう閉じている場合を含む) か、対象のプロセスを開けなかった (どちらかは error.message)。`ai-cu windows --include-hidden` で名前と hwnd を確かめる";
 /// end_session: 名指しの窓が無いか、プロセスを開けない (12。MCP。D-252)
@@ -656,6 +662,8 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::EndSessionDenied => END_SESSION_DENIED_HINT,
         Hint::EndSessionUserActive if mcp => MCP_END_SESSION_USER_ACTIVE_HINT,
         Hint::EndSessionUserActive => END_SESSION_USER_ACTIVE_HINT,
+        // コマンドの書き方を含まない文なので、CLI と MCP で同じ
+        Hint::ScrollUntil => SCROLL_UNTIL_HINT,
     }
 }
 
@@ -1112,6 +1120,7 @@ mod tests {
                 Hint::EndSessionNotFound => 69,
                 Hint::EndSessionDenied => 70,
                 Hint::EndSessionUserActive => 71,
+                Hint::ScrollUntil => 72,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1595,7 +1604,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 72);
+        assert_eq!(Hint::ALL.len(), 73);
     }
 
     /// end_session の文 (D-252): どれも送る前なので、終了は知らせていないと言い、次の手を持つ。見つからない文は隠れた窓の
@@ -1955,6 +1964,30 @@ mod tests {
             "画面の座標",
             "error.detail.window.rect",
             "find",
+        ] {
+            assert!(mcp.contains(word), "{word}: {mcp}");
+        }
+    }
+
+    /// scroll の until の 15 の文 (D-255): CLI と MCP で同じ文で、コマンドの書き方を含まない。回した後にも返るので、
+    /// 「何も送っていない」は 0 ノッチのときに限って言い、そのまま打ち直さないことと、理由ごとの見直す所を書く
+    #[test]
+    fn scroll_until_hint_is_same_on_both_surfaces_and_covers_each_reason() {
+        let mcp = hint(Hint::ScrollUntil, Surface::Mcp);
+        assert_eq!(mcp, hint(Hint::ScrollUntil, Surface::Cli));
+        assert_ne!(mcp, ErrorKind::WaitTimeout.hint());
+        assert!(!mcp.contains("ai-cu"), "{mcp}");
+        assert!(!mcp.contains("--"), "{mcp}");
+        assert_eq!(mcp.matches("何も送っていない").count(), 1, "{mcp}");
+        for word in [
+            "error.detail.clicks_sent",
+            "0 なら何も送っていない",
+            "そのまま打ち直さず",
+            "find か shot",
+            crate::error::reason::LIMIT_REACHED,
+            crate::error::reason::NOT_MOVING,
+            "timeout なら timeout_ms",
+            "null",
         ] {
             assert!(mcp.contains(word), "{word}: {mcp}");
         }

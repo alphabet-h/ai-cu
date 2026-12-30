@@ -10,7 +10,7 @@ use crate::device::{
     TopWindow, WindowInfo, WindowPresence,
 };
 use crate::elements::{
-    ElementQuery, Elements, FOUND_RUN_CAP_NOTE, FocusedElement, REREAD_PAUSE_MS,
+    ElementQuery, Elements, FIND_LIMIT_MAX, FOUND_RUN_CAP_NOTE, FocusedElement, REREAD_PAUSE_MS,
     TYPED_INTO_WINDOW_NOTE, UiElement, WAIT_MATCHES_CAP, element_json, first_text,
     normalize_newlines, parse_control_type, short_name, textless_note,
 };
@@ -21,8 +21,8 @@ use crate::geometry::{Point, Rect, bounding, offset_length, visible_parts};
 use crate::hint::{Hint, Surface, hint};
 use crate::plan::{
     CLIPBOARD_OPEN_MS, CLOSE_AFTER_OWN_INPUT_MS, CLOSE_SETTLE_MS, END_SESSION_GRACE_MS,
-    FOCUS_SETTLE_MS, OCCLUDED_GRACE_MS, RESIZE_SETTLE_MS, SHOW_SETTLE_MS, Step, Target, Until,
-    WAIT_FOR_POLL_MS, WAIT_SCREEN_POLL_MS,
+    FOCUS_SETTLE_MS, OCCLUDED_GRACE_MS, RESIZE_SETTLE_MS, SCROLL_LOOK_POLL_MS, SHOW_SETTLE_MS,
+    Step, Target, Until, WAIT_FOR_POLL_MS, WAIT_SCREEN_POLL_MS,
 };
 use crate::policy::Policy;
 use crate::response_watch::WatchOutcome;
@@ -30,7 +30,8 @@ use crate::script::{
     Action, ActionKind, Button, ElementFilter, FindFilter, InputTarget, MAX_SINGLE_WAIT_MS,
     RESIZE_MAX, ResizeArea, Script, Settle, WatchResponding, WindowTarget,
 };
-use crate::ui_read::{FindRead, read_find, resolve_ui_window};
+use crate::scroll_until::{Next, ScrollStop, ScrollWatch};
+use crate::ui_read::{FindRead, read_elements_or_gone, read_find, read_find_by, resolve_ui_window};
 use crate::validate::{validate, wait_cap_ms};
 
 /// フォアグラウンドガードの次の手 (マウス): 何も送っていない
@@ -247,7 +248,7 @@ pub struct ShotInfo {
     pub settle_ms: Option<u64>,
 }
 
-/// 撮った (D-053)、`wait_for` で待った (D-068)、または `find` で読んだ (D-254) ウィンドウ
+/// 撮った (D-053)、`wait_for` で待った (D-068)、`find` で読んだ (D-254)、または scroll の `until` で見た (D-255) ウィンドウ
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ShotWindow {
     pub hwnd: usize,
@@ -365,21 +366,7 @@ fn element_query(spec: &WaitSpec<'_>, limit: usize) -> Option<ElementQuery> {
     if spec.text.is_some() || spec.foreground {
         return None;
     }
-    Some(ElementQuery {
-        name: f.name.clone(),
-        name_exact: f.name_exact.clone(),
-        control_type: f
-            .control_type
-            .as_deref()
-            .and_then(parse_control_type)
-            .map(str::to_string),
-        limit,
-        automation_id: None,
-        focused: false,
-        with_text: false,
-        name_any: Vec::new(),
-        names_only: false,
-    })
+    Some(f.to_query(limit))
 }
 
 /// `wait_for` の `trace` の 1 回の読みの要素の上限 (D-169)。超えたら件に `truncated: true`
@@ -1265,6 +1252,19 @@ pub struct FoundInfo {
     pub note: Option<String>,
 }
 
+/// `until` つきの scroll が、要素が見えて止まった記録 (D-255)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ScrolledInfo {
+    pub action_index: usize,
+    /// 実際に送ったノッチ数 (符号は向き)。0 なら最初から見えていた
+    pub clicks: i32,
+    pub window: ShotWindow,
+    /// 見えた要素 (合う要素のうち最初の見えているもの)。`found[].elements` と同じ形 (`elements::element_json`)
+    pub element: serde_json::Value,
+    /// 最初の読みを始めてから、見えたと決めるまで (ミリ秒)
+    pub elapsed_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunReport {
     pub executed: usize,
@@ -1284,6 +1284,9 @@ pub struct RunReport {
     /// `find` で読んだ要素の一覧 (操作の順。D-254)。無ければ出力に出さない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub found: Vec<FoundInfo>,
+    /// `until` つきの scroll が要素の見えた所で止まった記録 (操作の順。D-255)。無ければ出力に出さない
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub scrolled: Vec<ScrolledInfo>,
     /// `resize` で大きさを変えたウィンドウ (操作の順。D-150)。無ければ出力に出さない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resized: Vec<ResizeInfo>,
@@ -2293,7 +2296,8 @@ struct Ctx<'h> {
     /// 今の操作 (plans の 1 要素) の副作用 (入力のバッチ、前面化の依頼、WM_CLOSE、サインアウトの知らせ) を一部でも起こしたか (D-065)。
     /// 各操作の頭で false にする
     partial: bool,
-    /// 今の操作で送り終えた入力の束の数 (D-168)。各操作の頭で 0 にする。repeat の key の `keys_sent` に使う
+    /// 今の操作で送り終えた入力の束の数 (D-168)。各操作の頭で 0 にする。repeat の key の `keys_sent` と、
+    /// scroll の `until` の回したノッチ数 (1 束 = 1 ノッチ。D-255) に使う
     batches_sent: usize,
     /// 今の操作が押して保つ click の形か (`hold_click_shape`。D-181)。各操作の頭で決める。真なら、押している最中の
     /// 7 の次の手を drag の途中の文 (`DragGuardMidway`) に置き換えない (押している最中の判定そのものは変えない)
@@ -2308,6 +2312,7 @@ struct Ctx<'h> {
     found_heads: Vec<String>,
     /// run の残りの `found` の要素の数 (始めは `MAX_FOUND_ELEMENTS_PER_RUN`。D-254)
     found_elements_left: usize,
+    scrolled: Vec<ScrolledInfo>,
     resized: Vec<ResizeInfo>,
     minimized: Vec<ShowInfo>,
     restored: Vec<ShowInfo>,
@@ -2331,6 +2336,7 @@ impl Ctx<'_> {
             closed: std::mem::take(&mut self.closed),
             waited: std::mem::take(&mut self.waited),
             found: std::mem::take(&mut self.found),
+            scrolled: std::mem::take(&mut self.scrolled),
             resized: std::mem::take(&mut self.resized),
             minimized: std::mem::take(&mut self.minimized),
             restored: std::mem::take(&mut self.restored),
@@ -2457,17 +2463,7 @@ impl WaitSpec<'_> {
         }
         s.push_str(&hwnd_shown(self.hwnd));
         if let Some(f) = self.element {
-            let mut parts = Vec::new();
-            if let Some(n) = &f.name {
-                parts.push(format!("name={n:?}"));
-            }
-            if let Some(x) = &f.name_exact {
-                parts.push(format!("name_exact={x:?}"));
-            }
-            if let Some(t) = &f.control_type {
-                parts.push(format!("type={t:?}"));
-            }
-            s.push_str(&format!(", element={{{}}}", parts.join(", ")));
+            s.push_str(&format!(", {}", f.describe()));
         }
         if let Some(t) = self.text {
             s.push_str(&format!(", text={t:?}"));
@@ -2492,6 +2488,87 @@ impl WaitSpec<'_> {
     fn shown(&self) -> String {
         target_shown(self.process, self.title, self.hwnd)
     }
+}
+
+/// `until` つきの scroll の条件 (`Step::ScrollUntil` のフィールドの借用。D-255)
+struct ScrollSpec<'a> {
+    process: &'a str,
+    title: Option<&'a str>,
+    hwnd: Option<u64>,
+    element: &'a ElementFilter,
+    timeout_ms: u64,
+}
+
+/// `until` つきの scroll の 1 つの操作の間の状態 (D-255)。最初の見るで作り、ノッチの後の見るが使う
+struct ScrollRun<'a> {
+    spec: ScrollSpec<'a>,
+    /// 次の手の判定 (`scroll_until`)
+    watch: ScrollWatch,
+    query: ElementQuery,
+    /// 最初に見つけた窓の名指し。以後はこの hwnd と process で引き直し、題名は見ない (途中で題名が変わっても、別の窓が
+    /// 前に出ても、対象が替わらないように)
+    window: WindowTarget,
+    /// 最初の見るを始めた時計の時刻
+    start_ms: u64,
+    /// 回す向き (1 か -1)
+    sign: i32,
+}
+
+/// 1 ノッチずつの束が並ぶ scroll の手順の、全部のノッチ数 (符号は向き。操作の `clicks` と同じ値)
+fn wheel_notches(steps: &[Step]) -> i32 {
+    steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Batch { events, .. } => Some(events),
+            _ => None,
+        })
+        .flatten()
+        .map(|e| match e {
+            InputEvent::Wheel { delta, .. } => delta.signum(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// `until` つきの scroll が、要素が見えないまま止まった 15 (D-255)。`error.reason` と `detail.stopped_by` は同じ値。`detail` に
+/// 要素の名前と窓の題名は入れない (失敗の JSON に画面の文字を写さない)。`clicks` は送ったノッチ数 (符号は向き)
+fn scroll_stopped(
+    stop: ScrollStop,
+    spec: &ScrollSpec<'_>,
+    clicks: i32,
+    elapsed_ms: u64,
+    window: &WindowInfo,
+    elements: &[UiElement],
+    surface: Surface,
+) -> AppError {
+    let element = elements.first().map(|e| {
+        serde_json::json!({
+            "type": e.control_type,
+            "rect": e.rect,
+            "clipped": e.clipped,
+            "offscreen": e.offscreen,
+        })
+    });
+    AppError::new(
+        ErrorKind::WaitTimeout,
+        format!(
+            "scroll の until の要素 (process={:?}, {}) が見えないまま止めた: {} (回したノッチ数 {})",
+            spec.process,
+            spec.element.describe(),
+            stop.describe(),
+            clicks.unsigned_abs(),
+        ),
+    )
+    .with_reason(stop.reason())
+    .with_detail(serde_json::json!({
+        "stopped_by": stop.reason(),
+        "clicks_sent": clicks,
+        "timeout_ms": spec.timeout_ms,
+        "elapsed_ms": elapsed_ms,
+        "window": window_detail(window),
+        "element": element,
+    }))
+    .with_hint(hint(Hint::ScrollUntil, surface))
 }
 
 /// 画面の待ちの条件 (`Step::WaitScreen` のフィールドの借用。D-081)。screenshot の settle も同じ形で使う
@@ -2526,6 +2603,58 @@ struct CaptureSpec<'a> {
     max_edge: Option<u32>,
     path: &'a str,
     settle: Option<Settle>,
+}
+
+/// scroll の `until` の 1 回の読み (D-255)。読みが失敗したら窓を探し直し、無ければその 12、まだあれば元の失敗
+fn read_scroll_target(
+    policy: &Policy,
+    desktop: &dyn Desktop,
+    window: &WindowTarget,
+    hwnd: usize,
+    query: &ElementQuery,
+    ctx: &Ctx<'_>,
+) -> Result<Elements, AppError> {
+    let found = read_elements_or_gone(desktop, hwnd, query, || {
+        resolve_ui_window(policy, desktop, window, ctx.host_pids, ctx.self_hwnd).map(|_| false)
+    })?;
+    Ok(found.unwrap_or_default())
+}
+
+/// 次の手 `next` を操作の結果に直す (D-255): 見えたら `scrolled` に積んで Some(true)、次のノッチへ進むなら Some(false)、
+/// 読み直すなら None、見えないまま止まるなら 15
+fn scroll_done(
+    i: usize,
+    next: Next<'_>,
+    run: &ScrollRun<'_>,
+    elapsed_ms: u64,
+    window: &WindowInfo,
+    elements: &[UiElement],
+    ctx: &mut Ctx<'_>,
+) -> Result<Option<bool>, AppError> {
+    let clicks = run.sign * i32::try_from(ctx.batches_sent).unwrap_or(i32::MAX);
+    match next {
+        Next::ReadAgain => Ok(None),
+        Next::Notch => Ok(Some(false)),
+        Next::Visible(e) => {
+            ctx.scrolled.push(ScrolledInfo {
+                action_index: i,
+                clicks,
+                window: ShotWindow::of(window),
+                element: element_json(e),
+                elapsed_ms,
+            });
+            Ok(Some(true))
+        }
+        Next::Stop(stop) => Err(scroll_stopped(
+            stop,
+            &run.spec,
+            clicks,
+            elapsed_ms,
+            window,
+            elements,
+            ctx.surface,
+        )),
+    }
 }
 
 /// 差の割合を小数第 4 位で丸める (D-081。結果の `changed_ratio` と `last_changed_ratio`)
@@ -2953,6 +3082,7 @@ impl Executor<'_> {
             found: Vec::new(),
             found_heads: Vec::new(),
             found_elements_left: MAX_FOUND_ELEMENTS_PER_RUN,
+            scrolled: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
@@ -3238,6 +3368,8 @@ impl Executor<'_> {
             let mut pinned_pid: Option<u32> = state.hold_pid;
             // 右クリックとドロップの点のパスワード欄の判定 (D-149)。手順の添字で引く
             let mouse_checks = password_mouse_checks(steps);
+            // `until` つきの scroll の状態 (D-255)。最初の見るで入る
+            let mut scroll: Option<ScrollRun<'_>> = None;
             for (j, step) in steps.iter().enumerate() {
                 self.check_stop(state, ctx).map_err(|e| e.at(i))?;
                 match step {
@@ -3502,6 +3634,41 @@ impl Executor<'_> {
                         };
                         self.find(i, &target, element.as_ref(), *limit as usize, state, ctx)
                             .map_err(|e| e.at(i))?
+                    }
+                    // 見る手順は読むだけなので、入力デスクトップの判定は通さない (間の束はガードを通る)。見えたら残りの
+                    // 束を送らずに、この操作を済みにする (D-255)
+                    Step::ScrollUntil {
+                        process,
+                        title,
+                        hwnd,
+                        element,
+                        timeout_ms,
+                    } => {
+                        let spec = ScrollSpec {
+                            process,
+                            title: title.as_deref(),
+                            hwnd: *hwnd,
+                            element,
+                            timeout_ms: *timeout_ms,
+                        };
+                        scroll = self
+                            .scroll_first_look(i, spec, wheel_notches(steps), state, ctx)
+                            .map_err(|e| e.at(i))?;
+                        if scroll.is_none() {
+                            break;
+                        }
+                    }
+                    Step::ScrollLook => {
+                        let Some(run) = scroll.as_mut() else {
+                            return Err(AppError::new(
+                                ErrorKind::Internal,
+                                "scroll の until の最初の見るが無い",
+                            )
+                            .at(i));
+                        };
+                        if self.scroll_look(i, run, state, ctx).map_err(|e| e.at(i))? {
+                            break;
+                        }
                     }
                     // 撮るたびに grab が撮影と同じ判定 (入力デスクトップを含む) を通す (D-081)
                     Step::WaitScreen {
@@ -5439,6 +5606,85 @@ impl Executor<'_> {
         Ok(())
     }
 
+    /// `until` つきの scroll の最初の見る (D-255)。もう見えていれば `scrolled` に 0 ノッチで積んで None を返す (何も
+    /// 送らず、マウスも動かさない)。見えていなければ、ノッチの後の見るが使う状態を返す。窓の探し方と薄い結果の
+    /// 読み直しは `find` と同じ (`ui_read`)。`notches` は上限のノッチ数 (符号は向き)
+    fn scroll_first_look<'a>(
+        &mut self,
+        i: usize,
+        spec: ScrollSpec<'a>,
+        notches: i32,
+        state: &mut State,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<Option<ScrollRun<'a>>, AppError> {
+        // 間を待つ手が `self` を借りるので、装置と設定の参照は先に写す
+        let (desktop, policy) = (self.desktop, self.policy);
+        let (host_pids, self_hwnd) = (ctx.host_pids, ctx.self_hwnd);
+        let start_ms = self.clock.now_ms();
+        let named = WindowTarget {
+            process: spec.process.to_string(),
+            title: spec.title.map(str::to_string),
+            hwnd: spec.hwnd,
+        };
+        let w = resolve_ui_window(policy, desktop, &named, host_pids, self_hwnd)?;
+        let window = WindowTarget {
+            process: named.process,
+            title: None,
+            hwnd: Some(w.info.hwnd as u64),
+        };
+        // 見えている要素が後ろにあるのを見落とさないよう、上限まで読む
+        let query = spec.element.to_query(FIND_LIMIT_MAX);
+        let read = || read_scroll_target(policy, desktop, &window, w.info.hwnd, &query, ctx);
+        let FindRead { found, .. } = read_find_by(desktop, w.info.hwnd, &query, read, || {
+            self.sleep(REREAD_PAUSE_MS, state, ctx)
+        })?;
+        let mut run = ScrollRun {
+            watch: ScrollWatch::new(spec.timeout_ms, notches.unsigned_abs()),
+            spec,
+            query,
+            window,
+            start_ms,
+            sign: notches.signum(),
+        };
+        let elapsed_ms = self.clock.now_ms().saturating_sub(start_ms);
+        let next = run.watch.first(&found.elements, elapsed_ms);
+        let done = scroll_done(i, next, &run, elapsed_ms, &w.info, &found.elements, ctx)?;
+        Ok((!done.unwrap_or(false)).then_some(run))
+    }
+
+    /// 1 ノッチの後の見る (D-255)。`SCROLL_LOOK_POLL_MS` ごとに停止要因を見て読み直し、動きが落ち着くまで待って決める
+    /// (判定は `ScrollWatch`)。見えたら `scrolled` に積んで真、次のノッチへ進むなら偽。窓は毎回、最初に見つけた hwnd で
+    /// 引き直し、閉じたか最小化なら 12
+    fn scroll_look(
+        &mut self,
+        i: usize,
+        run: &mut ScrollRun<'_>,
+        state: &mut State,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<bool, AppError> {
+        let (desktop, policy) = (self.desktop, self.policy);
+        let look_start = self.clock.now_ms();
+        run.watch.notch_sent();
+        loop {
+            let left = (run.start_ms + run.spec.timeout_ms).saturating_sub(self.clock.now_ms());
+            self.sleep(SCROLL_LOOK_POLL_MS.min(left), state, ctx)?;
+            // 待った長さは読みを始める時刻で測る (遅い読みの古い 1 回だけで決めない)
+            let waited_ms = self.clock.now_ms().saturating_sub(look_start);
+            let w = resolve_ui_window(policy, desktop, &run.window, ctx.host_pids, ctx.self_hwnd)?;
+            let found =
+                read_scroll_target(policy, desktop, &run.window, w.info.hwnd, &run.query, ctx)?;
+            let elapsed_ms = self.clock.now_ms().saturating_sub(run.start_ms);
+            let next = run
+                .watch
+                .after_notch(&found.elements, waited_ms, elapsed_ms);
+            if let Some(done) =
+                scroll_done(i, next, run, elapsed_ms, &w.info, &found.elements, ctx)?
+            {
+                return Ok(done);
+            }
+        }
+    }
+
     /// 条件がそろうまで待つ (D-068)。読むだけで何も送らない。最初の判定は待たずに行い、満たされなければ
     /// `WAIT_FOR_POLL_MS` (残りが短ければ残り) だけ `sleep` (50 ms ごとに停止要因と期限) して確かめ直す。
     /// 経過が `timeout_ms` 以上なら 15 (期限の時点で最後に 1 回確かめる)。打ち直しの回 (D-248) は、経過、回数、期限を
@@ -5786,16 +6032,9 @@ impl Executor<'_> {
         query: &ElementQuery,
         ctx: &Ctx<'_>,
     ) -> Result<Option<Elements>, AppError> {
-        match self.desktop.ui_elements(hwnd, query) {
-            Ok(f) => Ok(Some(f)),
-            Err(e) => {
-                if self.find_wait_window(spec, ctx)?.is_none() {
-                    Ok(None)
-                } else {
-                    Err(backend_error(e))
-                }
-            }
-        }
+        read_elements_or_gone(self.desktop, hwnd, query, || {
+            Ok(self.find_wait_window(spec, ctx)?.is_none())
+        })
     }
 
     /// `wait_for` の trace の 1 回の読み (D-169)。条件と同じ窓 (`obs.window`。`observe_wait` が見つけて
@@ -13097,6 +13336,7 @@ mod tests {
                 found: Vec::new(),
                 found_heads: Vec::new(),
                 found_elements_left: MAX_FOUND_ELEMENTS_PER_RUN,
+                scrolled: Vec::new(),
                 resized: Vec::new(),
                 minimized: Vec::new(),
                 restored: Vec::new(),
@@ -16685,6 +16925,7 @@ mod tests {
             found: Vec::new(),
             found_heads: Vec::new(),
             found_elements_left: MAX_FOUND_ELEMENTS_PER_RUN,
+            scrolled: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
@@ -20103,6 +20344,7 @@ mod tests {
             found: Vec::new(),
             found_heads: Vec::new(),
             found_elements_left: MAX_FOUND_ELEMENTS_PER_RUN,
+            scrolled: Vec::new(),
             resized: Vec::new(),
             minimized: Vec::new(),
             restored: Vec::new(),
@@ -26412,5 +26654,502 @@ mod tests {
         let report = run_find(&world, FIND).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(found_names(&report.found[0]), vec!["保存"]);
         assert_eq!(world.borrow().input_desktop_reads, 0);
+    }
+
+    // --- scroll の until (D-255) ---
+
+    /// 回した数で中身が変わる画面: 停止の確認のたび (要素の読みの直前にもある) に、送った束の数と最後に送ってからの
+    /// 時間から world を作り直す。止めたいときは真を返す
+    struct Page<F>(Rc<RefCell<World>>, F);
+
+    impl<F: FnMut(&mut World, usize, u64) -> bool> StopSource for Page<F> {
+        fn poll(&mut self) -> Option<StopReason> {
+            let mut w = self.0.borrow_mut();
+            let sent = w.sent.len();
+            let since = w.now_ms - w.sent_at_ms.last().copied().unwrap_or(0);
+            (self.1)(&mut w, sent, since).then(|| StopReason::External {
+                message: "test".into(),
+            })
+        }
+    }
+
+    /// 要素の一覧が (送った束の数, 最後に送ってからの時間) で決まる画面で回す
+    fn scroll_page(
+        world: &Rc<RefCell<World>>,
+        json: &str,
+        view: impl Fn(usize, u64) -> Vec<(usize, UiElement)> + 'static,
+    ) -> Result<RunReport, AppError> {
+        scroll_edit(world, &script(json), move |w, n, since| {
+            w.elements = view(n, since);
+            false
+        })
+        .0
+    }
+
+    fn scroll_edit(
+        world: &Rc<RefCell<World>>,
+        s: &Script,
+        edit: impl FnMut(&mut World, usize, u64) -> bool + 'static,
+    ) -> (Result<RunReport, AppError>, MemoryImages) {
+        let mut stops = StopSet::new();
+        stops.push(Box::new(Page(world.clone(), edit)));
+        exec(world, &policy(ENABLED), &mut stops, s)
+    }
+
+    fn until_json(clicks: i32, timeout_ms: u64) -> String {
+        format!(
+            r#"{{"type":"scroll","x":10,"y":20,"clicks":{clicks},"until":{{"process":"notepad.exe","element":{{"name":"保存"}},"timeout_ms":{timeout_ms}}}}}"#
+        )
+    }
+
+    /// 器の下端 (y = 500) より上なら見えている要素。下なら `clipped`
+    fn row(y: i32) -> (usize, UiElement) {
+        let mut e = named("保存");
+        e.1.rect = Some(Rect::new(100, y, 300, 20));
+        e.1.clipped = y >= 500;
+        e
+    }
+
+    /// 大きさのある矩形を持つ、`offscreen` の要素
+    fn far_row(y: i32) -> (usize, UiElement) {
+        let mut e = row(y);
+        e.1.clipped = false;
+        e.1.offscreen = true;
+        e
+    }
+
+    fn seen_y(s: &ScrolledInfo) -> i64 {
+        s.element["rect"]["y"].as_i64().unwrap()
+    }
+
+    /// 続けて送った束の間隔
+    fn send_gaps(w: &World) -> Vec<u64> {
+        w.sent_at_ms.windows(2).map(|p| p[1] - p[0]).collect()
+    }
+
+    /// 15 の決まり: 終了コード、`reason` と `detail.stopped_by` が同じ、専用の hint、detail に要素の名前と題名が無い
+    fn scroll_stop_detail<'a>(e: &'a AppError, reason: &str) -> &'a serde_json::Value {
+        assert_eq!(e.kind, ErrorKind::WaitTimeout, "{e}");
+        assert_eq!(e.kind.exit_code(), 15);
+        assert_eq!(e.reason, Some(reason), "{e}");
+        // 途中まで回していれば、前に「打ち直さない」の文が付く
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.ends_with(crate::hint::SCROLL_UNTIL_HINT), "{h}");
+        let d = detail(e);
+        assert_eq!(d["stopped_by"], reason, "{d}");
+        assert_no_title(e);
+        let text = d.to_string();
+        assert!(!text.contains("保存") && !text.contains("メモ帳"), "{text}");
+        d
+    }
+
+    /// 見えた所で止まり、残りのノッチを送らない。結果に向きつきのノッチ数と見えた要素が入り、次の操作へ進む
+    #[test]
+    fn scroll_until_stops_at_the_notch_that_shows_the_element() {
+        let world = find_world().shared();
+        let r = scroll_page(
+            &world,
+            &format!("{},{KEY_DOWN_ARROW}", until_json(-30, 60_000)),
+            |n, _| vec![row(700 - 100 * n.min(3) as i32)],
+        );
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.executed, 2);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 4, "3 ノッチとキー");
+        assert_eq!(
+            w.sent[0],
+            vec![
+                InputEvent::move_to(Point::new(10, 20)),
+                InputEvent::Wheel {
+                    delta: -120,
+                    horizontal: false
+                }
+            ]
+        );
+        assert_eq!(w.capture_calls, 0, "画面は撮らない");
+        let v = serde_json::to_value(&report).unwrap();
+        let s = &v["scrolled"][0];
+        assert_eq!(v["scrolled"].as_array().unwrap().len(), 1);
+        assert_eq!(s["action_index"], 0);
+        assert_eq!(s["clicks"], -3);
+        assert_eq!(
+            s["window"],
+            serde_json::json!({ "hwnd": 0x20, "process": "notepad.exe", "title": "a.txt - メモ帳" })
+        );
+        assert_eq!(s["element"], element_json(&row(400).1));
+        assert_eq!(s["element"]["center"]["y"], 410);
+        // 1 ノッチごとに 2 回読む (50 ms おき)
+        assert_eq!(s["elapsed_ms"], 300);
+    }
+
+    /// until の無い scroll の結果に `scrolled` は出ず、要素も読まない
+    #[test]
+    fn scroll_without_until_reads_nothing_and_reports_no_scrolled() {
+        let world = find_world().shared();
+        let report = run_find(&world, r#"{"type":"scroll","x":10,"y":20,"clicks":-2}"#).unwrap();
+        let v = serde_json::to_value(&report).unwrap();
+        assert!(v.get("scrolled").is_none(), "{v}");
+        assert_eq!(world.borrow().sent.len(), 2);
+        assert_eq!(world.borrow().ui_element_calls, 0);
+    }
+
+    /// 最初から見えていれば何も送らず、マウスも動かさずに成功する (`timeout_ms: 0` でも)
+    #[test]
+    fn scroll_until_already_visible_sends_nothing() {
+        for timeout_ms in [0, 10_000] {
+            let world = find_world().shared();
+            let before = world.borrow().cursor;
+            let r = scroll_page(&world, &until_json(-30, timeout_ms), |_, _| vec![row(300)]);
+            let report = r.unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(report.executed, 1);
+            assert_eq!(report.scrolled[0].clicks, 0);
+            let w = world.borrow();
+            assert!(w.sent.is_empty());
+            assert_eq!(w.cursor, before);
+            assert_eq!(w.ui_element_calls, 1);
+        }
+    }
+
+    /// 滑らかに動く間 (300 ms) は次を送らず、動きが止まってから決める。返す矩形は止まった後のもの
+    #[test]
+    fn scroll_until_waits_for_smooth_motion_to_settle() {
+        let world = find_world().shared();
+        let r = scroll_page(&world, &until_json(-30, 60_000), |n, since| {
+            let moved = 100 * (n as i32 - 1) + since.min(300) as i32 / 3;
+            vec![row(if n == 0 { 750 } else { 750 - moved })]
+        });
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.scrolled[0].clicks, -3);
+        assert_eq!(seen_y(&report.scrolled[0]), 450);
+        let gaps = send_gaps(&world.borrow());
+        assert!(gaps.iter().all(|g| (300..500).contains(g)), "{gaps:?}");
+    }
+
+    /// 上限まで回しても見えない: 15 の limit_reached。途中まで回したので partial
+    #[test]
+    fn scroll_until_limit_reached_is_15_with_detail() {
+        let world = find_world().shared();
+        let r = scroll_page(&world, &until_json(-2, 60_000), |n, _| {
+            vec![row(900 - 100 * n as i32)]
+        });
+        let e = r.unwrap_err();
+        let d = scroll_stop_detail(&e, "limit_reached");
+        assert_eq!(d["clicks_sent"], -2);
+        assert_eq!(d["timeout_ms"], 60_000);
+        assert_eq!(d["elapsed_ms"], 200);
+        assert_eq!(d["window"]["hwnd"], 0x20);
+        assert_eq!(
+            d["element"],
+            serde_json::json!({
+                "type": "list_item",
+                "rect": Rect::new(100, 700, 300, 20),
+                "clipped": true,
+                "offscreen": false,
+            })
+        );
+        assert!(e.message.contains("回したノッチ数 2"), "{e}");
+        assert!(
+            e.message.contains(r#"element={name="保存"}"#),
+            "条件は message に書く: {e}"
+        );
+        assert_eq!(e.action_index, Some(0));
+        assert_eq!(progress(&e)["executed"], 0);
+        assert_eq!(progress(&e)["partial"], true);
+        assert_eq!(world.borrow().sent.len(), 2);
+    }
+
+    /// 続けて 3 ノッチ動かなければ、上限まで回さずに 15 の not_moving
+    #[test]
+    fn scroll_until_not_moving_stops_after_three_notches() {
+        let world = find_world().shared();
+        let r = scroll_page(&world, &until_json(-30, 60_000), |_, _| vec![row(800)]);
+        let e = r.unwrap_err();
+        let d = scroll_stop_detail(&e, "not_moving");
+        assert_eq!(d["clicks_sent"], -3);
+        assert_eq!(d["elapsed_ms"], 1500);
+        assert_eq!(world.borrow().sent.len(), 3);
+    }
+
+    /// 時間切れは 15 の timeout。`timeout_ms: 0` で見えていなければ、最初の読みだけで何も送らない
+    #[test]
+    fn scroll_until_timeout_is_15_and_zero_sends_nothing() {
+        for (timeout_ms, sent) in [(250, 3), (0, 0)] {
+            let world = find_world().shared();
+            let r = scroll_page(&world, &until_json(-30, timeout_ms), |n, _| {
+                vec![row(9000 - 100 * n as i32)]
+            });
+            let e = r.unwrap_err();
+            let d = scroll_stop_detail(&e, "timeout");
+            assert_eq!(d["elapsed_ms"], timeout_ms);
+            assert_eq!(d["clicks_sent"], -sent);
+            assert_eq!(progress(&e)["partial"], sent > 0);
+            assert_eq!(world.borrow().sent.len(), sent as usize);
+        }
+    }
+
+    /// 木に無い要素 (仮想化された一覧) は、現れるまで 150 ms おきに回す。無いままなら element は null
+    #[test]
+    fn scroll_until_element_absent_from_tree_appears_midway() {
+        let world = find_world().shared();
+        let r = scroll_page(&world, &until_json(-30, 60_000), |n, _| match n {
+            0..=2 => vec![],
+            3 => vec![row(600)],
+            _ => vec![row(400)],
+        });
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.scrolled[0].clicks, -4);
+        let w = world.borrow();
+        assert_eq!(w.sent_at_ms[0], REREAD_PAUSE_MS, "回す前に 1 回読み直す");
+        assert_eq!(send_gaps(&w), vec![150, 150, 100]);
+        drop(w);
+
+        let world = find_world().shared();
+        let e = scroll_page(&world, &until_json(-5, 60_000), |_, _| vec![]).unwrap_err();
+        let d = scroll_stop_detail(&e, "limit_reached");
+        assert!(d["element"].is_null(), "{d}");
+        assert_eq!(d["clicks_sent"], -5);
+    }
+
+    /// `offscreen` と大きさ 0 の矩形は、見えているに数えない。動かないにも数えない
+    #[test]
+    fn scroll_until_offscreen_and_empty_rects_are_not_visible() {
+        let world = find_world().shared();
+        let r = scroll_page(&world, &until_json(-5, 60_000), |_, _| {
+            let mut empty = row(300);
+            empty.1.rect = Some(Rect::new(100, 300, 0, 0));
+            vec![far_row(300), empty]
+        });
+        let e = r.unwrap_err();
+        let d = scroll_stop_detail(&e, "limit_reached");
+        assert_eq!(d["clicks_sent"], -5);
+        assert_eq!(d["element"]["offscreen"], true);
+    }
+
+    /// 仮の固定の矩形を返す `offscreen` の要素は、3 ノッチで諦めず、見えるまで回す。正の `clicks` と横も同じ
+    #[test]
+    fn scroll_until_fixed_offscreen_rect_shows_at_fourth_notch() {
+        let world = find_world().shared();
+        let json = until_json(9, 60_000).replace(r#""until""#, r#""horizontal":true,"until""#);
+        let r = scroll_page(&world, &json, |n, _| {
+            vec![if n < 4 { far_row(0) } else { row(300) }]
+        });
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.scrolled[0].clicks, 4);
+        assert_eq!(
+            world.borrow().sent[3].last(),
+            Some(&InputEvent::Wheel {
+                delta: 120,
+                horizontal: true
+            })
+        );
+    }
+
+    /// 本当の矩形を返す `offscreen` の要素でも、滑らかに動く間は次を送らない
+    #[test]
+    fn scroll_until_moving_offscreen_rect_also_settles() {
+        let world = find_world().shared();
+        let r = scroll_page(&world, &until_json(-30, 60_000), |n, since| {
+            let y = 750
+                - 100 * (n as i32 - 1).max(0)
+                - if n > 0 { since.min(300) as i32 / 3 } else { 0 };
+            vec![if y >= 500 { far_row(y) } else { row(y) }]
+        });
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.scrolled[0].clicks, -3);
+        let gaps = send_gaps(&world.borrow());
+        assert!(gaps.iter().all(|g| *g >= 300), "{gaps:?}");
+    }
+
+    /// 読みが遅い窓 (200 ms と 600 ms) で画面が 100 ms 遅れて動いても、ノッチの直後の古い 1 回だけで次を送らない
+    #[test]
+    fn scroll_until_slow_reads_do_not_overshoot() {
+        for read_ms in [200, 600] {
+            // 要素が動く画面と、3 ノッチ目で木に現れる画面
+            for appears in [false, true] {
+                let mut w = find_world();
+                w.ui_element_read_ms = (0..100).map(|n| (n, read_ms)).collect();
+                let world = w.shared();
+                let r = scroll_page(&world, &until_json(-30, 60_000), move |n, since| {
+                    let done = if since >= 100 { n } else { n.saturating_sub(1) };
+                    if appears && done < 3 {
+                        return vec![];
+                    }
+                    vec![row(700 - 100 * done as i32)]
+                });
+                let report = r.unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(report.scrolled[0].clicks, -3, "{read_ms} {appears}");
+                assert_eq!(seen_y(&report.scrolled[0]), 400);
+            }
+        }
+    }
+
+    /// 合う要素が 50 個を超えても、後ろの見えている 1 つに気づく
+    #[test]
+    fn scroll_until_finds_visible_element_after_many() {
+        let world = find_world().shared();
+        let r = scroll_page(&world, &until_json(-3, 10_000), |_, _| {
+            let mut all: Vec<_> = (0..60).map(|k| row(600 + 20 * k)).collect();
+            all.push(row(440));
+            all
+        });
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.scrolled[0].clicks, 0);
+        assert_eq!(seen_y(&report.scrolled[0]), 440);
+    }
+
+    /// 合う要素が複数で 2 つ目だけ見えるなら、2 つ目を返す。名前の違う見えている要素では止まらない
+    #[test]
+    fn scroll_until_returns_the_visible_one_of_many() {
+        let world = find_world().shared();
+        let r = scroll_page(&world, &until_json(-9, 60_000), |n, _| {
+            let d = 100 * n as i32;
+            vec![named("別の行"), row(900 - d), row(650 - d)]
+        });
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.scrolled[0].clicks, -2);
+        assert_eq!(seen_y(&report.scrolled[0]), 450);
+    }
+
+    /// 最初の読みが一時的に空なら 1 回読み直し、見えていれば回さない
+    #[test]
+    fn scroll_until_rereads_transiently_empty_first_read() {
+        let mut w = find_world();
+        w.elements_seq = vec![(1, vec![row(300)])];
+        let world = w.shared();
+        let report = run_find(&world, &until_json(-9, 10_000)).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.scrolled[0].clicks, 0);
+        assert_eq!(report.scrolled[0].elapsed_ms, REREAD_PAUSE_MS);
+        assert!(world.borrow().sent.is_empty());
+        assert_eq!(world.borrow().ui_element_read_at, vec![0, REREAD_PAUSE_MS]);
+    }
+
+    /// 読み直しの間に停止の要求が来たら、窓が同時に消えていても 6 (窓を探し直して 12 に替えない)
+    #[test]
+    fn scroll_until_stop_during_reread_pause_wins_over_vanished_window() {
+        let world = find_world().shared();
+        let (r, _) = scroll_edit(&world, &script(&until_json(-9, 10_000)), |w, _, _| {
+            let stop = w.now_ms >= 100;
+            if stop {
+                w.top.clear();
+            }
+            stop
+        });
+        let e = r.unwrap_err();
+        assert_eq!(e.kind.exit_code(), 6, "{e}");
+        assert_eq!(world.borrow().ui_element_calls, 1);
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// 回している間に窓が閉じるか最小化されたら 12 で、続きを送らない
+    #[test]
+    fn scroll_until_window_closed_or_minimized_midway_is_12() {
+        for minimized in [false, true] {
+            let world = find_world().shared();
+            let (r, _) = scroll_edit(&world, &script(&until_json(-9, 60_000)), move |w, n, _| {
+                w.elements = vec![row(900 - 100 * n as i32)];
+                if n == 2 && minimized {
+                    w.top[0].minimized = true;
+                } else if n == 2 {
+                    w.top.clear();
+                }
+                false
+            });
+            let e = r.unwrap_err();
+            assert_eq!(e.kind.exit_code(), 12, "{minimized}: {e}");
+            assert_eq!(e.message.contains("最小化されている"), minimized, "{e}");
+            assert_eq!(progress(&e)["partial"], true);
+            assert_eq!(world.borrow().sent.len(), 2);
+        }
+    }
+
+    /// 最初に見つけた窓を追う: 途中で題名が変わっても、同じ exe の別の窓が手前に出ても、対象は替わらない
+    #[test]
+    fn scroll_until_keeps_the_first_window() {
+        let world = find_world().shared();
+        let json = until_json(-9, 60_000).replace(r#""element""#, r#""title":"a.txt","element""#);
+        let (r, _) = scroll_edit(&world, &script(&json), |w, n, _| {
+            w.elements = vec![row(700 - 100 * n as i32)];
+            if n == 1 {
+                let mut mine = w.top.pop().unwrap();
+                mine.info.title = "* 変更".into();
+                w.top = vec![top(0x21, "notepad.exe", "a.txt - 別"), mine];
+            }
+            false
+        });
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.scrolled[0].window.hwnd, 0x20);
+        assert_eq!(report.scrolled[0].clicks, -3);
+    }
+
+    /// 要素の読みの失敗は、窓がまだあれば元の失敗 (8)、無くなっていれば 12
+    #[test]
+    fn scroll_until_read_failure_is_12_only_when_window_is_gone() {
+        for gone in [false, true] {
+            let mut w = find_world();
+            w.ui_elements_fail_at = Some((0, BackendError::Os("読めない".into())));
+            if gone {
+                w.top_after_finds = Some((1, vec![]));
+            }
+            let world = w.shared();
+            let e = run_find(&world, &until_json(-9, 10_000)).unwrap_err();
+            assert_eq!(e.kind.exit_code(), if gone { 12 } else { 8 }, "{e}");
+            assert!(world.borrow().sent.is_empty());
+        }
+    }
+
+    /// 回している間に人がマウスを動かすか、停止の要求が来たら、次のノッチを送らずに 6
+    #[test]
+    fn scroll_until_mouse_or_stop_midway_is_6() {
+        for by_mouse in [true, false] {
+            let mut w = find_world();
+            if by_mouse {
+                w.user_moves = vec![(1, FAR)];
+            }
+            let world = w.shared();
+            let (r, _) = scroll_edit(&world, &script(&until_json(-9, 60_000)), move |w, n, _| {
+                w.elements = vec![row(900 - 100 * n as i32)];
+                !by_mouse && n == 2
+            });
+            let e = r.unwrap_err();
+            assert_eq!(e.kind.exit_code(), 6, "{by_mouse}: {e}");
+            assert_eq!(progress(&e)["partial"], true);
+            assert_eq!(world.borrow().sent.len(), 2);
+        }
+    }
+
+    /// 後の操作が失敗しても、`scrolled` は失敗の JSON の最上位に残る
+    #[test]
+    fn scroll_until_report_survives_later_failure() {
+        let world = find_world().shared();
+        let r = scroll_page(
+            &world,
+            &format!(
+                r#"{},{{"type":"find","process":"calc.exe"}}"#,
+                until_json(-9, 60_000)
+            ),
+            |n, _| vec![row(600 - 100 * n as i32)],
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind.exit_code(), 12, "{e}");
+        assert_eq!(e.action_index, Some(1));
+        let json = e.to_json();
+        assert_eq!(json["executed"], 1, "{json}");
+        assert_eq!(json["scrolled"][0]["clicks"], -2, "{json}");
+    }
+
+    /// 要素が見えないまま止まった 15 でも、`on_error` の 1 枚を撮る
+    #[test]
+    fn scroll_until_failure_takes_on_error_shot() {
+        let world = on_error_world().shared();
+        let s = script_on_error(&until_json(-1, 60_000), ERR_NOTEPAD);
+        let (r, images) = scroll_edit(&world, &s, |w, _, _| {
+            w.elements = vec![row(800)];
+            false
+        });
+        let e = r.unwrap_err();
+        scroll_stop_detail(&e, "limit_reached");
+        let json = e.to_json();
+        assert_eq!(json["error_shot"]["ok"], true, "{json}");
+        assert_eq!(images.written.len(), 1);
     }
 }

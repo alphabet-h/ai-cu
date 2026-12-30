@@ -2742,6 +2742,7 @@ fn run_tool(name: &str, args: &Value, paths: &ConfigPaths, ctx: &mut Context) ->
                         y: a.y,
                         clicks: a.clicks,
                         horizontal: a.horizontal,
+                        until: None,
                     },
                     a.target,
                     a.shot,
