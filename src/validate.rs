@@ -238,7 +238,7 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
     // 実行には待ち以外の時間もかかる。検証を通った操作列が実行時の期限で必ず止まることのないよう、余裕を見る
     // (focus が前面になるのを待つ上限、close で消えるのを待つ上限と自分の入力の後に置く前の間 (D-174)、resize と minimize と restore の読み直しの上限、clipboard を開き直す上限、
     // wait_for、wait_stable、wait_change、screenshot の settle の timeout_ms、end_session の timeout_ms と送る前の間と締めの余裕 (D-252)、
-    // find の読み直しの間 (D-254) も数える)
+    // find の読み直しの間 (D-254)、scroll の until の timeout_ms と読み直しの間 (D-255) も数える)
     if let Err(d) = policy.check_duration(total_sleep, DEADLINE_MARGIN_MS) {
         let mut issue = Issue::denied(None, d);
         issue.hint = Some(duration_hint(total_sleep, policy.max_duration_ms()));
@@ -359,6 +359,19 @@ fn check_one(
             {
                 issues.push(Issue::denied(Some(i), d));
             }
+        }
+    }
+    // scroll の until (D-255): 画面を読むので撮影の許可と、読む窓の process も要る。操作の種類 (kind) は scroll のまま
+    if let Action::Scroll { until: Some(u), .. } = action {
+        if let Err(mut d) = policy.check_action_kind(ActionKind::Screenshot) {
+            d.message = format!(
+                "scroll の until は画面を読むので撮影 (screenshot) と同じ許可が要る: {}",
+                d.message
+            );
+            issues.push(Issue::denied(Some(i), d));
+        }
+        if let Err(d) = policy.check_process(&u.process) {
+            issues.push(Issue::denied(Some(i), d));
         }
     }
     check_action_policy(i, action, &steps, policy, screen, issues);
@@ -2493,6 +2506,86 @@ mod tests {
         assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
         assert!(
             v.issues[0].message.contains("find の読み直しの間"),
+            "{:?}",
+            v.issues
+        );
+    }
+
+    const SCROLL_UNTIL: &str = r#"{"type":"scroll","x":1,"y":2,"clicks":-3,"until":{"process":"Notepad.exe","element":{"name":"保存"},"timeout_ms":1000}}"#;
+
+    /// scroll の until (D-255) は、scroll に加えて撮影の許可も要る。無ければ、until と書いた文で 4 (rule は断った軸のまま)。
+    /// 許可の外の until.process も 4。until の無い scroll には掛けない
+    #[test]
+    fn validate_scroll_until_needs_screenshot_permission_and_checks_process() {
+        let until = script(SCROLL_UNTIL);
+        let plain = script(r#"{"type":"scroll","x":1,"y":2,"clicks":-3}"#);
+        let ok = policy(&format!(
+            "{ENABLED}[allow]\nactions = [\"scroll\", \"screenshot\"]\nprocesses = [\"notepad\"]\n"
+        ));
+        let v = validate(&until, &ok, None);
+        assert!(v.ok(), "{:?}", v.issues);
+        for (toml, rule) in [
+            (
+                "[general]\ninput_enabled = true\n".to_string(),
+                "general.capture_enabled",
+            ),
+            (
+                format!("{ENABLED}[deny]\nactions = [\"screenshot\"]\n"),
+                "deny.actions",
+            ),
+            (
+                format!("{ENABLED}[allow]\nactions = [\"scroll\", \"wait_for\"]\n"),
+                "allow.actions",
+            ),
+        ] {
+            let v = validate(&until, &policy(&toml), None);
+            assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied), "{toml}");
+            assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+            let issue = &v.issues[0];
+            assert!(
+                issue.message.starts_with(
+                    "scroll の until は画面を読むので撮影 (screenshot) と同じ許可が要る: "
+                ),
+                "{issue:?}"
+            );
+            assert_eq!(issue.rule, Some(rule));
+            let v = validate(&plain, &policy(&toml), None);
+            assert!(v.ok(), "until の無い scroll: {:?}", v.issues);
+        }
+        // 撮影だけでは回せない
+        let v = validate(&until, &policy("[general]\ncapture_enabled = true\n"), None);
+        assert_eq!(v.issues[0].rule, Some("general.input_enabled"));
+
+        let other = policy(&format!("{ENABLED}[allow]\nprocesses = [\"chrome\"]\n"));
+        let v = validate(&until, &other, None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
+        assert_eq!(v.issues[0].rule, Some("allow.processes"));
+        assert!(validate(&plain, &other, None).ok());
+    }
+
+    /// until があっても、位置なしの scroll と領域の規則の検査はそのまま効く。timeout_ms と読み直しの間は時間の予算に
+    /// 数え、超えたときの文に出る (D-255)
+    #[test]
+    fn validate_scroll_until_keeps_region_check_and_counts_duration() {
+        let no_point = script(&SCROLL_UNTIL.replace(r#""x":1,"y":2,"#, ""));
+        let regions = policy(&format!("{ENABLED}[deny]\nregions = [\"0,0,10,10\"]\n"));
+        let v = validate(&no_point, &regions, None);
+        assert!(
+            v.issues
+                .iter()
+                .any(|i| i.message.contains("scroll には x と y を指定する")),
+            "{:?}",
+            v.issues
+        );
+        assert!(validate(&no_point, &policy(ENABLED), None).ok());
+
+        let until = script(SCROLL_UNTIL);
+        let limit = |ms: u64| policy(&format!("{ENABLED}[limits]\nmax_duration_ms = {ms}\n"));
+        assert!(validate(&until, &limit(2500), None).ok());
+        let v = validate(&until, &limit(2499), None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
+        assert!(
+            v.issues[0].message.contains("scroll の until"),
             "{:?}",
             v.issues
         );

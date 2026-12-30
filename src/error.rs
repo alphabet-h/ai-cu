@@ -29,7 +29,8 @@ pub enum ErrorKind {
     /// 画面がロックされているか、スクリーンセーバーや UAC などの別の画面が前面にある (D-066)。
     /// 待っても再試行しても直らない
     DesktopUnavailable,
-    /// `wait_for` の条件が時間内に満たされなかった (D-068)。何も送っていない
+    /// `wait_for` の条件が時間内に満たされなかった (D-068)。何も送っていない。scroll の `until` では、要素が見えないまま
+    /// 止まったときで、途中まで回した後にも返る (D-255)
     WaitTimeout,
     /// 別の ai-cu が画面を変える操作を走らせているか、人が設定の画面 (TUI) を開いていて (D-147)、待ちの上限までに
     /// 入力の錠が解けなかった。何も送っていない (D-113)
@@ -233,6 +234,12 @@ pub mod reason {
     pub const CLIPBOARD_BUSY: &str = "clipboard_busy";
     /// 12: 撮影の window と一緒の region が、画面で切り詰めた窓の矩形に収まらない。何も撮っていない (D-178)
     pub const REGION_OUTSIDE_WINDOW: &str = "region_outside_window";
+    /// 15: scroll の `until` で、上限のノッチ数まで回しても要素が見えなかった (D-255)
+    pub const LIMIT_REACHED: &str = "limit_reached";
+    /// 15: scroll の `until` で、回しても要素の矩形が動かなかった (端に着いた、回す場所が違うなど。D-255)
+    pub const NOT_MOVING: &str = "not_moving";
+    /// 15: scroll の `until` で、`timeout_ms` のうちに要素が見えなかった (D-255)
+    pub const TIMEOUT: &str = "timeout";
 }
 
 /// JSON にした失敗の error オブジェクト (`to_json()` の `error`) が、人か停止要因に止められた実行のものか (D-093)。

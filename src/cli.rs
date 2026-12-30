@@ -42,7 +42,7 @@ use crate::script::{
     DEFAULT_WAIT_FOR_TIMEOUT_MS, DEFAULT_WATCH_THRESHOLD_MS, ElementFilter, ErrorShot, InputTarget,
     MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS,
     MAX_WATCH_THRESHOLD_MS, MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, PROCESS_EMPTY_ISSUE,
-    Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION, Script, Settle, WindowTarget,
+    Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION, Script, ScrollUntil, Settle, WindowTarget,
 };
 use crate::ui_read::{FindRead, read_find, read_with_reread, resolve_ui_window};
 use crate::validate::{Validation, validate};
@@ -54,7 +54,7 @@ pub const ENV_NO_TUI: &str = "AI_CU_NO_TUI";
     name = "ai-cu",
     version = crate::build_info::VERSION,
     about = "AI が Windows のデスクトップを操作するための CLI (一手ずつのサブコマンド、または JSON の操作列)",
-    after_help = "初めて使う AI は、まず `ai-cu guide` を読む (要点版。座標の注意、前面化、終了コードごとの次の手)。続きは `ai-cu guide --section NAME` で節ごとに読む (全文は `ai-cu guide --full`)。\n一手ずつ操作するなら、click / double-click / drag / move / scroll / type / key / focus / close / resize / minimize / restore / wait-for の各サブコマンド (`--shot PATH --window PROCESS` か `--shot PATH --region X,Y,W,H` で操作の後に撮る。両方なら窓の中の region を撮る。出力は run と同じ)。focus / close / resize / minimize / restore / wait-for の対象は位置引数で、`--window` は撮る対象 (`--shot` と組む)。\n`clipboard TEXT` (`-` なら標準入力) はクリップボードに文字を置く (Win+V の履歴と同期から外す。元の中身は戻らない。秘密を置かない)。貼るのは続く `key ctrl+v` で、入力の前に置く。\n要素の位置は `find --window PROCESS [--name TEXT] [--type TYPE]` (UI Automation) で取れ、`center` をそのまま click に渡せる。何があるか分からないときは、先に `tree --window PROCESS` で要素の木 (1 行 1 要素の字下げ、`@x,y` は center) を見る。文字列は `text`。\n引数なしで、標準入力と標準出力の両方が端末のときは、設定を編集する TUI を起動する。\n`mcp` は MCP サーバー (stdio) として待ち受ける。クライアントの設定に `ai-cu mcp` を登録する (README の「MCP サーバーモード」)。\n終了コード: 0 成功 / 1 内部 / 2 使い方 / 3 操作列 / 4 ポリシー / 5 設定 / 6 緊急停止 / 7 フォアグラウンドガード / 8 OS / 9 開発シェルでの実入力の拒否 / 10 人が操作中 (shot、pixel、focus を行わない) / 11 前面にできない (focus) / 12 対象のウィンドウが無い (window) / 13 文字列を持つ要素が無い (text) / 14 画面がロックかセーバー (何も送らない) / 15 条件が時間内に満たされない (wait_for、run の wait_stable と wait_change。何も送らない) / 16 別の ai-cu が画面を操作中か、人が TUI を開いていて待ちきれない (何も送らない)"
+    after_help = "初めて使う AI は、まず `ai-cu guide` を読む (要点版。座標の注意、前面化、終了コードごとの次の手)。続きは `ai-cu guide --section NAME` で節ごとに読む (全文は `ai-cu guide --full`)。\n一手ずつ操作するなら、click / double-click / drag / move / scroll / type / key / focus / close / resize / minimize / restore / wait-for の各サブコマンド (`--shot PATH --window PROCESS` か `--shot PATH --region X,Y,W,H` で操作の後に撮る。両方なら窓の中の region を撮る。出力は run と同じ)。focus / close / resize / minimize / restore / wait-for の対象は位置引数で、`--window` は撮る対象 (`--shot` と組む)。\n`clipboard TEXT` (`-` なら標準入力) はクリップボードに文字を置く (Win+V の履歴と同期から外す。元の中身は戻らない。秘密を置かない)。貼るのは続く `key ctrl+v` で、入力の前に置く。\n要素の位置は `find --window PROCESS [--name TEXT] [--type TYPE]` (UI Automation) で取れ、`center` をそのまま click に渡せる。何があるか分からないときは、先に `tree --window PROCESS` で要素の木 (1 行 1 要素の字下げ、`@x,y` は center) を見る。文字列は `text`。\n引数なしで、標準入力と標準出力の両方が端末のときは、設定を編集する TUI を起動する。\n`mcp` は MCP サーバー (stdio) として待ち受ける。クライアントの設定に `ai-cu mcp` を登録する (README の「MCP サーバーモード」)。\n終了コード: 0 成功 / 1 内部 / 2 使い方 / 3 操作列 / 4 ポリシー / 5 設定 / 6 緊急停止 / 7 フォアグラウンドガード / 8 OS / 9 開発シェルでの実入力の拒否 / 10 人が操作中 (shot、pixel、focus を行わない) / 11 前面にできない (focus) / 12 対象のウィンドウが無い (window) / 13 文字列を持つ要素が無い (text) / 14 画面がロックかセーバー (何も送らない) / 15 条件が時間内に満たされない (wait_for、run の wait_stable と wait_change は何も送らない。scroll の until は途中まで回した後でも 15 で、回した数は error.detail.clicks_sent) / 16 別の ai-cu が画面を操作中か、人が TUI を開いていて待ちきれない (何も送らない)"
 )]
 pub struct Cli {
     /// 追加の設定ファイル。deny を足せるが allow は広げられない (人間の設定が基本の層)
@@ -320,7 +320,7 @@ pub enum Command {
     },
     /// 一手ずつ: スクロール (正で上 / 右。1 で 1 ノッチ)
     Scroll {
-        /// ノッチの数 (0 以外で絶対値 100 以下。正で上 / 右、負で下 / 左)
+        /// ノッチの数 (0 以外で絶対値 100 以下。正で上 / 右、負で下 / 左)。--until-process があれば、回す数の上限
         #[arg(allow_negative_numbers = true)]
         clicks: i32,
         /// 先にこの点へ移動してから回す
@@ -329,6 +329,8 @@ pub enum Command {
         /// 横に回す
         #[arg(long)]
         horizontal: bool,
+        #[command(flatten)]
+        until: UntilOpts,
         #[command(flatten)]
         target: TargetOpts,
         #[command(flatten)]
@@ -553,6 +555,50 @@ pub struct TargetOpts {
     /// 届く先をさらにこの hwnd (windows が返した数、1 以上) の窓と、その窓に属する窓 (ダイアログ、メニュー) に限る。--target と組む
     #[arg(long, value_name = "N", value_parser = hwnd_parser(), requires = "target")]
     pub target_hwnd: Option<u64>,
+}
+
+/// `scroll` の `until` (要素が見えるまで回す。D-255)。`--until-process` があれば、操作列の `until` に写す
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct UntilOpts {
+    /// このアプリの窓の要素が見えるまで、1 ノッチずつ回して止める (実行ファイル名。例 notepad.exe)。要素は --until-name / --until-name-exact / --until-type の少なくとも 1 つで絞る。撮影の許可 (screenshot) も要る。結果は scrolled[]、見えなければ 15 (回した数は error.detail.clicks_sent)
+    #[arg(long, value_name = "PROCESS")]
+    pub until_process: Option<String>,
+    /// 窓の題名に含む文字列 (大文字小文字を無視)
+    #[arg(long, value_name = "TEXT", requires = "until_process")]
+    pub until_title: Option<String>,
+    /// 窓の hwnd (windows が返した数、1 以上)。--until-process (と題名) にも合う窓だけに限る
+    #[arg(long, value_name = "N", value_parser = hwnd_parser(), requires = "until_process")]
+    pub until_hwnd: Option<u64>,
+    /// 要素の名前に含む文字列 (部分一致、大文字小文字を無視。完全一致は --until-name-exact)
+    #[arg(long, value_name = "TEXT", requires = "until_process")]
+    pub until_name: Option<String>,
+    /// 要素の名前の完全一致 (大文字小文字を区別。find の結果の name をそのまま書く。切られた名前 (name_truncated) には使えない)
+    #[arg(long, value_name = "TEXT", requires = "until_process")]
+    pub until_name_exact: Option<String>,
+    /// 要素の種類 (例 button、list_item。find の --type と同じ名前)
+    #[arg(long, value_name = "TYPE", value_parser = parse_type_arg, requires = "until_process")]
+    pub until_type: Option<String>,
+    /// 見えるまでの時間の上限 (ミリ秒。既定 10000、最大 600000)。0 は最初の 1 回だけ確かめて、回さない
+    #[arg(long, value_name = "MS", requires = "until_process")]
+    pub until_timeout_ms: Option<u64>,
+}
+
+impl UntilOpts {
+    /// 操作列の `until` (`--until-process` が無ければ None)。要素の欄が 1 つも無い誤りと時間の上限は、操作列と同じ文で
+    /// script の検査が断る
+    fn scroll_until(&self) -> Option<ScrollUntil> {
+        Some(ScrollUntil {
+            process: self.until_process.clone()?,
+            title: self.until_title.clone(),
+            hwnd: self.until_hwnd,
+            element: ElementFilter {
+                name: self.until_name.clone(),
+                name_exact: self.until_name_exact.clone(),
+                control_type: self.until_type.clone(),
+            },
+            timeout_ms: self.until_timeout_ms.unwrap_or(DEFAULT_WAIT_FOR_TIMEOUT_MS),
+        })
+    }
 }
 
 impl TargetOpts {
@@ -837,6 +883,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
             clicks,
             at,
             horizontal,
+            until,
             ..
         } => {
             let (x, y) = match at {
@@ -851,6 +898,7 @@ pub fn step_script(cmd: &Command, stdin: &mut dyn Read) -> Result<Script, AppErr
                 y,
                 clicks: *clicks,
                 horizontal: *horizontal,
+                until: until.scroll_until(),
             }
         }
         Command::Type {
@@ -2425,6 +2473,16 @@ pub(crate) const CLOSE_EXIT_NOTE: &str = "exited が true なら窓を持って�
 /// `find_fields_note` (MCP は `find_fields_note_mcp`) を続けて置く。上限の数は `run::MAX_FOUND_ELEMENTS_PER_RUN` とテストで照らす
 pub(crate) const FIND_ACTION_NOTE: &str = "対象のウィンドウの要素の一覧を、操作の間で読む (読むだけで何も送らない)。許可は撮影 (screenshot) と同じで、設定の actions に find という名前は無い。結果は最上位の found[] に操作の順で {action_index, window, elements, truncated, skipped, note?} が入り、要素は道具の find の elements と同じ形。合う要素が無くても成功 (elements が空)。note は読み違えやすい結果にだけ付き、同じ note は同じ run の最初の件にだけ付く (上限に達した件には毎回)。直前の入力の反映は待たないので、待つなら間に wait か wait_for を置く。同じ run で返す要素は合計 1000 個まで";
 
+/// `scroll` の `until` の説明 (D-255)。`ai-cu schema` と、MCP の `scroll` と `run` の書式が使う (1 か所。CLI の書き方を
+/// 含めない。D-056)。動かないと決めるノッチの数は `plan::SCROLL_STILL_NOTCHES` とテストで照らす
+pub(crate) const SCROLL_UNTIL_NOTE: &str = "省略可。要素が見えるまで 1 ノッチずつ回し、見えた所で止める。clicks は符号が向き、絶対値が上限のノッチ数になる。最初から見えていれば何も送らない。許可は scroll に加えて撮影 (screenshot) も要る。結果は最上位の scrolled[] に操作の順で {action_index, clicks, window, element, elapsed_ms} が入る。clicks は実際に送ったノッチ数 (符号つき。0 なら最初から見えていた)、element は見えた要素で、形は find の elements と同じ (center をそのまま click に渡せる)。見えないまま止まると wait_timeout (15) で、error.reason は limit_reached (上限まで回した)、not_moving (続けて 3 ノッチ、回しても要素が動かない)、timeout (timeout_ms を過ぎた) のどれか。そのときは error.detail.clicks_sent のノッチだけ回した後なので、同じ操作をそのまま打ち直さない。見えたかは中心の点で決め、上に重なった物は分からない。name は部分一致なので、別の見えている要素に当たっていないかを element の名前で確かめる";
+
+/// `scroll` の `until` の `timeout_ms` の説明の、待ちの合計に数える長さの 1 句 (D-255)。`ai-cu schema` と MCP の書式が
+/// 使う (1 か所)。数は時間の予算 (`plan::time_budget_ms`) の定数から作る
+pub(crate) fn scroll_until_budget_note() -> String {
+    format!("待ちの合計には、早く見えても timeout_ms の全額と {REREAD_PAUSE_MS} ms を数える")
+}
+
 /// `find` の結果の要素の欄の読み方。`find` の `note` と、`ai-cu schema` の操作列の `find` の備考 (D-254) が使う
 pub(crate) fn find_fields_note() -> String {
     find_fields_text("click X Y", "find --help の一覧の名前", "--focused")
@@ -2493,6 +2551,8 @@ pub fn schema() -> Value {
         "[{}] (省略可。押したままクリックする。{CLICK_MODIFIERS_NOTE})",
         click_modifier_names().join(" | ")
     );
+    // wait_for と scroll の until の要素の絞り込み
+    let element_filter = json!({ "name": "省略可。要素の名前に含む文字列 (部分一致。完全一致は name_exact)", "name_exact": "省略可。要素の名前の完全一致 (大文字小文字を区別。find の結果の name をそのまま書く。切られた名前 (name_truncated) には使えない)", "type": "省略可。要素の種類 (find --help の一覧)" });
     // 1 つの待ちの上限の隣に書く、待ちの合計の上限 (D-210)
     let wait_total = format!(
         "待ちの合計は limits.max_duration_ms − {} まで (既定の設定で {})。超えると 4",
@@ -2521,7 +2581,7 @@ pub fn schema() -> Value {
             "double_click": { "x": "整数", "y": "整数", "button": "left | right | middle (既定 left)", "modifiers": modifiers },
             "drag": { "from": point, "to": point, "button": "既定 left", "steps": "補間の回数 1..=1000 (既定 20)", "duration_ms": "全体の時間 (既定 300、最大 60000)", "keys_before_release": DRAG_KEYS_NOTE },
             "move": { "x": "整数", "y": "整数" },
-            "scroll": { "clicks": "0 以外で絶対値 100 以下の整数。正で上 / 右 (1 = 1 ノッチ。1 ノッチずつ 20 ミリ秒空けて送る)", "horizontal": "真偽 (既定 false)", "x": "省略可 (y と組で、先にそこへ移動)", "y": "省略可" },
+            "scroll": { "clicks": "0 以外で絶対値 100 以下の整数。正で上 / 右 (1 = 1 ノッチ。1 ノッチずつ 20 ミリ秒空けて送る)", "horizontal": "真偽 (既定 false)", "x": "省略可 (y と組で、先にそこへ移動)", "y": "省略可", "until": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "element": element_filter, "timeout_ms": format!("見えるまでの時間の上限 (既定 {DEFAULT_WAIT_FOR_TIMEOUT_MS}、最大 {MAX_SINGLE_WAIT_MS}。{wait_total}。{})。0 なら最初の 1 回だけ確かめて、回さない", scroll_until_budget_note()), "備考": format!("{SCROLL_UNTIL_NOTE}。element は name・name_exact・type の少なくとも 1 つを書く。窓が見つからないか最小化なら 12 (回した後にも起きる)。一手ずつは scroll の --until-process など") }, "例": { "type": "scroll", "x": 800, "y": 600, "clicks": -30, "until": { "process": "notepad.exe", "element": { "name": "保存", "type": "button" } } } },
             "type": { "text": format!("文字列 (改行は Enter、タブは Tab、その他は KEYEVENTF_UNICODE)。{TYPE_IME_NOTE}"), "interval_ms": "文字と文字の間の待ち (既定 20、最大 1000。1 文字ずつ送る。0 は受け手が文字を落としうる)", "備考": TYPED_INTO_NOTE },
             "key": { "keys": format!("組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)。{KEY_SYMBOL_NOTE}"), "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS), "備考": TYPED_INTO_NOTE },
             "key_down": { "keys": format!("押したままにするキー。{KEY_HOLD_NOTE}"), "備考": format!("押下 1 つを送り、後の待ちは無い。操作の種類 (許可の名前) は key で、deny.keys / allow.keys と組み込みの拒否はこのキーに掛かる。同時に {} キーまで。押したままの間は、{KEY_HOLD_BLOCKED_NOTE} を書けず、閉じ忘れ・重ねとともに検証で 3。押したままの間のキーの束は、key_down のときの前面のプロセスにだけ送る (違えば 7 target_changed)。止まったら後始末で離し、失敗の出力の最上位の released_keys に離したキーが入る (続けるなら残りの操作の先頭に key_down を足して送る)。強制終了と panic では離せない (D-189)。{TYPED_INTO_NOTE}", crate::script::MAX_HELD_KEYS), "例": { "type": "key_down", "keys": "enter" } },
@@ -2530,7 +2590,7 @@ pub fn schema() -> Value {
             "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と一緒なら region はその窓の中の撮る範囲 (画面の座標)。窓に収まらなければ終了コード 12 (reason region_outside_window))", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": format!("保存する画像の縮尺 (0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数。既定 1)。2 以上は最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)"), "max_edge": format!("長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る。拡大 (scale が 2 以上) は、長辺が max_edge (無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない"), "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下。{wait_total})。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
             "focus": { "process": "実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回す。権限で断られれば 7) を SetForegroundWindow で前面にする。既に前面なら何もしない。最小化は復元しない (restore で戻してから focus する)。人が操作中 (capture.min_idle_ms) なら 10。できなければ終了コード 11 (何も送らない)。成功の出力の focused に、前面にしたウィンドウが入る。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、focused の title は null", "hwnd": HWND_NOTE },
             "close": { "process": "実行ファイル名 (focus と同じ探し方)", "title": format!("必須。題名に含む文字列 (大文字小文字を無視)。許可を通る窓 (windows に出る窓) の中で前面から見て最初に一致したウィンドウ (ツールチップなどのポップアップは後に回すので、title がポップアップと本体の両方に当たると本体に届く。権限で断られれば 7) に WM_CLOSE を 1 回置く。前面は変えず、前面でなくても届く。対象が前面で人が操作中 (capture.min_idle_ms) なら 10。見つからなければ 12 (何もしない)。閉じるか (保存の確認を出すか) はアプリが決める。同じ操作列で自分の入力の後に置いた close は、送り終えてから 200 ミリ秒空けて WM_CLOSE を置く (待つ間も停止を見る。--dry-run の計画には出ない)。WM_CLOSE はアプリがまだ受け取っていない入力より先に処理されるので、別の呼び出しの直後や応答の遅いアプリでは打った字が届く前に閉じうる (確かめるなら × の位置を click するか、前に wait を置く)。成功の出力の closed に、閉じようとしたウィンドウと gone (1 秒のうちに見える窓から消えたか。破棄とは限らない) と hidden (破棄されず隠れただけ。トレイに入るアプリで、プロセスは動いている) と exited と exit_code が入る。{CLOSE_EXIT_NOTE}。gone が false なら撮って確かめる。残った窓には responding (メッセージに応答しているか。確かめられなければキーごと省く) が付き、false なら処理の途中かもしれないので、数秒おいて windows で見直す (true でも閉じるのを断ったとは限らない)。残った相手がダイアログか、応答しないなら、理由と次の手が closed の note に入る (無ければキーごと省く)。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと close は 4"), "hwnd": HWND_NOTE },
-            "wait_for": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "element": { "name": "省略可。要素の名前に含む文字列 (部分一致。完全一致は name_exact)", "name_exact": "省略可。要素の名前の完全一致 (大文字小文字を区別。find の結果の name をそのまま書く。切られた名前 (name_truncated) には使えない)", "type": "省略可。要素の種類 (find --help の一覧)" }, "text": "省略可。要素の文字列に含む文字列 (改行は LF にそろえる。大文字小文字を区別。パスワードの要素は読まずに飛ばす。値を持たない要素は読まない (名前の変化を待つなら text を外し、待つ字を element.name に入れる))", "absent": "真偽 (既定 false)。true なら無くなるまで待つ", "foreground": "真偽 (既定 false)。true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。対象が開いたダイアログが前面でも前面と数える。element / text と一緒に使えない。待つ間は人のマウスで止めない。満たされない段は unmet の foreground", "or_host": "真偽 (既定 false)。foreground: true と一緒に使う (無ければ 3。absent とは使えない)。対象の窓か、ai-cu を起動した側の端末のどちらかが前面になれば満たし、どちらだったかを waited[].front (target / host) に出す。host なら対象は前面でないので、waited[].note の次の手のとおり数秒空けて focus する。対象の窓が無い・最小化なら端末が前面でも満たさない (unmet の window)。端末が前面なのに満たされないなら、その端末は起動した側に数えられていない (D-199)", "trace": format!("省略可。文字列の配列 (1 以上 {} 個以下、各 1 以上 {} 文字以下、空白だけは不可)。待つ間、名前がどれかを含む要素 (大文字小文字を無視) を確かめるたびに読み (1 回 {} 要素まで)、名前の並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す (window_missing は窓が無い回、truncated は読みが上限で切れた回)。満たされると waited[].trace、時間切れ (15) なら error.detail.trace に入る。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方から捨て、捨てた数を trace_dropped に出す。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件 (element / text) は途中の名前で満たされない完了の印にする。時間まで記録するだけなら observe: true", crate::script::MAX_TRACE_NAMES, crate::script::MAX_TRACE_NAME_CHARS, crate::run::TRACE_READ_LIMIT, crate::run::MAX_TRACE_ENTRIES, crate::run::MAX_TRACE_ENTRIES_PER_RUN, crate::run::MAX_TRACE_CHARS), "observe": "真偽 (既定 false)。trace と一緒に使う (無ければ 3。element / text / absent / foreground とは使えない)。true なら終わりの条件なしで timeout_ms まで名前の移り変わりを記録し、成功で waited[].trace に返す (状態の変わる時刻を測る)。対象の窓を 1 度も読めなければ 15 (unmet の window)。trace の語に合う名前が 1 度も出なければ waited[].note に注意が付く", "timeout_ms": format!("上限 (observe なら記録する長さ。既定 10000、最大 600000。{wait_total})。超えたら終了コード 15 (何も送らない)"), "備考": format!("条件は一番細かい指定 (text > element > window)。foreground は窓の段の条件で element / text と使えない。250 ms ごとに確かめる。満たされると結果の waited[] に窓と要素 (center) が入る。{CLIPPED_NOTE} (waited[].element の clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。{}。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note に注意が付く", crate::elements::wait_matches_note()) },
+            "wait_for": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "element": element_filter, "text": "省略可。要素の文字列に含む文字列 (改行は LF にそろえる。大文字小文字を区別。パスワードの要素は読まずに飛ばす。値を持たない要素は読まない (名前の変化を待つなら text を外し、待つ字を element.name に入れる))", "absent": "真偽 (既定 false)。true なら無くなるまで待つ", "foreground": "真偽 (既定 false)。true なら対象の窓が前面になるまで待つ (absent なら前面でなくなるまで)。対象が開いたダイアログが前面でも前面と数える。element / text と一緒に使えない。待つ間は人のマウスで止めない。満たされない段は unmet の foreground", "or_host": "真偽 (既定 false)。foreground: true と一緒に使う (無ければ 3。absent とは使えない)。対象の窓か、ai-cu を起動した側の端末のどちらかが前面になれば満たし、どちらだったかを waited[].front (target / host) に出す。host なら対象は前面でないので、waited[].note の次の手のとおり数秒空けて focus する。対象の窓が無い・最小化なら端末が前面でも満たさない (unmet の window)。端末が前面なのに満たされないなら、その端末は起動した側に数えられていない (D-199)", "trace": format!("省略可。文字列の配列 (1 以上 {} 個以下、各 1 以上 {} 文字以下、空白だけは不可)。待つ間、名前がどれかを含む要素 (大文字小文字を無視) を確かめるたびに読み (1 回 {} 要素まで)、名前の並びが前と違うときだけ件 {{elapsed_ms, names, window_missing?, truncated?}} を足す (window_missing は窓が無い回、truncated は読みが上限で切れた回)。満たされると waited[].trace、時間切れ (15) なら error.detail.trace に入る。件は 1 つの wait_for につき {} まで・1 回の run 全体で {} まで、名前の文字数の合計は 1 回の run 全体で {} までで、超えたら古い方から捨て、捨てた数を trace_dropped に出す。窓の題名と同じ名前とタイトルバーは入れない。条件の読みとは別の読みなので、終わりの条件 (element / text) は途中の名前で満たされない完了の印にする。時間まで記録するだけなら observe: true", crate::script::MAX_TRACE_NAMES, crate::script::MAX_TRACE_NAME_CHARS, crate::run::TRACE_READ_LIMIT, crate::run::MAX_TRACE_ENTRIES, crate::run::MAX_TRACE_ENTRIES_PER_RUN, crate::run::MAX_TRACE_CHARS), "observe": "真偽 (既定 false)。trace と一緒に使う (無ければ 3。element / text / absent / foreground とは使えない)。true なら終わりの条件なしで timeout_ms まで名前の移り変わりを記録し、成功で waited[].trace に返す (状態の変わる時刻を測る)。対象の窓を 1 度も読めなければ 15 (unmet の window)。trace の語に合う名前が 1 度も出なければ waited[].note に注意が付く", "timeout_ms": format!("上限 (observe なら記録する長さ。既定 10000、最大 600000。{wait_total})。超えたら終了コード 15 (何も送らない)"), "備考": format!("条件は一番細かい指定 (text > element > window)。foreground は窓の段の条件で element / text と使えない。250 ms ごとに確かめる。満たされると結果の waited[] に窓と要素 (center) が入る。{CLIPPED_NOTE} (waited[].element の clipped は真のときだけ出る。要素の条件で待ったときだけ判定し、text の条件では出ない)。{}。absent が最初の確認で満たされると (timeout_ms 0 は除く) waited[].note に注意が付く", crate::elements::wait_matches_note()) },
             "find": { "process": "対象のウィンドウの実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "element": { "name": "省略可。要素の名前に含む文字列 (部分一致。大文字小文字を無視)", "name_exact": "省略可。要素の名前の完全一致 (大文字小文字を区別。切られた名前 (name_truncated) には使えない)", "type": "省略可。要素の種類 (find --help の一覧)", "automation_id": "省略可。要素の automation_id の完全一致 (大文字小文字を区別)", "focused": "真偽 (既定 false)。true ならキーボードのフォーカスを持つ要素だけ", "省略": "element を省くか {} なら絞らない" }, "limit": format!("返す要素の上限 (既定 {FIND_LIMIT_DEFAULT}、1 以上 {FIND_LIMIT_MAX} 以下。超えると truncated)"), "備考": format!("{FIND_ACTION_NOTE}。窓が見つからないか最小化なら 12。待ちの合計には、focused でない find ごとに {REREAD_PAUSE_MS} ms (薄い結果の読み直しの間) を数える。{}", find_fields_note()), "例": { "type": "find", "process": "notepad.exe", "element": { "focused": true } } },
             "wait_stable": { "region": "省略可。撮る矩形 (screenshot と同じ。window と一緒なら window の中の撮る範囲 (画面の座標)。窓に収まらなければ 12。両方省略は全画面で、既定の設定では拒否)", "window": { "process": "省略可。撮る対象のウィンドウ (screenshot と同じ探し方。撮るたびに矩形を解く)", "title": "省略可", "hwnd": HWND_NOTE }, "stable_ms": "静けさが続く長さ (既定 300、100 以上 60000 以下)", "threshold": "直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("上限 (既定 10000、stable_ms 以上 600000 以下。{wait_total})。超えたら終了コード 15 (unmet: stable。何も送らない)"), "備考": "100 ms ごとに撮り、長辺 256 に縮めて比べる。window だけのときは、窓が動けば変わったと数える。window と region の併用で窓が動いて region が窓から外れたら 12 で止まる。撮るたびに screenshot と同じ判定 (撮影の許可、deny の窓、ロック) を通す。満たされると結果の waited[] に rect が入る" },
             "wait_change": { "region": "省略可 (wait_stable と同じ)", "window": "省略可 (wait_stable と同じ)", "threshold": "待ち始めの画像 (基準) との差がこれを超えたら変わった (0 以上 1 未満。既定 0.001)", "timeout_ms": format!("上限 (既定 10000、1 以上 600000 以下。{wait_total})。超えたら終了コード 15 (unmet: change。何も送らない)"), "備考": "100 ms ごとに撮り、基準と比べる (直前ではない)。狭い region ではキャレットの点滅でも満たしうる。満たされると結果の waited[] に rect と changed_ratio が入る" },
@@ -5741,6 +5801,15 @@ mod tests {
         // end_session の項目の例も 1 操作として読める (D-252)
         let end = json!({ "version": 1, "actions": [s["actions"]["end_session"]["例"].clone()] });
         assert!(Script::from_json(&end.to_string()).is_ok(), "{end}");
+        // scroll の項目の例は until つきで、1 操作として読める (D-255)
+        let scroll = json!({ "version": 1, "actions": [s["actions"]["scroll"]["例"].clone()] });
+        let scroll = Script::from_json(&scroll.to_string()).unwrap();
+        assert!(
+            matches!(&scroll.actions[0], Action::Scroll { until: Some(_), .. }),
+            "{:?}",
+            scroll.actions[0]
+        );
+        assert_eq!(crate::script::shape_issue(&scroll.actions[0]), None);
         // find は種類の名前 (ActionKind) に無いので別に見る。項目の例も 1 操作として読める (D-254)
         let find = json!({ "version": 1, "actions": [s["actions"]["find"]["例"].clone()] });
         let find = Script::from_json(&find.to_string()).unwrap();
@@ -5779,6 +5848,115 @@ mod tests {
         for word in ["何も送らない", "撮影 (screenshot)", "wait か wait_for"] {
             assert!(FIND_ACTION_NOTE.contains(word), "{word}");
         }
+    }
+
+    /// scroll の until の備考 (D-255) は、結果の件のキーと 15 の reason をすべて書き、動かないと決める数と待ちの合計に
+    /// 数える長さが定数と合う。CLI の書き方は含めない (MCP も使う)
+    #[test]
+    fn schema_scroll_until_note_matches_result_keys_and_reasons() {
+        use crate::error::reason;
+        let info = crate::run::ScrolledInfo {
+            action_index: 0,
+            clicks: 0,
+            window: crate::run::ShotWindow {
+                hwnd: 1,
+                process: String::new(),
+                title: String::new(),
+            },
+            element: Value::Null,
+            elapsed_ms: 0,
+        };
+        let v = serde_json::to_value(info).unwrap();
+        let (_, rest) = SCROLL_UNTIL_NOTE
+            .split_once("scrolled[] に操作の順で {")
+            .unwrap();
+        let (keys, _) = rest.split_once('}').unwrap();
+        let mut keys: Vec<&str> = keys.split(", ").collect();
+        keys.sort_unstable();
+        let mut want: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        want.sort_unstable();
+        assert_eq!(keys, want);
+        let still = format!("続けて {} ノッチ", crate::plan::SCROLL_STILL_NOTCHES);
+        for word in [
+            reason::LIMIT_REACHED,
+            reason::NOT_MOVING,
+            reason::TIMEOUT,
+            still.as_str(),
+            "error.detail.clicks_sent",
+            "撮影 (screenshot)",
+        ] {
+            assert!(SCROLL_UNTIL_NOTE.contains(word), "{word}");
+        }
+        for word in ["--", "ai-cu "] {
+            assert!(!SCROLL_UNTIL_NOTE.contains(word), "{word}");
+        }
+        let s = schema();
+        let until = &s["actions"]["scroll"]["until"];
+        let note = until["備考"].as_str().unwrap();
+        assert!(note.starts_with(SCROLL_UNTIL_NOTE), "{note}");
+        let t = until["timeout_ms"].as_str().unwrap();
+        assert!(t.contains(&scroll_until_budget_note()), "{t}");
+        assert!(t.contains("既定 10000、最大 600000"), "{t}");
+        // 書いた長さは、計画の予算と同じ
+        let scroll = json!({ "version": 1, "actions": [s["actions"]["scroll"]["例"].clone()] });
+        let scroll = Script::from_json(&scroll.to_string()).unwrap();
+        let budget = crate::plan::time_budget_ms(&crate::plan::plan(&scroll.actions[0]).unwrap());
+        assert_eq!(budget, DEFAULT_WAIT_FOR_TIMEOUT_MS + REREAD_PAUSE_MS);
+    }
+
+    /// `ai-cu --help` の 15 は、scroll の until が途中まで回した後でも返り、回した数が `clicks_sent` にあると言う (D-255)
+    #[test]
+    fn help_exit_15_mentions_scroll_until_clicks_sent() {
+        let help = Cli::command().get_after_help().unwrap().to_string();
+        let (_, rest) = help.split_once(" / 15 ").unwrap();
+        let (line, _) = rest.split_once(" / 16 ").unwrap();
+        for word in [
+            "wait_for、run の wait_stable と wait_change は何も送らない",
+            "scroll の until は途中まで回した後でも",
+            "error.detail.clicks_sent",
+        ] {
+            assert!(line.contains(word), "{word}: {line}");
+        }
+    }
+
+    /// `scroll` の `--until-*` は `--until-process` と組む (無ければ使い方の誤り)。要素の欄が無い誤りは、操作列と同じ
+    /// 形の検査 (3) が断る (D-255)
+    #[test]
+    fn scroll_until_options_require_process_and_element() {
+        for (flag, value) in [
+            ("--until-title", "メモ"),
+            ("--until-hwnd", "1"),
+            ("--until-name", "保存"),
+            ("--until-name-exact", "保存"),
+            ("--until-type", "button"),
+            ("--until-timeout-ms", "0"),
+        ] {
+            let e = Cli::try_parse_from(["ai-cu", "scroll", "-3", flag, value]).unwrap_err();
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flag}: {e}"
+            );
+            assert_eq!(e.exit_code(), 2, "{flag}");
+            assert!(e.to_string().contains("--until-process"), "{flag}: {e}");
+        }
+        for (flag, value) in [("--until-hwnd", "0"), ("--until-type", "bogus")] {
+            let args = [
+                "ai-cu",
+                "scroll",
+                "-3",
+                "--until-process",
+                "notepad.exe",
+                flag,
+                value,
+            ];
+            let e = Cli::try_parse_from(args).unwrap_err();
+            assert_eq!(e.exit_code(), 2, "{flag}");
+        }
+        let cli = parse(&["scroll", "-3", "--until-process", "notepad.exe"]);
+        let s = step_script(&cli.command.unwrap(), &mut "".as_bytes()).unwrap();
+        let issue = crate::script::shape_issue(&s.actions[0]).expect("要素の欄が無い");
+        assert!(issue.contains("scroll の until"), "{issue}");
     }
 
     /// end_session の書式 (D-252): 備考が共有の定数を持ち、使ってよい場面と 3 つの許可を言う。`hwnd` は必須で、
@@ -5908,6 +6086,41 @@ mod tests {
             (
                 &["scroll", "1", "--at", "7,8", "--horizontal"],
                 r#"{"type":"scroll","x":7,"y":8,"clicks":1,"horizontal":true}"#,
+            ),
+            // until (D-255): --until-process があれば until。省いた欄は操作列の既定と同じ
+            (
+                &[
+                    "scroll",
+                    "-30",
+                    "--at",
+                    "7,8",
+                    "--until-process",
+                    "notepad.exe",
+                    "--until-title",
+                    "メモ",
+                    "--until-hwnd",
+                    "32",
+                    "--until-name",
+                    "保",
+                    "--until-name-exact",
+                    "保存",
+                    "--until-type",
+                    "button",
+                    "--until-timeout-ms",
+                    "500",
+                ],
+                r#"{"type":"scroll","x":7,"y":8,"clicks":-30,"until":{"process":"notepad.exe","title":"メモ","hwnd":32,"element":{"name":"保","name_exact":"保存","type":"button"},"timeout_ms":500}}"#,
+            ),
+            (
+                &[
+                    "scroll",
+                    "5",
+                    "--until-process",
+                    "notepad.exe",
+                    "--until-name",
+                    "保存",
+                ],
+                r#"{"type":"scroll","clicks":5,"until":{"process":"notepad.exe","element":{"name":"保存"}}}"#,
             ),
             (
                 &["type", "こんにちは", "--interval-ms", "5"],

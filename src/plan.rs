@@ -52,6 +52,19 @@ pub const WAIT_SCREEN_POLL_MS: u64 = 100;
 /// 操作列の focus の直後のマウスの束のガード (点の下に前の前面の窓が残る間) も、同じ上限で解き直す (D-175)
 pub const OCCLUDED_GRACE_MS: u64 = 500;
 
+/// `scroll` の `until` (D-255) で、ノッチの後に要素を読み直す間隔。待ちが最長でも `SCROLL_SETTLE_MAX_MS` で終わるので、
+/// `WAIT_FOR_POLL_MS` より短くする
+pub const SCROLL_LOOK_POLL_MS: u64 = 50;
+/// `until` で、ノッチの後に要素の矩形が動かないまま、「動かなかった」とするまでの長さ (D-255)
+pub const SCROLL_MOVE_WAIT_MS: u64 = 500;
+/// `until` で、動き続ける矩形が落ち着くのを待つ上限 (ノッチの後の見るの始めから。D-255)
+pub const SCROLL_SETTLE_MAX_MS: u64 = 1000;
+/// `until` で、合う要素の矩形がどの読みにも無いとき、次のノッチへ進むまでの長さ (D-255)。動いたかが分からないので、
+/// 長く待っても得るものが無い
+pub const SCROLL_UNSEEN_WAIT_MS: u64 = 150;
+/// `until` で、続けてこの数のノッチで要素が動かなければ止める (D-255)
+pub const SCROLL_STILL_NOTCHES: u32 = 3;
+
 /// 画面の待ちが満たす条件 (D-081)。`Stable` は直前のフレームとの差が閾値以下の比較が `stable_ms` 続くこと、
 /// `Change` は待ち始めのフレーム (基準) との差が閾値を超えること
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -211,6 +224,20 @@ pub enum Step {
         cancel: bool,
         timeout_ms: u64,
     },
+    /// `until` つきの scroll の最初の見る (D-255)。要素がもう見えていれば、後ろの束を送らずに操作を終える。読むだけで
+    /// 何も送らない。後ろに、1 ノッチの束と `ScrollLook` が上限のノッチ数だけ続く
+    ScrollUntil {
+        process: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
+        element: ElementFilter,
+        timeout_ms: u64,
+    },
+    /// 1 ノッチの後の見る (D-255)。動きが落ち着くのを待って読み直し、見えたら残りの束を送らずに操作を終える。条件は
+    /// 同じ操作の `ScrollUntil` のもの
+    ScrollLook,
 }
 
 /// 単独の LF と単独の CR を CRLF にそろえる (既にある CRLF はそのまま。D-157)
@@ -499,6 +526,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             y,
             clicks,
             horizontal,
+            until,
         } => {
             // 本物のホイールと同じく 1 ノッチ (WHEEL_DELTA) ずつ、間を空けて送る。大きな delta を 1 つに載せると、
             // 丸めて少ししか動かないアプリがある (gpui。D-063)
@@ -511,8 +539,18 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
                 _ => None,
             };
             let mut out = Vec::new();
+            if let Some(u) = until {
+                out.push(Step::ScrollUntil {
+                    process: u.process.clone(),
+                    title: u.title.clone(),
+                    hwnd: u.hwnd,
+                    element: u.element.clone(),
+                    timeout_ms: u.timeout_ms,
+                });
+            }
             for i in 0..clicks.unsigned_abs() {
-                if i > 0 {
+                // until では、間の待ちは見る側 (`ScrollLook`) が持つ (D-255)
+                if i > 0 && until.is_none() {
                     out.push(Step::Sleep {
                         ms: SCROLL_NOTCH_INTERVAL_MS,
                     });
@@ -522,6 +560,9 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
                     Some(p) => mouse(vec![p], vec![wheel]),
                     None => mouse(Vec::new(), vec![wheel]),
                 });
+                if until.is_some() {
+                    out.push(Step::ScrollLook);
+                }
             }
             out
         }
@@ -789,7 +830,8 @@ pub fn total_sleep_ms(steps: &[Step]) -> u64 {
 /// `minimize` で最小化に届くのを待つ上限 (前面が移った先を読む待ちも含む。D-230) と `restore` で戻るのを待つ上限 (D-182)、`clipboard` を開き直す上限、
 /// `wait_for`、`wait_stable`、`wait_change` と screenshot の `settle` の `timeout_ms` (全額)、`end_session` の `timeout_ms` (全額) と
 /// 送る前の間と締めの余裕 (`CLOSE_AFTER_OWN_INPUT_MS` と `END_SESSION_GRACE_MS`。D-252)、`focused` でない `find` の読み直しの間
-/// (`elements::REREAD_PAUSE_MS`。読み直すかによらず常に。要素を読む時間は `wait_for` と同じく数えない。D-254) を足したもの。
+/// (`elements::REREAD_PAUSE_MS`。読み直すかによらず常に。要素を読む時間は `wait_for` と同じく数えない。D-254)、
+/// `scroll` の `until` の `timeout_ms` (全額) と最初の読み直しの間 (D-255) を足したもの。
 /// 実行時の期限の検証に使う。
 pub fn time_budget_ms(steps: &[Step]) -> u64 {
     steps
@@ -805,6 +847,8 @@ pub fn time_budget_ms(steps: &[Step]) -> u64 {
             // focused の問い合わせは空でも読み直さない (`ui_read::read_find`)
             Step::Find { element, .. } if element.as_ref().is_some_and(|f| f.focused) => 0,
             Step::Find { .. } => REREAD_PAUSE_MS,
+            // ノッチの後の見る (`ScrollLook`) の待ちは timeout_ms の内
+            Step::ScrollUntil { timeout_ms, .. } => timeout_ms + REREAD_PAUSE_MS,
             Step::EndSession { timeout_ms, .. } => {
                 timeout_ms + CLOSE_AFTER_OWN_INPUT_MS + END_SESSION_GRACE_MS
             }
@@ -833,6 +877,7 @@ mod tests {
             {"type":"drag","from":{"x":1,"y":2},"to":{"x":30,"y":2}},
             {"type":"move","x":1,"y":2},
             {"type":"scroll","clicks":-2},
+            {"type":"scroll","clicks":-2,"until":{"process":"a","element":{"name":"x"}}},
             {"type":"type","text":"a"},
             {"type":"key","keys":"a"},
             {"type":"key_down","keys":"enter"},
@@ -1430,6 +1475,7 @@ mod tests {
             y: None,
             clicks: -3,
             horizontal: false,
+            until: None,
         })
         .unwrap();
         // 1 ノッチ (-120) ずつ 3 つのバッチに分け、間に 20 ms 待つ (D-063)
@@ -1453,6 +1499,7 @@ mod tests {
             y: Some(2),
             clicks: 2,
             horizontal: true,
+            until: None,
         })
         .unwrap();
         // 点への移動は最初のバッチだけ。どのバッチも点を持つ (ガードが毎回その点の下を見る)
@@ -1484,6 +1531,7 @@ mod tests {
             y: None,
             clicks: -100,
             horizontal: false,
+            until: None,
         })
         .unwrap();
         assert_eq!(
@@ -1491,6 +1539,64 @@ mod tests {
             100
         );
         assert_eq!(total_sleep_ms(&s), 99 * SCROLL_NOTCH_INTERVAL_MS);
+    }
+
+    /// until つきの scroll (D-255): 最初の見る、束、見る、束、見る…。間の固定の待ちは無く、移動は最初の束だけ。予算は
+    /// `timeout_ms` と最初の読み直しの間
+    #[test]
+    fn plan_scroll_until_alternates_batches_and_looks() {
+        let steps = |timeout_ms| {
+            plan(&Action::Scroll {
+                x: Some(1),
+                y: Some(2),
+                clicks: -3,
+                horizontal: false,
+                until: Some(crate::script::ScrollUntil {
+                    process: "notepad.exe".into(),
+                    title: None,
+                    hwnd: None,
+                    element: ElementFilter {
+                        name: Some("保存".into()),
+                        name_exact: None,
+                        control_type: None,
+                    },
+                    timeout_ms,
+                }),
+            })
+            .unwrap()
+        };
+        let s = steps(2000);
+        let p = Point::new(1, 2);
+        let wheel = InputEvent::Wheel {
+            delta: -120,
+            horizontal: false,
+        };
+        assert_eq!(s.len(), 7);
+        assert_eq!(
+            serde_json::to_value(&s[0]).unwrap(),
+            serde_json::json!({
+                "step": "scroll_until", "process": "notepad.exe",
+                "element": { "name": "保存" }, "timeout_ms": 2000,
+            })
+        );
+        assert_eq!(
+            s[1..],
+            [
+                mouse(vec![p], vec![InputEvent::move_to(p), wheel]),
+                Step::ScrollLook,
+                mouse(vec![p], vec![wheel]),
+                Step::ScrollLook,
+                mouse(vec![p], vec![wheel]),
+                Step::ScrollLook,
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&s[2]).unwrap(),
+            serde_json::json!({ "step": "scroll_look" })
+        );
+        assert_eq!(total_sleep_ms(&s), 0);
+        assert_eq!(time_budget_ms(&s), 2500);
+        assert_eq!(time_budget_ms(&steps(0)), 500);
     }
 
     /// 名指しの hwnd (D-180) は計画の段に運ばれ、指定したときだけ段の JSON に出る (指定の無い出力の形は変えない)

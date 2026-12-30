@@ -209,6 +209,8 @@ enum Kids {
     DpiUnaware,
     /// 小さな入れ物の中に、収まったボタンとはみ出したボタン (D-176)
     Clipped,
+    /// `Clipped` と同じ子で、入れ物のホイールで中のボタンが動く (D-255)
+    ScrollBox,
     /// 子なしで、OS のタイトルバーがある (D-228)
     TitleBar,
 }
@@ -350,6 +352,12 @@ impl Fixture {
         Fixture::open_inner(name, 0, Kids::Clipped, Frame::Show)
     }
 
+    /// `open_with_clipped` と同じ子で、入れ物がホイールを受けると中のボタンが動くフィクスチャを開く (`until` つきの
+    /// scroll の実機テスト用。D-255)。入れ物に届いたホイールは記録される
+    fn open_with_scroll_box(name: &'static str) -> Fixture {
+        Fixture::open_inner(name, 0, Kids::ScrollBox, Frame::Show)
+    }
+
     /// OS のタイトルバーがあって中身の無いフィクスチャを開く (窓の枠だけの木の判定の実機テスト用。D-228)
     fn open_with_title_bar(name: &'static str) -> Fixture {
         Fixture::open_inner(name, 0, Kids::TitleBar, Frame::Show)
@@ -406,6 +414,7 @@ impl Fixture {
             Kids::Controls => FixtureWindow::open_with_controls(rect, &title),
             Kids::Password => FixtureWindow::open_with_password(rect, &title),
             Kids::Clipped => FixtureWindow::open_with_clipped(rect, &title),
+            Kids::ScrollBox => FixtureWindow::open_with_scroll_box(rect, &title),
             Kids::TitleBar => FixtureWindow::open_with_title_bar(rect, &title),
             Kids::Caption => FixtureWindow::open_with_caption(rect, &title),
             Kids::Ime => FixtureWindow::open_with_ime(rect, &title),
@@ -1042,19 +1051,100 @@ fn fixture_real_scroll_reaches_window_under_cursor() {
         p.x, p.y
     ))
     .expect("スクロール");
-    let wheels = |e: &[FixtureEvent]| -> Vec<i32> {
-        e.iter()
-            .filter_map(|x| match x {
-                FixtureEvent::Wheel { delta } => Some(*delta),
-                _ => None,
-            })
-            .collect()
-    };
     let ev = f.events_until(|e| wheels(e).len() >= 2);
     // 1 ノッチずつ 2 回届く (D-063)
     assert_eq!(wheels(&ev), vec![-120, -120], "{ev:?}");
     let total: i32 = wheels(&ev).iter().sum();
     println!("FIXTURE scroll delta={total}");
+}
+
+/// 記録の中のホイールの回転量 (届いた順)
+fn wheels(events: &[FixtureEvent]) -> Vec<i32> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            FixtureEvent::Wheel { delta } => Some(*delta),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `until` つきの scroll (D-255): 入れ物の中のボタンの無い点を下へ回すと、はみ出したボタンが見える 2 ノッチで止まり
+/// (上限は 10)、`scrolled[0].element` の矩形が動いた後のボタンの窓の矩形と一致する。続けて同じ操作を打つと 0 ノッチで、
+/// ホイールは届かない。開き直したフィクスチャで上へ回すとボタンは遠ざかり、10 ノッチで 15 の `limit_reached` になる。
+/// 入れ物が動かなければ `not_moving` で落ちる (対照)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_scroll_until_stops_when_button_is_visible() {
+    let process = serde_json::to_string(&test_exe_name()).unwrap();
+    let name = serde_json::to_string(FIXTURE_CLIP_HIDDEN_TEXT).unwrap();
+    let scroll = |f: &Fixture, clicks: i32| {
+        let b = f
+            .win
+            .clip_child_rect(FIXTURE_CLIP_BOX_ID)
+            .expect("入れ物の矩形");
+        // ボタンは入れ物の左側だけにあり、縦にしか動かない
+        let p = Point::new(b.x + b.w as i32 - 40, b.center().y);
+        f.execute(&format!(
+            r#"{{"type":"scroll","x":{},"y":{},"clicks":{clicks},"until":{{"process":{process},"hwnd":{},"element":{{"name_exact":{name}}}}}}}"#,
+            p.x,
+            p.y,
+            f.win.hwnd()
+        ))
+    };
+
+    let f = Fixture::open_with_scroll_box("scroll-until");
+    let r = scroll(&f, -10).expect("下へ回す");
+    assert_eq!(r.scrolled.len(), 1, "{:?}", r.scrolled);
+    let down = &r.scrolled[0];
+    let ev = f.events_until(|e| wheels(e).len() >= 2);
+    println!(
+        "FIXTURE scroll_until down clicks={} wheels={:?} elapsed_ms={}",
+        down.clicks,
+        wheels(&ev),
+        down.elapsed_ms
+    );
+    assert_eq!(down.clicks, -2, "{down:?}");
+    assert_eq!(wheels(&ev), [-120, -120], "{ev:?}");
+    assert_eq!(down.window.hwnd, f.win.hwnd(), "{down:?}");
+    assert_eq!(down.element["name"], FIXTURE_CLIP_HIDDEN_TEXT, "{down:?}");
+    let moved = f
+        .win
+        .clip_child_rect(FIXTURE_CLIP_HIDDEN_ID)
+        .expect("動いた後のボタンの矩形");
+    assert_eq!(
+        down.element["rect"],
+        serde_json::to_value(moved).unwrap(),
+        "UIA の矩形がボタンの窓の矩形 {moved} と一致しない: {down:?}"
+    );
+
+    let r = scroll(&f, -10).expect("もう見えている");
+    assert_eq!(r.scrolled.len(), 1, "{:?}", r.scrolled);
+    println!(
+        "FIXTURE scroll_until again clicks={} elapsed_ms={}",
+        r.scrolled[0].clicks, r.scrolled[0].elapsed_ms
+    );
+    assert_eq!(r.scrolled[0].clicks, 0, "{:?}", r.scrolled);
+    // 遅れて届くホイールを見逃さないよう、少し待ってから数える
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(wheels(&f.win.events()).len(), 2, "{:?}", f.win.events());
+    drop(f);
+
+    let f = Fixture::open_with_scroll_box("scroll-until-up");
+    let e = scroll(&f, 10).expect_err("上へ回すとボタンは見えない");
+    let d = e.detail.as_deref().expect("15 の detail");
+    let ev = f.events_until(|e| wheels(e).len() >= 10);
+    println!(
+        "FIXTURE scroll_until up reason={:?} clicks_sent={} wheels={} elapsed_ms={}",
+        e.reason,
+        d["clicks_sent"],
+        wheels(&ev).len(),
+        d["elapsed_ms"]
+    );
+    assert_eq!(e.kind, ErrorKind::WaitTimeout, "{e:?}");
+    assert_eq!(e.reason, Some(reason::LIMIT_REACHED), "{e:?}");
+    assert_eq!(d["clicks_sent"], 10, "{d}");
+    assert_eq!(wheels(&ev), [120; 10], "{ev:?}");
 }
 
 #[test]

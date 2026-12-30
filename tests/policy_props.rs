@@ -19,8 +19,8 @@ use ai_cu::geometry::{Point, Rect};
 use ai_cu::keys::KeyCombo;
 use ai_cu::policy::Policy;
 use ai_cu::script::{
-    Action, ActionKind, Button, ClickModifier, DEFAULT_KEY_INTERVAL_MS, Pos, Region, Script,
-    WindowTarget,
+    Action, ActionKind, Button, ClickModifier, DEFAULT_KEY_INTERVAL_MS, ElementFilter, Pos, Region,
+    Script, ScrollUntil, WindowTarget,
 };
 use ai_cu::validate::{Validation, validate};
 use proptest::bool::weighted;
@@ -964,6 +964,21 @@ fn arb_wait_change() -> impl Strategy<Value = Action> {
     })
 }
 
+/// scroll の until (D-255)
+fn arb_scroll_until() -> impl Strategy<Value = ScrollUntil> {
+    (arb_process(), 0u64..=500).prop_map(|(process, timeout_ms)| ScrollUntil {
+        process,
+        title: None,
+        hwnd: None,
+        element: ElementFilter {
+            name: Some("a".into()),
+            name_exact: None,
+            control_type: None,
+        },
+        timeout_ms,
+    })
+}
+
 /// 1 つの操作。座標は `arb_point` の格子、文字は 3:1 で改行とタブを含まない
 fn arb_action() -> BoxedStrategy<Action> {
     let text = prop_oneof![3 => "[a-zあ]{0,60}", 1 => "[a-zあ\n\t]{0,60}"];
@@ -1002,14 +1017,19 @@ fn arb_action() -> BoxedStrategy<Action> {
                 keys_before_release: None,
             }
         }),
-        (prop::option::of(arb_point()), clicks, any::<bool>()).prop_map(
-            |(at, clicks, horizontal)| Action::Scroll {
+        (
+            prop::option::of(arb_point()),
+            clicks,
+            any::<bool>(),
+            prop::option::of(arb_scroll_until())
+        )
+            .prop_map(|(at, clicks, horizontal, until)| Action::Scroll {
                 x: at.map(|p| p.x),
                 y: at.map(|p| p.y),
                 clicks,
                 horizontal,
-            }
-        ),
+                until,
+            }),
         (text, 0u64..=20).prop_map(|(text, interval_ms)| Action::Type { text, interval_ms }),
         arb_key().prop_map(|keys| Action::Key {
             keys,
@@ -1160,4 +1180,52 @@ fn prop_closed_floor_rejects_any_non_wait_script() {
             Ok(())
         },
     );
+}
+
+/// 性質 12: until つきの scroll は、until.process か撮影が許可の外なら、どの層の組でも検証を通らない (D-255)
+#[test]
+fn prop_scroll_until_needs_process_and_capture_permission() {
+    let (denied_process, denied_capture, passed) =
+        (Cell::new(0u32), Cell::new(0u32), Cell::new(0u32));
+    let strategy = (
+        arb_validate_layer(true),
+        vec(arb_validate_layer(false), 0..=1),
+        arb_point(),
+        arb_scroll_until(),
+    );
+    check(CASES, strategy, |(floor, overlays, at, until)| {
+        let (p, _) = policies(&floor, &overlays);
+        let process_ok = p.check_process(&until.process).is_ok();
+        let capture_ok = p.check_action_kind(ActionKind::Screenshot).is_ok();
+        let scroll = Action::Scroll {
+            x: Some(at.x),
+            y: Some(at.y),
+            clicks: -1,
+            horizontal: false,
+            until: Some(until),
+        };
+        let v = validate(&script(vec![scroll]), &p, None);
+        for (ok, count) in [(process_ok, &denied_process), (capture_ok, &denied_capture)] {
+            if !ok {
+                count.set(count.get() + 1);
+            }
+        }
+        if v.ok() {
+            passed.set(passed.get() + 1);
+        }
+        prop_assert!(
+            !v.ok() || (process_ok && capture_ok),
+            "許可の外の until が通った"
+        );
+        prop_assert!(process_ok && capture_ok || has_policy_denied(&v));
+        Ok(())
+    });
+    for (name, n) in [
+        ("until.process が許可の外", denied_process.get()),
+        ("撮影が許可の外", denied_capture.get()),
+        ("検証を通った", passed.get()),
+    ] {
+        eprintln!("PROPS scroll until: {name} {n} / {CASES}");
+        assert!(n >= CASES / 20, "{name} の件数 {n} が少なすぎる");
+    }
 }

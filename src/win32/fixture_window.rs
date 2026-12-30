@@ -24,6 +24,9 @@
 //! `stall` は窓のスレッドを一時的に眠らせ、メッセージを汲まない自プロセスの窓を作る (D-105)。
 //! 別のスレッドから眠らせるときは `staller` の値 (`FixtureStaller`) を渡す (D-108)。
 //!
+//! `open_with_scroll_box` は `open_with_clipped` と同じ子を持ち、入れ物がホイールを受けると中のボタンが縦に動く
+//! (`until` つきの scroll の実機テスト用。D-255)。
+//!
 //! `set_region` はフィクスチャに窓のリージョン (`SetWindowRgn`) を付け外しする (撮影の覆いの判定の実機テスト用。D-112)。
 //!
 //! `open_with_caption` は窓の上端の帯 (`FIXTURE_CAPTION_HEIGHT`) を `WM_NCHITTEST` で `HTCAPTION` にして、タイトルバーの
@@ -65,10 +68,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GetClientRect,
     GetDlgItem, GetMessageW, GetWindowRect, GetWindowThreadProcessId, HMENU, HTCAPTION, IDC_ARROW,
     IsHungAppWindow, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SC_KEYMENU, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SendMessageTimeoutW,
-    SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, ShowWindowAsync,
-    TranslateMessage, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ENDSESSION,
-    WM_ERASEBKGND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    RegisterClassExW, SC_KEYMENU, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SWP_NOACTIVATE,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage,
+    WHEEL_DELTA, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND,
+    WM_GETTEXT, WM_GETTEXTLENGTH, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN,
     WM_RBUTTONUP, WM_SETTEXT, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER,
@@ -127,6 +131,9 @@ pub const FIXTURE_CLIP_HIDDEN_ID: i32 = 106;
 pub const FIXTURE_CLIP_VISIBLE_TEXT: &str = "ai-cu fixture visible";
 /// はみ出したボタンの題名 (UIA の名前になる)。clipped の語を入れないのは収まったボタンと同じ (D-176)
 pub const FIXTURE_CLIP_HIDDEN_TEXT: &str = "ai-cu fixture hidden";
+/// 動く入れ物つきのフィクスチャ (`open_with_scroll_box`) の、1 ノッチで中のボタンが動く長さ (ピクセル)。下に回すと上へ
+/// 動く (D-255)
+pub const FIXTURE_SCROLL_STEP_PX: i32 = 40;
 
 const MK_LBUTTON: usize = 0x0001;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
@@ -331,6 +338,98 @@ fn caption_windows() -> MutexGuard<'static, Vec<usize>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// ホイールで中のボタンが動く入れ物 (`open_with_scroll_box`。D-255)
+struct ScrollBox {
+    /// 入れ物の窓のハンドル
+    container: usize,
+    /// ホイールの記録を付ける先 (フィクスチャの窓のハンドル)
+    parent: usize,
+    /// 中のボタンの、作った位置からの縦のずれ (ピクセル。負なら上)
+    offset: i32,
+}
+
+/// 動く入れ物の一覧。`WM_DESTROY` で外す (ハンドルが再利用されても別の窓の子を動かさない)
+static SCROLL_BOXES: Mutex<Vec<ScrollBox>> = Mutex::new(Vec::new());
+
+/// `SCROLL_BOXES` を取る。毒されていても中身を使う (`stalled` と同じ。窓の手続きの中で panic させない)
+fn scroll_boxes() -> MutexGuard<'static, Vec<ScrollBox>> {
+    SCROLL_BOXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// ホイールの回転量 `delta` (1 ノッチは `WHEEL_DELTA`。下に回すと負) で、中のボタンが縦に動く長さ (負なら上。D-255)
+fn scroll_step_px(delta: i32) -> i32 {
+    delta.saturating_mul(FIXTURE_SCROLL_STEP_PX) / WHEEL_DELTA as i32
+}
+
+/// 入れ物 `container` のずれを `delta` の分だけ進め、(親のハンドル, 進めた後のずれ) を返す。動く入れ物でなければ何も
+/// せず `None`。子を動かす間は lock を持たないように、値を写して返す (D-255)
+fn advance_scroll_box(container: usize, delta: i32) -> Option<(usize, i32)> {
+    let mut v = scroll_boxes();
+    let b = v.iter_mut().find(|b| b.container == container)?;
+    b.offset = b.offset.saturating_add(scroll_step_px(delta));
+    Some((b.parent, b.offset))
+}
+
+/// 入れ物の子のボタン 2 つを、作った位置から縦に `offset` ずらした所に置く (D-255)。入れ物を作ったスレッドから呼ぶ
+fn place_clip_buttons(container: HWND, offset: i32) {
+    for (rect, id) in [
+        (FIXTURE_CLIP_VISIBLE_RECT, FIXTURE_CLIP_VISIBLE_ID),
+        (FIXTURE_CLIP_HIDDEN_RECT, FIXTURE_CLIP_HIDDEN_ID),
+    ] {
+        // SAFETY: このスレッドが作った入れ物の窓のハンドルと整数の ID を渡すだけ。無ければ null が返り、メモリは参照しない。
+        let child = unsafe { GetDlgItem(container, id) };
+        if child.is_null() {
+            continue;
+        }
+        // SAFETY: child は上で得た、このスレッドが作った子の窓。位置だけを変え (大きさ、Z 順、前面はフラグで変えない)、
+        //         整数を渡すだけでメモリは参照しない。失敗しても次のホイールで正しい位置に置き直される。
+        unsafe {
+            SetWindowPos(
+                child,
+                std::ptr::null_mut(),
+                rect.x,
+                rect.y.saturating_add(offset),
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+}
+
+/// 入れ物の窓の手続き (`register_box_class`)。動く入れ物 (`SCROLL_BOXES`) に届いたホイールだけを自分で処理し、
+/// 残りは既定の処理に渡す (動かない入れ物のホイールも。既定の処理が親へ回す。D-176、D-255)
+unsafe extern "system" fn box_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEWHEEL => {
+            let delta = wheel_delta(wparam);
+            if let Some((parent, offset)) = advance_scroll_box(hwnd as usize, delta) {
+                // 先に動かす: 記録が見えたときには、子の移動も済んでいる
+                place_clip_buttons(hwnd, offset);
+                record(parent as HWND, FixtureEvent::Wheel { delta });
+                // 既定の処理に渡すと親にも届き、同じ 1 ノッチが 2 回記録される
+                return 0;
+            }
+        }
+        WM_DESTROY => scroll_boxes().retain(|b| b.container != hwnd as usize),
+        _ => {}
+    }
+    // SAFETY: ウィンドウプロシージャが受け取った引数をそのまま既定の処理に渡す。
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// `WM_MOUSEWHEEL` の `wparam` の上位の語 (符号つきの回転量)
+fn wheel_delta(wparam: WPARAM) -> i32 {
+    i32::from(((wparam >> 16) & 0xFFFF) as u16 as i16)
+}
+
 /// 画面座標の `y` が、上端が `window_top` の窓の帯の中か (D-132)。窓より上の点は帯に数えない
 /// (マウスを捕まえている間は、窓の外の点でも `WM_NCHITTEST` が窓に届く)
 fn in_caption_band(y: i32, window_top: i32) -> bool {
@@ -406,15 +505,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         ),
         WM_LBUTTONDBLCLK => record(hwnd, FixtureEvent::DoubleClick { x, y }),
         WM_MOUSEMOVE if wparam & MK_LBUTTON != 0 => record(hwnd, FixtureEvent::DragMove { x, y }),
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16;
-            record(
-                hwnd,
-                FixtureEvent::Wheel {
-                    delta: i32::from(delta),
-                },
-            );
-        }
+        WM_MOUSEWHEEL => record(
+            hwnd,
+            FixtureEvent::Wheel {
+                delta: wheel_delta(wparam),
+            },
+        ),
         // 眠りは記録の後 (`set_keydown_delay`。D-174)。TranslateMessage はメッセージループで既に呼ばれ、WM_CHAR は
         // 置かれている。眠る間は後に続く入力が入力の列に残る。眠りの後、置かれた WM_CHAR は後続の入力より先に、
         // 眠りの間に置かれた WM_CLOSE とは置かれた順に取り出される
@@ -743,14 +839,14 @@ fn create_password_edit(
 }
 
 /// 切られた子つきのフィクスチャの入れ物のクラス (`ai_cu_fixture_box_<pid>`) を登録し、その名前を返す。窓の手続きは
-/// `DefWindowProcW` だけで、入力の記録も塗りの上書きもしない。既に登録済み (`ERROR_CLASS_ALREADY_EXISTS`) なら
+/// `box_wndproc` で、動く入れ物のホイールの他は、入力の記録も塗りの上書きもしない。既に登録済み (`ERROR_CLASS_ALREADY_EXISTS`) なら
 /// 使い回す (D-176)
 fn register_box_class(hinst: windows_sys::Win32::Foundation::HINSTANCE) -> Result<String, String> {
     let name = format!("ai_cu_fixture_box_{}", std::process::id());
     let class = super::wide(&name);
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(DefWindowProcW),
+        lpfnWndProc: Some(box_wndproc),
         hInstance: hinst,
         // 背景はシステムの窓の色 (`COLOR_WINDOW + 1` を HBRUSH として渡す、WNDCLASSEXW の約束の形)
         hbrBackground: (COLOR_WINDOW + 1) as usize as HBRUSH,
@@ -758,7 +854,7 @@ fn register_box_class(hinst: windows_sys::Win32::Foundation::HINSTANCE) -> Resul
         ..Default::default()
     };
     // SAFETY: wc は初期化済みで cbSize が正しく、文字列 class は登録の間生きている (クラス名は登録時に複製される)。
-    //         窓の手続きの DefWindowProcW は user32 の関数で、WNDPROC と同じ形 (呼び出し規約と引数) を持つ。
+    //         窓の手続きの box_wndproc は WNDPROC と同じ形 (呼び出し規約と引数) で、プロセスの終わりまで有効。
     let atom = unsafe { RegisterClassExW(&wc) };
     if atom == 0 {
         let err = super::last_error();
@@ -773,10 +869,12 @@ fn register_box_class(hinst: windows_sys::Win32::Foundation::HINSTANCE) -> Resul
 
 /// 切られた子つきのフィクスチャの子を作る: 親の子の入れ物 (`FIXTURE_CLIP_BOX_RECT`) と、その子のボタン 2 つ
 /// (収まった `FIXTURE_CLIP_VISIBLE_RECT`、はみ出した `FIXTURE_CLIP_HIDDEN_RECT`)。失敗したら、その直後の
-/// `GetLastError` を添えた文を返す (親を壊すのは呼び出し側。作れた子は親と一緒に壊れる。D-176)
+/// `GetLastError` を添えた文を返す (親を壊すのは呼び出し側。作れた子は親と一緒に壊れる。D-176)。`scrolls` が真なら、
+/// 入れ物がホイールを受けるたびに中のボタンが動く (D-255)
 fn create_clipped(
     parent: HWND,
     hinst: windows_sys::Win32::Foundation::HINSTANCE,
+    scrolls: bool,
 ) -> Result<(), String> {
     let class = register_box_class(hinst)?;
     let container = create_child(
@@ -815,6 +913,13 @@ fn create_clipped(
             format!("入れ物の子 (button {id}) の CreateWindowExW が失敗 (GetLastError={err})")
         })?;
     }
+    if scrolls {
+        scroll_boxes().push(ScrollBox {
+            container: container as usize,
+            parent: parent as usize,
+            offset: 0,
+        });
+    }
     Ok(())
 }
 
@@ -835,6 +940,8 @@ enum Children {
     DpiUnaware,
     /// 小さな入れ物の子の窓に、収まったボタンとはみ出したボタン (`open_with_clipped`。D-176)
     Clipped,
+    /// `Clipped` と同じ子で、入れ物のホイールで中のボタンが動く (`open_with_scroll_box`。D-255)
+    ScrollBox,
     /// 子なしで、OS のタイトルバーと枠のボタンがある (`open_with_title_bar`。D-228)
     TitleBar,
 }
@@ -872,7 +979,7 @@ fn window_thread(
     // 子つきのときだけ WS_CLIPCHILDREN を足す (親の WM_PAINT の塗りが子を上書きしないため)。子なしは今までどおり
     let style = if matches!(
         children,
-        Children::Controls | Children::Password | Children::Clipped
+        Children::Controls | Children::Password | Children::Clipped | Children::ScrollBox
     ) {
         WS_POPUP | WS_VISIBLE | WS_BORDER | WS_CLIPCHILDREN
     } else if children == Children::TitleBar {
@@ -953,7 +1060,8 @@ fn window_thread(
         | Children::TitleBar => Ok(()),
         Children::Controls => create_controls(hwnd, hinst),
         Children::Password => create_password_edit(hwnd, hinst),
-        Children::Clipped => create_clipped(hwnd, hinst),
+        Children::Clipped => create_clipped(hwnd, hinst, false),
+        Children::ScrollBox => create_clipped(hwnd, hinst, true),
     };
     if let Err(e) = made {
         // 最前面の親を残さない。GetLastError は子を作る関数の中で DestroyWindow より先に読んである
@@ -1060,6 +1168,14 @@ impl FixtureWindow {
         Self::open_impl(rect, title, Children::Clipped)
     }
 
+    /// `open_with_clipped` と同じ入れ物とボタンを持ち、入れ物がホイールを受けるたびに、中のボタンを 1 ノッチあたり
+    /// `FIXTURE_SCROLL_STEP_PX` 動かす (下に回すと上へ) フィクスチャを開く (`until` つきの scroll の実機テスト用。D-255)。
+    /// 動く範囲に端は無い。入れ物に届いたホイールは、このフィクスチャの `events` に `Wheel` として入る。
+    /// 動いた後の矩形も `clip_child_rect` で読める。DPI 認識の宣言を先に済ませておくのは `open` と同じ。
+    pub fn open_with_scroll_box(rect: Rect, title: &str) -> Result<FixtureWindow, String> {
+        Self::open_impl(rect, title, Children::ScrollBox)
+    }
+
     /// OS のタイトルバー (`WS_CAPTION`。システムのメニューと最小化・最大化・閉じるのボタンつき) があって子の無い
     /// フィクスチャを開く (窓の枠だけの UIA の木の実機テスト用。D-228)。ツールウィンドウにしないので、開いている間は
     /// タスクバーに出る。`rect` はタイトルバーを含む窓全体。DPI 認識の宣言を先に済ませておくのは `open` と同じ。
@@ -1130,7 +1246,7 @@ impl FixtureWindow {
         screen_rect_of(child)
     }
 
-    /// 切られた子つきのフィクスチャ (`open_with_clipped`) の子の窓の矩形 (スクリーン座標、`GetWindowRect`。入れ物に
+    /// 切られた子つきのフィクスチャ (`open_with_clipped`、`open_with_scroll_box`) の子の窓の矩形 (スクリーン座標、`GetWindowRect`。入れ物に
     /// 切られて見えない部分も含む)。`id` は `FIXTURE_CLIP_BOX_ID` (入れ物) か、入れ物の子の `FIXTURE_CLIP_VISIBLE_ID` /
     /// `FIXTURE_CLIP_HIDDEN_ID`。その ID の子が無ければ `Err` (D-176)。
     pub fn clip_child_rect(&self, id: i32) -> Result<Rect, String> {
@@ -1769,6 +1885,51 @@ mod tests {
         for text in [FIXTURE_CLIP_VISIBLE_TEXT, FIXTURE_CLIP_HIDDEN_TEXT] {
             assert!(!text.contains("clipped"), "{text}");
         }
+    }
+
+    /// 下に回す (負の回転量) と上へ、1 ノッチで `FIXTURE_SCROLL_STEP_PX`。1 ノッチに満たない回転量は割合で動く。
+    /// `wparam` の上位の語は符号つきで読む (D-255)
+    #[test]
+    fn scroll_step_px_follows_wheel_direction_and_notches() {
+        assert_eq!(scroll_step_px(-120), -FIXTURE_SCROLL_STEP_PX);
+        assert_eq!(scroll_step_px(120), FIXTURE_SCROLL_STEP_PX);
+        assert_eq!(scroll_step_px(-360), -3 * FIXTURE_SCROLL_STEP_PX);
+        assert_eq!(scroll_step_px(60), FIXTURE_SCROLL_STEP_PX / 2);
+        assert_eq!(scroll_step_px(0), 0);
+        assert_eq!(wheel_delta(0xFF88_0000), -120);
+        // 下位の語 (修飾キーとボタンの印) は混ぜない
+        assert_eq!(wheel_delta(0x0078_000C), 120);
+    }
+
+    /// ずれは入れ物ごとに積もり、一覧に無い入れ物 (動かない `open_with_clipped`) では何も起きない (D-255)。窓は作らず、
+    /// 番号は一覧の照合にだけ使う
+    #[test]
+    fn advance_scroll_box_accumulates_only_for_registered_boxes() {
+        const BOX: usize = 0xDEAD_0011;
+        const PARENT: usize = 0xDEAD_0012;
+        const OTHER: usize = 0xDEAD_0013;
+        scroll_boxes().push(ScrollBox {
+            container: BOX,
+            parent: PARENT,
+            offset: 0,
+        });
+        assert_eq!(advance_scroll_box(BOX, -120), Some((PARENT, -40)));
+        assert_eq!(advance_scroll_box(BOX, -120), Some((PARENT, -80)));
+        assert_eq!(advance_scroll_box(BOX, 120), Some((PARENT, -40)));
+        assert_eq!(advance_scroll_box(OTHER, -120), None);
+        scroll_boxes().retain(|b| b.container != BOX);
+        assert_eq!(advance_scroll_box(BOX, -120), None);
+    }
+
+    /// 実機テスト (`fixture_real_scroll_until_stops_when_button_is_visible`) の前提: はみ出したボタンの中心は、下へ
+    /// 1 ノッチではまだ入れ物の外、2 ノッチで中に入り、上へ回すと遠ざかる (D-255)
+    #[test]
+    fn hidden_button_enters_the_box_at_the_second_notch() {
+        let inner_h = FIXTURE_CLIP_BOX_RECT.h as i32 - 2;
+        let center_y = |delta| FIXTURE_CLIP_HIDDEN_RECT.center().y + scroll_step_px(delta);
+        assert!(center_y(-120) >= FIXTURE_CLIP_BOX_RECT.h as i32);
+        assert!((0..inner_h).contains(&center_y(-240)));
+        assert!(center_y(120) > center_y(0));
     }
 
     #[test]
