@@ -411,8 +411,9 @@ unsafe extern "system" fn box_wndproc(
         WM_MOUSEWHEEL => {
             let delta = wheel_delta(wparam);
             if let Some((parent, offset)) = advance_scroll_box(hwnd as usize, delta) {
-                record(parent as HWND, FixtureEvent::Wheel { delta });
+                // 先に動かす: 記録が見えたときには、子の移動も済んでいる
                 place_clip_buttons(hwnd, offset);
+                record(parent as HWND, FixtureEvent::Wheel { delta });
                 // 既定の処理に渡すと親にも届き、同じ 1 ノッチが 2 回記録される
                 return 0;
             }
