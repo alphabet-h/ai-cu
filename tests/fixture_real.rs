@@ -1291,7 +1291,8 @@ fn fixture_real_key_down_type_key_up_order() {
 }
 
 /// key_repeat (D-256): 押したままの上矢印の押下を重ねると、直前も押されていた印の立った押下としてフィクスチャに届く。
-/// 受け手が遅いと OS が押下を 1 つのメッセージにまとめるので、続きの押下は件数でなく `count` の合計で数える
+/// 受け手が遅いと OS が押下を 1 つのメッセージにまとめるので、続きの押下は件数でなく `count` の合計で数える。`wait` は、印の無い最初の押下に続きがまとめられて
+/// 「印が立たない」と見分けられなくなるのを避けるため (最初の押下を受け手が取り出してから続きを送る)
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_key_repeat_sets_previous_state_bit() {
@@ -1301,7 +1302,7 @@ fn fixture_real_key_repeat_sets_previous_state_bit() {
     let f = Fixture::open("key-auto-repeat");
     f.activate();
     f.execute(
-        r#"{"type":"key_down","keys":"up"},{"type":"key_repeat","keys":"up","repeat":5,"interval_ms":60},{"type":"key_up","keys":"up"}"#,
+        r#"{"type":"key_down","keys":"up"},{"type":"wait","ms":300},{"type":"key_repeat","keys":"up","repeat":5,"interval_ms":60},{"type":"key_up","keys":"up"}"#,
     )
     .expect("key_down / key_repeat / key_up の操作列");
     let ev = f.events_until(|e| e.contains(&UP));
