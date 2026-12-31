@@ -60,6 +60,8 @@ ai-cu double-click X Y / ai-cu drag X1 Y1 X2 Y2 / ai-cu move X Y / ai-cu scroll 
 - 文字が複数行、または引用符を含むなら、`ai-cu type -` で標準入力から読む。座標は負でもよい (複数モニタ)
 - 引数の書き方は `ai-cu click --help` のように各サブコマンドの `--help` で見る
 - 操作が決まった長い手順は、操作列 JSON の `run` のほうが速い (起動が 1 回で済む)
+- 窓のタイトルバーの `drag` は窓がカーソルの後から動くので、1 歩を掴んだ点から進む向きの窓の端までの距離の半分以下にする (`steps` を増やし、`duration_ms` は 1 歩 50 ms ほど)。各点の下が許可された窓かを見るため
+- 裏の窓を前面にしないまま、その中を押すのは、`run` の操作列の `background_click` だけ (例 `{ "type": "background_click", "process": "notepad.exe", "hwnd": 1234, "x": 640, "y": 360 }`)。`hwnd` は `windows`、点は `find` の `center` から取る。使うのは前面にしたくないときだけで、普段は `click`。許可は `background_click` と `click` の 2 つ。本物の入力ではなく押下と離しのメッセージを置くだけなので、効かないアプリがあり、効いたかは結果の `background_clicked[]` から分からない。`find`・`text` か撮影で確かめ、効かなければ繰り返さず、`focus` してから `click` する。押せるのは窓の中身だけ (タイトルバーと枠は 7)。フォーカスは普通は移らないので、続けて `type` や `key` を送ってもその窓には届かない
 - 操作で OS が開いた許可の外の窓 (エクスプローラのフォルダ (`CabinetWClass`) など) は中身を読めないが、開いたことは `windows` の最上位の `foreground` (`process` と `class`) で分かる。その窓が対象を覆うと、`--window` の撮影は上の隠れの 7 になる
 
 ## 要素を探す (find) と文字列を読む (text)
@@ -161,7 +163,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 }
 ```
 
-- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`key_down` / `key_up` / `key_repeat` (`keys`。run の中だけ)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`end_session` (`process`、`hwnd`、`cancel`、`timeout_ms`)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`or_host`、`trace`、`observe`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)、`find` (節 `find`)
+- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`key_down` / `key_up` / `key_repeat` (`keys`。run の中だけ)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`end_session` (`process`、`hwnd`、`cancel`、`timeout_ms`)、`background_click` (`process`、`hwnd`、`x`、`y`)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`or_host`、`trace`、`observe`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)、`find` (節 `find`)
 - Ctrl / Shift / Alt を押したままクリックする (Ctrl での複数選択など) には、`click` / `double_click` に `modifiers` (例 `["ctrl"]`) を書く。修飾キーは前面の窓に届くので、座標の下の窓に加えて前面の窓も許可された窓であること (違えば 7。先に `focus`)
 - `click` は押してすぐ離す。押した後に描き直す UI では `hold_ms` (例 400) で押して保つ
 - 詳しい書式は `ai-cu schema`。未知のフィールドは拒否される (終了コード 3)
@@ -171,7 +173,6 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 - 入力欄を `click` して続けて `type` / `key` / `key_down` / `key_up` を書くと、間に 200 ミリ秒待つ (最初の文字が落ちるのを避ける)。それでも先頭が欠けるアプリでは、間に `wait` (300〜500) を書く。`text` で値を読めない入力欄 (gpui など) は、撮って確かめる
 - `key` の例: `ctrl+s`、`alt+tab`、`enter`、`f5`、`shift+left`。`Win` を含む組み合わせ、`Alt+F4`、`Ctrl+Alt+` 系、`Ctrl+Shift+Esc`、`Ctrl+Esc`、`PrintScreen` (修飾キーにかかわらず。画面は `screenshot` か `shot` で撮る) は常に拒否される (設定でも許可できない。`modifiers` に `ctrl` と `alt` を両方書いたクリックも)
 - 同じキーを続けて押すなら `key` の `repeat` (100 まで) と `interval_ms` (回の間。既定 50)。止まると `keys_sent` が送った回数。操作と操作の間合いは保証しないので、詰めて送るならこれか `type` の文字列で
-- 窓のタイトルバーの `drag` は窓がカーソルの後から動くので、1 歩を掴んだ点から進む向きの窓の端までの距離の半分以下にする (`steps` を増やし、`duration_ms` は 1 歩 50 ms ほど)。各点の下が許可された窓かを見るため
 - 引いている途中の Esc を試すなら `drag` に `keys_before_release: "esc"`。離す直前に前面の窓へ送る。断られるとボタンは終点で離れる (ドロップになりうる)
 - マウスの点がモニターの間の隙間なら 7 の `off_monitor`、別のアプリが絞ったカーソルの動く範囲 (ClipCursor) の外なら 7 の `cursor_clipped` で、送らずに断る (`error.detail.clip` が範囲。範囲の中の点を選び直す)。送った後に範囲へ寄せられて止まったときは 6 の `cursor_clipped` で、人の操作ではない
 - 1 回の操作列は短く保つ (数個から十数個)。長い手順は区切りごとに撮って確かめる

@@ -355,7 +355,7 @@
   - 未知の操作名、解析できないキーや領域は、設定エラーとして終了する
 - 根拠: 実際の誤爆は「どのアプリに」「どこを」「どのキーで」で起きる。リストだけの書式なら、TUI で一様に編集できる。条件式は人間が読み違えやすく、検証も難しい
 - 覆る条件: 利用者が、ウィンドウタイトルでの絞り込みを必要としたとき (deny 側にだけ足す)
-- 状態: 採用 (一部追記 (修飾キーつきの click / double_click は前面も見る。操作の種類 key にも通し、allow.keys が空でない層があれば断る。組み込みの拒否の Ctrl+Alt はクリックの ctrl+alt にも効く。D-137)。drag の離す直前のキーは D-239)
+- 状態: 採用 (一部追記 (修飾キーつきの click / double_click は前面も見る。操作の種類 key にも通し、allow.keys が空でない層があれば断る。組み込みの拒否の Ctrl+Alt はクリックの ctrl+alt にも効く。D-137)。drag の離す直前のキーは D-239)。D-260 で、画面領域の規則を `background_click` の点にも掛けた
 - 追記 (2026-11-03、D-101): プロセスは実行ファイル名 (basename) で比べ、パスや署名は見ない。python.exe、java.exe、Electron 系のような汎用の宿主を allow に書くと、その名前のどの窓も対象になる (classes で絞る)。同名の別の実行ファイルとも見分けない。パスや署名での固定は、汎用の宿主で困った事例か要望が出たら検討する
 - 追記 (2026-11-15): 組み込みの拒否に PrintScreen を含む組み合わせを足した (D-141)
 
@@ -2048,7 +2048,7 @@
 - 変わる表面: 終了コードは、クラスで断られる窓、起動した側の窓、TUI の端末を名指しすると 4 / 7 だったのが 12 (focus は 11 の `not_found`、TUI からの撮影は今まで撮れていたのが 12)。`wait_for` (`absent` が false) では同じ窓が待たずの 4 / 7 から時間切れの 15 に変わる。`find` / `tree` / `text` / 単独の `shot --window` で許可の外のプロセスを名指しすると、窓が無くても 4 (今までは窓が無ければ 12)。12 / 11 / 15 の message の末尾 (hint は変えない)
 - 限界: `wait_for` は許可の外と起動した側の窓を「無い」と数えるので、`absent: true` は最初の確認で満たされうる。`absent: false` は時間切れまで待って 15 になる (許可の外の窓の有無を答えると、それ自体が漏れになる)。述語は窓の判定 (設定のプロセスとクラス、起動した側) だけで、撮影の許可 (`capture_enabled`) は見ない。だから撮影を切って入力だけを許した設定では、`windows` は一覧を出さない (4) のに、`focus` と `close` は許可された窓を名前で見つけ、結果 (`focused`、`closed`) にその題名を返す (D-139 より前からの形。題名を返すのは部分一致の取り違えに気づくため。D-050)。入力の結果の題名に撮影の許可を求めるかは別に決める
 - 目標外: 名前だけの判定の 4 を 12 に寄せない。`windows` 自身の出力、撮影の機密の窓の判定 (D-077)、撮影の隠れの 7 (D-135)、入力のガードの 7 (座標の下の窓) は変えない
-- 状態: 採用 (D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。限界の撮影の許可の軸は D-152 で閉じた: 撮影の許可が無ければ focus / close / resize の題名を伏せ、title の名指しを 4 で断る。名指しの述語は D-180 で named_target_admitted (named_window_admitted に hwnd の一致を足したもの) にした。windows の述語は変えない。D-252 の `end_session` は、`hwnd` で隠れた窓 (`hidden_windows` に出る窓) も名指せる。述語は同じ named_target_admitted で、違うのは候補の集め方と、見つからないときの文の結びだけ)
+- 状態: 採用 (D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。限界の撮影の許可の軸は D-152 で閉じた: 撮影の許可が無ければ focus / close / resize の題名を伏せ、title の名指しを 4 で断る。名指しの述語は D-180 で named_target_admitted (named_window_admitted に hwnd の一致を足したもの) にした。windows の述語は変えない。D-252 の `end_session` は、`hwnd` で隠れた窓 (`hidden_windows` に出る窓) も名指せる。述語は同じ named_target_admitted で、違うのは候補の集め方と、見つからないときの文の結びだけ)。D-260 の `background_click` も、同じ named_target_admitted で名指す (`hwnd` が必須で、`windows` に出る窓だけ)
 
 ### D-140 `mcp --log` を `.log` のファイルに絞って各行をエスケープし、設定の TOML の誤りの文から元の行を外す
 - 日付: 2026-11-15
@@ -2349,7 +2349,7 @@
 - 覆る条件: 同じプロセスの複数の窓を題名で選び分けたい入力だけの使い方が出たとき。入力だけの設定で窓を閉じたい用途が出たとき。呼び出し側が `null` の title を扱えない報告。撮影の許可の軸が他に増えたとき
 - 限界: process だけの名指しの成否で「その実行ファイルの許可された窓があるか」は分かる (入力の許可の範囲で、題名ではない)
 - 目標外: 撮影の許可があるときの挙動、`windows`・`find`・`text`・`tree`・撮影 (既に撮影の許可が要る)、`wait_for` (総スイッチは見るが、actions の軸は `wait_for` の名。細部のとおり先送り)、入力のガードの 7 の文
-- 状態: 採用 (D-139 の限界の「入力の結果の題名に撮影の許可を求めるかは別に決める」をこれで決めた)。細部で先送りした `wait_for` は D-153 で決めた (`wait_stable` / `wait_change` とともに撮影の許可も求める)。hwnd の名指しは撮影の許可なしで使える (題名に依らない。D-180)。`end_session` (D-252) も撮影の許可を求めるので、題名を見ずに閉じる手は増えない
+- 状態: 採用 (D-139 の限界の「入力の結果の題名に撮影の許可を求めるかは別に決める」をこれで決めた)。細部で先送りした `wait_for` は D-153 で決めた (`wait_stable` / `wait_change` とともに撮影の許可も求める)。hwnd の名指しは撮影の許可なしで使える (題名に依らない。D-180)。`end_session` (D-252) も撮影の許可を求めるので、題名を見ずに閉じる手は増えない。D-260 の `background_click` も、撮影の許可が無ければ結果の `title` を null にし、message から題名を外す
 
 ### D-153 画面を読む待ち (`wait_for`、`wait_stable`、`wait_change`) に、自分の名前の許可に加えて撮影 (`screenshot`) の許可も求める
 - 日付: 2026-11-17
@@ -2804,7 +2804,7 @@
   - 束ごとの読みが遅さや失敗の元になる報告
   - 別の呼び出しの直後に close したい要望 (実行をまたいで時刻を持ち越す)
   - 呼び出し側が判定の中身 (免除したか) を知りたい報告
-- 状態: 採用 (D-062 の実装レビューの追記の「判定は緩めず」を、close と resize について置き換える。D-062・D-150・D-157 の状態に追記した。D-174 で、同じ実行の自分の入力の後の close は送り終えてから 200 ms 空けて WM_CLOSE を置くので、場面の「打った直後 (数十 ms 以内) に閉じる」間は作れなくなった (その間の close は配られていない入力を追い越しており、元から「打った字が保存されるか」を確かめられていなかった)。実機テストの doc もそれに合わせて直す。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すようにした (覆る条件「別の呼び出しの直後に close したい要望」に当たった)。D-252 で、同じ免除を `end_session` にも掛けた。前面かどうかは、窓ではなくプロセスで見る)
+- 状態: 採用 (D-062 の実装レビューの追記の「判定は緩めず」を、close と resize について置き換える。D-062・D-150・D-157 の状態に追記した。D-174 で、同じ実行の自分の入力の後の close は送り終えてから 200 ms 空けて WM_CLOSE を置くので、場面の「打った直後 (数十 ms 以内) に閉じる」間は作れなくなった (その間の close は配られていない入力を追い越しており、元から「打った字が保存されるか」を確かめられていなかった)。実機テストの doc もそれに合わせて直す。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すようにした (覆る条件「別の呼び出しの直後に close したい要望」に当たった)。D-252 で、同じ免除を `end_session` にも掛けた。前面かどうかは、窓ではなくプロセスで見る)。D-260 で、同じ免除を `background_click` にも掛けた
 
 ### D-173 wait_change の実機テストは、隠すまでの待ちを撮影の所要から決める
 - 日付: 2026-12-06
@@ -2863,7 +2863,7 @@
   - 呼び出し側が待ったかを知りたい報告。手引きの `close` の段落を読んで取り違えた報告。説明を読んでも取り違えた報告
   - 実機テストの対照で落ちない、または直した後でも落ちるとき (眠りの長さを見直す)
   - D-062 が覆るとき (B を考え直す)
-- 状態: 採用 (D-062 と D-172 の状態に追記した。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すので、取り込んだときは別の呼び出しの後の close も送り終えてから 200 ms 空けて置く。D-252 で、同じ 200 ms の間を `end_session` にも掛けた (close と同じ関数))
+- 状態: 採用 (D-062 と D-172 の状態に追記した。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すので、取り込んだときは別の呼び出しの後の close も送り終えてから 200 ms 空けて置く。D-252 で、同じ 200 ms の間を `end_session` にも掛けた (close と同じ関数))。D-260 で、同じ 200 ms の間を `background_click` にも掛けた (close と同じ関数)
 - 追記 (実機の確かめ、2026-12-06): 実装は d6cb9c1 (待ち)、3667411 (フィクスチャのキーを押したときの眠りと実機テスト)、4216d19 (説明文)。実機テストの見積もり (待ち 0 なら c が消える) を対照で確かめた: 待ちを一時的に 0 にすると `FIXTURE close_after_own_type_keys exit=0 downs=2 ups=1 chars=ab sleeps=2` で落ち (exit 101)、200 ms に戻すと `downs=3 ups=3 chars=abc sleeps=3` で通った (via: `cargo test --test fixture_real fixture_real_close_after_own_type_delivers_all_keys -- --ignored --nocapture --test-threads=1 --exact`。戻した後 `git diff` は空)。重い検査 (`python scripts/verify.py --ignored`) は HEAD 4216d19 で全手順 ok (実機 78 passed)。win32-reviewer のレビューは must-fix なし (should-fix の「眠りが効いたかを数える」と nit 2 つを 3667411 に反映)
 
 ### D-175 操作列の focus の直後のマウスの束は、点の下に前の前面の窓が残る間 500 ms まで解き直す
@@ -3093,7 +3093,7 @@
   - 表面 (引数、結果の形、`error.detail`、終了コード) は変えない。`status` の `user_active` と `retry_after_ms` も自分の入力を数えたまま。MCP の hint (close、resize、minimize、restore の 10) の文は、前の呼び出しの自分の入力を数えない形に直す。CLI の文は変えない
 - 根拠: 要望の場面 (操作の後に窓を閉じる) は MCP の常駐で起きていて、常駐のプロセスは前の呼び出しの送り終えた時刻を知っている。D-172 の式は「送り終えた後に入力が無いか」だけを見るので、同じ実行かどうかに依らずに成り立つ。B は 3 秒待つ手を残し、呼び出し側の回り道 (待ち) は減らない
 - 覆る条件: 前の呼び出しの後の人の入力を見落として人の窓を閉じた・大きさを変えた報告 (持ち越しを外す)。CLI の連続呼び出しでも困る報告 (持ち越しをファイルに残す案)。持ち越しで minimize・restore に困る報告。呼び出し側が判定の中身 (免除したか) を知りたい報告。前の呼び出しが人の入力を見た後の close が配られていない打鍵を追い越す報告 (取り込まない場合も D-174 の間を空ける)
-- 状態: 採用 (D-172 の「覚えるのは同じ実行の中だけ」と、D-174 の「別の呼び出しの後の close は待たない」を MCP について置き換える。D-172 と D-174 の状態に追記した。D-230 で、持ち越しに自分の `minimize` で前面が移った記録を足した。こちらは人の入力を見た実行の後でも取り込み、入力を送らない実行でも書き戻す。D-252 の `end_session` も、持ち越した時刻を無操作の判定と送る前の間に使う)
+- 状態: 採用 (D-172 の「覚えるのは同じ実行の中だけ」と、D-174 の「別の呼び出しの後の close は待たない」を MCP について置き換える。D-172 と D-174 の状態に追記した。D-230 で、持ち越しに自分の `minimize` で前面が移った記録を足した。こちらは人の入力を見た実行の後でも取り込み、入力を送らない実行でも書き戻す。D-252 の `end_session` も、持ち越した時刻を無操作の判定と送る前の間に使う)。D-260 の `background_click` も、持ち越した時刻を無操作の判定と置く前の間に使う
 
 ### D-187 `windows` の最上位の `foreground` に `class` を足し (`{process, class, allowed}`)、操作で OS が開いた許可の外の窓の確かめ方を guide の全文と MCP の `windows` の説明に書く
 - 日付: 2026-12-13
@@ -4552,7 +4552,7 @@
   - 節の名前は CLI と MCP の表面になるので、後から変えると呼び手が壊れる
 - テスト: `guide_sections_match_headings`、`guide_sections_cover_the_whole_guide`、`guide_split_ignores_headings_in_code_fence`、`guide_section_*`、`guide_cross_references_name_existing_sections`、`guide_steps_section_mentions_typed_into`、`guide_sections_stay_within_size_budget`、`guide_summary_keeps_flagged_sections_only_and_stays_within_size_budget` (src/guide.rs)、`guide_without_setup_is_the_ai_guide` (src/cli.rs)、`validate_child_guide_is_markdown_for_ai_and_errors_carry_hints` (tests/cli_child.rs)、`tools_guide_schema_has_section_enum`、`mcp_guide_and_config_are_results_without_devices`、`mcp_guide_section_works_with_broken_config`、`pointers_to_guide_name_existing_sections` (src/mcp.rs)
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-097、D-190、D-195、D-227、D-246 に追記した)
+- 状態: 採用 (D-097、D-190、D-195、D-227、D-246 に追記した)。D-260 では、上限ちょうどになった操作列の節を分けず、項を 1 つ節 `steps` へ移して空きを作った
 
 ### D-248 前面の待ちを、CLI の `wait-for --retry-for-ms` で 10 分より長く ai-cu の中で待つ
 - 日付: 2026-12-27
@@ -4907,7 +4907,7 @@
 - 手引きの大きさ: 要点版は 20992 バイトから 20999 バイト (via: `cargo run --quiet -- guide > target/verify/guide-summary.md` の後に `wc -c target/verify/guide-summary.md`)、全文は 52472 バイトから 53536 バイト (via: `wc -c src/guide.md`)。「操作列 JSON」の節は 6906 バイトから 7963 バイト (上限 8000。節を `###` の前で切って数えた)。どの上限も変えていない。操作列の節の余白は 37 バイトなので、次にこの節へ書き足すときは、節を分ける
 - 文書: 使い方と結果の読み方と限界は docs/reference/actions.md の「サインアウトの知らせ」、許可は config.md、守りは safety.md、断りは exit-codes.md に書いた。隠れた窓は操作できない、名指しは `windows` に出る窓だけ、と言っていた文は、`end_session` だけが例外だと書き足した。手動確認は docs/manual-check/CHECKLIST.md の手順 50
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-032、D-062、D-099、D-139、D-152、D-172、D-174、D-186、D-227、D-249 の「状態」に追記した)。操作列に `find` を足したときは、手引きの操作列の節を分けず、使い方を節 `find` に書いた (D-254)
+- 状態: 採用 (D-032、D-062、D-099、D-139、D-152、D-172、D-174、D-186、D-227、D-249 の「状態」に追記した)。操作列に `find` を足したときは、手引きの操作列の節を分けず、使い方を節 `find` に書いた (D-254)。`background_click` を足したときも、操作列の節を分けず、使い方を節 `steps` に書いた (D-260)
 
 ### D-253 フォーカスの場所が読めないとき、アプリが出していない場合があると `note` で伝える (`find` の `focused` の空と、窓そのものだった `typed_into`)
 - 日付: 2026-12-30
@@ -5151,3 +5151,57 @@
 - 手動確認: docs/manual-check/CHECKLIST.md の手順 15 の、終了コード 11 の期待値に 2 つの欄を足した
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (D-156、D-159、D-199 に追記した)
+
+### D-260 前面にしないまま、名指しの窓の中の点へ左の押下を 1 回送る操作 `background_click` を足す (窓へメッセージを置く)
+- 日付: 2026-12-31
+- 場面: `click` は本物のマウスを動かすので、押した窓が前面に来る。裏で起きて 1 度も前面になっていない窓を、前面にしないまま押したいとき、今は ai-cu の外の手で代えるしかなく、許可、停止、記録が効かない
+- 本人 (利用者) が決めたこと (2026-12-31):
+  - 方式: 窓へメッセージを置く (`WM_LBUTTONDOWN` と `WM_LBUTTONUP` を 1 組。`close` と同じ送り方)。本物の入力ではないので効かないアプリがあり、効いたかは結果から分からない (この点を示したうえでの選択)
+  - 許可: `background_click` と `click` の両方が `allow.actions` / `deny.actions` で通るときだけ。設定の書式は変えない。`allow.actions` が空の設定では、更新しただけで使えるようになる (この点を示したうえでの選択)
+  - 使える場所: 操作列だけ (CLI の `run` と MCP の `run`)。サブコマンドも専用の MCP の道具も足さない
+- 選択肢: A 窓へメッセージを置く / B 前面にして本物の入力で押してから、前面を元に戻す / C UI Automation の Invoke で押す
+- 判断: A (○)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - 名前は `background_click`、結果は最上位の `background_clicked[]`。`click` と別の種類なので、設定で別に断れる (別の名を望まれたとき)
+  - 欄は `process`、`hwnd`、`x`、`y` で、どれも必須。左ボタンの 1 回だけ。修飾キーは、アプリが `GetKeyState` で読むのでメッセージでは作れない (右や 2 度押しが要る場面が出たとき)
+  - `x`、`y` は `click` と同じ画面の物理ピクセルで、`find` の `center` をそのまま渡せる。画面の外は 3、`allow.regions` / `deny.regions` は 4 で断り、領域の規則の抜け道にしない (画面からはみ出した窓の中を押したい場面が出たとき)
+  - 窓が他の窓に覆われていても断らず、結果にも書かない。覆っている窓には何も届かない (覆る条件なし)
+  - 窓の許可は `close`、`minimize` と同じ判定 (`named_target_admitted` と `check_window`) を使う (覆る条件なし)
+  - 断る順: 見つからない 12 → 許可の外 7 → 自分の入力の後の間 → 消えた 12 → 最小化 7 `minimized` → 応答しない 7 `not_responding` → 無効 7 `target_disabled` → 対象が前面で人が操作中 10 → 点が中身の外 7 `outside_client` → 受け手が別プロセス 7 `other_process_child` → 倍率が違う 7 `dpi_scaled`。どれも何も置いていない (覆る条件なし)
+  - 受け手は、点の下の最も深い子の窓。Win32 のボタンは子の窓で、親に置いても押されない。無効の子と見えない子は飛ばす (覆る条件なし)
+  - 子は段ごとに `RealChildWindowFromPoint` で選び、返りの子が見えないか無効のときだけ `ChildWindowFromPointEx` (見えない・無効・透過を飛ばす) で選び直す。前者は枠のコントロール (グループボックス) の後ろのボタンを返し、後者は見えない子と無効の子を飛ばす旗を持つ (実機テストで違う子が選ばれたとき)
+  - 受け手のプロセスが名指しの窓と違えば送らない。許可は名指しの窓のプロセスで判定していて、埋め込まれた別プロセスの窓は許可を見ていない (別プロセスの子を持つアプリで要る場面が出たら、子のプロセスにも許可を掛けて通す案を考える)
+  - 受け手の `GetDpiForWindow` と、窓が載る画面の有効 DPI (`WindowGeometry::dpi`) が違うか、どちらかが読めなければ送らない。受け手の座標の読みは受け手の DPI の文脈で決まり、置いたメッセージの座標を OS が直すかを文書で確かめられていない。違う所を押すより断る (実機で座標のずれ方を測って、直し方が決まったとき)
+  - 押下の前に `WM_MOUSEMOVE` を置かず、離しは続けてすぐ置く (動きが無いと効かないアプリの要望が出たとき)
+  - 離しだけ置けなかったら 8 (`os_error`) で `partial: true`。押下は届いたので「何もしていない」とは言えない (覆る条件なし)
+  - 結果は「置いた」だけを言い、最初の項目に `note` を付ける (覆る条件なし)
+  - `is_input` は偽。画面の縁の枠、入力の錠、`general.input_enabled`、開発シェルの拒否、フィクスチャの絞りは `close` と同じ。操作列の `target` は掛けず、入力デスクトップの判定も通さない。`key_down` で押したままの間は書けない (3) (覆る条件なし)
+  - 置く直前に受け手の持ち主の pid を見直し、読んだときと違えば置かない。座標が lParam の符号つき 16 ビットに収まらなければ、切り詰めると別の点になるので置かない (覆る条件なし)
+- 根拠: A は `close` (`WM_CLOSE`) と同じ道で、前面もカーソルも動かさず、待たずに戻る。B は前面を 1 度取るので目的に合わず、前面ロックで断られうる (D-020)。前面を元に戻せる保証も無い。C は、Invoke のパターンを持つ要素にしか効かず、自前で描くアプリの要素の多くに届かない (推定)。Win32 の API の振る舞いは Microsoft Learn の RealChildWindowFromPoint、ChildWindowFromPointEx、MapWindowPoints、GetDpiForWindow、WM_LBUTTONDOWN を読んだ
+- 限界:
+  - カーソルの位置を自分で読むアプリ、生の入力を読むアプリ、ゲームには効かないことがある
+  - タイトルバー、枠、スクロールバーなど、中身の外は押せない
+  - 文字だけの部品 (Win32 の static) の上の点は、その部品が受け手になり、後ろの親には届かない (`RealChildWindowFromPoint` は static を返す)
+  - 選び直しではグループボックスが受け手になることがあり、何も押されない
+  - 応答が遅い窓では、結果が返った後に押下が処理される。押した先のアプリが自分で前面に出ることもある
+  - 持ち主の見直しと置くことの間に窓が替わる競合は残る (`close` と同じ)
+- 追記 (2027-01-01、実装のステップ 1): Win32 の境界 (`src/win32/window.rs` の `click_receiver` と `post_click`) と、trait `Desktop` の同じ名前の 2 つの口を入れた。操作列からはまだ使えない。降りる深さの上限は 64。テストは src/win32/window.rs の `click_lparam_packs_signed_words`、`next_child_reselects_only_when_child_is_hidden_or_disabled`、`lparam_to_post_refuses_changed_owner` と、src/backend.rs の `forbid_real_input_background_click_refused_in_dev_shell_and_limited_to_fixture`。対照 (1 か所ずつ壊して `cargo test --lib -- click_lparam next_child lparam_to_post background_click` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): `click_lparam` の x を 16 ビットに切り詰めない → 1 つ目。`next_child` で親か null のときも選び直す、使えない子へそのまま降りる → どちらも 2 つ目。`lparam_to_post` の pid の比べを外す → 3 つ目。`background_click_allowed` の別の窓の腕を `Ok` にする → 4 つ目
+- 追記 (2027-01-01、実装のステップ 2): 操作列の書式、検証、許可の重ね、実行器、結果の `background_clicked[]`、次の手、確認の画面、`ai-cu schema` と MCP の `run` の説明を入れた。断りの順は、許可、見つからない、押してよい相手か、自分の入力の後の間、最小化、応答しない、無効、人が操作中、点の下の受け手 (中身の外、別プロセスの子、倍率) で、ここまでは何も置かない。`title` は撮影の許可が無ければ `null`、`note` は実行の最初の項目だけに付ける。テスト:
+  - 書式と許可: src/script.rs の `background_click_parses_and_requires_hwnd_and_point`、src/plan.rs の `plan_background_click_is_single_step_and_counts_budget`、src/policy.rs の `background_click_needs_click_permission`、src/validate.rs の `background_click_checks_permissions_process_and_point`
+  - 実行器 (src/run.rs): `background_click_refuses_without_permission_at_entry`、`background_click_posts_once_and_reports_receiver`、`background_click_note_is_on_first_item_only`、`background_click_hides_title_without_capture_permission`、`background_click_not_found_is_12`、`background_click_target_gone_before_press_is_12`、`background_click_refusal_order_is_fixed`、`background_click_refusals_post_nothing`、`background_click_refuses_child_of_other_process`、`background_click_ignores_covering_window`、`background_click_user_active_only_when_target_in_front`、`background_click_waits_after_own_input`、`background_click_down_only_is_8_and_partial`、`background_click_post_failure_is_12_and_not_partial`、`background_click_takes_lock_and_shows_frame`、`preflight_background_click_only_runs_unmonitored_while_locked`
+  - 説明と画面: src/hint.rs の `background_click_hints_say_not_pressed_and_next_steps`、src/tui.rs の `tui_confirm_and_result_describe_background_click`、src/cli.rs の `background_click_dry_run_posts_nothing`、src/cli.rs と src/mcp.rs の `schema_background_click_explains_limits_and_permissions`
+  - 対照 (1 か所ずつ壊して `cargo test --lib -- background_click` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): `click` の許可の重ねを外す → `background_click_needs_click_permission`。pid の比べを外す → `background_click_refuses_child_of_other_process`。倍率の比べを外す → `background_click_refusals_post_nothing`。点を `validate` の並びから外す → `background_click_checks_permissions_process_and_point`。`wait_after_own_input` を外す → `background_click_waits_after_own_input`。押下だけ置けたときの `partial` を外す → `background_click_down_only_is_8_and_partial`。時間の予算を 0 にする → `plan_background_click_is_single_step_and_counts_budget`。別プロセスの子の判定を中身の判定より先にする、受け手と中身の判定を無効と操作中の判定より先にする、無効と操作中の判定を応答しない判定より先にする → どれも `background_click_refusal_order_is_fixed`。実行器の入口の `check_action_kind` を外す、`check_point` を外す → どちらも `background_click_refuses_without_permission_at_entry`。`changes_screen` から外す → `background_click_takes_lock_and_shows_frame`
+- 追記 (2027-01-01、実装のステップ 4): 手引きと文書を書いた。
+  - 手引き: 使い方、例、2 つの許可、本物の入力でないことは節 `steps` (一手ずつ操作する) に書き、節 `script` (操作列 JSON) には種類の並びの名前と欄だけを足した。節 `script` は上限ちょうどの 8000 バイトだったので、タイトルバーの `drag` の項を文を変えずに `steps` へ移して空きを作り、7763 バイトになった。`steps` は 5455 から 6647 バイト、全文は 56945 から 57900 バイト (上限は 8000 と 60000 のまま。via: `git show HEAD:src/guide.md` と今の src/guide.md を見出しで切って UTF-8 のバイト数を数えた使い捨てのスクリプト。全文は `wc -c src/guide.md` と同じ)
+  - 節を分けない理由: 新しい節を立てると要点版の「要点版に無い節」の並びが伸び、要点版の上限 21000 バイトを越える。要点版への書き足しは利用者に聞く約束なので (D-227)、要点版に入る節は変えていない (操作列の節にまた書き足すときは、節を分け、要点版の扱いを聞く)
+  - 文書: README.md、docs/reference の actions・cli・config・development・exit-codes・mcp・safety、docs/design-notes.md (子の窓を選ぶ 2 つの API の違いと、DPI の文脈)、docs/manual-check/CHECKLIST.md の手順 54
+  - テスト: src/guide.rs の `guide_mentions_background_click_in_steps_section`。対照 (src/guide.md を 1 か所ずつ壊して `cargo test --lib -- guide_mentions_background_click` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 節 `steps` の項を消す、節 `script` の種類の並びから消す → どちらもこのテスト
+- 追記 (2027-01-01、win32-reviewer のレビュー): must-fix 0 件、should-fix 1 件、nit 5 件。
+  - 直した: `window::post_click` は、名指しの窓も受け取り、置く直前に受け手がその窓自身か子孫かも、親 (`GetAncestor` の `GA_PARENT`。所有者は含まない) を上がって見直す。初めは `IsChild` を使ったが、`WS_CHILD` を付けないまま `SetParent` で埋め込まれた子を子でないと言いうる (推定) と、2 回目のレビュー (must-fix 0 件、should-fix 1 件、nit 3 件) で分かり、替えた。それまでの見直しは pid だけで、読んだ後に子が同じプロセスの別の窓へ移るか、ハンドルが使い回されると、許可を見ていない窓に置きえた。点が受け手の中身の外 (`in_client` が偽) のときも、最下層で置かない。子を 64 段たどっても終わらなければ、途中の窓を受け手にせず 8 (`os_error`) にする
+  - 書き残した: 右から左のレイアウトの窓で、点が横に 1 px ずれうること (推定) を docs/design-notes.md に足した
+  - 見送った: `PostMessageW` の失敗の理由 (`GetLastError`) を結果に出すこと。押下を置けなければ 12 で、成功とは言わない。`post_close` も同じ形 (失敗の理由が読めずに困った事例が出たとき)
+  - テスト: src/win32/window.rs の `lparam_to_post_refuses_receiver_outside_named_or_point_outside_client`。対照 (1 か所ずつ壊して `cargo test --lib -- lparam_to_post` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 名指しの窓の中かを見ない、中身の中かを見ない → どちらもこのテスト。親の上がり方は `is_within_follows_parents_up_to_named` (対照: 自身だけを見る、上がる回数を 1 つ減らす → どちらもこのテスト)。`GetAncestor` の呼び出しと、降りる側の 64 段の打ち切りは、普段の検査では確かめていない。`WS_CHILD` の無い子の実機での確認もしていない
+- 追記 (2027-01-01、実機): `python scripts/verify.py --ignored` が通り、tests/fixture_real.rs の `fixture_real_background_click_` で始まる 5 件も通った。裏の窓、覆われた点、子のボタンに届き、前面とカーソルは変わらない。無効な子は飛ばし、DPI 非対応の窓は断る。子のボタンが押下でフォーカスを取って前面が変わることは無かった
+  - 対照: `read_click_receiver` を子へ降りない形に壊して `cargo test --test fixture_real -- --ignored --nocapture --test-threads=1 fixture_real_background_click_presses_child_button` → exit 101。受け手が親の窓になり、ボタンは押されない。sha256 の一致で書き戻した
+  - 手動確認の手順 54: 置くことと断ることは手順どおり。ただし Windows 11 のメモ帳のメニューは、置けたのに開かなかった。決定の時に示した「効かないアプリがある」に当たる。docs/reference/actions.md と docs/design-notes.md に書いた
+- 覆る条件: 細部のかっこの中のとおり。効いたかを結果で言えないことで困った事例が出たら、C を足すことを考える
+- 状態: 採用 (2026-12-31。D-028、D-139、D-152、D-172、D-174、D-186、D-247、D-252 の「状態」に追記した)

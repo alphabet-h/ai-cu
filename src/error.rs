@@ -190,11 +190,11 @@ pub struct DenyRule {
 pub mod reason {
     /// focus: 対象が見つからない
     pub const NOT_FOUND: &str = "not_found";
-    /// focus と resize (7、D-150): 対象が最小化されている
+    /// focus と resize (7、D-150)、background_click (7、D-260): 対象が最小化されている
     pub const MINIMIZED: &str = "minimized";
     /// resize (7): 対象が最大化されている (D-150)。ai-cu は復元しない
     pub const MAXIMIZED: &str = "maximized";
-    /// resize、minimize、restore (7): 対象が応答していない (`IsHungAppWindow`。D-150、D-182)。要求が後から効いて重なるので送らない
+    /// resize、minimize、restore、background_click (7): 対象が応答していない (`IsHungAppWindow`。D-150、D-182、D-260)。要求が後から効いて重なるので送らない
     pub const NOT_RESPONDING: &str = "not_responding";
     /// focus: 呼んだ後に対象が閉じられた (または題名が変わった)
     pub const CLOSED: &str = "closed";
@@ -206,7 +206,8 @@ pub mod reason {
     pub const REFUSED_UNKNOWN: &str = "refused_unknown";
     /// MCP: 起動した側を特定できないので実入力を断る
     pub const HOST_UNKNOWN: &str = "host_unknown";
-    /// close、resize、minimize、restore: 対象がモーダルのダイアログを開いていて無効 (D-062、D-150、D-182)
+    /// close、resize、minimize、restore、background_click: 対象がモーダルのダイアログを開いていて無効 (D-062、D-150、
+    /// D-182、D-260)
     pub const TARGET_DISABLED: &str = "target_disabled";
     /// restore (7、D-182): 前面が ai-cu を起動した側でも対象と同じプロセスでもない (前面が無いときも)。
     /// 人が別のアプリを使っている間は窓を戻さない (自分の minimize で前面が移っただけなら断らない。D-230)
@@ -240,6 +241,12 @@ pub mod reason {
     pub const NOT_MOVING: &str = "not_moving";
     /// 15: scroll の `until` で、`timeout_ms` のうちに要素が見えなかった (D-255)
     pub const TIMEOUT: &str = "timeout";
+    /// background_click (7): 点が対象の窓の中身の外 (タイトルバー、枠など)。何も置いていない (D-260)
+    pub const OUTSIDE_CLIENT: &str = "outside_client";
+    /// background_click (7): 点の下にあるのが、別のプロセスの子の窓。許可を見ていないので置かない (D-260)
+    pub const OTHER_PROCESS_CHILD: &str = "other_process_child";
+    /// background_click (7): 受け手の表示の倍率 (DPI) が画面と違うか、確かめられない。点がずれうるので置かない (D-260)
+    pub const DPI_SCALED: &str = "dpi_scaled";
 }
 
 /// JSON にした失敗の error オブジェクト (`to_json()` の `error`) が、人か停止要因に止められた実行のものか (D-093)。

@@ -29,7 +29,7 @@ pub const SCROLL_NOTCH_INTERVAL_MS: u64 = 20;
 pub const CLOSE_SETTLE_MS: u64 = 1000;
 /// 同じ実行で自分の入力を送った後の `close` が、`WM_CLOSE` を置く前に、送り終えた時刻から空ける間 (D-174)。
 /// 置いたメッセージは入力より先に取り出される (GetMessage の順) ので、配られていない打鍵を追い越さないように。
-/// 時間の予算にも数える。`end_session` も送る前に同じ間を空ける (D-252)
+/// 時間の予算にも数える。`end_session` と `background_click` も送る前に同じ間を空ける (D-252、D-260)
 pub const CLOSE_AFTER_OWN_INPUT_MS: u64 = 200;
 /// `end_session` の `timeout_ms` が過ぎた後、裏のスレッドが時間切れの答えを書き終えるのを待つ余裕 (D-252)。
 /// これを過ぎたら締めて返る。時間の予算にも数える
@@ -223,6 +223,13 @@ pub enum Step {
         hwnd: u64,
         cancel: bool,
         timeout_ms: u64,
+    },
+    /// 名指しの窓の中の点へ、左の押下と離しのメッセージを 1 組だけ置く (D-260)。入力は送らず、前面も変えない
+    BackgroundClick {
+        process: String,
+        hwnd: u64,
+        x: i32,
+        y: i32,
     },
     /// `until` つきの scroll の最初の見る (D-255)。要素がもう見えていれば、後ろの束を送らずに操作を終える。読むだけで
     /// 何も送らない。後ろに、1 ノッチの束と `ScrollLook` が上限のノッチ数だけ続く
@@ -793,6 +800,17 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             cancel: *cancel,
             timeout_ms: *timeout_ms,
         }],
+        Action::BackgroundClick {
+            process,
+            hwnd,
+            x,
+            y,
+        } => vec![Step::BackgroundClick {
+            process: process.clone(),
+            hwnd: *hwnd,
+            x: *x,
+            y: *y,
+        }],
     })
 }
 
@@ -844,7 +862,8 @@ pub fn total_sleep_ms(steps: &[Step]) -> u64 {
 /// 自分の入力の後に置く前の間 (`CLOSE_AFTER_OWN_INPUT_MS`。前に入力があるかによらず常に。D-174)、`resize` で狙いの大きさに届くのを待つ上限、
 /// `minimize` で最小化に届くのを待つ上限 (前面が移った先を読む待ちも含む。D-230) と `restore` で戻るのを待つ上限 (D-182)、`clipboard` を開き直す上限、
 /// `wait_for`、`wait_stable`、`wait_change` と screenshot の `settle` の `timeout_ms` (全額)、`end_session` の `timeout_ms` (全額) と
-/// 送る前の間と締めの余裕 (`CLOSE_AFTER_OWN_INPUT_MS` と `END_SESSION_GRACE_MS`。D-252)、`focused` でない `find` の読み直しの間
+/// 送る前の間と締めの余裕 (`CLOSE_AFTER_OWN_INPUT_MS` と `END_SESSION_GRACE_MS`。D-252)、`background_click` の
+/// 置く前の間 (`CLOSE_AFTER_OWN_INPUT_MS`。D-260)、`focused` でない `find` の読み直しの間
 /// (`elements::REREAD_PAUSE_MS`。読み直すかによらず常に。要素を読む時間は `wait_for` と同じく数えない。D-254)、
 /// `scroll` の `until` の `timeout_ms` (全額) と最初の読み直しの間 (D-255) を足したもの。
 /// 実行時の期限の検証に使う。
@@ -867,6 +886,7 @@ pub fn time_budget_ms(steps: &[Step]) -> u64 {
             Step::EndSession { timeout_ms, .. } => {
                 timeout_ms + CLOSE_AFTER_OWN_INPUT_MS + END_SESSION_GRACE_MS
             }
+            Step::BackgroundClick { .. } => CLOSE_AFTER_OWN_INPUT_MS,
             Step::Capture {
                 settle: Some(s), ..
             } => s.timeout_ms,
@@ -909,7 +929,8 @@ mod tests {
             {"type":"clipboard","text":"a"},
             {"type":"minimize","process":"a"},
             {"type":"restore","process":"a"},
-            {"type":"end_session","process":"a","hwnd":1}]}"#,
+            {"type":"end_session","process":"a","hwnd":1},
+            {"type":"background_click","process":"a","hwnd":1,"x":1,"y":2}]}"#,
         )
         .unwrap();
         for a in &s.actions {
@@ -1803,6 +1824,36 @@ mod tests {
         assert_eq!(total_sleep_ms(&steps), 0, "待ちではない");
         assert_eq!(time_budget_ms(&steps), 5000 + 400);
         assert_eq!(CLOSE_AFTER_OWN_INPUT_MS + END_SESSION_GRACE_MS, 400);
+    }
+
+    /// background_click は入力のバッチにならず、マウスの点も待ちも持たない。予算には、自分の入力の後に置く前の間を
+    /// 数える。後ろに打鍵が続いても、`click` の後の待ちは足さない (D-260)
+    #[test]
+    fn plan_background_click_is_single_step_and_counts_budget() {
+        let action = Action::BackgroundClick {
+            process: "app.exe".into(),
+            hwnd: 48,
+            x: 800,
+            y: 600,
+        };
+        let steps = plan(&action).unwrap();
+        assert_eq!(
+            steps,
+            vec![Step::BackgroundClick {
+                process: "app.exe".into(),
+                hwnd: 48,
+                x: 800,
+                y: 600,
+            }]
+        );
+        assert!(mouse_points(&steps).is_empty());
+        assert_eq!(total_sleep_ms(&steps), 0, "待ちではない");
+        assert_eq!(CLOSE_AFTER_OWN_INPUT_MS, 200);
+        assert_eq!(time_budget_ms(&steps), CLOSE_AFTER_OWN_INPUT_MS);
+        let key = Action::KeyUp {
+            keys: "enter".into(),
+        };
+        assert_eq!(settle_before_next(&action, Some(&key)), None);
     }
 
     /// clipboard の改行は CRLF にそろう (単独の LF と CR だけを変え、既にある CRLF に CR を重ねない。D-157)

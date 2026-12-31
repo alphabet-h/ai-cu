@@ -27,6 +27,9 @@
 //! `open_with_scroll_box` は `open_with_clipped` と同じ子を持ち、入れ物がホイールを受けると中のボタンが縦に動く
 //! (`until` つきの scroll の実機テスト用。D-255)。
 //!
+//! `button_clicks` は子のボタンが押された数を返し、`set_child_enabled` は子を無効にする (`background_click` の実機テスト用。
+//! D-260)。
+//!
 //! `set_region` はフィクスチャに窓のリージョン (`SetWindowRgn`) を付け外しする (撮影の覆いの判定の実機テスト用。D-112)。
 //!
 //! `open_with_caption` は窓の上端の帯 (`FIXTURE_CAPTION_HEIGHT`) を `WM_NCHITTEST` で `HTCAPTION` にして、タイトルバーの
@@ -61,27 +64,28 @@ use windows_sys::Win32::UI::Input::Ime::{
     ImmReleaseContext, ImmSetOpenStatus,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
+    EnableWindow, GetKeyState, IsWindowEnabled, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BS_PUSHBUTTON, CS_DBLCLKS, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GetClientRect,
-    GetDlgItem, GetMessageW, GetWindowRect, GetWindowThreadProcessId, HMENU, HTCAPTION, IDC_ARROW,
-    IsHungAppWindow, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SC_KEYMENU, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, ShowWindowAsync, TranslateMessage,
-    WHEEL_DELTA, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND,
-    WM_GETTEXT, WM_GETTEXTLENGTH, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETTEXT, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    BN_CLICKED, BS_PUSHBUTTON, CS_DBLCLKS, ClipCursor, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY,
+    GetClientRect, GetDlgItem, GetMessageW, GetWindowRect, GetWindowThreadProcessId, HMENU,
+    HTCAPTION, IDC_ARROW, IsHungAppWindow, IsWindowVisible, LoadCursorW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SC_KEYMENU, SMTO_ABORTIFHUNG, SW_HIDE, SW_MAXIMIZE,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
+    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TranslateMessage, WHEEL_DELTA, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 
 use crate::geometry::{Point, Rect};
 use crate::script::Button;
+use crate::win32::window::MK_LBUTTON;
 
 /// フィクスチャの塗りの色 (撮影のテストで照合する)
 pub const FIXTURE_RGB: (u8, u8, u8) = (0x22, 0x88, 0xDD);
@@ -135,7 +139,6 @@ pub const FIXTURE_CLIP_HIDDEN_TEXT: &str = "ai-cu fixture hidden";
 /// 動く (D-255)
 pub const FIXTURE_SCROLL_STEP_PX: i32 = 40;
 
-const MK_LBUTTON: usize = 0x0001;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
 /// `FixtureWindow::set_region` で付ける窓のリージョン (D-112 の実機テスト用)。`Clear` は外す、`Rect` は窓の左上
@@ -257,6 +260,39 @@ fn count_keydown_sleep(hwnd: HWND) {
     } else {
         v.push((hwnd as usize, 1));
     }
+}
+
+/// 子のボタンが押された数をフィクスチャのハンドルごとに数える (`button_clicks`。D-260)。`FixtureEvent` には入れない
+/// (子のボタンを押す既にあるテストの記録を変えない)。Drop が外す
+static BUTTON_CLICKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// `BUTTON_CLICKS` を取る。毒されていても中身を使う (`stalled` と同じ。窓の手続きの中で panic させない)
+fn button_click_counts() -> MutexGuard<'static, Vec<(usize, usize)>> {
+    BUTTON_CLICKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `WM_COMMAND` が子のボタンの押下の知らせ (`BN_CLICKED`) なら、`hwnd` の数を 1 足す (D-260)。`BN_CLICKED` は 0 で、
+/// メニューの `WM_COMMAND` も上位の語が 0 なので、`lparam` (知らせた子の窓。メニューなら 0) も見る
+fn count_button_click(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    if ((wparam >> 16) & 0xFFFF) as u32 != BN_CLICKED || lparam == 0 {
+        return;
+    }
+    let mut v = button_click_counts();
+    if let Some((_, n)) = v.iter_mut().find(|(h, _)| *h == hwnd as usize) {
+        *n += 1;
+    } else {
+        v.push((hwnd as usize, 1));
+    }
+}
+
+/// `hwnd` の子のボタンが押された数 (D-260)
+fn button_clicks_of(hwnd: usize) -> usize {
+    button_click_counts()
+        .iter()
+        .find(|(h, _)| *h == hwnd)
+        .map_or(0, |(_, n)| *n)
 }
 
 /// サインアウトの知らせへの答え方 (`FixtureWindow::set_end_session`。D-252)
@@ -563,6 +599,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 unit: (wparam & 0xFFFF) as u16,
             },
         ),
+        // 数えるだけで、下の既定の処理に進む (D-260)
+        WM_COMMAND => count_button_click(hwnd, wparam, lparam),
         // IME のメッセージは記録だけして、下の既定の処理に進む (確定の文字を WM_CHAR にするのも既定の処理)。
         // IME を外したフィクスチャには届かない (D-133)
         WM_IME_STARTCOMPOSITION => record(hwnd, FixtureEvent::ImeStart),
@@ -1308,22 +1346,10 @@ impl FixtureWindow {
         Ok(String::from_utf16_lossy(&buf[..n]))
     }
 
-    /// 子つきのフィクスチャの子 (`id` は `FIXTURE_BUTTON_ID` など) の題名を `text` に書き換える (wait_for の trace の
-    /// 実機テスト用。ボタンなら UIA の名前が変わる。D-169)。`GetDlgItem` で子を引き、`WM_SETTEXT` を送る (BUTTON と EDIT 用。0 を失敗と見る)。
-    /// 子が無い・フィクスチャが閉じ始めた・子の持ち主が自プロセスでない・書き換えが失敗した (2 秒で処理されない
-    /// ときも) なら、理由の文を `Err` で返す。入力は送らない。
-    /// 窓は別のスレッド (フィクスチャのスレッド) が持つ。`WM_SETTEXT` を `SendMessageTimeoutW` で送り (同じプロセスの
-    /// 窓では `SetWindowTextW` も `WM_SETTEXT` を送るだけ。Microsoft Learn の SetWindowTextW の Remarks「If the target
-    /// window is owned by the current process, SetWindowText causes a WM_SETTEXT message to be sent」)、別スレッドの
-    /// 窓ではそのスレッドが処理するまで待つ (SendMessage の Remarks)。`stall` で眠らせている間や窓のスレッドが
-    /// 固まっているときに無期限に待たないよう、2 秒 (`SMTO_ABORTIFHUNG`) で諦める。`&self` が保証するのは Rust の値が
-    /// 生きていることまでなので、生存の印と子の持ち主の pid を確かめてから送る (`FixtureStaller::stall` と同じ守り。
-    /// 利用者が窓を閉じて hwnd の値が他の窓に使い回されても、他人の子には送らない)。
-    pub fn set_child_text(&self, id: i32, text: &str) -> Result<(), String> {
-        // 印を確かめてから送り終えるまでロックを握る。Drop は同じロックを取って印を偽にしてから閉じるので、
-        // 閉じ始めた後には送らない (送りは最長 2 秒で戻る)
-        let alive = lock_alive(&self.alive);
-        if !*alive {
+    /// `id` の子の窓を引き、メッセージを送ってよい相手か (フィクスチャが閉じ始めておらず、子の持ち主が自プロセス) を
+    /// 確かめて返す。`alive` は生存の印で、呼ぶ側は送り終えるまでそのロックを握る
+    fn own_child(&self, alive: bool, id: i32) -> Result<HWND, String> {
+        if !alive {
             return Err("フィクスチャは閉じ始めている".into());
         }
         // SAFETY: このフィクスチャのウィンドウのハンドルと整数の ID を渡すだけ。無ければ null が返り、メモリは参照しない。
@@ -1340,11 +1366,55 @@ impl FixtureWindow {
         unsafe { GetWindowThreadProcessId(child, &mut owner) };
         // SAFETY: 引数を取らず、このプロセスの id を返すだけ。
         let me = unsafe { GetCurrentProcessId() };
-        if !may_post(*alive, owner, me) {
+        if !may_post(alive, owner, me) {
             return Err(format!(
                 "ID {id} の子の持ち主が自プロセスでない (pid {owner})"
             ));
         }
+        Ok(child)
+    }
+
+    /// 子つきのフィクスチャの子 (`id` は `FIXTURE_BUTTON_ID` など) を、`on` が偽なら無効に、真なら有効にする
+    /// (`EnableWindow`。無効な子を飛ばす `background_click` の実機テスト用。D-260)。変わったかを読み直し、変わっていなければ
+    /// 理由の文を `Err` で返す。入力は送らない。送ってよい相手かは `set_child_text` と同じく確かめる。
+    /// `EnableWindow` は子に `WM_CANCELMODE` と `WM_ENABLE` を送って待つので、窓のスレッドが `stall` で眠っている間は
+    /// 戻らない (眠らせている間に呼ばない)
+    pub fn set_child_enabled(&self, id: i32, on: bool) -> Result<(), String> {
+        // 送り終えるまでロックを握る (`set_child_text` と同じ)
+        let alive = lock_alive(&self.alive);
+        let child = self.own_child(*alive, id)?;
+        // SAFETY: 生存の印が真の間に引いた、持ち主が自プロセスと確かめた子の窓のハンドルと、BOOL の値を渡すだけ。
+        //         メモリは参照しない。返るのは前の状態で、成否ではない。
+        unsafe { EnableWindow(child, i32::from(on)) };
+        // SAFETY: 同じ子の窓のハンドルを渡すだけ。無効なハンドルなら 0 が返り、メモリは参照しない。
+        let now = unsafe { IsWindowEnabled(child) } != 0;
+        if now != on {
+            return Err(format!("ID {id} の子の有効・無効が変わらない (有効={now})"));
+        }
+        Ok(())
+    }
+
+    /// 子のボタンが押された数 (親が受けた `BN_CLICKED` の数。D-260)。開いてからの通算
+    pub fn button_clicks(&self) -> usize {
+        button_clicks_of(self.hwnd)
+    }
+
+    /// 子つきのフィクスチャの子 (`id` は `FIXTURE_BUTTON_ID` など) の題名を `text` に書き換える (wait_for の trace の
+    /// 実機テスト用。ボタンなら UIA の名前が変わる。D-169)。`GetDlgItem` で子を引き、`WM_SETTEXT` を送る (BUTTON と EDIT 用。0 を失敗と見る)。
+    /// 子が無い・フィクスチャが閉じ始めた・子の持ち主が自プロセスでない・書き換えが失敗した (2 秒で処理されない
+    /// ときも) なら、理由の文を `Err` で返す。入力は送らない。
+    /// 窓は別のスレッド (フィクスチャのスレッド) が持つ。`WM_SETTEXT` を `SendMessageTimeoutW` で送り (同じプロセスの
+    /// 窓では `SetWindowTextW` も `WM_SETTEXT` を送るだけ。Microsoft Learn の SetWindowTextW の Remarks「If the target
+    /// window is owned by the current process, SetWindowText causes a WM_SETTEXT message to be sent」)、別スレッドの
+    /// 窓ではそのスレッドが処理するまで待つ (SendMessage の Remarks)。`stall` で眠らせている間や窓のスレッドが
+    /// 固まっているときに無期限に待たないよう、2 秒 (`SMTO_ABORTIFHUNG`) で諦める。`&self` が保証するのは Rust の値が
+    /// 生きていることまでなので、生存の印と子の持ち主の pid を確かめてから送る (`FixtureStaller::stall` と同じ守り。
+    /// 利用者が窓を閉じて hwnd の値が他の窓に使い回されても、他人の子には送らない)。
+    pub fn set_child_text(&self, id: i32, text: &str) -> Result<(), String> {
+        // 印を確かめてから送り終えるまでロックを握る。Drop は同じロックを取って印を偽にしてから閉じるので、
+        // 閉じ始めた後には送らない (送りは最長 2 秒で戻る)
+        let alive = lock_alive(&self.alive);
+        let child = self.own_child(*alive, id)?;
         let text_w = super::wide(text);
         let mut result: usize = 0;
         // SendMessageTimeoutW は失敗時に SetLastError を呼ばないことがあるので、前の API の値を消しておく
@@ -1757,6 +1827,7 @@ impl Drop for FixtureWindow {
         self.set_keydown_delay(None);
         // サインアウトの計画も、閉じる前に外す (同じ理由。残すと、使い回された窓がプロセスごと終わらせうる。D-252)
         self.set_end_session(None);
+        button_click_counts().retain(|(h, _)| *h != self.hwnd);
         // SAFETY: このフィクスチャのウィンドウに WM_CLOSE を送るだけ (既に無ければ失敗するだけ)。
         unsafe { PostMessageW(self.handle(), WM_CLOSE, 0, 0) };
         if let Some(t) = self.thread.take() {
@@ -1856,6 +1927,25 @@ mod tests {
         assert_eq!(send(WM_ENDSESSION, 1), 0);
         plan_end_session(PLANNED, None);
         assert!(receive_end_session(PLANNED as HWND, WM_ENDSESSION, 1).is_none());
+    }
+
+    /// 数えるのは子のボタンの `BN_CLICKED` だけで、フィクスチャごとに分かれる。メニューの `WM_COMMAND` (lparam が 0) と、
+    /// ほかの知らせ (上位の語が 0 でない) は数えない (D-260)。窓は作らず、番号は一覧の照合にだけ使う
+    #[test]
+    fn button_clicks_count_only_bn_clicked_per_window() {
+        const PARENT: usize = 0xDEAD_0021;
+        const OTHER: usize = 0xDEAD_0022;
+        const CHILD: LPARAM = 0xDEAD_0023;
+        let id = FIXTURE_BUTTON_ID as WPARAM;
+        let count = |w, l| count_button_click(PARENT as HWND, w, l);
+        count(id, 0);
+        count((5 << 16) | id, CHILD);
+        assert_eq!(button_clicks_of(PARENT), 0);
+        count(id, CHILD);
+        count(id, CHILD);
+        assert_eq!(button_clicks_of(PARENT), 2);
+        assert_eq!(button_clicks_of(OTHER), 0);
+        button_click_counts().retain(|(h, _)| *h != PARENT);
     }
 
     /// 4 辺は右と下を含まない形 (x + w、y + h)。空の範囲と i32 に収まらない辺は掛けない (D-151)

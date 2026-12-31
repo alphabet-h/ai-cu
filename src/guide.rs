@@ -467,6 +467,44 @@ mod tests {
         assert!(summary.contains("操作は`end_session`だけ"), "{summary}");
     }
 
+    /// `background_click` (D-260) は、節 `script` では種類の並びに名前と欄だけを挙げ、使う場面、例、2 つの許可、本物の入力で
+    /// ないこと、効かないときの次の手は節 `steps` に書く。例は操作列の 1 操作として読める。要点版には入れない
+    #[test]
+    fn guide_mentions_background_click_in_steps_section() {
+        let s = guide_section("steps").unwrap();
+        let line = s
+            .lines()
+            .find(|l| l.contains("`background_click`"))
+            .expect("background_click の項がある");
+        for word in [
+            "普段は `click`",
+            "許可は `background_click` と `click` の 2 つ",
+            "本物の入力ではなく",
+            "効かないアプリがあり",
+            "効いたかは結果の `background_clicked[]` から分からない",
+            "繰り返さず、`focus` してから `click` する",
+        ] {
+            assert!(line.contains(word), "{word}: {line}");
+        }
+        let (_, rest) = line.split_once("(例 `").expect("例がある");
+        let (example, _) = rest.split_once('`').expect("例の終わりがある");
+        let script = format!(r#"{{"version": 1, "actions": [{example}]}}"#);
+        let script = crate::script::Script::from_json(&script).expect("例が操作列として読める");
+        assert_eq!(script.actions[0].type_name(), "background_click");
+        assert_eq!(crate::script::shape_issue(&script.actions[0]), None);
+
+        let script = guide_section("script").unwrap();
+        let kinds = script
+            .lines()
+            .find(|l| l.starts_with("- 種類: "))
+            .expect("種類の項がある");
+        assert!(
+            kinds.contains("`background_click` (`process`、`hwnd`、`x`、`y`)"),
+            "{kinds}"
+        );
+        assert!(!guide_summary().contains("background_click"));
+    }
+
     #[test]
     fn guide_section_unknown_is_none() {
         for name in ["tree", "", "Resize"] {

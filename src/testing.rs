@@ -8,10 +8,10 @@ use std::rc::Rc;
 
 use crate::config::EnvLookup;
 use crate::device::{
-    BackendError, ClipboardSet, Clock, CoverTraits, Desktop, ExitState, ExitWatch, FrameState,
-    HeldInputs, HelperOutcome, HiddenWindow, Image, Indicator, InputDesktop, InputEvent, InputLock,
-    InputSink, ShowCmd, StackWindow, TopWindow, WindowGeometry, WindowInfo, WindowOwner,
-    WindowPlacement, WindowPresence,
+    BackendError, ClickReceiver, ClipboardSet, Clock, CoverTraits, Desktop, ExitState, ExitWatch,
+    FrameState, HeldInputs, HelperOutcome, HiddenWindow, Image, Indicator, InputDesktop,
+    InputEvent, InputLock, InputSink, PostedClick, ShowCmd, StackWindow, TopWindow, WindowGeometry,
+    WindowInfo, WindowOwner, WindowPlacement, WindowPresence,
 };
 use crate::end_session::{Answer, EndResult, Reply, SessionEnding, SessionProgress, Told};
 use crate::geometry::{Point, Rect};
@@ -367,6 +367,17 @@ pub struct World {
     /// 最小化した top window の元の `rect` (D-182)。最小化では top window の `rect` を None にして (実機の `describe`
     /// と同じく「最小化していれば None」)、ここに覚え、`ShowNoActivate` で戻すときに戻す
     pub minimized_rects: HashMap<usize, Rect>,
+    /// Some なら `click_receiver` がこれを返す (D-260)。None なら、その窓自身を受け手にして `top` と、窓の中身の矩形
+    /// (`geometry` の `client`。無ければ `top` の `rect`) から作る。`dpi` は `geometry` の値。既定は None
+    pub click_receiver: Option<ClickReceiver>,
+    /// `click_receiver` が `Ok(None)` (窓が無い) を返す (押す前に対象が閉じられた模擬。D-260)
+    pub click_receiver_gone: bool,
+    /// `post_click` に渡された (名指しの窓, 受け手) (呼ばれた順。置けなかった呼びも積む。D-260)
+    pub posted_clicks: Vec<(usize, ClickReceiver)>,
+    /// `posted_clicks` の各呼びの、模擬の時計の時刻
+    pub post_click_at_ms: Vec<u64>,
+    /// `post_click` が返すもの (D-260)。既定は `Both`
+    pub post_click_result: PostedClick,
     /// `set_clipboard_text` で置けた文 (呼ばれた順。D-157)。`Busy` と失敗の呼びは記録しない
     pub clipboard_sets: Vec<String>,
     /// この回数だけ `set_clipboard_text` が `Busy(MOCK_CLIPBOARD_BUSY_ERROR)` を返す (他のアプリが開いている模擬。
@@ -619,6 +630,11 @@ impl World {
             foreground_err_after_minimize: None,
             was_maximized: std::collections::HashSet::new(),
             minimized_rects: HashMap::new(),
+            click_receiver: None,
+            click_receiver_gone: false,
+            posted_clicks: Vec::new(),
+            post_click_at_ms: Vec::new(),
+            post_click_result: PostedClick::Both,
             clipboard_sets: Vec::new(),
             clipboard_busy: 0,
             clipboard_fail: None,
@@ -1246,6 +1262,41 @@ impl Desktop for MockDesktop {
             w.foreground = Some(t.info.clone());
         }
         Ok(true)
+    }
+
+    fn click_receiver(&self, hwnd: usize, p: Point) -> Result<Option<ClickReceiver>, BackendError> {
+        let w = self.0.borrow();
+        if w.click_receiver_gone {
+            return Ok(None);
+        }
+        if let Some(r) = &w.click_receiver {
+            return Ok(Some(r.clone()));
+        }
+        let Some(t) = w.top.iter().find(|t| t.info.hwnd == hwnd) else {
+            return Ok(None);
+        };
+        let geometry = w.geometry.get(&hwnd);
+        let area = geometry.map(|g| g.client).or(t.rect);
+        Ok(Some(ClickReceiver {
+            hwnd,
+            class: t.info.class.clone(),
+            pid: t.info.pid,
+            client: area.map_or(p, |r| Point::new(p.x - r.x, p.y - r.y)),
+            in_client: area.is_some_and(|r| r.contains(p)),
+            dpi: geometry.and_then(|g| g.dpi),
+        }))
+    }
+
+    fn post_click(
+        &self,
+        named: usize,
+        receiver: &ClickReceiver,
+    ) -> Result<PostedClick, BackendError> {
+        let mut w = self.0.borrow_mut();
+        w.posted_clicks.push((named, receiver.clone()));
+        let now = w.now_ms;
+        w.post_click_at_ms.push(now);
+        Ok(w.post_click_result)
     }
 
     /// `clipboard_busy` が残っていれば 1 減らして `Busy`、次に `clipboard_fail` の失敗、どれでもなければ記録して `Set`
