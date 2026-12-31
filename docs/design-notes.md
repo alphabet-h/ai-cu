@@ -206,6 +206,9 @@
 - 返りを待って送るメッセージ (`SendMessageTimeoutW`) の読み方 (`end_session`、D-252)。(1) 相手が処理の中でプロセスを終わらせると、`SMTO_ERRORONEXIT` が無ければ成功、結果 0 が返り、普通に 0 を返したのと見分けられない。付けると失敗で、`GetLastError` は 1400。窓が受け取る前に壊れたときも同じ 1400 なので、「処理の途中で終わった」とは言い切れない。処理の中で窓だけを壊し、スレッドが続くときは、付けても成功が返った。Microsoft Learn は、処理の間に窓が壊れても 0 を返すと書くが、当てはまらなかった。だから、成功が返っても、窓が残っているとは限らない。(2) 時間切れ (1460) になった送りは、相手がまだ受け取っていなければ OS が取り下げ、後でメッセージを汲み始めても届かない。必ず届けたい知らせ (「終わらない」の `WM_ENDSESSION`) は、待たずに置く `SendNotifyMessageW` で送る。処理の途中の窓には、処理が終わった直後に、汲んでいない窓には、汲み始めたときに届いた。(3) プロセスの最上位の窓には、アプリが作った覚えの無い `IME` クラスなどの隠れた窓も入り、同じ知らせを受ける。測った表は D-252
   (via: 作者の手元の使い捨てのスクリプト。自前の子プロセスの隠した窓に `SendMessageTimeoutW` と `SendNotifyMessageW` で送り、返りと `GetLastError` と、窓が受けたメッセージを読んだ。入力は送っていない。Windows 11、2026-12-28)
   (via: Microsoft Learn の SendMessageTimeoutW の `SMTO_ERRORONEXIT`「The function should return 0 if the receiving window is destroyed or its owning thread dies while the message is being processed.」と、Return value「If the function fails or times out, the return value is 0.」。時間切れの取り下げは、このページには書いていない)
+- 離しを挟まずに `SendInput` で同じキーの押下を重ねると、受け手には、直前の状態のビット (`WM_KEYDOWN` の lParam の 30) が立った押下として届いた (`key_repeat`、D-256)。最初の押下には印が無く、続きの 5 つには全部あり、離しは最後に 1 つだった (1 回の計測)。受け手が遅いと、OS は押下を 1 つのメッセージにまとめて lParam の下位 16 ビットの数を増やすので、届いた件数でなく `count` の合計を見る。テストは最初の押下の後に 300 ms 空ける: 印の無い最初の押下に続きがまとめられると、印が立たないのと見分けられないため (まとめが印の無い先頭にも起きるかは確かめていない)
+  (via: 主エージェントが 5942b32 をコミットする直前の木で `cargo test --test fixture_real fixture_real_key_repeat_sets_previous_state_bit -- --ignored --nocapture --test-threads=1 --exact` を打ち、`1 passed`。`FIXTURE key_auto_repeat order=["down:26", "repeat:26x1", "down:26", "repeat:26x1", "down:26", "repeat:26x1", "down:26", "repeat:26x1", "down:26", "repeat:26x1", "down:26", "up:26"]` を読んだ。`repeat` の行は、印の立った押下の `down` の直前に出る。2026-12-31)
+  (via: まとめと数は、Microsoft Learn の Keyboard Input Overview の Repeat Count と、WM_KEYDOWN の lParam の表)
 
 ## 実装して分かったこと (2026-10-07)
 

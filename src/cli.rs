@@ -2535,7 +2535,25 @@ pub(crate) const KEY_HOLD_NOTE: &str = "修飾キーを含まない 1 キー (�
 
 /// `key_down` で押したままの間に書けない操作の列 (D-189)。正は `validate` の `check_key_holds`。
 /// `ai-cu schema` の備考と MCP の `run` の `key_down` の説明が使う (1 か所)
-pub(crate) const KEY_HOLD_BLOCKED_NOTE: &str = "同じキーの押下 (key、type の改行・タブ)、Alt を含む key、focus・close・resize・minimize・restore・end_session・click・double_click・drag";
+pub(crate) const KEY_HOLD_BLOCKED_NOTE: &str = "同じキーの押下 (key、type の改行・タブ。重ねるなら key_repeat)、Alt を含む key、focus・close・resize・minimize・restore・end_session・click・double_click・drag";
+
+/// `key_repeat` の説明 (D-256)。`ai-cu schema` の備考と MCP の `run` の操作の説明が使う (1 か所)
+pub(crate) const KEY_REPEAT_NOTE: &str = "key_down で押したままのキーの押下だけを、離さずに重ねて送る (アプリには押しっぱなしの自動の繰り返しに見える)。key_down と key_up の間にだけ書ける (押したままでないキーは断る)。待ちや find の間は繰り返しが止まる (押したままではある)。interval_ms は押下の前の待ち";
+
+/// `key_repeat` の `repeat` の説明 (D-256)。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)。
+/// 打ち直しの数え方は `key` と違い、足す `key_down` の分を引く (正は `hint::KEY_REPEAT_LEFT_NOTE`)
+pub(crate) fn key_repeat_count_note() -> String {
+    format!(
+        "送る押下の数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下)。2 以上で途中で失敗すると、結果の最上位に keys_sent (その key_repeat で送り終えた回数) が出る。打ち直すなら、足す key_down の押下も 1 回と数え、同じキーの、key_up より前にある最初の key_repeat の残りの回数を 1 減らす (1 なら省く。key_up より前に無ければ減らさない)"
+    )
+}
+
+/// `key_repeat` の `interval_ms` の説明 (D-256)。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
+pub(crate) fn key_repeat_interval_note() -> String {
+    format!(
+        "それぞれの押下の前の待ち (ミリ秒。既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら待たない。最後の押下の後は待たない)"
+    )
+}
 
 /// `click` / `double_click` の `modifiers` の但し書き (D-137)。`ai-cu schema` と MCP の `modifiers` の説明が使う (1 か所)
 pub(crate) const CLICK_MODIFIERS_NOTE: &str =
@@ -2585,6 +2603,7 @@ pub fn schema() -> Value {
             "type": { "text": format!("文字列 (改行は Enter、タブは Tab、その他は KEYEVENTF_UNICODE)。{TYPE_IME_NOTE}"), "interval_ms": "文字と文字の間の待ち (既定 20、最大 1000。1 文字ずつ送る。0 は受け手が文字を落としうる)", "備考": TYPED_INTO_NOTE },
             "key": { "keys": format!("組み合わせ。例 ctrl+s, alt+tab, f5、kanji (半角/全角) (Win+、Alt+F4、Ctrl+Alt+、Ctrl+Shift+Esc、Ctrl+Esc、PrintScreen (修飾キーにかかわらず) は組み込みで拒否)。{KEY_SYMBOL_NOTE}"), "repeat": format!("同じ組み合わせを送る回数 (既定 1、1 以上 {MAX_KEY_REPEAT} 以下。2 以上で途中で失敗すると、失敗の出力の最上位に keys_sent (その key で送り終えた回数) が出る)"), "interval_ms": format!("回と回の間の待ち (既定 {DEFAULT_KEY_INTERVAL_MS}、最大 {MAX_KEY_INTERVAL_MS}。0 なら間を空けない。最後の回の後は repeat によらず {} ミリ秒待つ)", crate::plan::KEY_SETTLE_MS), "備考": TYPED_INTO_NOTE },
             "key_down": { "keys": format!("押したままにするキー。{KEY_HOLD_NOTE}"), "備考": format!("押下 1 つを送り、後の待ちは無い。操作の種類 (許可の名前) は key で、deny.keys / allow.keys と組み込みの拒否はこのキーに掛かる。同時に {} キーまで。押したままの間は、{KEY_HOLD_BLOCKED_NOTE} を書けず、閉じ忘れ・重ねとともに検証で 3。押したままの間のキーの束は、key_down のときの前面のプロセスにだけ送る (違えば 7 target_changed)。止まったら後始末で離し、失敗の出力の最上位の released_keys に離したキーが入る (続けるなら残りの操作の先頭に key_down を足して送る)。強制終了と panic では離せない (D-189)。{TYPED_INTO_NOTE}", crate::script::MAX_HELD_KEYS), "例": { "type": "key_down", "keys": "enter" } },
+            "key_repeat": { "keys": format!("key_down で押したままのキー。{KEY_HOLD_NOTE}"), "repeat": key_repeat_count_note(), "interval_ms": key_repeat_interval_note(), "備考": format!("{KEY_REPEAT_NOTE}。操作の種類 (許可の名前) は key で、deny.keys / allow.keys と組み込みの拒否もこのキーに掛かる。押下 1 つごとに key_down と同じ守りを通す (D-256)。{TYPED_INTO_NOTE}"), "例": { "type": "key_repeat", "keys": "up", "repeat": 10, "interval_ms": 60 } },
             "key_up": { "keys": format!("離すキー。{KEY_HOLD_NOTE}"), "備考": format!("key_down で押したままのキーを離す (押したままでなければ 3)。離しは許可のキーの規則に掛けない。後に {} ミリ秒待つ (D-189)", crate::plan::KEY_SETTLE_MS) },
             "wait": { "ms": format!("待つミリ秒 (最大 600000。{wait_total})") },
             "screenshot": { "path": "保存先の png (.png に限る。PNG でない既存ファイルは上書きしない)", "region": { "x": "整数", "y": "整数", "w": "幅", "h": "高さ", "省略": "window も無ければ仮想デスクトップ全体 (既定の設定では拒否。capture.full_screen)" }, "window": { "process": "撮る対象のウィンドウの実行ファイル名 (focus と同じ探し方。region と一緒なら region はその窓の中の撮る範囲 (画面の座標)。窓に収まらなければ終了コード 12 (reason region_outside_window))", "title": "省略可。題名に含む文字列", "hwnd": HWND_NOTE, "備考": "矩形は撮る直前に解く。見つからない / 最小化 / 画面の外は終了コード 12 (何もしない)。結果の screenshots[].window に撮ったウィンドウが入る" }, "scale": format!("保存する画像の縮尺 (0 より大きく 1 以下、または 2 以上 {MAX_UPSCALE} 以下の整数。既定 1)。2 以上は最近傍の拡大 (画面の 1 点が画像の scale×scale の同じ色の塊)。画像の点 (px, py) は画面の (x + px / scale, y + py / scale)"), "max_edge": format!("長辺の上限 (1 以上、ピクセル。省略で上限なし。MCP は既定 1568)。縮尺は scale と max_edge / 長辺 の小さい方で、出力の scale に実際の値が入る。拡大 (scale が 2 以上) は、長辺が max_edge (無ければ {UPSCALE_EDGE_LIMIT}。大きい値も {UPSCALE_EDGE_LIMIT} まで) を超えない整数倍に落ちる。元の長辺が既にそれを超えるなら拡大しない"), "settle": { "stable_ms": format!("省略可。静けさが続く長さ (既定 {DEFAULT_STABLE_MS}、{MIN_STABLE_MS} 以上 {MAX_STABLE_MS} 以下)"), "threshold": "省略可。直前のフレームとの差 (変わった点の割合) の許容 (0 以上 1 未満。既定 0)", "timeout_ms": format!("省略可。待つ上限 (既定 {DEFAULT_SETTLE_TIMEOUT_MS}、stable_ms 以上 {MAX_SINGLE_WAIT_MS} 以下。{wait_total})。超えたら落ち着くのを待たずに撮る (失敗にしない)"), "備考": "省略可 ({} でも既定値で付く)。撮る前に wait_stable と同じ判定で画面が落ち着くのを待ち、最後に撮った画像を保存する (撮り直さない)。結果の screenshots[] に settled (落ち着いたか) と settle_ms (待った時間) が入る。一手ずつの --settle-ms auto はこれを既定値で付ける" } },
@@ -6029,6 +6048,44 @@ mod tests {
         );
     }
 
+    /// key_repeat (D-256) の欄と例。例は key_down と key_up の間に置くと操作列として読める。回数と間隔の説明は key の文を
+    /// 流用しない (待ちの位置と、打ち直すときの数え方が違う)
+    #[test]
+    fn schema_lists_key_repeat() {
+        let s = schema();
+        let a = &s["actions"]["key_repeat"];
+        let text = |k: &str| a[k].as_str().unwrap_or_else(|| panic!("{k} が無い: {a}"));
+        assert!(text("keys").contains("run の中だけ"), "{a}");
+        let repeat = text("repeat");
+        assert!(
+            repeat.contains(&format!("{MAX_KEY_REPEAT} 以下")),
+            "{repeat}"
+        );
+        // 打ち直しの数え方は、失敗の hint の一文 (正) と同じ文
+        let rule = crate::hint::KEY_REPEAT_LEFT_NOTE
+            .strip_prefix("残りに key_repeat があるので、")
+            .and_then(|s| s.strip_suffix('。'))
+            .expect("数え方の一文の形");
+        assert!(repeat.contains(rule), "{rule}: {repeat}");
+        let interval = text("interval_ms");
+        assert!(interval.contains("それぞれの押下の前の待ち"), "{interval}");
+        assert!(
+            interval.contains(&format!("最大 {MAX_KEY_INTERVAL_MS}")),
+            "{interval}"
+        );
+        assert!(text("備考").contains(KEY_REPEAT_NOTE), "{a}");
+        for word in ["残りの回数だけ", "回と回の間"] {
+            assert!(!a.to_string().contains(word), "{word}: {a}");
+        }
+        let actions = json!([
+            { "type": "key_down", "keys": "up" }, a["例"], { "type": "key_up", "keys": "up" }
+        ]);
+        let script =
+            Script::from_json(&json!({ "version": 1, "actions": actions }).to_string()).unwrap();
+        assert_eq!(script.actions[1].type_name(), "key_repeat");
+        assert_eq!(crate::script::shape_issue(&script.actions[1]), None);
+    }
+
     /// 一手ずつの操作 (D-052): 操作ごとのサブコマンドは、1 操作の操作列に組み立てられる (JSON の書式と同じ意味)
     #[test]
     fn step_subcommands_build_single_action_scripts() {
@@ -8794,7 +8851,7 @@ mod tests {
         }
     }
 
-    /// `schema` の type、key、key_down の備考に書いた `typed_into` の形は、実際の結果のキーを落とさない (D-246)。
+    /// `schema` の type、key、key_down、key_repeat の備考に書いた `typed_into` の形は、実際の結果のキーを落とさない (D-246)。
     /// 後ろの文にも同じ語が出るので、波かっこの中だけを切り出して語の単位で比べる
     #[test]
     fn schema_typed_into_shape_matches_result_keys() {
@@ -8806,7 +8863,7 @@ mod tests {
         .unwrap();
         let element = typed["element"].as_object().unwrap();
         let s = schema();
-        for action in ["type", "key", "key_down"] {
+        for action in ["type", "key", "key_down", "key_repeat"] {
             let note = s["actions"][action]["備考"].as_str().unwrap();
             assert!(note.contains("typed_into[]"), "{action}: {note}");
             let shape = &note[note.find('{').unwrap()..=note.rfind('}').unwrap()];

@@ -452,6 +452,19 @@ pub fn text_events(text: &str) -> Vec<Vec<InputEvent>> {
     chunks
 }
 
+/// 1 キーの押下か離しだけの束 (`key_down`、`key_repeat`、`key_up`。D-189、D-256)
+fn single_key_batch(keys: &str, down: bool) -> Result<Step, String> {
+    let key = keys.parse::<KeyCombo>()?.key;
+    Ok(Step::Batch {
+        target: Target::Keyboard,
+        events: vec![InputEvent::Key {
+            vk: key.vk,
+            down,
+            extended: key.is_extended(),
+        }],
+    })
+}
+
 /// 操作を手順に展開する。形の検査 (`script::shape_issue`) を通った操作を前提にする。
 pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
     Ok(match action {
@@ -603,28 +616,29 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
         }
         // 押下 1 つの束だけ (D-189)。後の待ちは足さない (押してから次の打鍵までを短くする)
         Action::KeyDown { keys } => {
-            let key = keys.parse::<KeyCombo>()?.key;
-            vec![Step::Batch {
-                target: Target::Keyboard,
-                events: vec![InputEvent::Key {
-                    vk: key.vk,
-                    down: true,
-                    extended: key.is_extended(),
-                }],
-            }]
+            vec![single_key_batch(keys, true)?]
+        }
+        // 押下 1 つの束を repeat 回 (D-256)。待ちはそれぞれの押下の前 (0 なら入れない) で、最後の後には無い: key_down の
+        // 直後も、続けて書いた key_repeat の境目も同じ間隔になる。束ごとに実行器の守りが掛かる
+        Action::KeyRepeat {
+            keys,
+            repeat,
+            interval_ms,
+        } => {
+            let press = single_key_batch(keys, true)?;
+            let mut out = Vec::new();
+            for _ in 0..*repeat {
+                if *interval_ms > 0 {
+                    out.push(Step::Sleep { ms: *interval_ms });
+                }
+                out.push(press.clone());
+            }
+            out
         }
         // 離し 1 つの束と、key と同じ後の待ち (D-189)
         Action::KeyUp { keys } => {
-            let key = keys.parse::<KeyCombo>()?.key;
             vec![
-                Step::Batch {
-                    target: Target::Keyboard,
-                    events: vec![InputEvent::Key {
-                        vk: key.vk,
-                        down: false,
-                        extended: key.is_extended(),
-                    }],
-                },
+                single_key_batch(keys, false)?,
                 Step::Sleep { ms: KEY_SETTLE_MS },
             ]
         }
@@ -784,6 +798,7 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
 
 /// 操作列で `action` の次が `next` のとき、`action` の手順の後に足す待ち。クリックの直後にキーか文字が続くなら
 /// `CLICK_SETTLE_MS` (D-059。キーには `key_down` と `key_up` も数える。D-189)。次が `wait` なら、書いた待ちを尊重して足さない。
+/// `key_repeat` は数えない: 押したままの間のクリックは検証が断るので、クリックの直後には来ない (D-256)
 pub fn settle_before_next(action: &Action, next: Option<&Action>) -> Option<Step> {
     let clicked = matches!(action, Action::Click { .. } | Action::DoubleClick { .. });
     let keys_next = matches!(
@@ -881,6 +896,7 @@ mod tests {
             {"type":"type","text":"a"},
             {"type":"key","keys":"a"},
             {"type":"key_down","keys":"enter"},
+            {"type":"key_repeat","keys":"enter"},
             {"type":"key_up","keys":"enter"},
             {"type":"wait","ms":1},
             {"type":"screenshot","path":"a.png","region":{"x":0,"y":0,"w":2,"h":2}},
@@ -910,7 +926,7 @@ mod tests {
                 k.name()
             );
         }
-        for name in ["key_down", "key_up"] {
+        for name in ["key_down", "key_repeat", "key_up"] {
             assert!(s.actions.iter().any(|a| a.type_name() == name), "{name}");
         }
     }
@@ -1465,6 +1481,45 @@ mod tests {
         assert!(
             matches!(&down[..], [Step::Batch { events, .. }] if events == &[InputEvent::Key { vk: 0x25, down: true, extended: true }]),
             "{down:?}"
+        );
+    }
+
+    /// key_repeat は「待ち → 押下 1 つ」を回数分 (D-256)。離しも最後の後の待ちも無く、間隔 0 なら押下だけ。
+    /// 押下の束は key_down と同じ
+    #[test]
+    fn plan_key_repeat_waits_before_each_press() {
+        let key_repeat = |interval_ms: u64| {
+            plan(&Action::KeyRepeat {
+                keys: "up".into(),
+                repeat: 3,
+                interval_ms,
+            })
+            .unwrap()
+        };
+        let press = Step::Batch {
+            target: Target::Keyboard,
+            events: vec![InputEvent::Key {
+                vk: 0x26,
+                down: true,
+                extended: true,
+            }],
+        };
+        let gap = Step::Sleep { ms: 60 };
+        assert_eq!(
+            key_repeat(60),
+            vec![
+                gap.clone(),
+                press.clone(),
+                gap.clone(),
+                press.clone(),
+                gap,
+                press.clone()
+            ]
+        );
+        assert_eq!(key_repeat(0), vec![press.clone(); 3]);
+        assert_eq!(
+            plan(&Action::KeyDown { keys: "up".into() }).unwrap(),
+            vec![press]
         );
     }
 

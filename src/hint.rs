@@ -443,12 +443,22 @@ const MCP_TARGET_MISMATCH_HINT: &str = "入力の届く先が target で指定�
 /// 前半の離したキーの名前は `held_keys_released_note` が組む
 pub const HELD_KEYS_RELEASED_NOTE: &str = "続けるなら、残りの操作の先頭に key_down を足して送る (実行済みの操作は送り直さない。残りだけでは key_up が対にならない)。";
 
+/// 残りの操作に key_repeat があるときに `HELD_KEYS_RELEASED_NOTE` の後ろに足す一文 (D-256)。無いと、案内どおりに
+/// key_down を足して打ったとき、押下が 1 回多くなる
+pub const KEY_REPEAT_LEFT_NOTE: &str = "残りに key_repeat があるので、足す key_down の押下も 1 回と数え、同じキーの、key_up より前にある最初の key_repeat の残りの回数を 1 減らす (1 なら省く。key_up より前に無ければ減らさない)。";
+
 /// key_down で押したままの間に止まったときに hint の頭 (実行済みの一文の前) に置く一文 (D-189)。
-/// `names` は後始末で離したキーの名前 (進み具合の `released_keys` と同じ)。呼ばれ方に依らない文
-pub fn held_keys_released_note(names: &[String]) -> String {
+/// `names` は後始末で離したキーの名前 (進み具合の `released_keys` と同じ)。呼ばれ方に依らない文。
+/// `key_repeat_left` は、残りの操作 (失敗した操作を含む) に key_repeat があるか。真なら回数の数え方の一文を足す (D-256)
+pub fn held_keys_released_note(names: &[String], key_repeat_left: bool) -> String {
     format!(
-        "押したままは途切れた (後始末で離した: {})。{HELD_KEYS_RELEASED_NOTE}",
-        names.join(", ")
+        "押したままは途切れた (後始末で離した: {})。{HELD_KEYS_RELEASED_NOTE}{}",
+        names.join(", "),
+        if key_repeat_left {
+            KEY_REPEAT_LEFT_NOTE
+        } else {
+            ""
+        }
     )
 }
 
@@ -710,7 +720,8 @@ pub fn default_hint(kind: ErrorKind, surface: Surface) -> &'static str {
 /// partial のときの結びは「止まった所から先について」で、続く個々の hint の「何も送っていない」は、
 /// 止まった束から先の話として読む (type の途中で断ったときに前半と食い違わないように)。
 /// 断った (4、7) 場合だけでなく、停止 (6)、OS の失敗 (8)、focus と close の途中にも付くので、中立の語にする。
-/// `keys_sent` は失敗した操作が repeat 2 以上の key のときだけ Some (その key で送り終えた回数。D-168)。
+/// `keys_sent` は失敗した操作が repeat 2 以上の key か key_repeat のときだけ Some (操作の名前と、その操作で送り終えた
+/// 回数。D-168、D-256)。
 /// 頭の一文を付けるときだけ、partial の文の後に回数の一文を入れる (k == 0 で partial でなければ付けない。
 /// そのとき回数は 0 で、進み具合の `keys_sent` で分かる)
 pub fn done_prefix(
@@ -718,7 +729,7 @@ pub fn done_prefix(
     partial: bool,
     failed_index: usize,
     surface: Surface,
-    keys_sent: Option<usize>,
+    keys_sent: Option<(&str, usize)>,
 ) -> String {
     if executed == 0 && !partial {
         return String::new();
@@ -737,9 +748,9 @@ pub fn done_prefix(
             "actions[{failed_index}] も途中まで行った (partial=true)。"
         ));
     }
-    if let Some(n) = keys_sent {
+    if let Some((name, n)) = keys_sent {
         s.push_str(&format!(
-            "actions[{failed_index}] の key は keys_sent={n} 回送った (打ち直すなら残りの回数だけ)。"
+            "actions[{failed_index}] の {name} は keys_sent={n} 回送った (打ち直すなら残りの回数だけ)。"
         ));
     }
     s.push_str(match surface {
@@ -807,7 +818,7 @@ mod tests {
     fn done_prefix_names_keys_sent() {
         let sent = "actions[0] の key は keys_sent=2 回送った (打ち直すなら残りの回数だけ)。";
         for s in SURFACES {
-            let p = done_prefix(0, true, 0, s, Some(2));
+            let p = done_prefix(0, true, 0, s, Some(("key", 2)));
             let order = [
                 "actions[0] も途中まで行った (partial=true)。",
                 sent,
@@ -826,8 +837,8 @@ mod tests {
                 "{p}"
             );
         }
-        assert_eq!(done_prefix(0, false, 0, Surface::Mcp, Some(0)), "");
-        let p = done_prefix(2, false, 2, Surface::Mcp, Some(0));
+        assert_eq!(done_prefix(0, false, 0, Surface::Mcp, Some(("key", 0))), "");
+        let p = done_prefix(2, false, 2, Surface::Mcp, Some(("key", 0)));
         assert!(
             p.starts_with(
                 "actions[0]〜actions[1] は実行済み (executed=2)。actions[2] の key は keys_sent=0 回送った (打ち直すなら残りの回数だけ)。操作ごと打ち直さない"
@@ -835,6 +846,12 @@ mod tests {
             "{p}"
         );
         assert!(!done_prefix(2, false, 2, Surface::Mcp, None).contains("keys_sent"));
+        // key_repeat (D-256) は操作の名前だけが替わる
+        assert_eq!(
+            done_prefix(0, true, 0, Surface::Cli, Some(("key_repeat", 2))),
+            done_prefix(0, true, 0, Surface::Cli, Some(("key", 2)))
+                .replace(" の key は ", " の key_repeat は ")
+        );
     }
 
     const SURFACES: [Surface; 2] = [Surface::Cli, Surface::Mcp];
@@ -1726,11 +1743,21 @@ mod tests {
             }
             assert!(!h.contains("残りだけを送る"), "{h}");
         }
-        let note = held_keys_released_note(&["enter".to_string(), "a".to_string()]);
+        let note = held_keys_released_note(&["enter".to_string(), "a".to_string()], false);
         assert!(note.starts_with("押したままは途切れた (後始末で離した: enter, a)。"));
         assert!(note.ends_with(HELD_KEYS_RELEASED_NOTE), "{note}");
         assert!(note.contains("key_down を足して"), "{note}");
         assert!(!note.contains("残りだけを送る"), "{note}");
+        // 残りに key_repeat があれば、数え方の一文を後ろに足すだけ (D-256)
+        assert_eq!(
+            held_keys_released_note(&["enter".to_string(), "a".to_string()], true),
+            format!("{note}{KEY_REPEAT_LEFT_NOTE}")
+        );
+        // key_up の後で押し直す分の key_repeat は、足す key_down の続きではないので減らさせない
+        assert!(
+            KEY_REPEAT_LEFT_NOTE.contains("key_up より前に無ければ減らさない"),
+            "{KEY_REPEAT_LEFT_NOTE}"
+        );
     }
 
     /// ドラッグの途中で断られた (D-132): 途中まで送ったと言い、断った点、離したこと、rect の読み直し、歩幅の目安、

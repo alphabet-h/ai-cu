@@ -2576,7 +2576,7 @@ pub fn action_summary(a: &Action) -> String {
 
 /// `action_summary` の中身 (行の表示を割る文字を替える前)
 fn raw_summary(a: &Action) -> String {
-    // 押したまま (D-189) は許可の名前が key、find (D-254) は screenshot なので、型の名前 (key_down / key_up / find) を出す
+    // 押したまま (D-189、D-256) は許可の名前が key、find (D-254) は screenshot なので、型の名前 (key_down や find) を出す
     let kind = a.type_name();
     match a {
         Action::Click {
@@ -2663,9 +2663,15 @@ fn raw_summary(a: &Action) -> String {
             )
         }
         // 回数は 2 以上のときだけ添える (D-168)
-        Action::Key { keys, repeat, .. } if *repeat >= 2 => format!("{kind} {keys} ×{repeat}"),
-        Action::Key { keys, .. } => format!("{kind} {keys}"),
-        Action::KeyDown { keys } | Action::KeyUp { keys } => format!("{kind} {keys}"),
+        Action::Key { keys, repeat, .. } | Action::KeyRepeat { keys, repeat, .. }
+            if *repeat >= 2 =>
+        {
+            format!("{kind} {keys} ×{repeat}")
+        }
+        Action::Key { keys, .. }
+        | Action::KeyRepeat { keys, .. }
+        | Action::KeyDown { keys }
+        | Action::KeyUp { keys } => format!("{kind} {keys}"),
         Action::Wait { ms } => format!("{kind} {ms} ms"),
         Action::Screenshot {
             path,
@@ -8461,6 +8467,14 @@ mod tests {
             }),
             "key_up enter"
         );
+        // 押下の繰り返し (D-256) の回数は key と同じ添え方
+        let key_repeat = |repeat: u32| Action::KeyRepeat {
+            keys: "up".into(),
+            repeat,
+            interval_ms: 60,
+        };
+        assert_eq!(action_summary(&key_repeat(20)), "key_repeat up ×20");
+        assert_eq!(action_summary(&key_repeat(1)), "key_repeat up");
     }
 
     /// 撮る対象の要約: window と region が両方あれば「プロセス (題名) 矩形」(D-178)。片方だけと省略は今のまま

@@ -175,6 +175,13 @@ pub enum FixtureEvent {
     KeyDown {
         vk: u16,
     },
+    /// 直前も押されていた印の立った押下 (`WM_KEYDOWN` / `WM_SYSKEYDOWN` の lParam)。その `KeyDown` の直前に記録する。
+    /// `count` は 1 つのメッセージにまとめられた押下の数。受け手が遅いと OS がまとめるので、送った数と比べるときは
+    /// 件数でなく `count` の合計を見る (`key_repeat` の実機テスト用。D-256)
+    AutoRepeat {
+        vk: u16,
+        count: u16,
+    },
     Char {
         unit: u16,
     },
@@ -443,6 +450,12 @@ fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
     (i32::from(x), i32::from(y))
 }
 
+/// `WM_KEYDOWN` / `WM_SYSKEYDOWN` の `lparam` が、直前も押されていた押下 (ビット 30) なら、まとめられた押下の数
+/// (下位 16 ビット)。直前に離れていたら None (Microsoft Learn の WM_KEYDOWN と WM_SYSKEYDOWN。D-256)
+fn auto_repeat_count(lparam: LPARAM) -> Option<u16> {
+    (lparam & (1 << 30) != 0).then_some((lparam & 0xFFFF) as u16)
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let (x, y) = lparam_xy(lparam);
     match msg {
@@ -515,12 +528,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // 置かれている。眠る間は後に続く入力が入力の列に残る。眠りの後、置かれた WM_CHAR は後続の入力より先に、
         // 眠りの間に置かれた WM_CLOSE とは置かれた順に取り出される
         WM_KEYDOWN | WM_SYSKEYDOWN => {
-            record(
-                hwnd,
-                FixtureEvent::KeyDown {
-                    vk: (wparam & 0xFFFF) as u16,
-                },
-            );
+            let vk = (wparam & 0xFFFF) as u16;
+            if let Some(count) = auto_repeat_count(lparam) {
+                record(hwnd, FixtureEvent::AutoRepeat { vk, count });
+            }
+            record(hwnd, FixtureEvent::KeyDown { vk });
             if let Some(d) = keydown_delay(hwnd) {
                 std::thread::sleep(d);
                 count_keydown_sleep(hwnd);
@@ -1899,6 +1911,17 @@ mod tests {
         assert_eq!(wheel_delta(0xFF88_0000), -120);
         // 下位の語 (修飾キーとボタンの印) は混ぜない
         assert_eq!(wheel_delta(0x0078_000C), 120);
+    }
+
+    /// 印はビット 30 だけで決め、数は下位 16 ビットだけを読む (間のスキャンコードと、Alt の印のビット 29 は混ぜない)。D-256
+    #[test]
+    fn auto_repeat_count_reads_bit_30_and_low_word() {
+        assert_eq!(auto_repeat_count(3), None);
+        assert_eq!(auto_repeat_count((1 << 30) | 3), Some(3));
+        assert_eq!(auto_repeat_count((1 << 29) | 3), None);
+        // 上矢印の形: スキャンコード 0x48 と、拡張キーの印 (ビット 24)
+        assert_eq!(auto_repeat_count(0x4148_0001), Some(1));
+        assert_eq!(auto_repeat_count(0x0148_0001), None);
     }
 
     /// ずれは入れ物ごとに積もり、一覧に無い入れ物 (動かない `open_with_clipped`) では何も起きない (D-255)。窓は作らず、

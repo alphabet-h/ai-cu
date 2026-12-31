@@ -289,7 +289,8 @@ fn default_type_interval() -> u64 {
     DEFAULT_TYPE_INTERVAL_MS
 }
 
-/// `key` の `interval_ms` の既定 (D-168)。`plan::KEY_SETTLE_MS` と同じ値だが、意味が違う (回と回の間の待ち)
+/// `key` の `interval_ms` の既定 (D-168)。`plan::KEY_SETTLE_MS` と同じ値だが、意味が違う (回と回の間の待ち)。
+/// `key_repeat` の `interval_ms` (押下の前の待ち) も同じ値を使う (下の 2 つの上限も同じ。D-256)
 pub const DEFAULT_KEY_INTERVAL_MS: u64 = 50;
 /// `key` の `repeat` の上限 (D-168)
 pub const MAX_KEY_REPEAT: u32 = 100;
@@ -592,6 +593,23 @@ pub enum Action {
     /// (run の終わり・失敗・停止でも実行器の後始末が離す)。操作の種類 (許可の名前) は `key`
     KeyDown {
         keys: String,
+    },
+    /// `key_down` で押したままのキーの押下だけを、離さずに `repeat` 回重ねて送る (D-256)。受け手に、押しっぱなしの
+    /// 自動の繰り返しとして届けるため。`keys` は修飾キーを含まない 1 キー。操作の種類 (許可の名前) は `key`
+    KeyRepeat {
+        keys: String,
+        /// 送る押下の数 (1〜100。既定 1)。1 なら出力に出さない
+        #[serde(
+            default = "default_key_repeat",
+            skip_serializing_if = "is_default_key_repeat"
+        )]
+        repeat: u32,
+        /// それぞれの押下の前の待ち (ミリ秒。0〜1000。既定 50)。既定なら出力に出さない
+        #[serde(
+            default = "default_key_interval",
+            skip_serializing_if = "is_default_key_interval"
+        )]
+        interval_ms: u64,
     },
     /// `key_down` で押したままのキーを離す (D-189)。操作の種類 (許可の名前) は `key`
     KeyUp {
@@ -919,8 +937,8 @@ impl ActionKind {
 }
 
 impl Action {
-    /// 操作の種類 (設定の `actions` で使う名前)。`key_down` / `key_up` は `key` (D-189)、`find` は `screenshot` (D-254) に
-    /// 数える
+    /// 操作の種類 (設定の `actions` で使う名前)。`key_down` / `key_up` (D-189) と `key_repeat` (D-256) は `key`、
+    /// `find` は `screenshot` (D-254) に数える
     pub fn kind(&self) -> ActionKind {
         match self {
             Action::Click { .. } => ActionKind::Click,
@@ -929,8 +947,11 @@ impl Action {
             Action::Move { .. } => ActionKind::Move,
             Action::Scroll { .. } => ActionKind::Scroll,
             Action::Type { .. } => ActionKind::Type,
-            // 押したまま (D-189) も許可の名前は key に数える (利用者の決定)
-            Action::Key { .. } | Action::KeyDown { .. } | Action::KeyUp { .. } => ActionKind::Key,
+            // 押したまま (D-189。利用者の決定) と押下の繰り返し (D-256) も許可の名前は key に数える
+            Action::Key { .. }
+            | Action::KeyDown { .. }
+            | Action::KeyRepeat { .. }
+            | Action::KeyUp { .. } => ActionKind::Key,
             Action::Wait { .. } => ActionKind::Wait,
             // 要素を読む find も、許可は撮影だけ (道具の find と同じ。利用者の決定。D-254)
             Action::Screenshot { .. } | Action::Find { .. } => ActionKind::Screenshot,
@@ -947,11 +968,12 @@ impl Action {
         }
     }
 
-    /// 操作列の JSON の型の名前 (`type`)。押したまま (D-189) は許可の名前 (`kind`) が key なので、
-    /// `key_down` / `key_up` を、`find` (D-254) は許可の名前が screenshot なので `find` を返す。他は `kind().name()` と同じ
+    /// 操作列の JSON の型の名前 (`type`)。押したまま (D-189、D-256) は許可の名前 (`kind`) が key なので、
+    /// `key_down` / `key_repeat` / `key_up` を、`find` (D-254) は許可の名前が screenshot なので `find` を返す。他は `kind().name()` と同じ
     pub fn type_name(&self) -> &'static str {
         match self {
             Action::KeyDown { .. } => "key_down",
+            Action::KeyRepeat { .. } => "key_repeat",
             Action::KeyUp { .. } => "key_up",
             Action::Find { .. } => "find",
             other => other.kind().name(),
@@ -1075,26 +1097,17 @@ pub fn shape_issue(action: &Action) -> Option<String> {
             keys,
             repeat,
             interval_ms,
-        } => {
-            if let Err(m) = keys.parse::<KeyCombo>() {
-                return Some(m);
-            }
-            if *repeat == 0 || *repeat > MAX_KEY_REPEAT {
-                return Some(format!("key の repeat は 1 から {MAX_KEY_REPEAT}"));
-            }
-            if *interval_ms > MAX_KEY_INTERVAL_MS {
-                return Some(format!("key の interval_ms は {MAX_KEY_INTERVAL_MS} 以下"));
-            }
-            None
-        }
-        // 修飾キーそのもの (shift など) は KeyCombo の読みが「修飾キー以外のキーが必要」で断る (D-189)
-        Action::KeyDown { keys } | Action::KeyUp { keys } => match keys.parse::<KeyCombo>() {
+        } => match keys.parse::<KeyCombo>() {
             Err(m) => Some(m),
-            Ok(combo) if !combo.modifiers.is_empty() => {
-                Some("key_down / key_up の keys は修飾キーを含まない 1 キー (例 enter)".into())
-            }
-            Ok(_) => None,
+            Ok(_) => key_repeat_issue(action.type_name(), *repeat, *interval_ms),
         },
+        Action::KeyDown { keys } | Action::KeyUp { keys } => held_key_issue(keys),
+        Action::KeyRepeat {
+            keys,
+            repeat,
+            interval_ms,
+        } => held_key_issue(keys)
+            .or_else(|| key_repeat_issue(action.type_name(), *repeat, *interval_ms)),
         Action::Wait { ms } if *ms > MAX_SINGLE_WAIT_MS => {
             Some(format!("wait の ms は {MAX_SINGLE_WAIT_MS} 以下"))
         }
@@ -1366,6 +1379,31 @@ pub fn shape_issue(action: &Action) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// 押したままのキーの操作 (`key_down`、`key_repeat`、`key_up`) の `keys` の誤り (D-189、D-256)。
+/// 修飾キーそのもの (shift など) は `KeyCombo` の読みが「修飾キー以外のキーが必要」で断る
+fn held_key_issue(keys: &str) -> Option<String> {
+    match keys.parse::<KeyCombo>() {
+        Err(m) => Some(m),
+        Ok(combo) if !combo.modifiers.is_empty() => Some(
+            "key_down / key_repeat / key_up の keys は修飾キーを含まない 1 キー (例 enter)".into(),
+        ),
+        Ok(_) => None,
+    }
+}
+
+/// `key` (D-168) と `key_repeat` (D-256) の `repeat` と `interval_ms` の範囲の誤り。`name` は文の主語にする操作の名前
+fn key_repeat_issue(name: &str, repeat: u32, interval_ms: u64) -> Option<String> {
+    if repeat == 0 || repeat > MAX_KEY_REPEAT {
+        return Some(format!("{name} の repeat は 1 から {MAX_KEY_REPEAT}"));
+    }
+    if interval_ms > MAX_KEY_INTERVAL_MS {
+        return Some(format!(
+            "{name} の interval_ms は {MAX_KEY_INTERVAL_MS} 以下"
+        ));
+    }
+    None
 }
 
 /// `scroll` の `until` の形の検査 (D-255)。どの判定も `wait_for` と同じ
@@ -2867,6 +2905,66 @@ mod tests {
                 matches!(Script::from_json(json), Err(ScriptError::Parse(_))),
                 "{json}"
             );
+        }
+    }
+
+    /// key_repeat (D-256): 読めて同じ形に戻り、既定の値は出力に出ない。形の誤りは key_down (keys) と key (回数と間隔) と
+    /// 同じ判定で、回数と間隔の文の主語は key_repeat
+    #[test]
+    fn script_key_repeat_roundtrips_and_checks_shape() {
+        let json = r#"{"version":1,"actions":[{"type":"key_repeat","keys":"up","repeat":20,"interval_ms":60}]}"#;
+        let s = Script::from_json(json).unwrap();
+        let key_repeat = |keys: &str, repeat: u32, interval_ms: u64| Action::KeyRepeat {
+            keys: keys.into(),
+            repeat,
+            interval_ms,
+        };
+        assert_eq!(s.actions, vec![key_repeat("up", 20, 60)]);
+        assert_eq!(s.actions[0].kind(), ActionKind::Key);
+        assert_eq!(s.actions[0].type_name(), "key_repeat");
+        assert_eq!(
+            serde_json::to_value(&s).unwrap(),
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+        // 既定の値は出力に出ない
+        let bare =
+            Script::from_json(r#"{"version":1,"actions":[{"type":"key_repeat","keys":"up"}]}"#)
+                .unwrap();
+        assert_eq!(
+            bare.actions[0],
+            key_repeat("up", 1, DEFAULT_KEY_INTERVAL_MS)
+        );
+        assert_eq!(
+            serde_json::to_value(&bare.actions[0]).unwrap(),
+            serde_json::json!({"type":"key_repeat","keys":"up"})
+        );
+        assert!(matches!(
+            Script::from_json(
+                r#"{"version":1,"actions":[{"type":"key_repeat","keys":"up","hold_ms":2}]}"#
+            ),
+            Err(ScriptError::Parse(_))
+        ));
+        for (a, word) in [
+            (key_repeat("up", 0, 50), "key_repeat の repeat は"),
+            (
+                key_repeat("up", MAX_KEY_REPEAT + 1, 50),
+                "key_repeat の repeat は",
+            ),
+            (
+                key_repeat("up", 2, MAX_KEY_INTERVAL_MS + 1),
+                "key_repeat の interval_ms は",
+            ),
+            (key_repeat("ctrl+a", 1, 50), "修飾キーを含まない"),
+            (key_repeat("shift", 1, 50), "修飾キー以外のキーが必要"),
+        ] {
+            let issue = shape_issue(&a).unwrap_or_else(|| panic!("{a:?}"));
+            assert!(issue.contains(word), "{issue}");
+        }
+        for a in [
+            key_repeat("up", MAX_KEY_REPEAT, MAX_KEY_INTERVAL_MS),
+            key_repeat("up", 1, 0),
+        ] {
+            assert_eq!(shape_issue(&a), None, "{a:?}");
         }
     }
 

@@ -32,7 +32,7 @@ use crate::script::{
 };
 use crate::scroll_until::{Next, ScrollStop, ScrollWatch};
 use crate::ui_read::{FindRead, read_elements_or_gone, read_find, read_find_by, resolve_ui_window};
-use crate::validate::{validate, wait_cap_ms};
+use crate::validate::{KeySends, validate, wait_cap_ms};
 
 /// フォアグラウンドガードの次の手 (マウス): 何も送っていない
 pub const MOUSE_GUARD_HINT: &str = "何も送っていない。クリックする点の下に、許可されていないウィンドウ (タスクバーや別のアプリ) がある。先に focus で対象を前面にし (一手ずつなら `ai-cu focus`、操作列なら先頭に focus)、`ai-cu windows` の rect の中の点を使う。focus が 11 なら、人間に前面に出してもらう";
@@ -1222,7 +1222,7 @@ fn exit_fields(seen: ExitState) -> (Option<bool>, Option<u32>) {
     }
 }
 
-/// `type`、`key`、`key_down` の最初の押下の束を送る直前に、フォーカスがあった要素 (D-246)。束を OS に渡せた操作
+/// `type`、`key`、`key_down`、`key_repeat` (D-256) の最初の押下の束を送る直前に、フォーカスがあった要素 (D-246)。束を OS に渡せた操作
 /// だけ、1 つの操作に 1 件。`type` の途中の Tab や改行の後の要素は入れない
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TypedInto {
@@ -1851,32 +1851,40 @@ pub(crate) fn idle_refusal(
 /// 実行器が操作に入った後の失敗に、その時点の進み具合 (`RunReport` と `partial`) を付け、何か済んでいれば
 /// hint の頭に実行済みの一文を足す (D-065)。元の hint は状況の hint か、呼ばれ方の既定の文
 /// (`AppError::hint()` は CLI の既定を返すので使わない。MCP の結果に `ai-cu ...` が混ざる)。
-/// 失敗した操作が repeat 2 以上の key のときだけ、送り終えた回数 (`batches_sent`) を `keys_sent` として
-/// 進み具合と hint の頭に出す (D-168)。失敗した操作の番号はここで 1 回だけ求め、`keys_sent` の判定と hint の頭の両方に使う。
+/// 失敗した操作が repeat 2 以上の key か key_repeat のときだけ、送り終えた回数 (`batches_sent`) を `keys_sent` として
+/// 進み具合と hint の頭に出す (D-168、D-256)。失敗した操作の番号はここで 1 回だけ求め、`keys_sent` の判定と hint の頭の両方に使う。
 /// `released_keys` は key_down で押したままの間に止まったときだけ Some (後始末で離したキーの名前。D-189)。
 /// そのとき進み具合に `released_keys` を足し、hint の頭 (実行済みの一文の前) に押したままが途切れた一文を置く
-/// (理由を問わずこの 1 箇所で判定する)
+/// (理由を問わずこの 1 箇所で判定する)。失敗した操作から後ろに key_repeat があれば、その一文に回数の数え方を足す
+/// (途中の wait_for などで止まったときも、案内どおりに打つと押下が 1 回多くなるため。D-256)
 fn with_progress(
     mut e: AppError,
     report: RunReport,
     partial: bool,
-    key_repeats: &[u32],
+    key_repeats: &[KeySends],
     batches_sent: usize,
     released_keys: Option<&[String]>,
     surface: Surface,
 ) -> AppError {
     let executed = report.executed;
     let i = e.action_index.unwrap_or(executed);
-    let keys_sent = (key_repeats.get(i).copied().unwrap_or(0) >= 2).then_some(batches_sent);
+    let keys_sent = key_repeats
+        .get(i)
+        .filter(|k| k.repeat >= 2)
+        .map(|k| (k.name, batches_sent));
     let mut progress = serde_json::to_value(&report).expect("RunReport は JSON にできる");
     progress["partial"] = serde_json::json!(partial);
-    if let Some(n) = keys_sent {
+    if let Some((_, n)) = keys_sent {
         progress["keys_sent"] = serde_json::json!(n);
     }
     let mut prefix = crate::hint::done_prefix(executed, partial, i, surface, keys_sent);
     if let Some(names) = released_keys {
         progress["released_keys"] = serde_json::json!(names);
-        prefix = format!("{}{prefix}", crate::hint::held_keys_released_note(names));
+        let key_repeat_left = key_repeats.iter().skip(i).any(|k| k.name == "key_repeat");
+        prefix = format!(
+            "{}{prefix}",
+            crate::hint::held_keys_released_note(names, key_repeat_left)
+        );
     }
     if !prefix.is_empty() {
         let original = e
@@ -2126,7 +2134,13 @@ impl State {
                     vk,
                     down: true,
                     extended,
-                } => self.held_keys.push((vk, extended)),
+                } => {
+                    // 押したままのキーの押下 (key_repeat) は 2 つ目として積まない (D-256)。積むと、key_up の後も
+                    // 記録が残り、届く先の固定が解けず、後始末が離しを何度も送る
+                    if !self.held_keys.contains(&(vk, extended)) {
+                        self.held_keys.push((vk, extended));
+                    }
+                }
                 InputEvent::Key {
                     vk,
                     down: false,
@@ -2296,7 +2310,7 @@ struct Ctx<'h> {
     /// 今の操作 (plans の 1 要素) の副作用 (入力のバッチ、前面化の依頼、WM_CLOSE、サインアウトの知らせ) を一部でも起こしたか (D-065)。
     /// 各操作の頭で false にする
     partial: bool,
-    /// 今の操作で送り終えた入力の束の数 (D-168)。各操作の頭で 0 にする。repeat の key の `keys_sent` と、
+    /// 今の操作で送り終えた入力の束の数 (D-168)。各操作の頭で 0 にする。repeat の key と key_repeat の `keys_sent` と、
     /// scroll の `until` の回したノッチ数 (1 束 = 1 ノッチ。D-255) に使う
     batches_sent: usize,
     /// 今の操作が押して保つ click の形か (`hold_click_shape`。D-181)。各操作の頭で決める。真なら、押している最中の
@@ -18364,6 +18378,213 @@ mod tests {
         assert_eq!(progress(&e)["released_keys"], serde_json::json!(["enter"]));
         let w = world.borrow();
         assert_eq!(w.sent, vec![vec![vk_return(true)], vec![vk_return(false)]]);
+    }
+
+    // --- 押したままのキーの押下の繰り返し (key_repeat。D-256) ---
+
+    const KD_UP: &str = r#"{"type":"key_down","keys":"up"}"#;
+    const KU_UP: &str = r#"{"type":"key_up","keys":"up"}"#;
+
+    fn kr_up(repeat: u32) -> String {
+        format!(r#"{{"type":"key_repeat","keys":"up","repeat":{repeat},"interval_ms":60}}"#)
+    }
+
+    fn vk_up(down: bool) -> InputEvent {
+        InputEvent::Key {
+            vk: 0x26,
+            down,
+            extended: true,
+        }
+    }
+
+    /// 装置に届いた列は、押下 4 つ (key_down と key_repeat の 3 回) と離し 1 つちょうど (後始末の離しが増えない)。
+    /// key_up で届く先の固定が解け、前面が別のプロセスに替わった後の key も送れる
+    #[test]
+    fn run_key_repeat_sends_presses_and_releases_once() {
+        let world = World::new().shared();
+        // 5 つ目の束 (key_up) の後に前面が替わる
+        world
+            .borrow_mut()
+            .foreground_after_sends
+            .push((4, other("notepad.exe", 0x3000, 77)));
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET_AND_NOTEPAD}")),
+            &mut StopSet::new(),
+            &script(&format!(
+                r#"{KD_UP},{},{KU_UP},{{"type":"key","keys":"a"}}"#,
+                kr_up(3)
+            )),
+        );
+        assert_eq!(r.unwrap().executed, 4);
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 6, "{:?}", w.sent);
+        assert_eq!(
+            w.sent[..5],
+            [
+                vec![vk_up(true)],
+                vec![vk_up(true)],
+                vec![vk_up(true)],
+                vec![vk_up(true)],
+                vec![vk_up(false)],
+            ]
+        );
+    }
+
+    /// 2 回目の後に止めると 6 で、keys_sent は 2、離しは後始末の 1 つだけ。hint に回数の一文と、足す key_down の数え方
+    #[test]
+    fn run_key_repeat_stopped_midway_releases_once_and_reports_count() {
+        let world = World::new().shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopWhenSent(world.clone(), 3)));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut stops,
+            &script(&format!("{KD_UP},{},{KU_UP}", kr_up(5))),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        assert_eq!(e.action_index, Some(1));
+        assert_eq!(progress(&e)["keys_sent"], 2);
+        assert_eq!(progress(&e)["partial"], true);
+        assert_eq!(progress(&e)["released_keys"], serde_json::json!(["up"]));
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.contains("key_repeat は keys_sent=2"), "{h}");
+        assert!(h.contains("足す key_down の押下も 1 回と数え"), "{h}");
+        assert_eq!(
+            world.borrow().sent,
+            vec![
+                vec![vk_up(true)],
+                vec![vk_up(true)],
+                vec![vk_up(true)],
+                vec![vk_up(false)],
+            ]
+        );
+    }
+
+    /// 数え方の一文は、key_repeat の間の wait_for で止まったときも出る。残りに key_repeat が無ければ出ない
+    #[test]
+    fn run_key_repeat_note_covers_wait_between_repeats() {
+        let wait = wait_json(r#","title":"zzz""#, 100);
+        let kr = kr_up(2);
+        for (actions, index, noted) in [
+            (format!("{KD_UP},{kr},{wait},{kr},{KU_UP}"), 2, true),
+            (format!("{KD_UP},{kr},{wait},{KU_UP}"), 2, false),
+            (format!("{KD_UP},{wait},{KU_UP}"), 1, false),
+        ] {
+            let world = World::new().shared();
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&actions),
+            );
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::WaitTimeout, "{actions}: {e}");
+            assert_eq!(e.action_index, Some(index), "{actions}");
+            assert!(progress(&e).get("keys_sent").is_none(), "{actions}");
+            let h = e.hint.as_deref().unwrap();
+            assert!(h.starts_with("押したままは途切れた"), "{actions}: {h}");
+            assert_eq!(
+                h.contains(crate::hint::KEY_REPEAT_LEFT_NOTE),
+                noted,
+                "{actions}: {h}"
+            );
+        }
+    }
+
+    /// 途中で前面が許可された別のプロセスに替わると 7 target_changed で、残りを送らない。同じプロセスの別の窓なら続ける
+    #[test]
+    fn run_key_repeat_target_changed_stops() {
+        let run = |next: WindowInfo| {
+            let world = World::new().shared();
+            world.borrow_mut().foreground_after_sends.push((1, next));
+            let (r, _) = exec(
+                &world,
+                &policy(&format!("{ENABLED}{ALLOW_TARGET_AND_NOTEPAD}")),
+                &mut StopSet::new(),
+                &script(&format!("{KD_UP},{},{KU_UP}", kr_up(3))),
+            );
+            let sent = world.borrow().sent.clone();
+            (r, sent)
+        };
+        let (r, sent) = run(other("notepad.exe", 0x3000, 77));
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.reason, Some(reason::TARGET_CHANGED));
+        assert_eq!(e.action_index, Some(1));
+        assert_eq!(progress(&e)["keys_sent"], 1);
+        assert_eq!(
+            sent,
+            vec![vec![vk_up(true)], vec![vk_up(true)], vec![vk_up(false)]]
+        );
+
+        let pid = World::new().foreground.unwrap().pid;
+        let (r, sent) = run(other("target.exe", 0x3000, pid));
+        assert_eq!(r.unwrap().executed, 3);
+        assert_eq!(sent.len(), 5, "{sent:?}");
+    }
+
+    /// Tab と Enter の繰り返しは、押下ごとにパスワード欄を見る。2 回目の前にフォーカスがパスワード欄に移っていれば 4 で
+    /// 止まり、離しは送る。フォーカスを動かさないキーは操作ごとに 1 回だけ読む
+    #[test]
+    fn run_key_repeat_rechecks_password_after_enter_and_tab() {
+        let actions = |key: &str| {
+            script(&format!(
+                r#"{{"type":"key_down","keys":"{key}"}},{{"type":"key_repeat","keys":"{key}","repeat":3}},{{"type":"key_up","keys":"{key}"}}"#
+            ))
+        };
+        for key in ["tab", "enter"] {
+            let world = pw_world(Ok(Some(false)));
+            // 読みは key_down で 1 回、key_repeat の 1 回目の前で 2 回目
+            world.borrow_mut().password_after_calls = Some((2, Ok(Some(true))));
+            let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &actions(key));
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::PolicyDenied, "{key}: {e}");
+            assert_eq!(e.action_index, Some(1), "{key}");
+            assert_eq!(progress(&e)["keys_sent"], 1, "{key}");
+            let w = world.borrow();
+            assert_eq!(w.focused_password_calls, 3, "{key}");
+            assert_eq!(w.sent.len(), 3, "{key}: {:?}", w.sent);
+            assert!(
+                w.sent[2].iter().all(InputEvent::is_release),
+                "{key}: {:?}",
+                w.sent
+            );
+        }
+        let world = pw_world(Ok(Some(false)));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &actions("up"),
+        );
+        r.unwrap();
+        assert_eq!(
+            world.borrow().focused_password_calls,
+            2,
+            "key_down と key_repeat で 1 回ずつ"
+        );
+    }
+
+    /// 打ち始めの要素 (D-246) は key_down と key_repeat で 1 件ずつ。回数分は出さない
+    #[test]
+    fn typed_into_records_key_repeat_once() {
+        let world = typed_world();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!("{KD_UP},{},{KU_UP}", kr_up(3))),
+        );
+        assert_eq!(
+            typed_json(&r.unwrap()),
+            serde_json::json!([
+                {"action_index": 0, "element": search_box()},
+                {"action_index": 1, "element": search_box()},
+            ])
+        );
     }
 
     /// 押して保つ修飾クリック (D-181) の失敗は key_down ではないので、押したままの一文も released_keys も出さない

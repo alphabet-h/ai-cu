@@ -340,6 +340,44 @@ mod tests {
         }
     }
 
+    /// `key_repeat` (D-256) は、節 `script` では種類の並びに名前だけを挙げ、使い方と例、打ち直すときの数え方は節 `key_down` に
+    /// 書く。例は操作列として読め、検証を通る。要点版には入れない
+    #[test]
+    fn guide_key_down_section_shows_key_repeat() {
+        let script = guide_section("script").unwrap();
+        assert!(
+            script.contains("`key_down` / `key_up` / `key_repeat` (`keys`。run の中だけ)"),
+            "{script}"
+        );
+        let s = guide_section("key_down").unwrap();
+        for word in [
+            "それぞれの押下の前に `interval_ms`",
+            "繰り返しが止まる",
+            "足す `key_down` の押下も 1 回と数える",
+            "`key_up` より前に無ければ減らさない",
+        ] {
+            assert!(s.contains(word), "{word}: {s}");
+        }
+        let example = s
+            .split("```json\n")
+            .skip(1)
+            .filter_map(|b| b.split("```").next())
+            .find(|b| b.contains("key_repeat"))
+            .expect("key_repeat の例がある");
+        let script = crate::script::Script::from_json(example).expect("例が操作列として読める");
+        let cfg = crate::config::Config::parse(
+            "version = 1\n[general]\ninput_enabled = true\ncapture_enabled = true\n[allow]\nprocesses = [\"notepad.exe\"]\n",
+        )
+        .unwrap();
+        let layer = crate::config::Layer::from_config(&cfg, "t").unwrap();
+        let v = crate::validate::validate(&script, &crate::policy::Policy::new(vec![layer]), None);
+        assert!(v.ok(), "{:?}", v.issues);
+        // 文の「例は 21 回」と合う
+        let presses: u32 = 1 + v.key_repeats.iter().map(|k| k.repeat).sum::<u32>();
+        assert!(s.contains(&format!("例は {presses} 回")), "{presses}: {s}");
+        assert!(!guide_summary().contains("key_repeat"));
+    }
+
     /// `until` つきの `scroll` (D-255) は、節 `find` の `clipped` の項に使い方と例を書く。例は操作列の 1 操作として読める。
     /// 要点版に入る終了コードの節は、15 が回した後でも返ることと、`error.detail` の欄を言う
     #[test]
