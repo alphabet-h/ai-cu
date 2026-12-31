@@ -56,7 +56,7 @@ ai-cu double-click X Y / ai-cu drag X1 Y1 X2 Y2 / ai-cu move X Y / ai-cu scroll 
 - 日本語の変換中は、予測や変換の候補の窓とみられる窓 (`process` が `explorer.exe`、`class` が `ApplicationFrameWindow`) が重なって、同じ隠れの 7 になる。対象が前面なら `focus` では消えない。変換を続けたまま撮るなら、同じ `--window` に、`visible` にかからない `--region` (画面の座標。窓の中に収める) を足す。窓の全体が要るなら、自分が対象に打った変換に限り、`key` の `enter` で確定するか `esc` で取り消し、候補が消えてから撮る (入力欄の中身が変わる)。自分が打った変換でなければ、`enter` も `esc` も送らない (人の打ちかけの文字を確定するか消してしまう)。対象が前面でなければ `focus` を 1 回試し、それでも続くなら、その窓を片付けてもらうよう人間に頼む
 - `--scale` (1 以下で縮める、2〜16 の整数で拡げる) か `--max-edge N` で大きさを変えて保存できる
 - `--shot` は自分の操作の結果を見るためのもの。撮るためだけに操作を足さない (人が操作中なら `shot` が断るのと同じ理由)
-- `type` と `key` (操作列の `key_down` も) の結果の `typed_into[].element` は、打ち始めにフォーカスがあった要素 (`type`、`name`、`automation_id`)。`ok` でも、意図した欄でなければ文字は別の所に入っているので、打ち直す前に今の画面を確かめる。読めなければ null、撮影の許可が無ければ欄ごと出ない。要素が窓そのものなら件に `note` が付き、フォーカスの場所をアプリが出していないことがある。直前のクリックをアプリがまだ処理していないと、移る前の要素が出る
+- `type` と `key` (操作列の `key_down` と `key_repeat` も) の結果の `typed_into[].element` は、打ち始めにフォーカスがあった要素 (`type`、`name`、`automation_id`)。`ok` でも、意図した欄でなければ文字は別の所に入っているので、打ち直す前に今の画面を確かめる。読めなければ null、撮影の許可が無ければ欄ごと出ない。要素が窓そのものなら件に `note` が付き、フォーカスの場所をアプリが出していないことがある。直前のクリックをアプリがまだ処理していないと、移る前の要素が出る
 - 文字が複数行、または引用符を含むなら、`ai-cu type -` で標準入力から読む。座標は負でもよい (複数モニタ)
 - 引数の書き方は `ai-cu click --help` のように各サブコマンドの `--help` で見る
 - 操作が決まった長い手順は、操作列 JSON の `run` のほうが速い (起動が 1 回で済む)
@@ -161,7 +161,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 }
 ```
 
-- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`key_down` / `key_up` (`keys`。run の中だけ)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`end_session` (`process`、`hwnd`、`cancel`、`timeout_ms`)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`or_host`、`trace`、`observe`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)、`find` (節 `find`)
+- 種類: `focus` (`process`、省略可の `title`)、`click`、`double_click`、`drag` (`from`、`to`)、`move`、`scroll` (`clicks`、正で上)、`type` (`text`)、`key` (`keys`、`repeat`、`interval_ms`)、`key_down` / `key_up` / `key_repeat` (`keys`。run の中だけ)、`wait` (`ms`)、`screenshot` (`path`、`region`、省略可の `settle`)、`close` (`process`、必須の `title`)、`resize` (`process`、省略可の `title`、`width`、`height`、`logical`、`area`)、`minimize` (`process`、省略可の `title`)、`restore` (`minimize` と同じ)、`end_session` (`process`、`hwnd`、`cancel`、`timeout_ms`)、`clipboard` (`text`)、`wait_for` (`process`、省略可の `title`、`element`、`text`、`absent`、`foreground`、`or_host`、`trace`、`observe`、`timeout_ms`)、`wait_stable` (`region` / `window`、`stable_ms`、`threshold`、`timeout_ms`)、`wait_change` (同じく `stable_ms` なし)、`find` (節 `find`)
 - Ctrl / Shift / Alt を押したままクリックする (Ctrl での複数選択など) には、`click` / `double_click` に `modifiers` (例 `["ctrl"]`) を書く。修飾キーは前面の窓に届くので、座標の下の窓に加えて前面の窓も許可された窓であること (違えば 7。先に `focus`)
 - `click` は押してすぐ離す。押した後に描き直す UI では `hold_ms` (例 400) で押して保つ
 - 詳しい書式は `ai-cu schema`。未知のフィールドは拒否される (終了コード 3)
@@ -193,6 +193,24 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 ```
 
 - `keys` は修飾キーを含まない 1 キー。同じ run の `key_up` で離す (閉じ忘れ、間の `focus` や `click` は 3)。止まれば後始末で離し、`released_keys` に出る。続けるなら残りの先頭に `key_down` を足す
+- 押しっぱなしの自動の繰り返し (矢印キーなど) を送るなら、間に `key_repeat` を書く。離さずに押下だけを `repeat` 回 (既定 1、100 まで) 送り、それぞれの押下の前に `interval_ms` (既定 50) 待つ。`wait_for` や `find` などの間は繰り返しが止まる (押したままではある)。押したままでないキーと修飾キーは 3
+
+```json
+{
+  "version": 1,
+  "actions": [
+    { "type": "focus", "process": "notepad.exe" },
+    { "type": "key_down", "keys": "down" },
+    { "type": "key_repeat", "keys": "down", "repeat": 10, "interval_ms": 60 },
+    { "type": "find", "process": "notepad.exe", "element": { "focused": true } },
+    { "type": "key_repeat", "keys": "down", "repeat": 10, "interval_ms": 60 },
+    { "type": "key_up", "keys": "down" }
+  ]
+}
+```
+
+- 押下は `key_down` の 1 回と `key_repeat` の回数の合計 (例は 21 回)。途中でフォーカスが替わったかは、例のように `key_repeat` を分けると `typed_into` で分かる
+- 残りに `key_repeat` があるまま続けるときは、足す `key_down` の押下も 1 回と数える: 同じキーの、`key_up` より前にある最初の `key_repeat` の残り (途中で止まったなら `keys_sent` を引いた数) を 1 減らす (1 なら省く。`key_up` より前に無ければ減らさない)
 
 ### 窓の大きさを変える (resize)
 

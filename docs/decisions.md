@@ -5033,7 +5033,7 @@
   - この件に着手する。キーの押しっぱなしの、2 打目からの押下を出す口を足す
   - 新しい操作 `key_repeat` を足す。`key_down` と `key_up` の間に `{"type":"key_repeat","keys":"up","repeat":20,"interval_ms":60}` を書く。`wait_for` などの待ちの間は繰り返しが止まること、修飾キーは使えないことは了承済み (「`key` に欄を足す」「両方を足す」「`key_down` に欄を足して裏で繰り返し続ける」と並べて聞いた)
 - 選択肢: A 新しい操作 `key_repeat` / B `key` に `auto_repeat` の欄を足す / C `key_down` に `repeat_every_ms` の欄を足し、裏で繰り返し続ける
-- 判断: A (○)。`keys` は押したままの 1 キー (必須)、`repeat` は送る押下の数 (1〜100、既定 1)、`interval_ms` はそれぞれの押下の前に待つミリ秒 (0〜1000、既定 50。0 なら待たない)。離しを挟まずに押下だけを `repeat` 回送る。`run` (CLI と MCP) の中だけで、一手ずつのサブコマンドと道具には無い。受け手に、直前の状態のビット (`WM_KEYDOWN` の lParam の 30) が立った押下として届くかは、実機のテストで確かめる (この項を書いた時点では未確認)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+- 判断: A (○)。`keys` は押したままの 1 キー (必須)、`repeat` は送る押下の数 (1〜100、既定 1)、`interval_ms` はそれぞれの押下の前に待つミリ秒 (0〜1000、既定 50。0 なら待たない)。離しを挟まずに押下だけを `repeat` 回送る。`run` (CLI と MCP) の中だけで、一手ずつのサブコマンドと道具には無い。受け手には、直前の状態のビット (`WM_KEYDOWN` の lParam の 30) が立った押下として届く (フィクスチャの実機のテストで確かめた。下の「テスト (実機)」)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
   - 待ちは回の間ではなく、それぞれの押下の前。`key_down` は後の待ちを持たないので、前に置けば、`key_down` の直後も、続けて書いた 2 つの `key_repeat` の境目も同じ間隔になる。最後の押下から `key_up` までは待たない (最後の押下の直後の離しで、受け手が最後の 1 回を落とす報告)
   - `repeat` と `interval_ms` の既定と上限は `key` と同じ定数。覚える数を増やさない。100 回を超えるなら `key_repeat` を続けて書ける (1 操作で 100 回を超える必要が出たとき)
   - 許可の名前は `key` (`kind()` は `ActionKind::Key`、`type_name()` は `key_repeat`)。`deny.keys` / `allow.keys` と組み込みの拒否も、`key_down` と同じ判定に通す (`key_repeat` だけを設定で断りたい事情が出たとき)
@@ -5051,8 +5051,13 @@
   - Shift + 矢印の押しっぱなしは打てない (D-189 の修飾キーの禁止のまま。覆る条件も D-189 のとおり)
   - 文字のキーなどの繰り返しの途中でアプリが自分でフォーカスをパスワード欄へ移しても、同じ `key_repeat` の中では見ない (今の `type` や `key` の `repeat` と同じ)
   - 受け手が遅いと、OS が押下を 1 つのメッセージにまとめることがある (Microsoft Learn の Keyboard Input Overview の Repeat Count)
-  - 同じプロセスの別の窓へフォーカスが移っても止めない (続きはそこへ届く。場面で見たい動き)。別のプロセスなら 7 `target_changed`
+  - 同じプロセスの別の窓へフォーカスが移っても止めない (続きはそこへ届く。場面で見たい動き)。別のプロセスなら 7 `target_changed`。移った後の最初の押下にも印が立つかは確かめていない (実機のテストの窓は 1 つだけ)
+  - 押したままの間に人が同じキーを叩いて離すと、OS の側では離れた状態になり、続きの最初の押下に印が立たない見込み (推定。確かめていない)
 - テスト (モック): 書式 `script_key_repeat_roundtrips_and_checks_shape`。計画 `plan_key_repeat_waits_before_each_press`、`action_kind_is_input_matches_planned_batches` の例。検証 `validate_key_repeat_needs_held_key`。実行 `run_key_repeat_sends_presses_and_releases_once`、`run_key_repeat_stopped_midway_releases_once_and_reports_count`、`run_key_repeat_note_covers_wait_between_repeats`、`run_key_repeat_target_changed_stops`、`run_key_repeat_rechecks_password_after_enter_and_tab`、`typed_into_records_key_repeat_once`。文 `done_prefix_names_keys_sent`、`target_changed_held_hint_points_to_key_down`。TUI `action_summary_shows_key_repeat`
 - 対照 (同じ分。1 か所ずつ壊して `cargo test --lib -- key` が落ちるのを見て、sha256 の一致で書き戻した): `State::apply` の重ねの除外を外す → `run_key_repeat_sends_presses_and_releases_once`、`run_key_repeat_stopped_midway_releases_once_and_reports_count`、`run_key_repeat_target_changed_stops`。待ちを押下の後に移す → `plan_key_repeat_waits_before_each_press`。`check_key_holds` の「押したままに無い」を外す、`check_action_policy` から外す → `validate_key_repeat_needs_held_key`。数え方の一文を、失敗した操作だけで決める → `run_key_repeat_note_covers_wait_between_repeats`
+- テスト (実機): `fixture_real_key_repeat_sets_previous_state_bit` (`#[ignore]`)。`key_down`、`wait` 300、`key_repeat` 5 回 (60 ms)、`key_up` を送ると、最初の押下に印が無く、続きの 5 つに印があり、離しは最後に 1 つだった (1 回の計測。2026-12-31)。`wait` は、印の無い最初の押下に続きがまとめられると、印が立たないのと見分けられないため (まとめが印の無い先頭にも起きるかは確かめていない)。印の読みは単体の `auto_repeat_count_reads_bit_30_and_low_word`
+  (via: `cargo test --test fixture_real fixture_real_key_repeat_sets_previous_state_bit -- --ignored --nocapture --test-threads=1 --exact` が `1 passed`。`FIXTURE key_auto_repeat order=["down:26", "repeat:26x1", "down:26", "repeat:26x1", "down:26", "repeat:26x1", "down:26", "repeat:26x1", "down:26", "repeat:26x1", "down:26", "up:26"]`)
+- 書式の説明と手引き: `schema` と MCP の `run` の説明は `cli.rs` の `KEY_REPEAT_NOTE`、`key_repeat_count_note`、`key_repeat_interval_note` を共有し、`key` の文は流用しない (待ちの位置と、打ち直すときの数え方が違う)。手引きは節 `script` に名前だけ、使い方と例と数え方は節 `key_down` に書き、要点版には入れない。テストは `schema_lists_key_repeat`、`schema_typed_into_shape_matches_result_keys`、`mcp_run_schema_lists_key_repeat`、`guide_key_down_section_shows_key_repeat`
+- 対照 (説明と手引きの分。1 か所ずつ壊して `cargo test --lib <テスト名>` が exit 101 になるのを見て、sha256 の一致で書き戻した): MCP の書式から `key_repeat` を外す → `mcp_run_schema_lists_key_repeat`。手引きの例を消す → `guide_key_down_section_shows_key_repeat`。`schema` の `repeat` を「残りの回数だけ」の文にする、数え方から「key_up より前に無ければ減らさない」を落とす (`hint::KEY_REPEAT_LEFT_NOTE` とずれる) → どちらも `schema_lists_key_repeat`
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (D-168、D-189、D-246 の「状態」に追記した)
