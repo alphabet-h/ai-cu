@@ -2417,6 +2417,7 @@
 - 覆る条件: 文を直した後も、見えているのに断られた場面で呼び出し側が判断を誤る事例が出たとき、または Z 順の最前面を読む手が要ると分かったとき (B を案として検討する)。クリックで別の操作が起きる窓 (クリックの位置で中身が反応する) で困った事例が出たとき (頼み方を「題名の帯をクリック」に絞る)。要点版にも、見えていても前面とは限らないことの説明が要ると分かったとき (利用者に上限を選び直してもらう)。報告の前面が呼び出し側の端末だったと確かめられたとき (前面のプロセスの判定を見直す)。補助プロセスについては D-057 の覆る条件と同じ
 - 状態: 採用 (D-056 の「人が別のアプリを使っていると言い切るのは refused_other_app のとき」を、この理由の message と MCP の hint について置き換える。D-056 の「CLI の文は今のまま」は保つ)。MCP の hint の「windows で foreground を確かめる」句は D-167 で wait_for の foreground で待つ形に置き換えた (CLI の文はそのまま)。既にある CLI の文を変えない決まりの例外として、前面の待ちの時間切れ (15) の CLI の hint には D-248 で 1 文足した (本人の選択)
 - 追記 (2026-11-18): 手がかりとして (答えではない)、同じ形の後の事例 (D-159) では、前面の WT は呼び出し側ではなく、既定のターミナルが開いた対象自身のコンソールの窓だった。D-156 の報告の WT がどちらだったかは確かめていない
+- 追記 (2026-12-31): 前面が対象と同じアプリの別の窓のときの message と MCP の hint は、D-259 で分けた (CLI の hint はそのまま)
 
 ### D-157 クリップボードに文字を置く操作 `clipboard` を足す (読む操作は足さない。履歴と同期から外す。元の中身は戻さない)
 - 日付: 2026-11-18
@@ -2538,6 +2539,7 @@
 - D-056 の覆る条件 (host_pids に入らない端末での `refused_other_app` の誤った分類) との関係: 今回の WT は呼び出し側ではなく対象自身のコンソールの窓だった (報告者が確かめた。呼び出し側は Zed) ので、分類は正しく、変えない
 - 覆る条件: 端末が前面でも対象と無関係な場面で、文が呼び出し側を誤らせた事例が出たとき (結び付けの判定 B を測って足す)。呼び出し側が機械的に見分けたいと分かったとき (detail の欄を新しい判断で足す)。文を足した後も、端末が前面の 11 で呼び出し側が起こし直しを試さず人に頼み続けた事例、または `-NoNewWindow` で起こせない対象に起こし直しを勧めて回り道になった事例が出たとき。利用者が CLI の hint も変えると決めたとき。要点版にも要ると分かったとき。道具の説明が上限に当たったとき (句を外し、hint だけで届ける)。2 つの端末の一覧が同じ目的に使われるようになったとき (共有する)。前面の WT が呼び出し側の端末 (host_pids の外) だったと確かめられたとき (D-156 の覆る条件と同じ)。端末の文が実機で出ない・誤って出る事例が出たとき (手動確認の手順を足す)
 - 状態: 採用 (D-056 の分類と D-156 の CLI の hint の固定は変えない。D-056 と D-156 の追記を参照)
+- 追記 (2026-12-31): 前面が対象と同じアプリの別の窓のときの message と MCP の hint は、D-259 で分けた。対象も前面も端末のアプリのときは、そちらの文が先になる。`error.detail` には `foreground_hwnd` と `foreground_pid` を足した (利用者の了承)
 
 ### D-160 MCP の取り消しが実行の途中に届くテストは、取り消しを時間でなく n 回目の send に結び付けて入れる (モックの hooks_after_sends)
 - 日付: 2026-11-19
@@ -3367,6 +3369,7 @@
 - 状態: 採用
 - 追記 (実装、ステップ 1、2026-12-16): 書式・計画・実行器の判定。src/script.rs の `Action::WaitFor` と src/plan.rs の `Step::WaitFor` に `or_host` (`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`) を足して写し、形の検査を `foreground` と element / text の検査の次に置いた (foreground の無い absent との組は、foreground が要るほうの文で断る)。src/run.rs: `WaitFront` (`target` / `host`)、`WaitSpec::or_host` (`describe` は `, foreground=true` の次に `, or_host=true`)、`WaitObservation::front`、`WaitInfo::front` (`or_host` の待ちが満たされたときだけ)、定数 `HOST_FRONT_NOTE`、自由関数 `front_is_host`。`observe_wait` の前面の段で対象、次に `or_host` なら起動した側を見る。`wait_for_loop` は `host` なら note に `HOST_FRONT_NOTE`、時間切れの message を上のとおりにする。focus と restore の起動した側の判定を `front_is_host` に寄せ、src/mcp.rs の `window_flags` の `is_host` もそれを呼ぶ。src/tui.rs の要約は ` foreground` の次に ` or_host`。CLI と MCP の口はステップ 2 で足す (それまでは `or_host: false` で写す)。テスト: `script_wait_for_or_host_parses_and_skips_false_in_output`、`script_wait_for_or_host_requires_foreground_and_rejects_absent`、`plan_wait_for_or_host_in_dry_run_only_when_true`、run.rs の `wait_for_or_host_*` 8 件と `wait_for_foreground_without_or_host_ignores_host_front`、tui の要約の 1 例。対照 (作業領域のスクリプトで書き換えて `cargo test --lib wait_for_` が exit 101 になるのを見て、書き戻して git diff で戻ったことを確かめた): host の枝を消す → `met_by_host` と `polls_until_host_returns` ほか、`spec.or_host` の条件を外す → `without_or_host`、pid 0 の条件を外す → `pid_zero`、note を付けない → `met_by_host`、`WaitInfo.front` の `or_host` の絞りを外す → `without_or_host`
 - 追記 (実装、ステップ 3、2026-12-17): 手引きと文書。src/guide.md の全文だけの節 (要素を探す) の `foreground: true` の箇条に、`or_host: true` (CLI は `--or-host`)・`waited[].front` の `target` / `host`・`host` なら数秒空けて focus をやり直すこと・端末が前面なのに満たされないなら起動した側に数えられていないこと、の 1 文を足した。同じ箇条の裏で回す書き方に「or_host で待っていたなら `--or-host` も付ける」を、読み方に「`--or-host` なら `waited[].front` で target / host を見る」を添えた (MCP の前面の待ちの 15 の hint がこの書き方を指すので、移ったときに条件が落ちないように)。操作列の種類の一覧とほかのコマンドの wait-for の行にも `or_host` / `[--or-host]` を足した。要点版の節 (「ウィンドウを前面にする」を含む) は変えず、手引きでの `refused_other_app` の次の手は全文の箇条と MCP の hint に任せた (要点版は上限 21000 バイトにほぼ達している)。全文は 50136 から 50646 バイト (上限 51000 の内)。docs/reference: actions.md (欄 `or_host`、満たし方・`waited[].front`・note・時間切れの message・ガード、出力の `waited[].front` と note の 2 つの場合)、cli.md (`[--or-host]` と説明)、mcp.md (道具 `wait_for` の列挙)、exit-codes.md (15 の `foreground` の説明に or_host の場合、11 の `refused_other_app` の次の手に or_host。`refused_host_front` では付けない)、safety.md (名指しの範囲の限界の文に、`or_host` だけが起動した側の前面を `host` で返す例外)。docs/manual-check/CHECKLIST.md に手順 45 (前提の (d) を最初に打ち、15 なら端末が起動した側に数えられない環境として記録して止まる。(a) 端末に戻すと `host`、(b) メモ帳のクリックで `target`、(c) 無関係なアプリのままなら 15) と、「結果が違ったとき」と AI のセッションの節の 1 文を足した。手動確認が要るのは手順 45。テスト: `guide_full_says_how_to_wait_for_host_front` (全文の foreground の行が `or_host: true`・`--or-host` も付ける句・`waited[].front` を含み、要点版は `or_host` を含まない)。`guide_mentions_wait_for_trace` が照らす 2 つの並びを新しい並びに直した。対照: 作業領域のスクリプトで guide の or_host の 1 文を消すと `cargo test --lib guide_full_says_how_to_wait_for_host_front` が exit 101 で落ち、書き戻して git diff で戻ったことを確かめた
+- 追記 (2026-12-31): 前面が対象と同じアプリの別の窓のときの message と MCP の hint は、D-259 で分けた。`or_host` を勧める断りの文に、`MCP_FOCUS_REFUSED_SAME_APP_HINT` が加わった
 
 ### D-200 ガード hook は、エスケープした区切りの字で切らない分け方を足し、その後ろに続く実入力を止める (D-024 の細部。D-197 の範囲の外の (c) を塞ぐ)
 - 日付: 2026-12-17
@@ -5122,3 +5125,29 @@
 - 追記 (2026-12-31、実装のステップ 2): `unique_temp_dir` が `run-<プロセス ID>-<時刻>/<名前>-<通し番号>` に作り、錠を持ち、hook で失敗の印を置く (`RunDir`、`mark_if_used`)。テストは `unique_temp_dir_is_under_run_dir_held_alive` と、自分の実行ファイルを子プロセスで 3 通りに起こす `failure_mark_is_left_only_by_thread_using_temp_dir` (子の本体は `temp_dir_child_probe`)。対照 (1 か所ずつ壊して `cargo test --lib -- temp_dir sweep_ remove_run_` が落ちるのを見て、書き戻した): hook をつながない、スレッドの絞りを外す、前の hook を呼ばない → どれも `failure_mark_is_left_only_by_thread_using_temp_dir`。錠をすぐ閉じる → `unique_temp_dir_is_under_run_dir_held_alive`。通し番号を増やさない → `unique_temp_dir_is_unique_across_threads`。測定: `cargo test` を 2 回続けて走らせ、直下の `run-` の数は、前が 5 (うち 4 は対照が残した失敗の印つき)、1 回目の後が 5、2 回目の後が 5 で増えなかった (数え方は `find target/test-tmp -mindepth 1 -maxdepth 1 -name 'run-*' | wc -l` と同じ)。印の無いものはどちらの後も 1 つで、最後に一時の場所を使った cli_child の分 (中の項目 17)。`run-` でない昔の形の項目は 13,858 個のまま (どれも 24 時間より新しい)。ライブラリの単体テストの `finished in` は 10.70 秒と 10.60 秒で、ステップ 1 の後の 12.87 秒 (1 回) より延びていない。cli_child は 0.44 秒 (同) から 1.18 秒と 1.01 秒に延びた (直前の単体テストの実行の分を消す時間とみられる。推定)
 - 覆る条件: 細部のかっこの中のとおり。成功した実行の場所を後から見たくなった事例が出たとき。1 回の実行の分 (約 350 個) が残るだけでも困ったら B を足す
 - 状態: 採用 (2026-12-31。D-087 の一部を変える)
+
+### D-259 focus の refused_other_app で、前面が対象と同じアプリの別の窓なら、そう言い、どの窓かを `error.detail` の `foreground_hwnd` と `foreground_pid` で示す
+- 日付: 2026-12-31
+- 場面: 別のプロジェクトの受け入れで、同じ exe を 2 つ起こし、窓の前後を `focus` で入れ替えていた。あるとき `focus` が 11 (`refused_other_app`) で断られ、文は「前面が別のアプリにある (人が使っている、または前面のまま置かれている)」、前面のプロセスの名前は対象と同じだった。前面が自分の起こした別の窓だと分かるまでに、`windows` と `status` を読み直した。原因は、前面がホストでなければ対象と同じ実行ファイルでも「別のアプリ」と言い、`error.detail` には前面のプロセスの名前しか入れなかったこと
+- 本人 (利用者) が決めたこと (2026-12-31): この件に着手する。文を直し、`error.detail` に前面の窓の hwnd と pid を足す (外に見える欄の追加を了承)。人に頼まず前面にする手 (D-057 の補助の条件を変える) は、今回は入れず別の課題に残す
+- 選択肢: A 文と `error.detail` だけを直す / B `error.reason` を増やす (`refused_same_app`) / C 前面が許可済みの窓なら補助プロセスを試す
+- 判断: A (○)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - 欄の名前は `foreground_hwnd` と `foreground_pid` (数。`windows` の `hwnd`・`pid` と同じ形)。今の `foreground_process`・`foreground_is_host` と同じ平らな並びにする。`restore` の 7 の `window` に合わせると、focus では対象の窓と読み違える (`error.detail` の形を全体でそろえ直すとき)
+  - 2 つの欄は、断られた 3 つの理由 (`refused_other_app`、`refused_host_front`、`refused_unknown`) のどれにも出す。前面が読めなければ null。前面が許可の外の窓でも出す (7 の `error.detail.window` が前から出している。題名は出さない) (許可の外の窓の hwnd を出さない方針に変えるとき)
+  - `reason` は `refused_other_app` のまま増やさない。機械で分けたければ `foreground_process` と `foreground_hwnd` で足りる (同じアプリかを `reason` で分岐したいと言われたとき)
+  - 「同じアプリ」は、前面の窓の実行ファイル名が、窓の探しや許可の判定と同じ正規化 (`normalize_process`) で対象と同じで、hwnd が対象と違うこと。pid は問わない (同じ exe を 2 つ起こした場合も、1 つのプロセスが窓を 2 つ持つ場合も、次の手は同じ)。`ApplicationFrameHost.exe` はいくつものストアアプリの窓の枠を持つので、同じとみなさない (`end_session` の `refused_process` と判定を共有する)。`restore` の「同じアプリ」(pid が同じ。D-182) は前面を許す条件で、意味が違うので共有しない (同じ名前の別のアプリで読み違えた報告)
+  - 同じアプリの判定を、端末の判定 (D-159) より先に見る。対象も前面も `WindowsTerminal.exe` なら、対象自身のコンソールの窓という説明は当たらない (端末の窓どうしで D-159 の文が要った報告)
+  - CLI の hint (`FOCUS_REFUSED_HINT`) は変えない (D-056 の固定、D-156 の利用者の決定)。新しい説明は message (CLI と MCP 共通) が持つ (D-156 の覆る条件と同じ)
+  - MCP の hint は専用の文 (`MCP_FOCUS_REFUSED_SAME_APP_HINT`) を足す。前面の窓の見分け方と、`wait_for` で待つときは `hwnd` で対象を名指すことを言う。実行ファイル名だけで待つと、手前にある同じアプリの別の窓を対象に選び、すぐ満たされる。`or_host: true` も D-199 と同じ理由で勧める (`or_host` で同じ断りを繰り返した報告)
+  - 断られる理由は「Windows は、対象ではなく呼び出した側 (ai-cu) を見て決める」とだけ言い、この回の本当の原因は言い切らない (原因が実機で分かったとき)
+  - 手引き (src/guide.md) は、`refused_other_app` の説明と、補助プロセスを使わない条件の 2 か所の「別のアプリ」を「別の窓」に替えるだけ。要点版の上限まで残りがほとんど無く、替えるとバイト数は減る (手引きの上限を見直すとき)
+- 根拠: 報告の中心 (前面がどの窓かが分からず、人が使っていると読んだ) は、文と 2 つの欄で防げる。B は外に見える値が増え、今の値で分岐している呼び手が漏れる。C は D-057 の変更で、前面がホスト以外なら補助も断られると測ってある。前面化の条件が呼び出した側を見ることは、Microsoft Learn の `SetForegroundWindow` の条件による (docs/design-notes.md の前面化の項)
+- 限界:
+  - 人の手は今も要る (前面化の経路は変えていない)
+  - 報告の回で、前面化の権利を失った原因は確かめていない
+  - 断りの後の読み直しで、前面が対象自身になっていた競合では、今までどおり別のアプリの文で、`foreground_hwnd` は対象の hwnd になる
+- テスト (モック): src/run.rs の `focus_refused_with_same_app_in_front_says_so_and_points_to_window`、`focus_refused_with_same_console_app_prefers_same_app_text`、`focus_refused_with_same_app_as_host_stays_host_front`、`is_same_app_compares_normalized_names_and_window`、`wait_for_foreground_by_process_is_met_by_same_app_window_unless_hwnd_named` (hwnd で名指させる理由)。2 つの欄は、既存の `focus_refused_with_other_app_keeps_focus_refused_hint`、`focus_refused_with_host_in_front_reports_refused_host_front`、`focus_refused_with_console_host_in_front_suggests_no_new_window`、`focus_refused_without_foreground_reports_refused_unknown`、`focus_refused_with_unreadable_foreground_reports_refused_unknown` にも足した。src/hint.rs の `mcp_focus_refused_same_app_hint_names_window_and_waits_by_hwnd`、`mcp_focus_refused_other_and_same_app_hints_alone_mention_or_host`
+- 対照 (src/run.rs を 1 か所ずつ壊して `cargo test --lib -- focus_refused is_same_app` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): `is_same_app` を常に偽にする → `focus_refused_with_same_app_in_front_says_so_and_points_to_window`、`focus_refused_with_same_console_app_prefers_same_app_text`、`is_same_app_compares_normalized_names_and_window`。名前を正規化せずに比べる → 1 つ目と 3 つ目。hwnd の条件、`ApplicationFrameHost.exe` の除外、空の名前の除外を 1 つずつ外す → 3 つ目。端末の判定を先にする → 2 つ目。ホストの判定より先に同じアプリを見る → `focus_refused_with_same_app_as_host_stays_host_front`。`foreground_hwnd` に対象の hwnd を入れる → 1 つ目と、欄を足した既存のテストのうち前面が読める 3 つ。前面が無いときに 2 つの欄のキーを省く → 前面が無い・読めない既存の 2 つ
+- 手動確認: docs/manual-check/CHECKLIST.md の手順 15 の、終了コード 11 の期待値に 2 つの欄を足した
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用 (D-156、D-159、D-199 に追記した)

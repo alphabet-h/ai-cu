@@ -200,7 +200,7 @@ pub mod reason {
     pub const CLOSED: &str = "closed";
     /// focus: 前面は ai-cu を起動した側なのに断られた
     pub const REFUSED_HOST_FRONT: &str = "refused_host_front";
-    /// focus: 前面は別のアプリ (人が使っている) で断られた
+    /// focus: 前面は別のアプリか、対象と同じアプリの別の窓 (D-259) で断られた
     pub const REFUSED_OTHER_APP: &str = "refused_other_app";
     /// focus: 断られ、前面が無いか読めない
     pub const REFUSED_UNKNOWN: &str = "refused_unknown";

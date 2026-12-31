@@ -49,11 +49,14 @@ pub enum Hint {
     /// focus: 最小化されている (11)
     FocusMinimized,
     /// focus: 前面 (キーの届く窓) が別のアプリで断られた (11。`reason: refused_other_app`。人が使っている、
-    /// または前面のまま置かれている。D-156)
+    /// または前面のまま置かれている。D-156)。対象と同じアプリの別の窓は `FocusRefusedSameApp`
     FocusRefused,
     /// focus: 前面が端末のアプリ (ホストでない) で断られた (11。`reason` は `refused_other_app`。
-    /// 既定のターミナルが開いた対象自身のコンソールの窓のことがある。D-159)
+    /// 既定のターミナルが開いた対象自身のコンソールの窓のことがある。D-159)。対象も同じ端末のアプリなら、
+    /// 同じアプリの別の窓の文が先になる (D-259)
     FocusRefusedConsole,
+    /// focus: 前面が対象と同じアプリの別の窓 (ホストでない) で断られた (11。`reason` は `refused_other_app`。D-259)
+    FocusRefusedSameApp,
     /// focus: 前面は ai-cu を起動した側なのに断られた (11。`reason: refused_host_front`)
     FocusHostFront,
     /// focus: 断られ、前面を確かめられない (11。`reason: refused_unknown`)
@@ -196,7 +199,7 @@ pub enum Hint {
 }
 
 impl Hint {
-    pub const ALL: [Hint; 74] = [
+    pub const ALL: [Hint; 75] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -211,6 +214,7 @@ impl Hint {
         Hint::FocusMinimized,
         Hint::FocusRefused,
         Hint::FocusRefusedConsole,
+        Hint::FocusRefusedSameApp,
         Hint::FocusHostFront,
         Hint::FocusRefusedUnknown,
         Hint::FocusDenied,
@@ -521,6 +525,9 @@ const MCP_FOCUS_REFUSED_HINT: &str = "何も送っていない。前面 (キー�
 /// 前面が端末のアプリ (ホストでない) で断られた (MCP。D-159)。判定はプロセス名だけなので、
 /// 起こし直しの手を先に置き、従来の人に 1 回クリックしてもらう手と D-156 の句を残す
 const MCP_FOCUS_REFUSED_CONSOLE_HINT: &str = "何も送っていない。前面 (キーの届く窓) は端末のアプリ (前面のプロセスは message と error.detail にある) で、ai-cu を起動した側としては見つかっていない (人が使っている、または前面のまま置かれている。対象の窓が一番手前に見えていても前面とは限らない)。対象がコンソールのアプリなら、Windows の既定のターミナルが対象自身のコンソールの窓を開き、それが前面を取ったことがある。対象を起動し直せるなら、新しいコンソールを作らせずに起動する (PowerShell なら Start-Process -NoNewWindow)。そうでなければ focus を繰り返さず、人間に対象の窓を 1 回クリックしてもらい、wait_for の道具に foreground: true を付けて、対象が前面になるのを待ってから続ける (時間切れなら同じ条件で待ち直してよい)。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
+/// focus: 前面が対象と同じアプリの別の窓で断られた (MCP。D-259)。待ちは `hwnd` で名指させる (process だけだと、
+/// 前面に近い順の最初の一致がその別の窓になり、すぐ満たされる)
+const MCP_FOCUS_REFUSED_SAME_APP_HINT: &str = "何も送っていない。前面 (キーの届く窓) が対象と同じアプリの別の窓なので、Windows が前面の切り替えを断った (人が使っているとは限らない。どの窓かは error.detail の foreground_hwnd と foreground_pid を windows の道具の結果と比べる)。focus を繰り返さず、人間に対象の窓を 1 回クリックしてもらい、wait_for の道具に foreground: true と対象の hwnd を付けて、対象が前面になるのを待ってから続ける (process だけだと、今の前面の窓ですぐ満たされることがある。時間切れなら同じ条件で待ち直してよい)。人が端末に戻るだけでもよければ、or_host: true も付ける (waited[].front が host なら、数秒空けて focus を 1 回だけやり直す)。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
 const MCP_FOCUS_HOST_FRONT_HINT: &str = "何も送っていない。前面はあなたの端末なのに、Windows が前面の切り替えを断った (前面化の補助プロセスを試したかと、その結果は error.detail の helper と helper_result にある)。focus を繰り返さず、人間に対象のウィンドウを前面に出してもらい (クリックでよい)、wait_for の道具に foreground: true を付けて、対象が前面になるのを待ってから続ける (時間切れなら同じ条件で待ち直してよい)。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない。find と text は前面でなくても読める";
 const MCP_FOCUS_REFUSED_UNKNOWN_HINT: &str = "何も送っていない。Windows が前面の切り替えを断った (前面のウィンドウを確かめられない)。focus を繰り返さず、人間に対象を前面に出してもらい、wait_for の道具に foreground: true を付けて、対象が前面になるのを待ってから続ける (時間切れなら同じ条件で待ち直してよい)。タスクバー、Alt+Tab、click、他のツールで前面にしようとしない";
 const MCP_CLOSE_NOT_FOUND_HINT: &str = "何も閉じていない。その実行ファイル名と題名の見えているウィンドウが無い (もう閉じている場合を含む)。windows の道具で名前と題名を確かめる";
@@ -564,6 +571,8 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::FocusRefused => FOCUS_REFUSED_HINT,
         Hint::FocusRefusedConsole if mcp => MCP_FOCUS_REFUSED_CONSOLE_HINT,
         Hint::FocusRefusedConsole => FOCUS_REFUSED_HINT,
+        Hint::FocusRefusedSameApp if mcp => MCP_FOCUS_REFUSED_SAME_APP_HINT,
+        Hint::FocusRefusedSameApp => FOCUS_REFUSED_HINT,
         Hint::FocusHostFront if mcp => MCP_FOCUS_HOST_FRONT_HINT,
         Hint::FocusHostFront => FOCUS_HOST_FRONT_HINT,
         Hint::FocusRefusedUnknown if mcp => MCP_FOCUS_REFUSED_UNKNOWN_HINT,
@@ -955,6 +964,7 @@ mod tests {
             (Hint::FocusMinimized, FOCUS_MINIMIZED_HINT),
             (Hint::FocusRefused, FOCUS_REFUSED_HINT),
             (Hint::FocusRefusedConsole, FOCUS_REFUSED_HINT),
+            (Hint::FocusRefusedSameApp, FOCUS_REFUSED_HINT),
             (Hint::FocusDenied, FOCUS_DENIED_HINT),
             (Hint::FocusUserActive, FOCUS_USER_ACTIVE_HINT),
             (Hint::ScreenWait, SCREEN_WAIT_HINT),
@@ -1171,6 +1181,7 @@ mod tests {
                 Hint::EndSessionUserActive => 71,
                 Hint::ScrollUntil => 72,
                 Hint::WindowsCloaked => 73,
+                Hint::FocusRefusedSameApp => 74,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1200,6 +1211,7 @@ mod tests {
             Hint::FocusNotFound,
             Hint::FocusRefused,
             Hint::FocusRefusedConsole,
+            Hint::FocusRefusedSameApp,
             Hint::FocusHostFront,
             Hint::FocusRefusedUnknown,
             Hint::CloseNotFound,
@@ -1260,13 +1272,14 @@ mod tests {
         assert!(h.contains("補助プロセス"), "{h}");
     }
 
-    /// MCP の focus の断りの 4 つの文は、次の手として wait_for の foreground: true で待つことを指し、
+    /// MCP の focus の断りの 5 つの文は、次の手として wait_for の foreground: true で待つことを指し、
     /// windows で確かめる旧い句を含まない。CLI の文は D-056 の固定のまま (D-167)
     #[test]
     fn mcp_focus_refusal_hints_point_to_wait_for_foreground() {
         for h in [
             Hint::FocusRefused,
             Hint::FocusRefusedConsole,
+            Hint::FocusRefusedSameApp,
             Hint::FocusHostFront,
             Hint::FocusRefusedUnknown,
         ] {
@@ -1283,20 +1296,44 @@ mod tests {
         }
     }
 
-    /// 前面が別のアプリで断られた MCP の文 (`MCP_FOCUS_REFUSED_HINT`) だけが、人が端末に戻るのを待つ
+    /// 前面が対象と同じアプリの別の窓で断られた MCP の文は、どの窓かの見分け方と、`hwnd` で対象を名指して待つ
+    /// ことを言い、AI 自身には前面を取らせない (D-259)
+    #[test]
+    fn mcp_focus_refused_same_app_hint_names_window_and_waits_by_hwnd() {
+        let m = hint(Hint::FocusRefusedSameApp, Surface::Mcp);
+        assert_eq!(m, MCP_FOCUS_REFUSED_SAME_APP_HINT);
+        for s in [
+            "foreground_hwnd",
+            "対象の hwnd",
+            "1 回クリック",
+            "人が使っているとは限らない",
+            "or_host: true",
+            "click、他のツールで前面にしようとしない",
+        ] {
+            assert!(m.contains(s), "{s}: {m}");
+        }
+    }
+
+    /// 前面が別のアプリで断られた MCP の文 (`MCP_FOCUS_REFUSED_HINT`) と、対象と同じアプリの別の窓で断られた文
+    /// (`MCP_FOCUS_REFUSED_SAME_APP_HINT`。端末のアプリどうしも含む。D-259) だけが、人が端末に戻るのを待つ
     /// `or_host: true` を勧める。端末が前面で断られた文 (勧めるとすぐ満たされて同じ断りを繰り返す)、
     /// コンソールのアプリ・理由が分からない MCP の文と、CLI の文は含まない (D-199)
     #[test]
-    fn mcp_focus_refused_hint_alone_mentions_or_host() {
-        let m = hint(Hint::FocusRefused, Surface::Mcp);
-        assert_eq!(m, MCP_FOCUS_REFUSED_HINT);
-        for s in [
-            "or_host: true",
-            "waited[].front",
-            "host",
-            "数秒空けて focus",
+    fn mcp_focus_refused_other_and_same_app_hints_alone_mention_or_host() {
+        for (h, text) in [
+            (Hint::FocusRefused, MCP_FOCUS_REFUSED_HINT),
+            (Hint::FocusRefusedSameApp, MCP_FOCUS_REFUSED_SAME_APP_HINT),
         ] {
-            assert!(m.contains(s), "{s}: {m}");
+            let m = hint(h, Surface::Mcp);
+            assert_eq!(m, text, "{h:?}");
+            for s in [
+                "or_host: true",
+                "waited[].front",
+                "host",
+                "数秒空けて focus",
+            ] {
+                assert!(m.contains(s), "{h:?} {s}: {m}");
+            }
         }
         for h in [
             Hint::FocusHostFront,
@@ -1655,7 +1692,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 74);
+        assert_eq!(Hint::ALL.len(), 75);
     }
 
     /// end_session の文 (D-252): どれも送る前なので、終了は知らせていないと言い、次の手を持つ。見つからない文は隠れた窓の
