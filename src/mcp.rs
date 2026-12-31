@@ -1049,7 +1049,7 @@ pub fn tools() -> Vec<Value> {
             "focus",
             "ウィンドウを前面にする",
             &format!(
-                "許可されたアプリのウィンドウを前面にする (キーと文字は前面のウィンドウに届く)。SetForegroundWindow を 1 回呼ぶだけで、最小化は復元しない (最小化の窓は restore で戻してから focus)。常駐の MCP サーバーは人の入力で前面化の権利を失うので、断られて前面があなたの端末なら、使い捨ての補助プロセスに 1 回だけ頼む。それでも断られたら focus_failed (error.reason=refused_host_front)。前面 (キーの届く窓) が別のアプリなら OS が断り focus_failed (refused_other_app。対象が一番手前に見えていても前面とは限らない。前面が別のアプリなら補助は起動しない。補助を使ったかは error.detail の helper。前面が端末なら対象のコンソールのアプリ自身の窓のことがあり、起こし直しの手を hint が言う)。どちらも繰り返さず hint の手を取る (人間に頼むなら対象の窓のクリックでよい。wait_for の foreground: true で待ってから続ける)。人が操作中なら user_active。{STEP_NOTE}。{LEAD_NOTE}"
+                "許可されたアプリのウィンドウを前面にする (キーと文字は前面のウィンドウに届く)。SetForegroundWindow を 1 回呼ぶだけで、最小化は復元しない (最小化の窓は restore で戻してから focus)。常駐の MCP サーバーは人の入力で前面化の権利を失うので、断られて前面があなたの端末なら、使い捨ての補助プロセスに 1 回だけ頼む。それでも断られたら focus_failed (error.reason=refused_host_front)。前面 (キーの届く窓) が別のアプリなら OS が断り focus_failed (refused_other_app。前面が対象と同じアプリの別の窓でも同じ。どの窓かは error.detail の foreground_hwnd と foreground_pid。対象が一番手前に見えていても前面とは限らない。前面が別のアプリなら補助は起動しない。補助を使ったかは error.detail の helper。前面が端末なら対象のコンソールのアプリ自身の窓のことがあり、起こし直しの手を hint が言う)。どちらも繰り返さず hint の手を取る (人間に頼むなら対象の窓のクリックでよい。wait_for の foreground: true で待ってから続ける)。人が操作中なら user_active。{STEP_NOTE}。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": step_props(json!({ "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() })), "required": ["process"] }),
             input_tool(true),

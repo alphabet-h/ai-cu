@@ -1475,6 +1475,24 @@ fn is_console_host(process: &str) -> bool {
         .any(|exe| process.eq_ignore_ascii_case(exe))
 }
 
+/// いくつものストアアプリの窓の枠を持つプロセス (`ApplicationFrameHost.exe`) か。名前が同じでも同じアプリとは
+/// 言えない (`refused_process` と `is_same_app` が使う)
+fn is_app_frame_host(process: &str) -> bool {
+    normalize_process(process) == "applicationframehost"
+}
+
+/// 前面の窓が、focus の対象と同じアプリの別の窓か (D-259)。名前は窓の探しや許可の判定と同じ正規化で比べ、pid は
+/// 問わない (同じ exe を 2 つ起こした場合も含める)。読み直しの間に対象自身が前面になっていたら別の窓ではない。
+/// 診断の文だけに使う。前面化の可否には使わない。`restore` の「同じアプリ」(pid が同じ。D-182) は前面を許す条件で
+/// 意味が違うので共有しない
+fn is_same_app(front: &WindowInfo, target: &WindowInfo) -> bool {
+    let name = normalize_process(&front.process);
+    !name.is_empty()
+        && name == normalize_process(&target.process)
+        && !is_app_frame_host(&front.process)
+        && front.hwnd != target.hwnd
+}
+
 /// ガードが断ったウィンドウの `error.detail.window` (D-065)。ガードが既に読んだ値だけで、題名は入れない
 fn window_detail(w: &WindowInfo) -> serde_json::Value {
     serde_json::json!({
@@ -2426,10 +2444,7 @@ fn refused_process(windows: &[WindowInfo], self_hwnd: Option<usize>) -> Option<&
         return Some("Windows のシェル (デスクトップとタスクバー)");
     }
     // いくつものストアアプリの枠を持つので、名指しと違うアプリに及ぶ
-    if windows
-        .iter()
-        .any(|w| normalize_process(&w.process) == "applicationframehost")
-    {
+    if windows.iter().any(|w| is_app_frame_host(&w.process)) {
         return Some("いくつものストアアプリの窓の枠を持つプロセス (ApplicationFrameHost)");
     }
     None
@@ -4356,7 +4371,8 @@ impl Executor<'_> {
         }
         // 前面のプロセスで理由を分ける (D-056)。「前面が別のアプリ」と言うのは、前面がホスト以外のアプリのときだけ
         // (人が使っているとは言い切らない。前面のまま置かれていても同じく断られ、対象が一番手前に見えていても
-        // 前面とは限らない。D-156)。前面がホスト (AI の端末など) なのに断られたのは、この ai-cu に前面化の権利が無いため
+        // 前面とは限らない。D-156)。対象と同じアプリの別の窓なら、そう言って文を分ける (D-259)。
+        // 前面がホスト (AI の端末など) なのに断られたのは、この ai-cu に前面化の権利が無いため
         // (常駐の MCP サーバー、起動の後の人の入力)。前面が無いか読めなければ断定しない。既に失敗の経路なので、
         // 前面を読めないこと自体は 8 にしない
         let read_fg = |d: &dyn Desktop| d.foreground_window().ok().flatten().filter(|f| f.pid != 0);
@@ -4400,6 +4416,9 @@ impl Executor<'_> {
         detail["set_foreground"] = serde_json::json!(set_foreground);
         detail["foreground_process"] = serde_json::json!(fg_process);
         detail["foreground_is_host"] = serde_json::json!(is_host);
+        // どの窓かを `windows` の hwnd と pid で比べられるようにする (D-259。題名は入れない)
+        detail["foreground_hwnd"] = serde_json::json!(fg.as_ref().map(|f| f.hwnd));
+        detail["foreground_pid"] = serde_json::json!(fg.as_ref().map(|f| f.pid));
         let now = fg_process.unwrap_or_else(|| "(不明)".into());
         let (mut message, why, situation) = match fg {
             Some(_) if is_host => (
@@ -4408,6 +4427,15 @@ impl Executor<'_> {
                 ),
                 reason::REFUSED_HOST_FRONT,
                 Hint::FocusHostFront,
+            ),
+            // 端末の判定より先に見る: 対象も同じ端末のアプリなら、対象自身のコンソールの窓という説明は当たらない (D-259)
+            Some(f) if is_same_app(&f, &w.info) => (
+                format!(
+                    "対象 ({describe}) を前面にできなかった (SetForegroundWindow={set_foreground}。前面 (キーの届く窓) は {now}、hwnd={:#x}、pid={})。前面は対象と同じアプリの別の窓で、人が使っているとは限らない (自分で起動した別の窓や、アプリが自分で前に出した窓のことがある)。Windows は対象ではなく呼び出した側 (ai-cu) を見て前面化を許すかを決めるので、同じアプリの窓どうしでも断られる。対象の窓が一番手前に見えていても、前面とは限らない",
+                    f.hwnd, f.pid
+                ),
+                reason::REFUSED_OTHER_APP,
+                Hint::FocusRefusedSameApp,
             ),
             Some(_) => {
                 let mut message = format!(
@@ -11706,6 +11734,8 @@ mod tests {
             assert_eq!(d["set_foreground"], 0);
             assert_eq!(d["foreground_process"], "Zed.exe");
             assert_eq!(d["foreground_is_host"], true);
+            assert_eq!(d["foreground_hwnd"], 0x10);
+            assert_eq!(d["foreground_pid"], 1);
             assert!(d.get("title").is_none(), "題名は入れない: {d}");
             assert!(!e.message.contains("人が別のアプリ"), "{}", e.message);
             assert!(!e.message.contains("前面が別のアプリ"), "{}", e.message);
@@ -11751,6 +11781,8 @@ mod tests {
         assert_eq!(d["set_foreground"], 0);
         assert_eq!(d["foreground_process"], "chrome.exe");
         assert_eq!(d["foreground_is_host"], false);
+        assert_eq!(d["foreground_hwnd"], 0x11);
+        assert_eq!(d["foreground_pid"], 2);
         // MCP では道具の名前で書いた文
         let world = refused_world(Some(chrome()));
         let e = exec_on(&world, &mut StopSet::new(), &s, &[1], Surface::Mcp).unwrap_err();
@@ -11797,6 +11829,8 @@ mod tests {
             let d = e.detail.clone().expect("detail");
             assert_eq!(d["foreground_process"], exe);
             assert_eq!(d["foreground_is_host"], false);
+            assert_eq!(d["foreground_hwnd"], 0x12);
+            assert_eq!(d["foreground_pid"], 3);
             assert_eq!(world.borrow().focus_calls, vec![0x20], "繰り返さない");
             let world = refused_world(Some(other(exe, 0x12, 3)));
             let e = exec_on(&world, &mut StopSet::new(), &s, &[1], Surface::Mcp).unwrap_err();
@@ -11857,6 +11891,132 @@ mod tests {
         }
     }
 
+    /// 前面が対象と同じアプリの別の窓 (大文字小文字だけの違いも、対象と同じ pid の所有関係の無い窓も) なら、
+    /// reason は refused_other_app のまま、message がそう言い、どの窓かを message と detail の hwnd と pid で示す。
+    /// CLI の hint は FOCUS_REFUSED_HINT のまま、MCP の hint は専用の文 (D-259)
+    #[test]
+    fn focus_refused_with_same_app_in_front_says_so_and_points_to_window() {
+        let s = script(r#"{"type":"focus","process":"notepad.exe"},{"type":"key","keys":"a"}"#);
+        let target_pid = top(0x20, "notepad.exe", "a.txt").info.pid;
+        for (exe, pid) in [
+            ("notepad.exe", 3),
+            ("NOTEPAD.EXE", 3),
+            ("notepad.exe", target_pid),
+        ] {
+            for surface in [Surface::Cli, Surface::Mcp] {
+                let case = format!("{exe} pid={pid} {surface:?}");
+                let world = refused_world(Some(other(exe, 0x12, pid)));
+                let e = exec_on(&world, &mut StopSet::new(), &s, &[1], surface).unwrap_err();
+                assert_eq!(e.kind, ErrorKind::FocusFailed, "{case}");
+                assert_eq!(e.reason, Some(reason::REFUSED_OTHER_APP), "{case}");
+                for part in [
+                    "同じアプリの別の窓",
+                    "人が使っているとは限らない",
+                    "hwnd=0x12",
+                    format!("pid={pid}").as_str(),
+                    "一番手前に見えていても",
+                ] {
+                    assert!(e.message.contains(part), "{case} {part}: {}", e.message);
+                }
+                assert!(
+                    !e.message.contains("別のアプリにある"),
+                    "{case}: {}",
+                    e.message
+                );
+                let d = e.detail.clone().expect("detail");
+                assert_eq!(d["foreground_hwnd"], 0x12, "{case}");
+                assert_eq!(d["foreground_pid"], pid, "{case}");
+                assert_eq!(d["foreground_process"], exe, "{case}");
+                assert_eq!(d["foreground_is_host"], false, "{case}");
+                assert_eq!(d["helper"], false, "{case}");
+                assert!(d.get("title").is_none(), "題名は入れない: {d}");
+                let expected = match surface {
+                    Surface::Cli => FOCUS_REFUSED_HINT,
+                    Surface::Mcp => hint(Hint::FocusRefusedSameApp, Surface::Mcp),
+                };
+                assert_eq!(e.hint.as_deref(), Some(expected), "{case}");
+                let w = world.borrow();
+                assert_eq!(w.focus_calls, vec![0x20], "{case}: 繰り返さない");
+                assert!(w.sent.is_empty(), "{case}");
+            }
+        }
+    }
+
+    /// 対象も前面も端末のアプリなら、対象自身のコンソールの窓という D-159 の文ではなく、同じアプリの別の窓の文 (D-259)
+    #[test]
+    fn focus_refused_with_same_console_app_prefers_same_app_text() {
+        let s = script(r#"{"type":"focus","process":"WindowsTerminal.exe"}"#);
+        let p = policy(&format!(
+            "{ENABLED}[allow]\nprocesses=[\"WindowsTerminal.exe\"]\n"
+        ));
+        for surface in [Surface::Cli, Surface::Mcp] {
+            let world = refused_world(Some(other("WindowsTerminal.exe", 0x12, 3)));
+            world.borrow_mut().top = vec![top(0x20, "WindowsTerminal.exe", "pwsh")];
+            let e = exec_on_with(&world, &p, &mut StopSet::new(), &s, &[1], surface).unwrap_err();
+            assert_eq!(e.reason, Some(reason::REFUSED_OTHER_APP), "{surface:?}");
+            assert!(e.message.contains("同じアプリの別の窓"), "{}", e.message);
+            assert!(!e.message.contains("-NoNewWindow"), "{}", e.message);
+            assert_eq!(
+                e.hint.as_deref(),
+                Some(hint(Hint::FocusRefusedSameApp, surface)),
+                "{surface:?}"
+            );
+        }
+    }
+
+    /// 前面が対象と同じ名前でも、ai-cu を起動した側なら refused_host_front のまま (D-259)
+    #[test]
+    fn focus_refused_with_same_app_as_host_stays_host_front() {
+        let s = script(r#"{"type":"focus","process":"notepad.exe"}"#);
+        for surface in [Surface::Cli, Surface::Mcp] {
+            let world = refused_world(Some(other("notepad.exe", 0x12, 1)));
+            let e = exec_on(&world, &mut StopSet::new(), &s, &[1], surface).unwrap_err();
+            assert_eq!(e.reason, Some(reason::REFUSED_HOST_FRONT), "{surface:?}");
+            assert!(!e.message.contains("同じアプリの別の窓"), "{}", e.message);
+            assert_eq!(
+                e.hint.as_deref(),
+                Some(hint(Hint::FocusHostFront, surface)),
+                "{surface:?}"
+            );
+        }
+    }
+
+    /// 同じアプリの別の窓かは、正規化した名前と hwnd で決め、pid は見ない。ストアアプリの枠の名前は当てにしない (D-259)
+    #[test]
+    fn is_same_app_compares_normalized_names_and_window() {
+        for (front, target, same_window, expected) in [
+            ("notepad.exe", "notepad.exe", false, true),
+            ("notepad", "Notepad.EXE", false, true),
+            ("Ä.exe", "ä.exe", false, true),
+            ("", "", false, false),
+            ("notepad.exe", "notepad.exe", true, false),
+            ("chrome.exe", "notepad.exe", false, false),
+            (
+                "ApplicationFrameHost.exe",
+                "ApplicationFrameHost.exe",
+                false,
+                false,
+            ),
+        ] {
+            let target_window = other(target, 0x20, 3);
+            let hwnd = if same_window { 0x20 } else { 0x12 };
+            for pid in [3, 4] {
+                assert_eq!(
+                    is_same_app(&other(front, hwnd, pid), &target_window),
+                    expected,
+                    "{front:?} {target:?} same_window={same_window} pid={pid}"
+                );
+            }
+        }
+    }
+
+    /// 前面が無いか読めないときの 2 欄は、キーを残して null (D-259)
+    fn assert_null_front_window(d: &serde_json::Value) {
+        for key in ["foreground_hwnd", "foreground_pid"] {
+            assert_eq!(d.get(key), Some(&serde_json::Value::Null), "{key}: {d}");
+        }
+    }
+
     /// 前面が無い (または pid が読めない) なら refused_unknown。人のせいと断定しない
     #[test]
     fn focus_refused_without_foreground_reports_refused_unknown() {
@@ -11878,6 +12038,7 @@ mod tests {
             assert_eq!(d["set_foreground"], 0);
             assert!(d["foreground_process"].is_null(), "{d}");
             assert_eq!(d["foreground_is_host"], false);
+            assert_null_front_window(&d);
             assert_eq!(world.borrow().focus_calls, vec![0x20]);
         }
     }
@@ -11899,6 +12060,7 @@ mod tests {
         let d = e.detail.clone().expect("detail");
         assert!(d["foreground_process"].is_null(), "{d}");
         assert_eq!(d["foreground_is_host"], false);
+        assert_null_front_window(&d);
         assert_eq!(world.borrow().focus_calls, vec![0x20]);
     }
 
@@ -21512,6 +21674,27 @@ mod tests {
         assert!(w.sent.is_empty());
         assert_eq!(w.ui_element_calls, 0, "要素は読まない");
         assert!(w.focus_calls.is_empty(), "前面は変えない");
+    }
+
+    /// 同じ実行ファイルの別の窓 (0x20) が手前で前面、待ちたい窓 (0x30) が後ろのとき、process だけの待ちは前面の
+    /// 0x20 を対象に選んですぐ満たされ、hwnd で名指すと満たされず 15。focus の断りの後の待ちを hwnd で名指させる
+    /// 理由 (D-259)
+    #[test]
+    fn wait_for_foreground_by_process_is_met_by_same_app_window_unless_hwnd_named() {
+        let world_of = || {
+            let mut w = twin_world();
+            w.foreground = Some(w.top[0].info.clone());
+            w.shared()
+        };
+        let s = script(&fg_wait(300));
+        let (r, _) = exec(&world_of(), &policy(ENABLED), &mut StopSet::new(), &s);
+        let report = r.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.waited[0].checks, 1);
+        assert_eq!(report.waited[0].window.as_ref().map(|w| w.hwnd), Some(0x20));
+        let s = script(&wait_json(r#","hwnd":48,"foreground":true"#, 300));
+        let (r, _) = exec(&world_of(), &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(wait_timeout(&e)["unmet"], "foreground", "{e}");
     }
 
     /// 前面が対象の所有するダイアログなら満たされる。waited の窓は対象の窓で、ダイアログの題名は出力のどこにも無い
