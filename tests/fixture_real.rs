@@ -8141,6 +8141,86 @@ fn fixture_real_wait_only_run_stops_on_mouse_only_with_frame() {
     drop(ind);
 }
 
+// ---- 長い待ちの間の枠 (D-263) ----
+
+/// 枠を残す時間 (待つ間に延ばす長さも同じ。待ちより短くし、延ばさなければ途中で消えるように)
+const LONG_WAIT_LINGER_MS: u64 = 2500;
+/// 待つ長さ (操作列は `wait` 1 つだけ)
+const LONG_WAIT_MS: u64 = 6000;
+/// 待つ間に自分の枠を読む間隔
+const LONG_WAIT_READ_EVERY_MS: u64 = 100;
+/// 返ってから枠が消えるまでの上限 (最後の延長から残す時間 + 余裕)
+const LONG_WAIT_HIDE_LIMIT_MS: u64 = 3500;
+
+/// 前の呼び出しが残した枠は、残す時間より長い待ちの間も見え続け、返った後は残す時間のうちに消える (D-263)。
+/// 入力は送らない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_long_wait_keeps_frame() {
+    lead_preflight();
+    let f = Fixture::open_without_frame("long-wait");
+    let policy = fixture_policy(f.client, |_| {});
+    // `ind` は枠が消えたかを読み終えるまで drop しない (Drop が窓を壊すと、消えたかの断言が常に通る)
+    let mut ind = RealIndicator::new();
+    ind.show(FRAME_SHOW_MS);
+    ind.release(LONG_WAIT_LINGER_MS);
+    assert!(
+        wait_own_overlay(true, Duration::from_secs(2)).is_some(),
+        "show の後 2 秒以内に枠が見えない: {:?}",
+        own_overlays()
+    );
+    let done = AtomicBool::new(false);
+    let (result, (reads, missed)) = std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            let (mut reads, mut missed) = (0u32, 0u32);
+            while !done.load(Ordering::SeqCst) {
+                reads += 1;
+                if !own_overlays().iter().any(|w| w.visible) {
+                    missed += 1;
+                }
+                std::thread::sleep(Duration::from_millis(LONG_WAIT_READ_EVERY_MS));
+            }
+            (reads, missed)
+        });
+        let result = f.execute_lead(
+            &policy,
+            &format!(r#"{{"type":"wait","ms":{LONG_WAIT_MS}}}"#),
+            &mut ind,
+            LONG_WAIT_LINGER_MS,
+        );
+        done.store(true, Ordering::SeqCst);
+        (result, reader.join().expect("枠を読むスレッド"))
+    });
+    let hidden_in = wait_own_overlay(false, Duration::from_millis(LONG_WAIT_HIDE_LIMIT_MS));
+    let exit = match &result {
+        Ok(_) => 0,
+        Err(e) => e.kind.exit_code(),
+    };
+    println!(
+        "FIXTURE long wait exit={exit} reads={reads} missed={missed} hidden_in_ms={:?}",
+        hidden_in.map(|d| d.as_millis())
+    );
+    match &result {
+        Ok(rep) => assert!(rep.elapsed_ms >= LONG_WAIT_MS, "{rep:?}"),
+        Err(e) if exit == 6 => {
+            panic!("待ちの間に人がマウスに触れたので確かめられていない。触れずにやり直す: {e}")
+        }
+        Err(e) => panic!("待ちが失敗した: {e}"),
+    }
+    // 読めていなければ「見えなかった回が無い」が自明に通る。1 回の読みの遅れを見込んで半分を下限にする
+    assert!(
+        u64::from(reads) >= LONG_WAIT_MS / LONG_WAIT_READ_EVERY_MS / 2,
+        "枠を読んだ回数が少ない: {reads}"
+    );
+    assert_eq!(missed, 0, "待ちの途中で枠が消えた ({reads} 回のうち)");
+    assert!(
+        hidden_in.is_some(),
+        "返った後 {LONG_WAIT_HIDE_LIMIT_MS} ms 以内に自分の枠が消えない: {:?}",
+        own_overlays()
+    );
+    drop(ind);
+}
+
 // ---- 移動を含まないマウスの束の戻し (D-240) ----
 //
 // 実行の間に、人の手の代わりの別スレッドがフィクスチャの中でカーソルを動かす。閾値 (既定 50 px) の内の動きは

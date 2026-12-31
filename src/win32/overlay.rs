@@ -185,7 +185,8 @@ impl OverlayState {
 
     pub fn extend(&mut self, now_ms: u64, linger_ms: u64) {
         // 主スレッドが固まれば最後の延長から linger_ms で消える保証は、linger_ms が短いことに頼る。
-        // 呼び手は定数 (MCP_OVERLAY_LINGER_MS) だけ。設定の値を渡す変更が入ったら上限を決め直す (win32-reviewer)
+        // 製品の呼び手は MCP の側と実行器の待つ間 (D-263) で、実行器を通る値 (ExecOptions.linger_ms) も同じ定数
+        // (MCP_OVERLAY_LINGER_MS) か、延ばさない 0。設定の値を渡す変更が入ったら上限を決め直す (win32-reviewer)
         debug_assert!(
             linger_ms <= EXTEND_MAX_MS,
             "extend の linger_ms が上限を超えた: {linger_ms}"

@@ -902,8 +902,8 @@ python <repo>/docs/manual-check/mcp_client.py <repo>/target/release/ai-cu.exe mc
 - [ ] id 4 (`key`): `isError` が false。ログの時間が 1000 ms 未満 (枠が 3 秒以上前から出ているので予告を省いた)
 - [ ] id 5・6 (`wait_for`): どちらも `exit_code` 15 (読むだけなので枠を新しくは出さない)。(人の目) 2 本の待ち (合わせて約 40 秒。id 4 の終わりから 30 秒を超える) の間、枠が出続けた (読み取りの呼び出しの始めと終わりで延びた)
 - [ ] id 7 (`key`): `isError` が false。ログの時間が 1000 ms 未満 (延長で枠が出続けたので予告を省いた。延長が無ければ id 4 の終わりから 30 秒で枠が切れ、3000 ms 以上になる)
-- [ ] id 8 (`wait_for`): `exit_code` 15。(人の目) 待ちの始めから約 30 秒で枠が消えた (延長の後に切れる)
-- [ ] id 9 (`key`): `isError` が false。ログの時間が 3000 ms 以上 (枠が消えた後なので、また予告に入った)。`server exit=0` の後に枠が消えている (プロセスの終わりで消える)
+- [ ] id 8 (`wait_for`): `exit_code` 15。(人の目) 待ちの終わりまで枠が出続けた (30 秒を超える 1 回の待ちの間も延びる。D-263)。枠が最後の延長の後に切れることは、実機テスト `fixture_real_long_wait_keeps_frame` が見る
+- [ ] id 9 (`key`): `isError` が false。ログの時間が 1000 ms 未満 (枠が出続けたので予告を省いた)。`server exit=0` の後に枠が消えている (プロセスの終わりで消える)
 
 (d) `sound = true` で予告の間に入るときに通知音が鳴る: 上書き層 `target/manual-check/s29-sound.toml` を AI が書く (`version = 1`、`[general]` に `input_enabled = true` と `capture_enabled = true`、`[indicator]` に `sound = true` だけ。基本の層は変えない。`capture_enabled` が無いと、題名での名指し (`--title`) が撮影の許可を求めて 4 になる):
 

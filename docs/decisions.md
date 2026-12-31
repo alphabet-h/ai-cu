@@ -1448,7 +1448,7 @@
 - 判断: A (利用者の決定、2026-11-05 の /autopilot の ②)。止められた後の枠の消し方と設定の読みも利用者の決定 (2026-11-05 の ②。自己レビューが 3 巡で収束しなかった論点): 止められた実行の後は、実行器が枠を出したかに関わらず `release(0)` で消す (読み取りの `wait_for` や画面を変えない `run` も実行器を通るので、判定は実行器の 1 か所。D-093 の「止められた後は残さない」を枠を出していない実行にも及ぼす)。MCP の側は、実行器が拾わなかった取り消し (実行の後に届いたもの) のときだけ消す。延長の前に設定の `indicator.enabled` を読み、偽なら延ばさない。細部は推奨で決めた (○): 設定が読めなければ延ばさない (枠に触れない側に倒す)、延長は `tools/call` の始めと終わりの 2 回 (読み取りの道具も入力の道具も。残りが少ないときに始まった 30 秒以内の待ちの途中で切れないよう、始めでも延ばす。装置に触れない `guide`・`config`・`dry_run` では枠に触れない (D-039 の約束を保つ))、止められた呼び出しの終わりでは延ばさない、見えていて解かれた (`release` 済みの) 枠だけを `now + 30 秒` まで延ばし、期限も同じだけ延ばす (`release_at ≤ deadline_at` を保つ)。他のプロセスの枠には触れない。CLI と TUI の残す時間は 0 のまま
 - 根拠: 枠は「AI がこの画面を動かしうる」の合図で (D-093 の範囲 A)、読み取りだけの作業で新しく出すと合図の意味が薄れる。A は動かし始めてからの一連の作業の間だけ出し続け、範囲 A の意味を保つ。30 秒は、AI が結果を読んで次の手を決める間 (推定、測っていない) を覆う長さとして選んだ。延長の間は次の操作の予告を省くが、そのとき枠は出続けているので、予告の役目 (気づかせる) は果たしている。D は設定の書式を変えるので、長さに不満が出るまで足さない
 - 覆る条件: 30 秒でも考える間に枠が消えるという報告 (長さを延ばすか D)。枠が残りすぎて煩わしいという報告 (短くするか D)。読み取りだけの作業の間も枠を出したいという要望 (C)。延長の間に予告が省かれて、人が気づかずに操作された事例 (延長の上限を設ける)
-- 状態: 一部置換 (錠を待った実行は延長の間でも予告の間を省かない細部は D-113。2026-11-06)
+- 状態: 一部置換 (錠を待った実行は延長の間でも予告の間を省かない細部は D-113。2026-11-06)。延長は呼び出しの始めと終わりの 2 回だけではなくなり、1 回の呼び出しが長く待つ間も実行器が延ばし続ける (前面の待ちを除く。D-263。2027-01-01)
 - 追記 (2026-11-05、実装): 463e32f (枠の `extend`)、894d450 (実行器が止められた実行の後に枠を出していなくても `release(0)`、MCP の残す時間 30 秒と呼び出しの始めと終わりの延長、`touches_devices`)、3ac67f3 (README と手順 29 (c))、49299ec (win32-reviewer の指摘: `OverlayState::extend` に `debug_assert!(linger_ms <= EXTEND_MAX_MS)` (60 秒) を置き、実機テストに消える時刻の下限 2900 ms を足した) で入れた。実機テスト `fixture_real_overlay_extend_keeps_released_frame` は、`release(1000)` の 100 ms 後の `extend(3000)` で release から 1502 ms の時点でまだ見え、3130 ms で消えた。見せていない枠と `release(0)` の後の枠は延長で見えなかった (`cargo test --test fixture_real -- --ignored --nocapture --test-threads=1 --exact fixture_real_overlay_extend_keeps_released_frame` の `FIXTURE overlay extend not_shown_stays_hidden=true extended_after_ms=100 still_at_ms=1502 hidden_in_ms=Some(3130) release0_stays_hidden=true`、49299ec の後)。対照はサブエージェントが作業領域のスクリプトで 1 つずつ壊して書き戻した: `OverlayState::extend` の見えている条件・解いた後の条件・期限の更新・`max` を外すとそれぞれ `overlay_state_extend` が落ち、MCP の始めの延長を後へ動かす・止められた呼び出しでも延ばす・取り消しの分岐の `release(0)` を消す・実行器の「出していなくても止められたら消す」を消す・設定の読みを外すと、それぞれ対応するテストが落ちた。取り消しの分岐の `fired` の条件は二重の `release(0)` を避けるだけで、外しても落ちるテストは無い (枠の結果は変わらない)。win32-reviewer の must-fix は無し。手動確認の手順 29 (c) は組み替えたが、実機ではまだ確かめていない
 
 ### D-108 パスワード欄の判定を生の読み (`read_focus_raw`) と純関数の振り分け (`classify_focus`) に分け、同じ読みを使う計測の入口 (`probe_focused_password`) と、フィクスチャを眠らせる実機テストで、固まった窓の HRESULT を測る (D-104 の覆る条件を確かめる)
@@ -4211,7 +4211,7 @@
   - 待ってから撮る実行 (`screenshot`、`on_error`) は、枠が無くても今までどおりマウスで止まる。止まりたくないときは、待ちと撮影を別の呼び出しに分ける
 - テスト: `wait_only_run_without_frame_ignores_user_mouse`、`wait_only_run_with_frame_stops_on_user_mouse`、`wait_only_run_reads_frame_when_mouse_moves`、`wait_only_run_from_tui_stops_without_frame`、`screen_changing_run_without_frame_still_stops_on_user_mouse`、`wait_only_run_without_frame_honors_stop_request_and_deadline`、`capturing_run_without_frame_still_stops_on_user_mouse` (src/run.rs)、`mcp_wait_for_without_overlay_ignores_user_mouse`、`mcp_wait_only_run_without_overlay_sets_no_cooldown` (src/mcp.rs)。実の枠と実のカーソルでは、実機テスト `fixture_real_wait_only_run_stops_on_mouse_only_with_frame` (tests/fixture_real.rs)
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (2026-12-26。D-032、D-068、D-093、D-134、D-167、D-211 に追記した)。対象に操作列の `find` を足し、待ちと `find` だけの実行にした (利用者の決定。D-254)
+- 状態: 採用 (2026-12-26。D-032、D-068、D-093、D-134、D-167、D-211 に追記した)。対象に操作列の `find` を足し、待ちと `find` だけの実行にした (利用者の決定。D-254)。常駐の MCP では、出ていた枠が長い待ちの途中で消えなくなったので、30 秒を過ぎた後も待ちの終わりまで人のマウスで止まる (前面の待ちを除く。判定は変えていない。D-263)
 
 ### D-234 `close` で残った窓が、メッセージに応答しているかを `closed[].responding` で返す
 - 日付: 2026-12-26
@@ -5245,3 +5245,34 @@
 - 対照 (1 か所ずつ壊して `cargo test --lib -- guide` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 表で `error_detail` を要点版に入れる、見出し `error_detail` を `error.fix` の段落の前へ移す、要点版の節 `status` を指す文を消す → どれも `guide_summary_points_to_detail_and_status_sections`。段落から `see_through` を消す → `guide_error_detail_section_mentions_occluded_keys`。`unmet` の並びから `foreground` を消す → `guide_mentions_wait_for_foreground`。全文の上限を今の字数 − 1 に下げる → `guide_sections_stay_within_size_budget`
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (D-097、D-227、D-247、D-249、D-250、D-260 の「状態」に追記した)
+
+### D-263 常駐の MCP の 1 回の待ちが長くても、出ている枠を待つ間も延ばし続ける。人が窓を前面にするのを待つ間は延ばさない
+- 日付: 2027-01-01
+- 場面: 常駐の MCP は、画面を変える実行の後に枠を 30 秒残し、装置に触れる道具の呼び出しの始めと終わりに、今から 30 秒後まで延ばす (D-107)。待つだけの呼び出しは枠を新しく出さないので、1 回の待ちが 30 秒を超えると、待ちの途中で枠が消えた。利用者は枠が消えたのを見て終わったと受け取り、マウスを動かした。その呼び出しは撮影つきだったので、枠が無くてもマウスで止まった (6。D-233 の対象の外)
+- 本人 (利用者) が決めたこと:
+  - 終わっていないなら、枠を出し続ける
+  - 人が窓を前面にするのを待つ間 (`wait_for` の `foreground`) だけは延ばさない。始めと終わりの延長は今までどおりで、約 30 秒で消える。この待ちは人のクリックを待つもので、マウスでは止まらない (D-167)。札の「マウスを動かすと止まる」を出し続けると、触ってよい時に触るなと言うことになる。枠が残ると、クリックの直後の操作が予告の間と静かさの判定 (D-184) を省いて動く (前面を待つ間に枠が消えて、終わったと受け取られた報告。札の文を分けることを考える)
+  - 読み取りだけの呼び出しで枠を新しく出さないこと、止められた後に枠を残さないことは、今までどおり (D-093、D-107)
+- 選択肢: A 実行器が、待つ間に延長を繰り返す / B MCP の始めの延長を、呼び出しの `timeout_ms` まで長くする / C 裏のスレッドで、呼び出しが終わるまで延ばす
+- 判断: A (◎)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - 停止の確認 (`Executor::check_stop`) で、停止の要求・期限・人のマウスのどれでも止まらなかったときに延ばす (`keep_frame`)。間隔は 1 秒 (`FRAME_KEEP_EVERY_MS`)、延ばす長さは `ExecOptions::linger_ms` (MCP は 30 秒)。枠を自分で出していない実行が眠って待つところは、前面の待ちを除いてどれもここを通る。1 秒おきなら、枠のスレッドを 50 ms ごとに起こさない (1 回の要素の読み (最長 30 秒) の途中で枠が切れた報告)
+  - 延ばすのは、枠を自分で出していない実行 (待ち、読み取り、撮影だけ) に限る。画面を変える実行の枠は期限まで出たままで、延長は何もしない (覆る条件なし)
+  - 残す時間が 0 の実行 (CLI、TUI) と、設定で枠を切っているときは延ばさない。CLI と TUI には前の呼び出しが残した自分の枠が無い (覆る条件なし)
+  - 設定の書式、道具の引数、結果の形、終了コードは変えない (覆る条件なし)
+- 根拠: A は、主スレッドが固まれば延長も止まり、最後の延長から 30 秒で枠が消える性質 (D-107) を保つ。B は、固まったときに枠が最長 10 分残り、撮影や要素の読みの時間は `timeout_ms` に入らないので足りないこともある。C は、主スレッドが固まると枠が消えなくなる
+- 限界:
+  - 待ちが始まった時に枠が見えていなければ、待ちの間も出ない
+  - 長い待ちの間に人がキーボードだけを使っていても、枠は残る。その後の画面を変える呼び出しは、予告の間と静かさの判定を省く (30 秒までの待ちでは前から同じ。D-107)
+  - 枠が出続けるので、30 秒を過ぎた後の待ちだけの実行も、人のマウスで止まるようになる (D-233 の判定は変えない。札の約束どおり)
+  - 画面を変える実行が入力の錠を待つ間 (最長 30 秒) は延ばさない。呼び出しの始めの延長とほぼ同じ長さなので、待ち終わりの際に一瞬切れることはありうる
+  - 前面を待つ 30 秒より長い呼び出しでは、今までどおり途中で枠が消える
+- テスト: `long_wait_keeps_released_frame_visible` (本物の `OverlayState` をモックの時計で動かし、70 秒の待ち)、`long_wait_extends_frame_once_a_second`、`short_wait_does_not_extend_frame`、`wait_does_not_extend_frame_without_linger_or_indicator`、`foreground_wait_does_not_extend_frame`、`run_with_own_frame_does_not_extend`、`stopped_wait_releases_frame_after_extending` (src/run.rs)、`mcp_long_wait_keeps_extending_frame` (src/mcp.rs)。実の枠では、実機テスト `fixture_real_long_wait_keeps_frame` (tests/fixture_real.rs)
+- 対照 (1 か所ずつ壊して `cargo test --lib` に関わるテストの名前を渡し、exit 101 で落ちるのを見て、sha256 の一致で書き戻した):
+  - `check_stop` から `keep_frame` の呼び出しを消す → `long_wait_keeps_released_frame_visible`、`long_wait_extends_frame_once_a_second`、`stopped_wait_releases_frame_after_extending`、`mcp_long_wait_keeps_extending_frame`
+  - 間隔の判定を外す → `long_wait_extends_frame_once_a_second`、`short_wait_does_not_extend_frame`、`foreground_wait_does_not_extend_frame`、`mcp_stopped_read_tool_hides_overlay`
+  - 自分の枠を出した実行を除く条件を外す → `run_with_own_frame_does_not_extend`
+  - 残す時間が 0 を除く条件と、設定の判定を 1 つずつ外す → どちらも `wait_does_not_extend_frame_without_linger_or_indicator`
+  - `sleep_unwatched` でも延ばす → `foreground_wait_does_not_extend_frame`
+  - `keep_frame` を停止の判定より先に呼ぶ → 落ちるテストは無い (`cargo test --lib` の全体が exit 0)。止まる周回で延ばしても、直後の `release(0)` で消えるので害が無い
+- 覆る条件: 決めたことと細部のかっこの中のとおり
+- 状態: 採用 (D-107、D-233 の「状態」に追記した)

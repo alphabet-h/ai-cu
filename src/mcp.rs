@@ -2357,8 +2357,9 @@ impl<'a> Server<'a> {
         let touches = touches_devices(name, &args);
         let is_input = touches && !READ_ONLY_TOOLS.contains(&name);
         let extend = touches && load_policy(&self.paths).is_ok_and(|p| p.indicator_enabled());
-        // 出ている自分の枠を延ばす (読み取りの道具でも。新しくは出さない。残りが少ないときに始まった 30 秒以内の
-        // 待ちの途中で切れないよう、始めでも延ばす。設定で枠を切っていれば延ばさない。D-107)
+        // 出ている自分の枠を延ばす (読み取りの道具でも。新しくは出さない。残りが少ないときに始まった待ちの途中で
+        // 切れないよう、始めでも延ばす。設定で枠を切っていれば延ばさない。D-107)。30 秒を超える待ちの間は、
+        // 実行器が延ばし続ける (前面の待ちを除く。D-263)
         if extend {
             self.devices
                 .indicator()
@@ -8097,6 +8098,29 @@ mod tests {
         assert_eq!(w.indicator_calls, vec!["extend", "release"]);
         assert_eq!(w.releases, vec![0]);
         assert!(w.shows.is_empty());
+    }
+
+    /// 長い待ちの間も、出ている枠を延ばし続ける (始めと終わりの 2 回だけではない)。新しくは出さない (D-263)
+    #[test]
+    fn mcp_long_wait_keeps_extending_frame() {
+        let floor = floor_file(&unique_temp_dir("mcp-overlay-long-wait"), ENABLED);
+        let mut f = Fixture::new(MapEnv::default());
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        let r = reply(
+            &mut s,
+            &call(
+                1,
+                "wait_for",
+                json!({ "process": "notepad.exe", "title": "zzz-ai-cu-none", "timeout_ms": 5000 }),
+            ),
+        );
+        assert_eq!(exit_code(&r), 15, "{r}");
+        let w = world.borrow();
+        // 実の時計なので、数は下限だけを見る (始めと終わりの 2 回と、待つ間の 1 回以上)
+        assert!(w.extends.len() >= 3, "{:?}", w.extends);
+        assert!(w.extends.iter().all(|&ms| ms == 30000), "{:?}", w.extends);
+        assert!(w.shows.is_empty(), "{:?}", w.shows);
     }
 
     /// 枠が見えていなければ、読み取りの wait_for は同じ人の移動で止まらず、時間切れの 15 で返る。枠は消さない (D-233)
