@@ -1183,7 +1183,7 @@ pub struct ReceiverInfo {
     pub class: String,
 }
 
-/// `flash` で点滅を頼んだ窓の記録 (D-264)。送ったことだけを言う。`FlashWindowEx` は失敗を返さないので、点滅したかは分からない
+/// `flash` で点滅を頼んだ窓の記録 (D-264)。送ったことだけを言う。`FlashWindowEx` の戻り値からは失敗を見分けられないので、点滅したかは分からない
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FlashInfo {
     pub action_index: usize,

@@ -3378,17 +3378,23 @@ fn flash(f: &Fixture, count: u32) -> Result<RunReport, AppError> {
     ))
 }
 
-/// 窓を開いて前面を移した分の活性の知らせを捨て、少し置いても遅れて届くものが無いことを確かめる
+/// 窓を開いて前面を移した分の活性の知らせを捨てる。前面を移した後の知らせは遅れて届くことがあるので、200 ms の間
+/// どちらの窓にも届かなくなるまで、`FLASH_SETTLE_LIMIT` を上限に捨て直す
 fn quiet_nc_activations(windows: [&Fixture; 2]) {
-    for f in windows {
-        f.win.clear_nc_activations();
-    }
-    std::thread::sleep(Duration::from_millis(200));
-    for f in windows {
-        assert_eq!(
-            f.win.nc_activations(),
-            Vec::<bool>::new(),
-            "前提: 点滅の前に活性の知らせが届き続けている"
+    let start = Instant::now();
+    loop {
+        for f in windows {
+            f.win.clear_nc_activations();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let late = windows.map(|f| f.win.nc_activations());
+        if late.iter().all(Vec::is_empty) {
+            return;
+        }
+        println!("FIXTURE flash late_activations={late:?}");
+        assert!(
+            start.elapsed() < FLASH_SETTLE_LIMIT,
+            "前提: 点滅の前に活性の知らせが届き続けている: {late:?}"
         );
     }
 }
@@ -3455,8 +3461,8 @@ fn fixture_real_flash_reaches_background_fixture() {
     assert_eq!(cursor_after, cursor_before, "カーソルは動かない");
 }
 
-/// 前面の窓 A を点滅させても前面は A のままで、活性の知らせは交互に届き、活性で終わる (D-264)。始まりの値は文書に
-/// 無いので、断言せずに行に出す
+/// 前面の窓 A を点滅させても前面は A のままで、活性の知らせは非活性から交互に 2N 回届き、最後に今の状態 (活性) へ戻す
+/// 1 回が届く (D-264)。2N 回目も活性なので、終わりは活性が 2 つ続く
 #[test]
 #[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
 fn fixture_real_flash_keeps_foreground_when_target_in_front() {
@@ -3466,17 +3472,14 @@ fn fixture_real_flash_keeps_foreground_when_target_in_front() {
     let seen = nc_activations_after_flash(&a, 2);
     let other = b.win.nc_activations();
     let fg_same = a.is_foreground();
-    println!(
-        "FIXTURE flash front first={:?} seen={seen:?} other={other:?} fg_same={fg_same}",
-        seen.first()
-    );
+    println!("FIXTURE flash front seen={seen:?} other={other:?} fg_same={fg_same}");
     assert_eq!(r.flashed.len(), 1, "{:?}", r.flashed);
-    assert!(!seen.is_empty(), "A に活性の知らせが届かない");
-    assert!(
-        seen.windows(2).all(|w| w[0] != w[1]),
-        "交互でない: {seen:?}"
+    assert_eq!(
+        seen,
+        [false, true, false, true, true],
+        "A が 2 回点滅し、活性に戻る"
     );
-    assert_eq!(seen.last(), Some(&true), "活性で終わる: {seen:?}");
+    assert_eq!(other, Vec::<bool>::new(), "B には何も届かない");
     assert!(fg_same, "前面は A のまま");
 }
 

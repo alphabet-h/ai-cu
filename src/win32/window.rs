@@ -1640,7 +1640,7 @@ fn flash_info(hwnd: usize, count: u32, interval_ms: u32) -> FLASHWINFO {
 /// 窓を `count` 回だけ点滅させる (`FlashWindowEx`。D-264)。すぐ戻り、点滅は OS が裏で続ける。入力は送らず、窓の活性も
 /// 前面も変えない。戻り値は送ったか。直前に持ち主を見直し、窓が無いか持ち主が `pid` でなければ、送らずに false
 /// (見直しと呼び出しの間に窓が替わる競合は残る。`post_close` と同じ)。
-/// `FlashWindowEx` の戻り値は見ない。呼ぶ前に題名の帯が活性として描かれていたかを言うだけで、失敗は返らない
+/// `FlashWindowEx` の戻り値は見ない。呼ぶ前に題名の帯が活性として描かれていたかを言うだけで、失敗の示し方は文書に無い
 /// (Microsoft Learn の FlashWindowEx の Return value)。
 pub fn flash(hwnd: usize, pid: u32, count: u32, interval_ms: u32) -> bool {
     if presence_of(hwnd, pid) == WindowPresence::Destroyed {

@@ -5301,7 +5301,7 @@
   - `is_input` は偽。画面の縁の枠、入力の錠、`general.input_enabled`、開発シェルの拒否、フィクスチャの絞りは `close` と同じ。操作列の `target` は掛けず、入力デスクトップの判定も通さない。`key_down` で押したままの間は書けない (3) (覆る条件なし)
 - 根拠: 要望は、同じ操作列で点滅と `find` を並べること。B はそれができない。C は終わりが無く、ai-cu には途中で止める口が無い。窓の活性の状態を変えないこと、`uCount` と `dwTimeout` の意味、最小化の窓にも使えること、戻り値の意味は、Microsoft Learn の FlashWindowEx と FLASHWINFO を読んだ
 - 限界:
-  - 点滅したかは結果から分からない。失敗を OS が返さない
+  - 点滅したかは結果から分からない。`FlashWindowEx` の戻り値からは失敗を見分けられない
   - 途中の `flash` は、前の点滅の残りを置き換える
   - 持ち主の見直しと呼び出しの間に窓が替わる競合は残る (`close` と同じ)
   - 点滅の後、タスクバーのボタンの色がいつまで残るかは測っていない (文書では、前面にするまで)
@@ -5322,5 +5322,10 @@
   - 節を分けない理由: D-260 は「操作列の節にまた書き足すときは、節を分け、要点版の扱いを聞く」を残していて、今回それに当たる。足すのは名前と欄だけで節 `script` が上限に収まるので、分けない。要点版に入る節は変えておらず、大きさも 19733 バイトのまま (上限 21000) なので、本人にも聞かない (D-262) (節 `script` が 8000 バイトを超えるとき。残りは 157 バイトなので、次に種類を足すときは節を分ける見込み)
   - 文書: README.md、docs/reference の actions・cli・config・development・exit-codes・mcp・safety、docs/design-notes.md (点滅で窓に届く知らせ、応答しない窓、戻り値の測り)、docs/manual-check/CHECKLIST.md の手順 55
   - テスト: src/guide.rs の `guide_mentions_flash_in_steps_section` (範囲と省略時の値が書式の定数と同じことも見る)。対照 (src/guide.md を 1 か所ずつ壊して `cargo test --lib -- guide_mentions_flash` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 節 `steps` の項を消す、節 `script` の種類の並びから消す、`count` の上限の数を変える → どれもこのテスト
+- 追記 (2027-01-01、検査): フィクスチャ限定の実機テスト 3 つを走らせ、下の 2 点をテストの側で直してから 3 つとも通った (`cargo test --test fixture_real -- --ignored --nocapture --test-threads=1 fixture_real_flash` が exit 0)。手動確認の手順 55 は未実施
+  - 前面の窓の点滅は、非活性から交互に 2N 回の後、今の状態 (活性) に戻す 1 回が届き、終わりは活性が 2 つ続く (N が 2 で 0、1、0、1、1)。「最後まで交互」という期待が誤りだったので、`fixture_real_flash_keeps_foreground_when_target_in_front` は届いた 5 件をそのまま確かめる
+  - 前面を移した後の活性の知らせが、記録を捨てた後に遅れて届くことがあった。点滅を送る前に、200 ms の間どちらの窓にも届かなくなるまで捨て直す (上限 5 秒)
+  - 対照: `uCount` を 1 に固定する → `fixture_real_flash_reaches_background_fixture` が、届いた知らせ 3 件 (期待は 7 件) で落ちた (exit 101)。sha256 の一致で書き戻した
+  - unsafe のレビュー (win32-reviewer): must-fix と should-fix は無し。nit 1 件 (戻り値の説明の「失敗は返らない」は文書に無い言い切り) を、注釈、docs/design-notes.md、この判断の限界で直した
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (2027-01-01。D-139、D-152、D-172、D-174、D-260 の「状態」に追記した)
