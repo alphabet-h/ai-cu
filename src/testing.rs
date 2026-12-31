@@ -1896,7 +1896,8 @@ impl crate::elements::TreeSource for VecTreeSource {
     }
 }
 
-/// target/test-tmp の項目は、最後の更新からこの長さを過ぎたら古いとみなす (D-087)
+/// target/test-tmp の項目は、最後の更新からこの長さを過ぎたら古いとみなす (D-087)。
+/// 失敗の印も無く終わった実行のフォルダには掛からない (次の実行がすぐ消す。D-258)
 const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// 1 プロセスの掃除にかける時間の予算 (D-087)
@@ -1918,25 +1919,77 @@ fn test_tmp_root() -> PathBuf {
         .join("test-tmp")
 }
 
-/// `target/test-tmp/<名前>-<プロセス ID>-<時刻>-<通し番号>` を作って返す。テストは毎回新しい場所を使う。
-/// 時刻だけでは、同じ名前で同時に始まったテストが同じ場所になり、設定ファイルを書き潰し合う (D-257)。
-/// プロセスの最初の呼び出しで、target/test-tmp の 24 時間より古いものを 2 秒まで消す。
-/// 失敗したテストの場所は 1 日残る (D-087)。
-pub fn unique_temp_dir(name: &str) -> PathBuf {
-    static SWEEP: std::sync::Once = std::sync::Once::new();
-    let root = test_tmp_root();
-    SWEEP.call_once(|| {
-        if let Some(cutoff) = std::time::SystemTime::now().checked_sub(STALE_AFTER) {
+/// この実行 (プロセス) のフォルダ `target/test-tmp/run-<プロセス ID>-<時刻>` (D-258)
+struct RunDir {
+    path: PathBuf,
+    /// 共有なしで開いた錠。プロセスが終わるまで閉じない (終われば、異常終了でも OS が閉じる)
+    _alive: Option<std::fs::File>,
+}
+
+static RUN: std::sync::OnceLock<RunDir> = std::sync::OnceLock::new();
+
+thread_local! {
+    /// このスレッドが `unique_temp_dir` を呼んだか。失敗の印を置くかの判定に使う (D-258)
+    static USED_TEMP_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl RunDir {
+    /// 前の実行の分を掃除してから、この実行のフォルダと錠を作り、失敗の印を置く hook をつなぐ
+    fn start() -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = test_tmp_root();
+        let now = std::time::SystemTime::now();
+        if let Some(cutoff) = now.checked_sub(STALE_AFTER) {
             let _ = sweep_stale_entries(&root, cutoff, SWEEP_BUDGET);
         }
-    });
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        let nanos = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = root.join(format!("{RUN_PREFIX}{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("target/test-tmp を作れない");
+        // 作れなくてもテストは落とさない (掃除からは錠が無い実行に見え、24 時間残る)
+        let alive = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(path.join(ALIVE_LOCK))
+            .ok();
+        let mark = path.join(PANICKED_MARK);
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            mark_if_used(&mark);
+            prev(info);
+        }));
+        Self {
+            path,
+            _alive: alive,
+        }
+    }
+}
+
+/// 一時の場所を使ったスレッドの panic なら、失敗の印を置く。わざと panic させるだけのテスト (`should_panic`) で
+/// 毎回印が付くのを避けるために、使っていないスレッドでは置かない。置けなくても黙って続ける (D-258)
+fn mark_if_used(mark: &std::path::Path) {
+    if USED_TEMP_DIR
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::File::create(mark);
+    }
+}
+
+/// `target/test-tmp/run-<プロセス ID>-<時刻>/<名前>-<通し番号>` を作って返す。テストは毎回新しい場所を使う。
+/// 通し番号は、同じ名前で同時に始まったテストが同じ場所になり、設定ファイルを書き潰し合うのを防ぐ (D-257)。
+/// プロセスの最初の呼び出しで、終わった実行の分と 24 時間より古いものを 2 秒まで消す。つまりこの実行の分は、
+/// 成功すれば次の実行で消え、一時の場所を使ったスレッドが panic すれば印が付いて 1 日残る (D-087、D-258)。
+pub fn unique_temp_dir(name: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUN.get_or_init(RunDir::start);
+    USED_TEMP_DIR.set(true);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = root.join(format!("{name}-{}-{nanos}-{seq}", std::process::id()));
+    let dir = run.path.join(format!("{name}-{seq}"));
     std::fs::create_dir_all(&dir).expect("target/test-tmp を作れない");
     dir
 }
@@ -2527,7 +2580,7 @@ mod tests {
         }
     }
 
-    /// root の兄弟 (`<root の名前>-<suffix>`) のパス。test-tmp の直下に置き、24 時間後に本番の掃除で消える
+    /// root の兄弟 (`<root の名前>-<suffix>`) のパス。この実行のフォルダの直下に置き、フォルダごと本番の掃除で消える
     fn sibling(root: &std::path::Path, suffix: &str) -> PathBuf {
         let name = root.file_name().unwrap().to_string_lossy();
         root.parent().unwrap().join(format!("{name}-{suffix}"))
@@ -2810,6 +2863,82 @@ mod tests {
             1
         );
         assert!(!run.exists());
+    }
+
+    /// 場所は、この実行のフォルダの直下に作り、錠を開いたまま持つ (D-258)
+    #[test]
+    fn unique_temp_dir_is_under_run_dir_held_alive() {
+        let dir = unique_temp_dir("under-run");
+        assert!(dir.is_dir());
+        let run = dir.parent().unwrap();
+        assert_eq!(run.parent(), Some(test_tmp_root().as_path()));
+        let name = run.file_name().unwrap().to_str().unwrap();
+        let prefix = format!("{RUN_PREFIX}{}-", std::process::id());
+        assert!(name.starts_with(&prefix), "{name}");
+        assert!(run.join(ALIVE_LOCK).exists());
+        assert_eq!(run_state(run), RunState::Alive);
+    }
+
+    const PROBE_ENV: &str = "AI_CU_TEST_TEMP_DIR_PROBE";
+    const PROBE_MESSAGE: &str = "probe の失敗";
+
+    /// `failure_mark_is_left_only_by_thread_using_temp_dir` が子プロセスで起こす本体。環境変数が無ければ何もしない
+    /// (同じプロセスで panic させると、本物の実行に印が付いて毎回 1 日残る)
+    #[test]
+    fn temp_dir_child_probe() {
+        let Ok(mode) = std::env::var(PROBE_ENV) else {
+            return;
+        };
+        println!("PROBE {}", unique_temp_dir("probe").display());
+        match mode.as_str() {
+            "ok" => {}
+            "panic" => panic!("{PROBE_MESSAGE}"),
+            "other-thread" => {
+                let joined = std::thread::spawn(|| panic!("{PROBE_MESSAGE}")).join();
+                assert!(joined.is_err());
+            }
+            other => panic!("知らない {PROBE_ENV}: {other}"),
+        }
+    }
+
+    /// 失敗の印は、一時の場所を使ったスレッドが panic したときだけ付き、前の hook も呼ばれる。終わった子の錠は
+    /// 閉じている (D-258)。3 回を 1 本の中で順に起こす (並べると、ある子の掃除が別の回の確認と重なる)
+    #[test]
+    fn failure_mark_is_left_only_by_thread_using_temp_dir() {
+        for (mode, fails) in [("panic", true), ("ok", false), ("other-thread", false)] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "testing::tests::temp_dir_child_probe"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(PROBE_ENV, mode)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("子プロセスを起動できない");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            // libtest が `test <名前> ... ` を改行なしで先に出すので、行の頭とは限らない
+            let dir = stdout
+                .split_once("PROBE ")
+                .and_then(|(_, rest)| rest.lines().next())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("{mode}: 場所が出ていない: {stdout}{stderr}"));
+            let run = dir.parent().unwrap();
+
+            assert_eq!(out.status.success(), !fails, "{mode}: {stdout}{stderr}");
+            assert_eq!(run.join(PANICKED_MARK).exists(), fails, "{mode}: 失敗の印");
+            let state = run_state(run);
+            if fails {
+                assert!(
+                    stderr.contains(PROBE_MESSAGE),
+                    "前の hook が呼ばれない: {stderr}"
+                );
+                assert_eq!(state, RunState::Ended, "{mode}");
+            } else {
+                // 印の無い終わった実行は、ほかの実行の掃除が先に消しうる (消えた後と途中は NoLock に見える)
+                assert_ne!(state, RunState::Alive, "{mode}");
+            }
+            // 失敗の印つきの場所を、走らせるたびに残さない
+            let _ = remove_run(run, std::time::Instant::now(), ENOUGH);
+        }
     }
 
     /// `run-` を先に、それぞれの中の順は保つ (D-258)

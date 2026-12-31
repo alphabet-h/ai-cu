@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_ai-cu");
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `target/test-tmp/child-<名前>-<プロセス ID>-<時刻>`。古い場所の掃除もライブラリの側が行う (D-087)
+/// `target/test-tmp/run-<プロセス ID>-<時刻>/child-<名前>-<通し番号>`。前の実行の場所の掃除もライブラリの側が行う
+/// (D-087、D-258)
 fn temp_dir(name: &str) -> PathBuf {
     ai_cu::testing::unique_temp_dir(&format!("child-{name}"))
 }
