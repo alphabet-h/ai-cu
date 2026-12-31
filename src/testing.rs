@@ -1902,6 +1902,15 @@ const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 60 
 /// 1 プロセスの掃除にかける時間の予算 (D-087)
 const SWEEP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// 1 回の実行 (1 プロセス) の場所をまとめるフォルダの名前の頭 (D-258)
+const RUN_PREFIX: &str = "run-";
+
+/// 実行のフォルダの直下に置く錠。持ち主のプロセスが共有なしで開いたまま持つ (D-258)
+const ALIVE_LOCK: &str = "alive.lock";
+
+/// 実行のフォルダの直下に置く失敗の印 (D-258)
+const PANICKED_MARK: &str = "panicked";
+
 /// テストの一時の場所の根 `<CARGO_MANIFEST_DIR>/target/test-tmp`
 fn test_tmp_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1932,9 +1941,95 @@ pub fn unique_temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// target/test-tmp の掃除用。`dir` の直下だけを見て、更新時刻が `cutoff` より前の項目を消す。
+/// 実行のフォルダ (`run-…`) の持ち主の様子 (D-258)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    /// 持ち主が錠を開いたまま持っている。読めない理由が分からないときも、消さない側に倒してこれにする
+    Alive,
+    /// 錠はあるが、誰も持っていない
+    Ended,
+    /// 錠が無い (作りかけか、錠を作れなかった実行)
+    NoLock,
+}
+
+/// 錠を読みで開けるかだけで見分ける。持ち主が死ねば OS が錠を閉じるので、異常終了でも `Ended` になる
+fn run_state(run: &std::path::Path) -> RunState {
+    match std::fs::File::open(run.join(ALIVE_LOCK)) {
+        Ok(_) => RunState::Ended,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RunState::NoLock,
+        Err(_) => RunState::Alive,
+    }
+}
+
+/// ファイルを消す。初めから無いのも成功とみなす
+fn remove_file_if_exists(path: &std::path::Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// 実行のフォルダを、失敗の印、中の項目、錠、フォルダの順に消す。フォルダまで消せたら true。
+/// 印を先に消すのは、中を消すとフォルダの更新時刻が今に進み、途中で止まったときに印が残っていると、
+/// 続きがさらに 24 時間後になるため。印を消せなければ何も消さない。
+/// 中の項目は 1 つごとに予算を見る。予算が尽きるか、消せない項目があれば、錠とフォルダを残す (次の掃除が続きを消す)。
+/// リンクはリンクだけを消し、先はたどらない (D-258)
+fn remove_run(
+    run: &std::path::Path,
+    start: std::time::Instant,
+    budget: std::time::Duration,
+) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+
+    if !remove_file_if_exists(&run.join(PANICKED_MARK)) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(run) else {
+        return false;
+    };
+    let mut all_removed = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            all_removed = false;
+            continue;
+        };
+        if entry.file_name() == ALIVE_LOCK {
+            continue;
+        }
+        if start.elapsed() >= budget {
+            return false;
+        }
+        let path = entry.path();
+        let result = entry.file_type().and_then(|t| {
+            if t.is_symlink_dir() {
+                std::fs::remove_dir(&path)
+            } else if t.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            }
+        });
+        all_removed &= result.is_ok();
+    }
+    all_removed && remove_file_if_exists(&run.join(ALIVE_LOCK)) && std::fs::remove_dir(run).is_ok()
+}
+
+fn is_run_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(RUN_PREFIX.as_bytes())
+}
+
+/// 掃除で見る順: `run-` で始まるものを先に、ほかを後に。それぞれの中の順は保つ。
+/// 一覧は名前順なので、そのままだと、溜まった昔の形の項目だけで予算を使い切り、終わった実行に届かない (D-258)
+fn sweep_order<T>(mut entries: Vec<(std::ffi::OsString, T)>) -> Vec<(std::ffi::OsString, T)> {
+    entries.sort_by_key(|(name, _)| !is_run_name(name));
+    entries
+}
+
+/// target/test-tmp の掃除用。`dir` の直下だけを見て、更新時刻が `cutoff` より前の項目を消す (D-087)。
+/// 実行のフォルダ (`run-…`) は、終わっていて失敗の印が無ければ時刻によらず消し、生きていれば古くても消さない。
+/// 印があるか、錠が無いものは、ほかの項目と同じく `cutoff` で決める (D-258)。
 /// リンク (ジャンクションを含む) はたどらず消さない。読めない項目と消せなかった項目は黙って飛ばす。
-/// 始めてから `budget` を過ぎたら次の項目に進まずに止める。返り値は消せた項目の数 (D-087)
+/// 始めてから `budget` を過ぎたら次の項目に進まずに止める。返り値は消せた直下の項目の数
 fn sweep_stale_entries(
     dir: &std::path::Path,
     cutoff: std::time::SystemTime,
@@ -1944,34 +2039,40 @@ fn sweep_stale_entries(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
+    // `DirEntry::metadata` は一覧の結果をそのまま使い (項目ごとに開かない)、リンクをたどらない
+    let entries = entries
+        .flatten()
+        .filter_map(|entry| Some((entry.file_name(), entry.metadata().ok()?)))
+        .collect();
     let mut removed = 0;
-    for entry in entries {
+    for (name, meta) in sweep_order(entries) {
         if start.elapsed() >= budget {
             break;
         }
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
+        let path = dir.join(&name);
         let file_type = meta.file_type();
         if file_type.is_symlink() {
             continue;
         }
-        let Ok(modified) = meta.modified() else {
-            continue;
-        };
-        if modified >= cutoff {
-            continue;
-        }
-        let result = if file_type.is_dir() {
-            std::fs::remove_dir_all(&path)
+        let stale = meta.modified().is_ok_and(|modified| modified < cutoff);
+        let gone = if file_type.is_dir() && is_run_name(&name) {
+            let removable = match run_state(&path) {
+                RunState::Alive => false,
+                // 印の有無を読めないときは、あるとみなす
+                RunState::Ended => {
+                    stale || matches!(path.join(PANICKED_MARK).try_exists(), Ok(false))
+                }
+                RunState::NoLock => stale,
+            };
+            removable && remove_run(&path, start, budget)
+        } else if !stale {
+            false
+        } else if file_type.is_dir() {
+            std::fs::remove_dir_all(&path).is_ok()
         } else {
-            std::fs::remove_file(&path)
+            std::fs::remove_file(&path).is_ok()
         };
-        if result.is_ok() {
+        if gone {
             removed += 1;
         }
     }
@@ -2528,6 +2629,198 @@ mod tests {
         );
         assert!(!root.join("old").exists(), "古いフォルダは消える");
         assert!(target.join("keep.txt").is_file(), "先の中身が残る");
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    const ENOUGH: Duration = Duration::from_secs(10);
+
+    /// 偽の実行のフォルダ `dir/run-1` を作る: 中の項目 2 つ (`a/f.txt` と `b.txt`) と、閉じてある錠 (= 終わった実行)
+    fn ended_run(dir: &std::path::Path) -> PathBuf {
+        let run = dir.join("run-1");
+        std::fs::create_dir_all(run.join("a")).unwrap();
+        std::fs::write(run.join("a").join("f.txt"), "x").unwrap();
+        std::fs::write(run.join("b.txt"), "x").unwrap();
+        std::fs::write(run.join(ALIVE_LOCK), "").unwrap();
+        run
+    }
+
+    /// あるファイルを共有なしで開いたまま持つ (その間は、ほかから開けず、消せない)
+    fn hold(path: &std::path::Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
+    /// 終わった実行は、境より新しくても消す (D-258)
+    #[test]
+    fn sweep_run_removes_ended_run_newer_than_cutoff() {
+        let dir = unique_temp_dir("sweep-run-ended");
+        let run = ended_run(&dir);
+        assert_eq!(run_state(&run), RunState::Ended);
+        assert_eq!(
+            sweep_stale_entries(&dir, SystemTime::now() - HOUR, ENOUGH),
+            1
+        );
+        assert!(!run.exists());
+    }
+
+    /// 失敗の印がある実行は、境より古くなるまで残す (D-258)
+    #[test]
+    fn sweep_run_keeps_run_with_failure_mark_until_cutoff() {
+        let dir = unique_temp_dir("sweep-run-mark");
+        let run = ended_run(&dir);
+        std::fs::write(run.join(PANICKED_MARK), "").unwrap();
+        assert_eq!(
+            sweep_stale_entries(&dir, SystemTime::now() - HOUR, ENOUGH),
+            0
+        );
+        assert_eq!(entry_count(&run), 4, "中身も印も錠も残る");
+        assert_eq!(
+            sweep_stale_entries(&dir, SystemTime::now() + HOUR, ENOUGH),
+            1
+        );
+        assert!(!run.exists());
+    }
+
+    /// 生きている実行は、境より古くても中身ごと残す。持ち主が錠を閉じたら消す (D-258)
+    #[test]
+    fn sweep_run_keeps_alive_run_even_when_old() {
+        let dir = unique_temp_dir("sweep-run-alive");
+        let run = ended_run(&dir);
+        let lock = hold(&run.join(ALIVE_LOCK));
+        assert_eq!(run_state(&run), RunState::Alive);
+        assert_eq!(
+            sweep_stale_entries(&dir, SystemTime::now() + HOUR, ENOUGH),
+            0
+        );
+        assert!(run.join("a").join("f.txt").is_file() && run.join("b.txt").is_file());
+        drop(lock);
+        assert_eq!(
+            sweep_stale_entries(&dir, SystemTime::now() + HOUR, ENOUGH),
+            1
+        );
+        assert!(!run.exists());
+    }
+
+    /// 錠が無い実行のフォルダは、ほかの項目と同じく境で決める (作りかけを消さない。D-258)
+    #[test]
+    fn sweep_run_without_lock_follows_cutoff() {
+        let dir = unique_temp_dir("sweep-run-no-lock");
+        let run = ended_run(&dir);
+        std::fs::remove_file(run.join(ALIVE_LOCK)).unwrap();
+        assert_eq!(run_state(&run), RunState::NoLock);
+        assert_eq!(
+            sweep_stale_entries(&dir, SystemTime::now() - HOUR, ENOUGH),
+            0
+        );
+        assert_eq!(entry_count(&run), 2);
+        assert_eq!(
+            sweep_stale_entries(&dir, SystemTime::now() + HOUR, ENOUGH),
+            1
+        );
+        assert!(!run.exists());
+    }
+
+    /// 終わった実行の中のジャンクションは、リンクだけを消して先の中身を残す
+    #[test]
+    fn sweep_run_removes_inner_junction_and_keeps_its_target() {
+        let dir = unique_temp_dir("sweep-run-junction");
+        let run = ended_run(&dir);
+        let target = dir.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "x").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(run.join("link"))
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("cmd を起動できない");
+        assert!(status.success(), "ジャンクションを作れない: {status}");
+        assert_eq!(
+            sweep_stale_entries(&dir, SystemTime::now() - HOUR, ENOUGH),
+            1
+        );
+        assert!(!run.exists(), "リンクごと実行のフォルダが消える");
+        assert!(target.join("keep.txt").is_file(), "先の中身が残る");
+    }
+
+    /// 予算が尽きたら錠とフォルダを残し、次の呼び出しが続きを消す (D-258)
+    #[test]
+    fn remove_run_resumes_after_budget_runs_out() {
+        let dir = unique_temp_dir("remove-run-budget");
+        let run = ended_run(&dir);
+        assert!(!remove_run(&run, std::time::Instant::now(), Duration::ZERO));
+        assert_eq!(entry_count(&run), 3, "中身も錠も残る");
+        assert_eq!(run_state(&run), RunState::Ended);
+        assert!(remove_run(&run, std::time::Instant::now(), ENOUGH));
+        assert!(!run.exists());
+    }
+
+    /// 消せない項目があっても残りは消し、錠とフォルダを残す (D-258)
+    #[test]
+    fn remove_run_keeps_lock_when_an_item_cannot_be_removed() {
+        let dir = unique_temp_dir("remove-run-held-item");
+        let run = ended_run(&dir);
+        // 一覧で `a` の後に来る `b.txt` も消えること (途中で止めない) を見る
+        let held = hold(&run.join("a").join("f.txt"));
+        assert!(!remove_run(&run, std::time::Instant::now(), ENOUGH));
+        assert!(!run.join("b.txt").exists(), "ほかの項目は消える");
+        assert!(run.join("a").join("f.txt").exists());
+        assert_eq!(run_state(&run), RunState::Ended, "錠が残る");
+        drop(held);
+        assert!(remove_run(&run, std::time::Instant::now(), ENOUGH));
+        assert!(!run.exists());
+    }
+
+    /// 失敗の印を消せなければ、何も消さない (D-258)
+    #[test]
+    fn remove_run_removes_nothing_when_failure_mark_is_held() {
+        let dir = unique_temp_dir("remove-run-held-mark");
+        let run = ended_run(&dir);
+        std::fs::write(run.join(PANICKED_MARK), "").unwrap();
+        let held = hold(&run.join(PANICKED_MARK));
+        assert!(!remove_run(&run, std::time::Instant::now(), ENOUGH));
+        assert_eq!(entry_count(&run), 4, "中身も印も錠も残る");
+        assert!(run.join("a").join("f.txt").is_file());
+        drop(held);
+        assert!(remove_run(&run, std::time::Instant::now(), ENOUGH));
+        assert!(!run.exists());
+    }
+
+    /// 印のある古い実行を消す途中で止まっても、続きは次の掃除が時刻によらず消す
+    /// (中を消すとフォルダの更新時刻が今に進むので、印が残ると、さらに 24 時間残る。D-258)
+    #[test]
+    fn sweep_run_finishes_partly_removed_run_with_failure_mark() {
+        let dir = unique_temp_dir("sweep-run-mark-resume");
+        let run = ended_run(&dir);
+        std::fs::write(run.join(PANICKED_MARK), "").unwrap();
+        let held = hold(&run.join("b.txt"));
+        assert_eq!(
+            sweep_stale_entries(&dir, SystemTime::now() + HOUR, ENOUGH),
+            0
+        );
+        assert!(run.join("b.txt").exists());
+        drop(held);
+        assert_eq!(
+            sweep_stale_entries(&dir, SystemTime::now() - HOUR, ENOUGH),
+            1
+        );
+        assert!(!run.exists());
+    }
+
+    /// `run-` を先に、それぞれの中の順は保つ (D-258)
+    #[test]
+    fn sweep_order_puts_runs_first_and_keeps_inner_order() {
+        let names = ["a-old", "run-2", "mcp-x", "run-1"];
+        let sorted: Vec<_> = sweep_order(names.map(|n| (n.into(), ())).into())
+            .into_iter()
+            .map(|(name, ())| name)
+            .collect();
+        assert_eq!(sorted, ["run-2", "run-1", "a-old", "mcp-x"]);
     }
 
     /// 最小化で top window の `rect` は None (実機の `describe` と同じ)、geometry は最大化を解いて覚え、
