@@ -378,6 +378,10 @@ pub struct World {
     pub post_click_at_ms: Vec<u64>,
     /// `post_click` が返すもの (D-260)。既定は `Both`
     pub post_click_result: PostedClick,
+    /// `flash_window` に渡された (hwnd, pid, 回数, 速さのミリ秒) (呼ばれた順。送れなかった呼びも積む。D-264)
+    pub flash_calls: Vec<(usize, u32, u32, u32)>,
+    /// `flash_window` が送れなかった (false。窓が閉じられたか持ち主が替わった) と返す (D-264)
+    pub flash_gone: bool,
     /// `set_clipboard_text` で置けた文 (呼ばれた順。D-157)。`Busy` と失敗の呼びは記録しない
     pub clipboard_sets: Vec<String>,
     /// この回数だけ `set_clipboard_text` が `Busy(MOCK_CLIPBOARD_BUSY_ERROR)` を返す (他のアプリが開いている模擬。
@@ -635,6 +639,8 @@ impl World {
             posted_clicks: Vec::new(),
             post_click_at_ms: Vec::new(),
             post_click_result: PostedClick::Both,
+            flash_calls: Vec::new(),
+            flash_gone: false,
             clipboard_sets: Vec::new(),
             clipboard_busy: 0,
             clipboard_fail: None,
@@ -1297,6 +1303,18 @@ impl Desktop for MockDesktop {
         let now = w.now_ms;
         w.post_click_at_ms.push(now);
         Ok(w.post_click_result)
+    }
+
+    fn flash_window(
+        &self,
+        hwnd: usize,
+        pid: u32,
+        count: u32,
+        interval_ms: u32,
+    ) -> Result<bool, BackendError> {
+        let mut w = self.0.borrow_mut();
+        w.flash_calls.push((hwnd, pid, count, interval_ms));
+        Ok(!w.flash_gone)
     }
 
     /// `clipboard_busy` が残っていれば 1 減らして `Busy`、次に `clipboard_fail` の失敗、どれでもなければ記録して `Set`
