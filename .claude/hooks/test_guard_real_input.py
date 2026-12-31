@@ -29,6 +29,7 @@ def event(cmd, tool="Bash"):
 # 同じ形を n 回と n/10 回で繰り返した入力の CPU 時間の比を見る (線形で約 10、二乗で約 100)。
 LINEAR_RATIO = 40.0  # 比の上限
 SMALL_FLOOR = 0.05  # 分母の下限 (秒)。Windows の process_time の刻みは約 15.6 ms。小さい方はこれを十分に超える n にする
+# n の目安: 静かなときに大きい方が約 2 秒までになる n にする (混むと CPU 時間も数倍に延びる。D-261)。小さい方は 0.075 秒以上 (D-205)
 CPU_CEILING = 20.0  # 大きい方の CPU 時間の上限 (秒)。全体が一様に遅くなる退行を捕まえる
 
 
@@ -2285,7 +2286,7 @@ class EvalLaunchers(unittest.TestCase):
             (lambda k: "env -u A " * k + "-S '" + D + "'", 3000),
             (lambda k: "find . -exec echo {} \\; " * k + "-exec " + D + " \\;", 1500),
             (lambda k: "find . -exec echo {} + " * k + "-exec " + D + " \\;", 1500),
-            (lambda k: "uv run --with x " * k + D, 3000),
+            (lambda k: "uv run --with x " * k + D, 1500),
             (lambda k: "eval " * k + D, 40000),
         ):
             with self.subTest(head=make(1)[:12]):
@@ -2438,7 +2439,7 @@ class LauncherNameVarValue(unittest.TestCase):
     def test_stays_fast_embedded(self):
         D = self.D
         for make, n in (
-            (lambda k: "uv run --with $X " * k + D, 3000),
+            (lambda k: "uv run --with $X " * k + D, 1000),
             (lambda k: "echo x | xargs ${B} " * k + D, 3000),
         ):
             with self.subTest(head=make(1)[:16]):
@@ -2765,7 +2766,7 @@ class WrapperValueStarts(unittest.TestCase):
     def test_stays_fast(self):
         for make, n in (
             (lambda k: "uv run " * k, 3000),
-            (lambda k: "npx " + "env uv run node $X " * k, 1000),
+            (lambda k: "npx " + "env uv run node $X " * k, 500),
         ):
             with self.subTest(head=make(1)[:14]):
                 assert_scales_linearly(self, lambda k: g.violation(make(k), environ={}, tool="Bash"), n)
