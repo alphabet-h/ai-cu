@@ -5204,7 +5204,7 @@
   - 対照: `read_click_receiver` を子へ降りない形に壊して `cargo test --test fixture_real -- --ignored --nocapture --test-threads=1 fixture_real_background_click_presses_child_button` → exit 101。受け手が親の窓になり、ボタンは押されない。sha256 の一致で書き戻した
   - 手動確認の手順 54: 置くことと断ることは手順どおり。ただし Windows 11 のメモ帳のメニューは、置けたのに開かなかった。決定の時に示した「効かないアプリがある」に当たる。docs/reference/actions.md と docs/design-notes.md に書いた
 - 覆る条件: 細部のかっこの中のとおり。効いたかを結果で言えないことで困った事例が出たら、C を足すことを考える
-- 状態: 採用 (2026-12-31。D-028、D-139、D-152、D-172、D-174、D-186、D-247、D-252 の「状態」に追記した)。要点版への書き足しを本人に聞く約束は、D-262 で「上限 21000 バイトを超えるときだけ聞く」に変わった
+- 状態: 採用 (2026-12-31。D-028、D-139、D-152、D-172、D-174、D-186、D-247、D-252 の「状態」に追記した)。要点版への書き足しを本人に聞く約束は、D-262 で「上限 21000 バイトを超えるときだけ聞く」に変わった。D-264 の `flash` で操作列の節にまた書き足し、「節を分け、要点版の扱いを聞く」の条件に当たったが、節 `script` が 8000 バイトに収まり、要点版も変えないので、分けず、聞かなかった
 
 ### D-261 ガード hook の速さのテストの重い 3 形は繰り返しの数を減らし、静かなときの大きい方を約 2 秒にそろえる
 - 日付: 2027-01-01
@@ -5317,5 +5317,10 @@
   - 実機テスト (tests/fixture_real.rs。`#[ignore]`): `fixture_real_flash_reaches_background_fixture` (裏の窓に 7 件が非活性から交互に届き、終わりを待たずに戻り、前面とカーソルが動かない)、`fixture_real_flash_keeps_foreground_when_target_in_front` (前面の窓は活性で終わり、前面のまま)、`fixture_real_flash_refuses_hung_fixture` (応答しない窓は 7 `not_responding` で、起きた後にも何も届かない)
   - テスト (記録の一覧): src/win32/fixture_window.rs の `nc_activations_keep_order_per_window_outside_events`
   - 対照 (記録の一覧。1 か所ずつ壊して `cargo test --lib -- nc_activations` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 活性の真偽を逆にする、窓ごとの絞りを外す、消すときにほかの窓の分も消す、`events` にも記録する → どれも `nc_activations_keep_order_per_window_outside_events`。実機テストの対照 (`uCount` を 1 に固定して 1 つ目が落ちるか) は未実施
+- 追記 (2027-01-01、実装のステップ 4): 手引きと文書を書いた。実機のテストと手動確認の手順 55 は未実施
+  - 手引き: 使う場面、例、許可、終わりの目安は節 `steps` (一手ずつ操作する) に書き、節 `script` (操作列 JSON) には種類の並びの名前と欄だけを足した。`steps` は 6647 から 7585 バイト、`script` は 7763 から 7843 バイト (上限は 8000 のまま)、全文は 58284 から 59302 バイト、31053 から 31579 字 (上限は 45000 字。via: `git show HEAD:src/guide.md` と今の src/guide.md を見出しで切って UTF-8 のバイト数を数えた使い捨てのスクリプトと、`wc -c -m src/guide.md`)
+  - 節を分けない理由: D-260 は「操作列の節にまた書き足すときは、節を分け、要点版の扱いを聞く」を残していて、今回それに当たる。足すのは名前と欄だけで節 `script` が上限に収まるので、分けない。要点版に入る節は変えておらず、大きさも 19733 バイトのまま (上限 21000) なので、本人にも聞かない (D-262) (節 `script` が 8000 バイトを超えるとき。残りは 157 バイトなので、次に種類を足すときは節を分ける見込み)
+  - 文書: README.md、docs/reference の actions・cli・config・development・exit-codes・mcp・safety、docs/design-notes.md (点滅で窓に届く知らせ、応答しない窓、戻り値の測り)、docs/manual-check/CHECKLIST.md の手順 55
+  - テスト: src/guide.rs の `guide_mentions_flash_in_steps_section` (範囲と省略時の値が書式の定数と同じことも見る)。対照 (src/guide.md を 1 か所ずつ壊して `cargo test --lib -- guide_mentions_flash` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 節 `steps` の項を消す、節 `script` の種類の並びから消す、`count` の上限の数を変える → どれもこのテスト
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (2027-01-01。D-139、D-152、D-172、D-174 の「状態」に追記した)
+- 状態: 採用 (2027-01-01。D-139、D-152、D-172、D-174、D-260 の「状態」に追記した)
