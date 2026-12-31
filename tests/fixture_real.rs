@@ -23,6 +23,8 @@
 //! - 別のプロセスの窓を対象にするのは、テストが自分で起こした子 (`fixture_child_window_process`) の窓だけ。入力は送らず、
 //!   その窓だけに限った装置で、`WM_CLOSE` を置く (D-249) か、サインアウトの知らせを送る (D-252) だけ。子は製品の入力の錠を
 //!   取らずに窓を出す (親が、子を起こす前に取って持っている。子が取りに行っても取れず、60 秒で諦めて失敗になる)
+//! - `background_click` のテストは、自前のフィクスチャの窓にだけ押下のメッセージを置く。本物の入力は送らない (前面にする
+//!   `activate` を除く。D-260)
 //! - サインアウトの知らせは、名指しした窓のプロセスの最上位の窓すべてに届く。送るのは自分で起こした子の窓だけで、テストの
 //!   プロセス自身にも、ほかのアプリにも送らない (D-252)
 
@@ -51,7 +53,10 @@ use ai_cu::geometry::{Point, Rect};
 use ai_cu::hint::{Hint, LEAD_USER_ACTIVE_HINT, Surface, hint};
 use ai_cu::image::{PngFileWriter, decode_png, frame_diff, hex_color, thumb};
 use ai_cu::policy::Policy;
-use ai_cu::run::{self, CloseInfo, EndSessionInfo, ExecOptions, Executor, RunReport, WatchReport};
+use ai_cu::run::{
+    self, BackgroundClickInfo, CloseInfo, EndSessionInfo, ExecOptions, Executor, RunReport,
+    WatchReport,
+};
 use ai_cu::runner::{DeviceFactory, RealDevices};
 use ai_cu::script::{Button, InputTarget, Script, WatchResponding};
 use ai_cu::win32::fixture_dialog::{DialogButtons, FixtureDialog};
@@ -3166,6 +3171,185 @@ fn fixture_real_resize_dpi_unaware_fixture_client() {
         near_client(info.client.w, 500) && near_client(info.client.h, 300),
         "中身が 500x300 から丸めの分 ({round} px) を超えて違う: {info:?}"
     );
+}
+
+// ---- background_click (D-260) ----
+
+/// フィクスチャ A と B を開き、A を前面、B を裏にする。B は A から `dx` だけ右。B の記録は空にして返す
+fn front_and_background(
+    front: &'static str,
+    background: &'static str,
+    kids: Kids,
+    dx: i32,
+) -> (Fixture, Fixture) {
+    let a = Fixture::open(front);
+    let b = Fixture::open_inner(background, dx, kids, Frame::Show);
+    // B を作ると B が前面になりうるので、後から A を前面にする
+    a.activate();
+    assert!(
+        a.is_foreground() && !b.is_foreground(),
+        "A が前面で B は前面でない"
+    );
+    b.win.clear_events();
+    (a, b)
+}
+
+/// 画面の点 `p` への `background_click` 1 つを、フィクスチャ `f` を名指しして、`f` だけに限った装置で実行する
+fn background_click(f: &Fixture, p: Point) -> Result<BackgroundClickInfo, AppError> {
+    let hwnd = f.win.hwnd();
+    let mut r = f.execute(&format!(
+        r#"{{"type":"background_click","process":"{}","hwnd":{hwnd},"x":{},"y":{}}}"#,
+        test_exe_name(),
+        p.x,
+        p.y
+    ))?;
+    assert_eq!(r.executed, 1);
+    assert_eq!(r.background_clicked.len(), 1, "{:?}", r.background_clicked);
+    let info = r.background_clicked.remove(0);
+    assert_eq!((info.hwnd, info.x, info.y), (hwnd, p.x, p.y), "{info:?}");
+    Ok(info)
+}
+
+/// 中身の座標 (x, y) への左の押下と離し 1 つずつ
+fn left_press(x: i32, y: i32) -> Vec<FixtureEvent> {
+    let button = Button::Left;
+    vec![
+        FixtureEvent::ButtonDown { button, x, y },
+        FixtureEvent::ButtonUp { button, x, y },
+    ]
+}
+
+/// 置いたメッセージが処理されるのを離しまで待ち、余分に届くものも見落とさないよう、少し置いてから記録を読む
+fn events_after_press(f: &Fixture) -> Vec<FixtureEvent> {
+    f.events_until(|e| e.iter().any(|x| matches!(x, FixtureEvent::ButtonUp { .. })));
+    std::thread::sleep(Duration::from_millis(200));
+    f.win.events()
+}
+
+/// 裏の窓に、左の押下と離しが 1 つずつ、中身の座標で届く。前面もカーソルも動かず、前面の窓には何も届かない (D-260)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_background_click_reaches_background_fixture() {
+    let (a, b) = front_and_background("bgclick-a", "bgclick-b", Kids::None, 700);
+    let cursor_before = input::cursor_pos().expect("カーソルの読み");
+    let info = background_click(&b, b.at(100, 80)).expect("裏の窓への押下");
+    let ev = events_after_press(&b);
+    let cursor_after = input::cursor_pos().expect("カーソルの読み");
+    let fg_same = a.is_foreground();
+    let front_ev = a.win.events();
+    println!(
+        "FIXTURE background_click events={ev:?} front_events={front_ev:?} fg_same={fg_same} cursor={cursor_before:?}->{cursor_after:?} receiver={:?}",
+        info.receiver
+    );
+    assert_eq!(ev, left_press(100, 80), "B に 1 組だけ届く");
+    assert_eq!(info.receiver.hwnd, b.win.hwnd(), "子が無ければ B 自身");
+    assert!(fg_same, "前面は A のまま");
+    assert_eq!(cursor_after, cursor_before, "カーソルは動かない");
+    assert_eq!(front_ev, vec![], "A には何も届かない");
+}
+
+/// 別の窓 A に覆われた点でも、名指しした B に届き、覆っている A には届かない (D-260)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_background_click_reaches_covered_point() {
+    // B は A より左に 400 px ずらす。重なるのは B の中身の右の端 (x が 400 から先)
+    let (a, b) = front_and_background("bgclick-cover-a", "bgclick-cover-b", Kids::None, -400);
+    let p = b.at(500, 80);
+    assert_eq!(
+        window::root_at(p),
+        a.win.hwnd(),
+        "前提: 点の上に A が重なっている"
+    );
+    background_click(&b, p).expect("覆われた点への押下");
+    let ev = events_after_press(&b);
+    let front_ev = a.win.events();
+    println!("FIXTURE background_click covered events={ev:?} front_events={front_ev:?}");
+    assert_eq!(ev, left_press(500, 80), "B に 1 組だけ届く");
+    assert_eq!(front_ev, vec![], "A には届かない");
+    assert!(a.is_foreground(), "前面は A のまま");
+}
+
+/// 点の下に子のボタンがあれば、ボタンが受け手になって押され、前面は変わらない (D-260)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_background_click_presses_child_button() {
+    let (a, b) = front_and_background("bgclick-child-a", "bgclick-child-b", Kids::Controls, 700);
+    let button = b.win.child_rect(FIXTURE_BUTTON_ID).expect("ボタンの矩形");
+    let info = background_click(&b, button.center()).expect("子のボタンへの押下");
+    wait_until(Duration::from_secs(2), || b.win.button_clicks() > 0);
+    // 2 回目が遅れて届かないことも見る
+    std::thread::sleep(Duration::from_millis(200));
+    let clicks = b.win.button_clicks();
+    let ev = b.win.events();
+    let fg_same = a.is_foreground();
+    println!(
+        "FIXTURE background_click child receiver={:?} button_clicks={clicks} parent_events={ev:?} fg_same={fg_same}",
+        info.receiver
+    );
+    assert_eq!(info.receiver.class, "Button", "{info:?}");
+    assert_ne!(info.receiver.hwnd, b.win.hwnd(), "受け手は子の窓");
+    assert_eq!(clicks, 1, "ボタンが 1 回押される");
+    assert_eq!(ev, vec![], "親の B には置かない");
+    assert!(fg_same, "前面は A のまま");
+}
+
+/// 無効な子は飛ばし、本物のマウスと同じく親が受ける (D-260)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_background_click_skips_disabled_child() {
+    let (a, b) = front_and_background(
+        "bgclick-disabled-a",
+        "bgclick-disabled-b",
+        Kids::Controls,
+        700,
+    );
+    b.win
+        .set_child_enabled(FIXTURE_BUTTON_ID, false)
+        .expect("ボタンを無効にする");
+    let button = b.win.child_rect(FIXTURE_BUTTON_ID).expect("ボタンの矩形");
+    let p = button.center();
+    let info = background_click(&b, p).expect("無効な子の上への押下");
+    let ev = events_after_press(&b);
+    let clicks = b.win.button_clicks();
+    println!(
+        "FIXTURE background_click disabled_child receiver={:?} button_clicks={clicks} events={ev:?}",
+        info.receiver
+    );
+    assert_eq!(info.receiver.hwnd, b.win.hwnd(), "受け手は名指しの窓");
+    let c = b.win.to_client(p).expect("中身の座標");
+    assert_eq!(ev, left_press(c.x, c.y), "親に 1 組だけ届く");
+    assert_eq!(clicks, 0, "無効なボタンは押されない");
+    assert!(a.is_foreground(), "前面は A のまま");
+}
+
+/// DPI 非対応の窓は、画面の倍率が 100% でなければ 7 `dpi_scaled` で断り、何も置かない (D-260)。100% の画面では
+/// 窓と画面の DPI が同じで断る理由が無く、測れない
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_background_click_refuses_dpi_unaware() {
+    let f = Fixture::open_dpi_unaware("bgclick-unaware");
+    assert!(
+        f.win.is_dpi_unaware(),
+        "フィクスチャが DPI 非対応で作られていない"
+    );
+    let screen_dpi = window::geometry(f.win.hwnd())
+        .expect("窓の読み")
+        .expect("窓がある")
+        .dpi;
+    if screen_dpi == Some(96) {
+        println!("FIXTURE background_click dpi skipped");
+        return;
+    }
+    f.win.clear_events();
+    let r = background_click(&f, f.client.center());
+    // 置いていれば遅れて届くので、少し待ってから見る
+    std::thread::sleep(Duration::from_millis(200));
+    let ev = f.win.events();
+    println!("FIXTURE background_click dpi screen={screen_dpi:?} result={r:?} events={ev:?}");
+    let e = r.expect_err("倍率の違う窓には置かない");
+    assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+    assert_eq!(e.reason, Some(reason::DPI_SCALED), "{e}");
+    assert_eq!(ev, vec![], "何も届かない");
 }
 
 /// `minimize` の操作 1 つの JSON (D-182)。題名の一部 `fixture {name}` で名指しする
