@@ -587,14 +587,14 @@ pub fn check_named_process(policy: &Policy, process: &str) -> Result<(), AppErro
         .map_err(|d| d.into_error(ErrorKind::PolicyDenied))
 }
 
-/// focus / close / resize / minimize / end_session / background_click の結果に出す窓の題名 (D-152)。撮影の許可 (`windows` と同じ) が
-/// 無ければ None (JSON の null) にし、許可された窓の題名を読ませない。6 つの結果 (`FocusInfo`、`CloseInfo`、
-/// `ResizeInfo`、`ShowInfo`、`EndSessionInfo`、`BackgroundClickInfo`) が通る
+/// focus / close / resize / minimize / end_session / background_click / flash の結果に出す窓の題名 (D-152)。撮影の許可 (`windows` と同じ) が
+/// 無ければ None (JSON の null) にし、許可された窓の題名を読ませない。7 つの結果 (`FocusInfo`、`CloseInfo`、
+/// `ResizeInfo`、`ShowInfo`、`EndSessionInfo`、`BackgroundClickInfo`、`FlashInfo`) が通る
 fn shown_title(policy: &Policy, w: &WindowInfo) -> Option<String> {
     policy.titles_readable().then(|| w.title.clone())
 }
 
-/// focus / close / resize / minimize / end_session / background_click の失敗の message に書く対象の表示 (D-152)。撮影の許可が無ければ題名を外し、
+/// focus / close / resize / minimize / end_session / background_click / flash の失敗の message に書く対象の表示 (D-152)。撮影の許可が無ければ題名を外し、
 /// process と hwnd だけにする
 fn target_label(policy: &Policy, w: &WindowInfo) -> String {
     if policy.titles_readable() {
@@ -1183,6 +1183,19 @@ pub struct ReceiverInfo {
     pub class: String,
 }
 
+/// `flash` で点滅を頼んだ窓の記録 (D-264)。送ったことだけを言う。`FlashWindowEx` は失敗を返さないので、点滅したかは分からない
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FlashInfo {
+    pub action_index: usize,
+    pub hwnd: usize,
+    pub process: String,
+    /// 窓の題名。撮影の許可が無ければ null (キーは残す。D-152)
+    pub title: Option<String>,
+    pub count: u32,
+    /// 使った値 (省略を解いた後)
+    pub interval_ms: u32,
+}
+
 impl EndSessionInfo {
     /// 送り始めた時点の記録。まだ何も分かっていない
     fn new(
@@ -1332,6 +1345,9 @@ pub struct RunReport {
     /// `background_click` で押下のメッセージを置いた窓 (操作の順。D-260)。無ければ出力に出さない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub background_clicked: Vec<BackgroundClickInfo>,
+    /// `flash` で点滅を頼んだ窓 (操作の順。D-264)。無ければ出力に出さない
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub flashed: Vec<FlashInfo>,
     /// `clipboard` で文字を置いた記録 (操作の順。D-157)。無ければ出力に出さない。置いた文は入れない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub clipboard: Vec<ClipboardInfo>,
@@ -2371,7 +2387,7 @@ struct Ctx<'h> {
     /// 次の手の文を選ぶ呼ばれ方 (D-056)
     surface: Surface,
     executed: usize,
-    /// 今の操作 (plans の 1 要素) の副作用 (入力のバッチ、前面化の依頼、WM_CLOSE、サインアウトの知らせ、押下のメッセージ) を一部でも起こしたか (D-065)。
+    /// 今の操作 (plans の 1 要素) の副作用 (入力のバッチ、前面化の依頼、WM_CLOSE、サインアウトの知らせ、押下のメッセージ、点滅の依頼) を一部でも起こしたか (D-065)。
     /// 各操作の頭で false にする
     partial: bool,
     /// 今の操作で送り終えた入力の束の数 (D-168)。各操作の頭で 0 にする。repeat の key と key_repeat の `keys_sent` と、
@@ -2396,6 +2412,7 @@ struct Ctx<'h> {
     restored: Vec<ShowInfo>,
     end_session: Vec<EndSessionInfo>,
     background_clicked: Vec<BackgroundClickInfo>,
+    flashed: Vec<FlashInfo>,
     clipboard: Vec<ClipboardInfo>,
     /// run の残りの `trace` の名前の文字数 (始めは `MAX_TRACE_CHARS`)。trace つきの wait_for が記録を返すたびに、
     /// 残した件の名前の文字数を引く (D-169)
@@ -2421,6 +2438,7 @@ impl Ctx<'_> {
             restored: std::mem::take(&mut self.restored),
             end_session: std::mem::take(&mut self.end_session),
             background_clicked: std::mem::take(&mut self.background_clicked),
+            flashed: std::mem::take(&mut self.flashed),
             clipboard: std::mem::take(&mut self.clipboard),
             elapsed_ms: self.before.elapsed_ms + now_ms.saturating_sub(self.start_ms),
             error_shot: None,
@@ -2463,7 +2481,7 @@ struct ResizeSpec<'a> {
     area: ResizeArea,
 }
 
-/// `minimize` と `restore` の名指し (`Step::Minimize` / `Step::Restore` のフィールドの借用。D-182)
+/// `minimize` と `restore` と `flash` の名指し (`Step::Minimize` / `Step::Restore` / `Step::Flash` のフィールドの借用。D-182、D-264)
 struct NamedTarget<'a> {
     process: &'a str,
     title: Option<&'a str>,
@@ -2862,7 +2880,7 @@ impl Executor<'_> {
     /// `execute_with` に加えて、失敗の次の手 (hint) の文を `opts.surface` (CLI か MCP か) で選び (D-056)、
     /// 画面を変える操作の前に枠と予告の間を入れる (D-093。残す時間と予告の省略は `opts`)。
     /// 判定と送るものは `surface` に依らない。
-    /// 画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard、end_session、background_click) を含む実行は、検証の後で入力の錠 (別の ai-cu との排他) を取ってから
+    /// 画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard、end_session、background_click、flash) を含む実行は、検証の後で入力の錠 (別の ai-cu との排他) を取ってから
     /// 操作の前の判定に進み、成否によらず終わりに解く (D-113)
     pub fn execute_on(
         &mut self,
@@ -2939,6 +2957,7 @@ impl Executor<'_> {
                     | Step::Clipboard { .. }
                     | Step::EndSession { .. }
                     | Step::BackgroundClick { .. }
+                    | Step::Flash { .. }
             )
         });
         // 内側が枠を自分で解いたか、操作の後に止められたか (枠の後始末を 1 回にする)
@@ -3091,7 +3110,7 @@ impl Executor<'_> {
             Ok(cursor) => {
                 state.watch_from(Some(cursor));
             }
-            // close、resize、minimize、clipboard、end_session、background_click、wait、wait_for、find だけの操作列は、入力デスクトップが使えない (ロック中) ときもマウスの監視なしで進む。
+            // close、resize、minimize、clipboard、end_session、background_click、flash、wait、wait_for、find だけの操作列は、入力デスクトップが使えない (ロック中) ときもマウスの監視なしで進む。
             // 読めるようになったら check_stop が監視を始める (D-066、D-068)
             Err(BackendError::DesktopUnavailable(_)) if !needs_desktop => {}
             Err(e) => return Err(backend_error(e)),
@@ -3101,8 +3120,8 @@ impl Executor<'_> {
             Some(spec) => Some((spec, self.resolve_watched_window(spec, opts)?)),
             None => None,
         };
-        // 枠と予告の間 (D-093)。画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard、end_session、background_click) があり、始めのカーソルが読めた
-        // (マウスの監視がある) ときだけ。ロック中に監視なしで始まる close や resize や minimize や clipboard や end_session や background_click だけの操作列では出さない
+        // 枠と予告の間 (D-093)。画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard、end_session、background_click、flash) があり、始めのカーソルが読めた
+        // (マウスの監視がある) ときだけ。ロック中に監視なしで始まる close や resize や minimize や clipboard や end_session や background_click や flash だけの操作列では出さない
         let shown = changes_screen && self.policy.indicator_enabled() && state.prev.is_some();
         // 枠を自分で出していない実行は、前の呼び出しが残した枠を待つ間も延ばす (D-263)。始めの 1 回は MCP の側が
         // 延ばしているので、ここでは延ばさない。自分で出した枠は期限まで出たままなので要らない
@@ -3181,6 +3200,7 @@ impl Executor<'_> {
             restored: Vec::new(),
             end_session: Vec::new(),
             background_clicked: Vec::new(),
+            flashed: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -3693,6 +3713,22 @@ impl Executor<'_> {
                         self.background_click(i, &spec, state, ctx)
                             .map_err(|e| e.at(i))?
                     }
+                    // close と同じく入力を送らないので、入力デスクトップの判定は通さない (D-264)
+                    Step::Flash {
+                        process,
+                        title,
+                        hwnd,
+                        count,
+                        interval_ms,
+                    } => {
+                        let target = NamedTarget {
+                            process,
+                            title: title.as_deref(),
+                            hwnd: *hwnd,
+                        };
+                        self.flash(i, &target, *count, *interval_ms, ctx)
+                            .map_err(|e| e.at(i))?
+                    }
                     // 読むだけなので、入力デスクトップの判定は通さない (ロック中も読める。D-068)
                     Step::WaitFor {
                         process,
@@ -3907,8 +3943,8 @@ impl Executor<'_> {
         surface: Surface,
         on_move: MouseMove,
     ) -> Result<bool, AppError> {
-        // 監視なしで始めた (ロック中の close、resize、minimize、clipboard、end_session、background_click、wait、wait_for、find だけの操作列。
-        // D-066、D-068、D-150、D-157、D-182、D-252、D-254、D-260) か、前面の待ちの後の置き直し (D-167): 読めるようになった時点の点から監視を始める
+        // 監視なしで始めた (ロック中の close、resize、minimize、clipboard、end_session、background_click、flash、wait、wait_for、find だけの操作列。
+        // D-066、D-068、D-150、D-157、D-182、D-252、D-254、D-260、D-264) か、前面の待ちの後の置き直し (D-167): 読めるようになった時点の点から監視を始める
         if state.prev.is_none() && state.expected.is_none() {
             match self.desktop.cursor_pos() {
                 Ok(p) => {
@@ -5183,6 +5219,90 @@ impl Executor<'_> {
                 Ok(())
             }
         }
+    }
+
+    /// 許可された窓を `count` 回、`interval_ms` の速さで点滅させる (D-264)。入力は送らず、前面も活性も変えない。終わりを
+    /// 待たずに、送ったことだけを `flashed` に残す (点滅は OS が裏で続ける)。名指しは minimize と同じ。
+    /// 断りの順は、許可 (4)、題名での名指しの許可 (4)、見つからない (12)、送ってよい相手か (7)、消えた (12)、
+    /// 応答しない (7)、送る直前に消えたか持ち主が替わった (12) で、どれも何も送っていない。押しも閉じもせず人の打鍵も
+    /// 奪わないので、無効、最小化、前面で人が操作中は断らず、自分の入力の後の間 (D-174) も空けない
+    fn flash(
+        &mut self,
+        i: usize,
+        target: &NamedTarget<'_>,
+        count: u32,
+        interval_ms: u32,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), AppError> {
+        let surface = ctx.surface;
+        let not_found = |message: String| {
+            AppError::new(ErrorKind::WindowNotFound, message)
+                .with_hint(hint(Hint::FlashNotFound, surface))
+        };
+        let (process, title, hwnd) = (target.process, target.title, target.hwnd);
+        // 検証の守りの重ね (探す前に)
+        self.policy
+            .check_action_kind(ActionKind::Flash)
+            .map_err(|d| d.into_error(ErrorKind::PolicyDenied))?;
+        refuse_title_naming(self.policy, title.is_some())?;
+        // 名指しの候補は resize と同じ (D-139、D-180)
+        let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
+        let Some(w) = self
+            .desktop
+            .find_window(
+                process,
+                title,
+                &|w| named_target_admitted(policy, w, host_pids, self_hwnd, hwnd),
+                false,
+            )
+            .map_err(backend_error)?
+        else {
+            return Err(not_found(format!(
+                "点滅させる対象が見つからない (process={process:?}, title={title:?}{})。{NAMED_WINDOW_SCOPE_NOTE}",
+                hwnd_shown(hwnd)
+            )));
+        };
+        // 送ってよい相手か。minimize と同じ判定 (設定、自分の端末、起動した側、管理者権限)
+        self.check_window(&w.info, ctx, "点滅させる対象", Hint::FlashDenied)?;
+        // 撮影の許可が無ければ題名を外す (D-152)
+        let describe = target_label(policy, &w.info);
+        let Some(g) = self
+            .desktop
+            .window_geometry(w.info.hwnd)
+            .map_err(backend_error)?
+        else {
+            return Err(not_found(format!(
+                "対象 ({describe}) の状態を読む前に窓が消えた"
+            )));
+        };
+        // 応答しない窓では知らせが列に残り、起きた後にまとめて届く
+        if g.hung {
+            return Err(AppError::new(
+                ErrorKind::ForegroundGuard,
+                format!("対象 ({describe}) は応答していない。点滅を送っていない"),
+            )
+            .with_reason(reason::NOT_RESPONDING)
+            .with_hint(hint(Hint::FlashNotResponding, surface)));
+        }
+        if !self
+            .desktop
+            .flash_window(w.info.hwnd, w.info.pid, count, interval_ms)
+            .map_err(backend_error)?
+        {
+            return Err(not_found(format!(
+                "対象 ({describe}) に点滅を送る直前に、窓が閉じられたか持ち主が替わった"
+            )));
+        }
+        ctx.partial = true;
+        ctx.flashed.push(FlashInfo {
+            action_index: i,
+            hwnd: w.info.hwnd,
+            title: shown_title(policy, &w.info),
+            process: w.info.process,
+            count,
+            interval_ms,
+        });
+        Ok(())
     }
 
     /// 窓に触れる操作 (close、resize) の前の 2 つの判定 (D-062、D-150)。無効な窓 (モーダルのダイアログを開いている。
@@ -10765,6 +10885,285 @@ mod tests {
         }
     }
 
+    // ---- flash (D-264) ----
+
+    /// メモ帳の窓を 3 回、200 ms の速さで点滅させる `flash`
+    const FLASH_A: &str =
+        r#"{"type":"flash","process":"notepad.exe","title":"a.txt","count":3,"interval_ms":200}"#;
+    /// 題名を書かない `flash`
+    const FLASH_UNTITLED: &str = r#"{"type":"flash","process":"notepad.exe","count":3}"#;
+
+    /// `press_world` に、別の理由の変更を足した world
+    fn flash_world(change: &dyn Fn(&mut World)) -> Rc<RefCell<World>> {
+        let mut w = press_world();
+        change(&mut w);
+        w.shared()
+    }
+
+    /// 送らずに断った失敗。種類と理由と次の手を見て、`partial` が偽で `flashed` が無いことを確かめる
+    fn assert_not_flashed(
+        e: &AppError,
+        (kind, why, next): (ErrorKind, Option<&str>, Hint),
+        case: &str,
+    ) {
+        assert_eq!(e.kind, kind, "{case}: {e}");
+        assert_eq!(e.reason, why, "{case}: {e}");
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(hint(next, Surface::Cli)),
+            "{case}: {e}"
+        );
+        assert_eq!(e.action_index, Some(0), "{case}");
+        assert_eq!(progress(e)["partial"], false, "{case}");
+        assert!(progress(e).get("flashed").is_none(), "{case}");
+    }
+
+    /// D-264: 名指しの窓へ 1 回だけ送り、終わりを待たずに成功する。入力は送らず、前面も変えない。
+    /// flash の無い操作列には `flashed` のキーが無い
+    #[test]
+    fn flash_sends_once_and_reports() {
+        let world = press_world().shared();
+        let start = world.borrow().now_ms;
+        let report = press(&world, FLASH_A).unwrap();
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["flashed"],
+            serde_json::json!([{
+                "action_index": 0, "hwnd": 32, "process": "notepad.exe", "title": "a.txt",
+                "count": 3, "interval_ms": 200
+            }])
+        );
+        {
+            let w = world.borrow();
+            assert_eq!(w.flash_calls, vec![(0x20, 4242, 3, 200)]);
+            assert_eq!(w.now_ms, start, "点滅の終わりを待たない");
+            assert!(w.sent.is_empty(), "入力を送らない: {:?}", w.sent);
+            assert!(w.focus_calls.is_empty(), "前面にしない");
+            assert_eq!(w.foreground.as_ref().unwrap().hwnd, 0x10);
+        }
+
+        // 省いた速さは、使った値を返す
+        let report = press(&world, FLASH_UNTITLED).unwrap();
+        assert_eq!(report.flashed[0].interval_ms, 500);
+
+        let r = press(&world, r#"{"type":"wait","ms":1}"#).unwrap();
+        let json = serde_json::to_value(r).unwrap();
+        assert!(json.get("flashed").is_none());
+    }
+
+    /// D-152、D-264: 撮影の許可が無くても点滅させられるが、題名は伏せる (キーは残す)
+    #[test]
+    fn flash_hides_title_without_capture_permission() {
+        let p = policy(NO_CAPTURE);
+        let world = press_world().shared();
+        let (r, _) = exec(&world, &p, &mut StopSet::new(), &script(FLASH_UNTITLED));
+        let json = serde_json::to_value(r.unwrap()).unwrap();
+        let item = json["flashed"][0].as_object().unwrap();
+        assert_eq!(item.get("title"), Some(&serde_json::Value::Null));
+        assert_eq!(item["process"], "notepad.exe");
+
+        // 失敗の文にも題名を書かない
+        world.borrow_mut().flash_gone = true;
+        let (r, _) = exec(&world, &p, &mut StopSet::new(), &script(FLASH_UNTITLED));
+        let e = r.unwrap_err();
+        assert!(!e.message.contains("a.txt"), "{}", e.message);
+    }
+
+    /// D-264: 見つからない、状態を読む前に消えた、送る直前に消えたか持ち主が替わった、はどれも 12 で、何も送っていない。
+    /// クラスの拒否は、窓が無いときと同じ (D-139)
+    #[test]
+    fn flash_not_found_gone_or_owner_changed_is_12() {
+        let want = || (ErrorKind::WindowNotFound, None, Hint::FlashNotFound);
+        for (case, world, words, calls) in [
+            (
+                "名前が違う",
+                flash_world(&|w| w.top[0].info.process = "mspaint.exe".into()),
+                "見つからない",
+                0,
+            ),
+            (
+                "状態を読む前",
+                flash_world(&|w| w.geometry.clear()),
+                "状態を読む前に窓が消えた",
+                0,
+            ),
+            (
+                "送る直前",
+                flash_world(&|w| w.flash_gone = true),
+                "持ち主が替わった",
+                1,
+            ),
+        ] {
+            let e = press(&world, FLASH_A).unwrap_err();
+            assert_not_flashed(&e, want(), case);
+            assert!(e.message.contains(words), "{case}: {}", e.message);
+            assert_eq!(world.borrow().flash_calls.len(), calls, "{case}");
+        }
+
+        let s = script(FLASH_A);
+        let p = class_denied_policy();
+        let world = press_world().shared();
+        let (r, _) = exec(&world, &p, &mut StopSet::new(), &s);
+        assert_like_absent(&r.unwrap_err(), &absent_err(&p, &s));
+        assert!(world.borrow().flash_calls.is_empty());
+    }
+
+    /// D-264: 送ってはいけない相手 (OS のゴーストの窓、管理者権限) と応答しない窓は 7 で、何も送らない。両方に当たれば
+    /// 相手の判定が先
+    #[test]
+    fn flash_refuses_denied_and_hung_without_sending() {
+        let ghost = |w: &mut World| w.top[0].info.class = "Ghost".into();
+        let hung = |w: &mut World| w.geometry.get_mut(&0x20).unwrap().hung = true;
+        for (case, world, why, next) in [
+            ("許可の外", flash_world(&ghost), None, Hint::FlashDenied),
+            (
+                "管理者権限",
+                flash_world(&|w| w.top[0].info.elevated = Some(true)),
+                None,
+                Hint::Elevated,
+            ),
+            (
+                "応答しない",
+                flash_world(&hung),
+                Some(reason::NOT_RESPONDING),
+                Hint::FlashNotResponding,
+            ),
+            (
+                "許可の外で応答しない",
+                flash_world(&|w| {
+                    ghost(w);
+                    hung(w);
+                }),
+                None,
+                Hint::FlashDenied,
+            ),
+        ] {
+            let e = press(&world, FLASH_A).unwrap_err();
+            assert_not_flashed(&e, (ErrorKind::ForegroundGuard, why, next), case);
+            assert!(world.borrow().flash_calls.is_empty(), "{case}");
+        }
+    }
+
+    /// D-264 の守りの重ね: 検証を通さずに実行器へ渡しても、flash の許可が無いか、撮影の許可が無く題名で名指せば、
+    /// 窓を探す前に 4
+    #[test]
+    fn flash_refuses_without_permission_at_entry() {
+        for (toml, json, rule) in [
+            (
+                format!("{ENABLED}[allow]\nactions=[\"click\"]\n"),
+                FLASH_UNTITLED,
+                "allow.actions",
+            ),
+            (
+                format!("{ENABLED}[deny]\nactions=[\"flash\"]\n"),
+                FLASH_UNTITLED,
+                "deny.actions",
+            ),
+            (NO_CAPTURE.to_string(), FLASH_A, "general.capture_enabled"),
+        ] {
+            let p = policy(&toml);
+            // 無い窓でも 4 のまま (12 にしない)
+            for world in [press_world().shared(), World::new().shared()] {
+                let e = exec_unvalidated(&world, &p, &script(json)).unwrap_err();
+                assert_eq!(e.kind, ErrorKind::PolicyDenied, "{rule}: {e}");
+                assert_eq!(e.action_index, Some(0), "{rule}");
+                assert_eq!(deny_rule(&e), Some(rule));
+                let w = world.borrow();
+                assert_eq!(w.find_window_calls, 0, "探す前に断る: {rule}");
+                assert!(w.flash_calls.is_empty(), "{rule}");
+            }
+        }
+    }
+
+    /// D-264: 同じ実行の type の直後でも、close や background_click の間 (D-174) を空けずに送る
+    #[test]
+    fn flash_does_not_wait_after_own_input() {
+        let mut w = own_input_world();
+        w.geometry
+            .insert(0x20, geometry(Rect::new(100, 100, 800, 600), Some(120)));
+        let world = w.shared();
+        press(
+            &world,
+            &format!(r#"{{"type":"type","text":"ab"}},{FLASH_A}"#),
+        )
+        .unwrap();
+        let w = world.borrow();
+        assert_eq!(w.sent.len(), 2);
+        assert_eq!(w.flash_calls.len(), 1);
+        let gap = w.now_ms - *w.sent_at_ms.last().unwrap();
+        assert!(gap < CLOSE_AFTER_OWN_INPUT_MS, "{gap}");
+    }
+
+    /// D-264: 最小化した窓、無効な窓、前面で人が操作中の窓にも送る
+    #[test]
+    fn flash_allows_minimized_disabled_and_active_front() {
+        for (case, world) in [
+            (
+                "最小化",
+                flash_world(&|w| w.geometry.get_mut(&0x20).unwrap().minimized = true),
+            ),
+            ("無効", flash_world(&|w| w.disabled = vec![0x20])),
+            (
+                "前面で操作中",
+                flash_world(&|w| {
+                    w.foreground = Some(w.top[0].info.clone());
+                    w.idle_ms = 1000;
+                }),
+            ),
+        ] {
+            let r = press(&world, FLASH_A).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(r.flashed.len(), 1, "{case}");
+            assert_eq!(world.borrow().flash_calls.len(), 1, "{case}");
+        }
+    }
+
+    /// D-264: 後ろの操作が失敗しても、送った分は失敗の JSON の最上位に出る
+    #[test]
+    fn flash_failure_later_keeps_flashed() {
+        let world = press_world().shared();
+        let missing = r#"{"type":"flash","process":"notepad.exe","hwnd":48,"count":1}"#;
+        let e = press(&world, &format!("{FLASH_A},{missing}")).unwrap_err();
+        assert_eq!(e.action_index, Some(1));
+        let json = e.to_json();
+        assert_eq!(json["executed"], 1, "{json}");
+        assert_eq!(json["partial"], false, "{json}");
+        assert_eq!(json["flashed"].as_array().unwrap().len(), 1, "{json}");
+        assert_eq!(json["flashed"][0]["hwnd"], 32, "{json}");
+    }
+
+    /// D-264: 入力のバッチが無くても画面を変えるので、枠を出し、入力の錠を取る
+    #[test]
+    fn flash_takes_lock_and_shows_frame() {
+        let world = press_world().shared();
+        assert_eq!(press(&world, FLASH_A).unwrap().flashed.len(), 1);
+        let w = world.borrow();
+        assert_eq!(w.shows.len(), 1);
+        assert_eq!(w.releases, vec![0]);
+        assert_eq!(w.lock_try_calls, 1);
+        assert_eq!(lock_releases(&w), 1);
+        assert!(w.sent.is_empty());
+    }
+
+    /// D-264: ロック中 (カーソルが 5 で読めず、前面が無い) でも、flash だけの操作列は監視なしで送る
+    #[test]
+    fn preflight_flash_only_runs_unmonitored_while_locked() {
+        for actions in [
+            FLASH_A.to_string(),
+            format!(r#"{{"type":"wait","ms":200}},{FLASH_A}"#),
+        ] {
+            let world = flash_world(&|w| {
+                w.foreground = None;
+                w.input_desktop = Ok(winlogon());
+                w.cursor_fail_after_reads = Some((0, cursor_locked()));
+            });
+            let report = press(&world, &actions).unwrap_or_else(|e| panic!("{actions}: {e}"));
+            assert_eq!(report.flashed.len(), 1, "{actions}");
+            let w = world.borrow();
+            assert_eq!(w.flash_calls.len(), 1);
+            assert!(w.sent.is_empty());
+            assert_eq!(w.keys_held_calls, 0, "入力が無いので keys_held を見ない");
+        }
+    }
+
     // ---- resize (D-150) ----
 
     /// 外側 `outer` の窓の大きさの読み。枠は外側から左右と下に 7 px 内側 (差 14x7)、中身は左右 8 px、上 31 px、
@@ -14346,6 +14745,7 @@ mod tests {
                 restored: Vec::new(),
                 end_session: Vec::new(),
                 background_clicked: Vec::new(),
+                flashed: Vec::new(),
                 clipboard: Vec::new(),
                 trace_chars_left: MAX_TRACE_CHARS,
                 trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -17936,6 +18336,7 @@ mod tests {
             restored: Vec::new(),
             end_session: Vec::new(),
             background_clicked: Vec::new(),
+            flashed: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -21563,6 +21964,7 @@ mod tests {
             restored: Vec::new(),
             end_session: Vec::new(),
             background_clicked: Vec::new(),
+            flashed: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: chars_left,
             trace_entries_left: entries_left,

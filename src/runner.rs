@@ -293,6 +293,8 @@ pub enum FirstBatch {
     EndSession,
     /// 先頭が `background_click` (前面は変えず、対象の窓の中に押下のメッセージを置く。D-260)
     BackgroundClick,
+    /// 先頭が `flash` (前面は変えず、対象の窓とタスクバーのボタンを点滅させる。D-264)
+    Flash,
 }
 
 /// 事前検査の結果 (TUI の確認の画面の材料)。装置には触れていない。
@@ -321,6 +323,8 @@ pub struct PreflightReport {
     pub end_sessions: usize,
     /// `background_click` の数 (裏の窓の中を押す。D-260)
     pub background_clicks: usize,
+    /// `flash` の数 (窓を点滅させる。D-264)
+    pub flashes: usize,
     /// 判定に使った層の出所 (床と追加の層)
     pub layer_sources: Vec<String>,
     pub max_duration_ms: u64,
@@ -350,6 +354,7 @@ impl PreflightReport {
         let clipboards = count(|s| matches!(s, Step::Clipboard { .. }));
         let end_sessions = count(|s| matches!(s, Step::EndSession { .. }));
         let background_clicks = count(|s| matches!(s, Step::BackgroundClick { .. }));
+        let flashes = count(|s| matches!(s, Step::Flash { .. }));
         PreflightReport {
             path: path.to_path_buf(),
             script,
@@ -365,6 +370,7 @@ impl PreflightReport {
             clipboards,
             end_sessions,
             background_clicks,
+            flashes,
             layer_sources: policy.layers.iter().map(|l| l.source.clone()).collect(),
             max_duration_ms: policy.max_duration_ms(),
             mouse_threshold_px: policy.mouse_threshold_px(),
@@ -435,6 +441,7 @@ fn summarize(v: &Validation) -> (usize, Option<FirstBatch>, u64, usize) {
         Step::Restore { .. } => Some(FirstBatch::Restore),
         Step::EndSession { .. } => Some(FirstBatch::EndSession),
         Step::BackgroundClick { .. } => Some(FirstBatch::BackgroundClick),
+        Step::Flash { .. } => Some(FirstBatch::Flash),
         // clipboard は前面にも束の届く先にも関わらないので読み飛ばし、続く束を first_batch にする (勧める順
         // [clipboard, key ctrl+v] でもキーの注意を消さない。D-157)
         Step::Clipboard { .. } => None,

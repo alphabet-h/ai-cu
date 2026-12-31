@@ -483,7 +483,7 @@ fn check_action_policy(
         // 前面にする対象のプロセス (D-050)、閉じる対象のプロセス (D-062)、待つ対象のプロセス (D-068)、
         // 大きさを変える対象のプロセス (D-150)、最小化する対象と戻す対象のプロセス (D-182)、
         // サインアウトの知らせを送る対象のプロセス (D-252)、要素を読む対象のプロセス (D-254)、
-        // 裏の窓を押す対象のプロセス (D-260)。
+        // 裏の窓を押す対象のプロセス (D-260)、点滅させる対象のプロセス (D-264)。
         // クラスと起動した側は実行時に、探す候補を絞る述語で判定する (通らない窓は無いと数える。D-139)。権限は見つけた窓で判定する
         Action::Focus { process, .. }
         | Action::Close { process, .. }
@@ -493,17 +493,19 @@ fn check_action_policy(
         | Action::Minimize { process, .. }
         | Action::Restore { process, .. }
         | Action::EndSession { process, .. }
-        | Action::BackgroundClick { process, .. } => {
+        | Action::BackgroundClick { process, .. }
+        | Action::Flash { process, .. } => {
             if let Err(d) = policy.check_process(process) {
                 issues.push(Issue::denied(Some(i), d));
             }
-            // 題名での名指し (focus / resize / minimize / restore の title、close は title が必須) は撮影と同じ許可が要る (D-152)。
+            // 題名での名指し (focus / resize / minimize / restore / flash の title、close は title が必須) は撮影と同じ許可が要る (D-152)。
             // wait_for と end_session と find はここで見ない。撮影の許可そのものが要り、無ければ操作の種類の判定で断る (D-153、D-252、D-254)
             let named_by_title = match action {
                 Action::Focus { title, .. }
                 | Action::Resize { title, .. }
                 | Action::Minimize { title, .. }
-                | Action::Restore { title, .. } => title.is_some(),
+                | Action::Restore { title, .. }
+                | Action::Flash { title, .. } => title.is_some(),
                 Action::Close { .. } => true,
                 _ => false,
             };
@@ -525,7 +527,7 @@ fn check_action_policy(
 ///   連鎖させない)
 /// - 押したままの間の `key` で Alt を含む組 (alt+tab など。前面を移しうる)
 /// - 押したままの間の、前面を変える・窓を消す・押した窓を移しうる操作 (focus、close、resize、minimize、restore、
-///   end_session、background_click、click、double_click、drag)
+///   end_session、background_click、click、double_click、drag) と、窓を点滅させる flash (D-264)
 /// - 押したままの間の操作の手順に、押したままのキーの押下がある (key_down の重ね、key の主キー、type の改行と
 ///   タブを 1 つの判定で見る)。押したままのキーの押下を重ねるのが意味の `key_repeat` は除く (D-256)
 /// - 操作列の終わりで押したままが残る (添字は残ったキーの `key_down`)
@@ -550,6 +552,7 @@ fn check_key_holds(actions: &[Action], plans: &[Vec<Step>], issues: &mut Vec<Iss
                 | Action::Restore { .. }
                 | Action::EndSession { .. }
                 | Action::BackgroundClick { .. }
+                | Action::Flash { .. }
                 | Action::Click { .. }
                 | Action::DoubleClick { .. }
                 | Action::Drag { .. } => issues.push(Issue::shape(
@@ -1215,6 +1218,51 @@ mod tests {
         assert_eq!(v.issues[0].action_index, Some(1));
         assert!(
             v.issues[0].message.contains("background_click を送れない"),
+            "{:?}",
+            v.issues
+        );
+    }
+
+    /// flash (D-264): 対象のプロセスを allow / deny に通す (4)。title での名指しは撮影の許可が要る (4)。押したままの
+    /// キーの間は書けない (3)
+    #[test]
+    fn flash_checks_process_title_and_held_keys() {
+        let flash = r#"{"type":"flash","process":"Notepad.exe","count":3}"#;
+        let titled = r#"{"type":"flash","process":"Notepad.exe","title":"a","count":3}"#;
+        for json in [flash, titled] {
+            let v = validate(&script(json), &policy(ENABLED), None);
+            assert!(v.ok(), "{:?}", v.issues);
+            assert_eq!(v.plans[0].len(), 1);
+        }
+
+        for (rules, rule) in [
+            ("[deny]\nprocesses=[\"notepad\"]\n", "deny.processes"),
+            ("[allow]\nprocesses=[\"mspaint\"]\n", "allow.processes"),
+        ] {
+            let v = validate(&script(flash), &policy(&format!("{ENABLED}{rules}")), None);
+            assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied), "{rules}");
+            assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+            assert_eq!(v.issues[0].rule, Some(rule), "{:?}", v.issues);
+        }
+
+        let no_capture = policy("[general]\ninput_enabled = true\n");
+        assert!(validate(&script(flash), &no_capture, None).ok());
+        let v = validate(&script(titled), &no_capture, None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
+        assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+        assert_eq!(v.issues[0].rule, Some("general.capture_enabled"));
+        assert_eq!(
+            v.issues[0].hint.as_deref(),
+            Some(crate::hint::TITLE_NAMING_HINT)
+        );
+
+        let held = script(&format!("{KD_ENTER},{flash},{KU_ENTER}"));
+        let v = validate(&held, &policy(ENABLED), None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript));
+        assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+        assert_eq!(v.issues[0].action_index, Some(1));
+        assert!(
+            v.issues[0].message.contains("flash を送れない"),
             "{:?}",
             v.issues
         );

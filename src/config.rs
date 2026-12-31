@@ -931,7 +931,7 @@ save_dirs = []
 require_approval = []
 
 [indicator]
-# 画面を変える操作 (マウス、キー、focus、close、resize、minimize、restore、clipboard、end_session、background_click) の前に、画面の縁に青い枠と案内を出すか (既定 true)
+# 画面を変える操作 (マウス、キー、focus、close、resize、minimize、restore、clipboard、end_session、background_click、flash) の前に、画面の縁に青い枠と案内を出すか (既定 true)
 enabled = true
 # 枠を出してから最初の操作までの予告の間 (ミリ秒。0 なら待たない。枠が lead_ms 以上前から出ていれば待たず、出て間もなければ残りだけ待つ。上限 30000)
 lead_ms = 3000

@@ -140,7 +140,7 @@ pub enum Hint {
     /// 点がカーソルの動く範囲 (ClipCursor) の外 (7 は送る前、6 は送った後。`reason: cursor_clipped`。D-151)。
     /// CLI と MCP で同じ文
     CursorClipped,
-    /// 撮影の許可が無いときの、題名での名指し (focus / resize の title、close) の拒否 (4。D-152)。
+    /// 撮影の許可が無いときの、題名での名指し (focus / resize / minimize / restore / flash の title、close) の拒否 (4。D-152)。
     /// 検証と実行器の守りの重ねが共有する。CLI と MCP で同じ文
     TitleNamingDenied,
     /// clipboard: 人が操作中 (10。D-157)。前面によらず掛ける。ai-cu 自身の入力の直後も当たるので、置く順を案内する
@@ -216,10 +216,16 @@ pub enum Hint {
     /// background_click: 押下は置いたが、離しを置けなかった (8、partial。D-260)。押下は届くので「押していない」とは
     /// 言わない。CLI と MCP で同じ文
     BackgroundClickDownOnly,
+    /// flash: 見つからないか、送る前に窓が消えた (12。D-264)。どちらも何も送っていない
+    FlashNotFound,
+    /// flash: 対象が許可されていない (7。D-264)
+    FlashDenied,
+    /// flash: 対象が応答していない (7。`reason: not_responding`。D-264)。後からまとめて届くので送らない
+    FlashNotResponding,
 }
 
 impl Hint {
-    pub const ALL: [Hint; 84] = [
+    pub const ALL: [Hint; 87] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -304,6 +310,9 @@ impl Hint {
         Hint::BackgroundClickOutside,
         Hint::BackgroundClickUnsupported,
         Hint::BackgroundClickDownOnly,
+        Hint::FlashNotFound,
+        Hint::FlashDenied,
+        Hint::FlashNotResponding,
     ];
 }
 
@@ -337,6 +346,17 @@ pub const BACKGROUND_CLICK_OUTSIDE_HINT: &str = "押していない。点が対�
 pub const BACKGROUND_CLICK_UNSUPPORTED_HINT: &str = "押していない。この点は background_click では押せない (error.reason が other_process_child なら、点の下が別のプロセスの子の窓。dpi_scaled なら、窓の表示の倍率が画面と違うか確かめられず、押す点がずれうる)。繰り返さず、focus で前面にしてから click する";
 /// background_click: 押下だけ置けた (8、partial。D-260)。コマンドの書き方を含まないので CLI と MCP で同じ
 pub const BACKGROUND_CLICK_DOWN_ONLY_HINT: &str = "押下のメッセージは置いたが、離しは置けなかった。アプリは押されたままだと思っているかもしれない。押し直さず、windows で窓があるかを見て、撮るか find・text で読んで今の状態を確かめる。押されたままに見えるなら人間に伝える";
+
+/// flash: 名指しの窓が無いか、送る前に消えた (12。CLI。D-264)
+pub const FLASH_NOT_FOUND_HINT: &str = "点滅させていない。その実行ファイル名 (と題名、hwnd) に合う、見えているウィンドウが無い (送る前に閉じた場合を含む)。`ai-cu windows` で名前と題名と hwnd を確かめる";
+/// flash: 名指しの窓が無いか、送る前に消えた (12。MCP。D-264)
+const MCP_FLASH_NOT_FOUND_HINT: &str = "点滅させていない。その実行ファイル名 (と題名、hwnd) に合う、見えているウィンドウが無い (送る前に閉じた場合を含む)。windows の道具 で名前と題名と hwnd を確かめる";
+/// flash: 対象が許可されていない (7。D-264)。コマンドの書き方を含まないので CLI と MCP で同じ
+pub const FLASH_DENIED_HINT: &str = "点滅させていない。点滅させようとしたウィンドウが許可されていない。何を許可してほしいかを人間に伝える";
+/// flash: 対象が応答していない (7、`reason: not_responding`。CLI。D-264)
+pub const FLASH_NOT_RESPONDING_HINT: &str = "点滅させていない。対象のウィンドウが応答していない (メッセージを処理していない) ので、送ると後からまとめて届くため送らなかった。数秒待って `ai-cu windows` と撮影で応答を確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
+/// flash: 対象が応答していない (7、`reason: not_responding`。MCP。D-264)
+const MCP_FLASH_NOT_RESPONDING_HINT: &str = "点滅させていない。対象のウィンドウが応答していない (メッセージを処理していない) ので、送ると後からまとめて届くため送らなかった。数秒待って windows の道具 と撮影で応答を確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
 
 /// scroll の until: 要素が見えないまま止まった (15。D-255)。コマンドの書き方を含まないので CLI と MCP で同じ
 pub const SCROLL_UNTIL_HINT: &str = "要素が見えないまま scroll を止めた。error.detail.clicks_sent のノッチだけ途中まで回してある (0 なら何も送っていない) ので、同じ操作をそのまま打ち直さず、find か shot で今の位置を見てから次を決める。error.reason が limit_reached なら、clicks の向き (符号) と上限 (絶対値) を見直す。not_moving なら、回す点 (x と y) がスクロールする器の上にあるか、もう端に着いていないかを確かめる。timeout なら timeout_ms を見直す。error.detail.element が null なら、合う要素が木に無いので、要素の名前と種類を確かめる";
@@ -432,9 +452,9 @@ pub const CLIPBOARD_BUSY_HINT: &str = "クリップボードは書き換えて�
 /// clipboard: 空にした後に置けなかった (CLI と MCP で同じ文。D-157)
 pub const CLIPBOARD_EMPTIED_HINT: &str = "クリップボードは空になった (元の中身は戻らない)。置き直すなら clipboard の手だけを 1 回 (前の手は打ち直さない)。だめなら人間に伝える";
 
-/// 撮影の許可が無いときの、題名での名指し (focus / resize の title、close) の拒否 (4。D-152)。
+/// 撮影の許可が無いときの、題名での名指し (focus / resize / minimize / restore / flash の title、close) の拒否 (4。D-152)。
 /// 検証は呼ばれ方を知らないので、CLI と MCP で同じ文 (道具とキーの名前だけで書く。`BUILTIN_HINT` と同じ形)
-pub const TITLE_NAMING_HINT: &str = "題名での名指しは、撮影の許可 (windows と同じ) が無いので断った。focus と resize は title の指定を外し、process だけで名指しすれば通る (結果の title は null)。close (title が必須) と、題名で窓を選び分けたいときは、人間に撮影の許可を頼む。error.fix があれば、その文をそのまま人間に伝える (設定は自分で書き換えない)";
+pub const TITLE_NAMING_HINT: &str = "題名での名指しは、撮影の許可 (windows と同じ) が無いので断った。focus、resize、minimize、restore、flash は title の指定を外し、process だけで名指しすれば通る (結果の title は null)。close (title が必須) と、題名で窓を選び分けたいときは、人間に撮影の許可を頼む。error.fix があれば、その文をそのまま人間に伝える (設定は自分で書き換えない)";
 
 /// マウスの点がモニターの隙間にある (CLI と MCP で同じ文。道具やサブコマンドの名前を含まない。D-151)
 pub const OFF_MONITOR_HINT: &str = "何も送っていない。点がモニターの間の隙間 (どのモニターにも映らない所) にある。OS がカーソルを近いモニターへ寄せるので、見えている窓の中の点を選び直す";
@@ -769,6 +789,12 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::BackgroundClickOutside => BACKGROUND_CLICK_OUTSIDE_HINT,
         Hint::BackgroundClickUnsupported => BACKGROUND_CLICK_UNSUPPORTED_HINT,
         Hint::BackgroundClickDownOnly => BACKGROUND_CLICK_DOWN_ONLY_HINT,
+        Hint::FlashNotFound if mcp => MCP_FLASH_NOT_FOUND_HINT,
+        Hint::FlashNotFound => FLASH_NOT_FOUND_HINT,
+        // コマンドの書き方を含まない文なので、CLI と MCP で同じ
+        Hint::FlashDenied => FLASH_DENIED_HINT,
+        Hint::FlashNotResponding if mcp => MCP_FLASH_NOT_RESPONDING_HINT,
+        Hint::FlashNotResponding => FLASH_NOT_RESPONDING_HINT,
     }
 }
 
@@ -1267,6 +1293,9 @@ mod tests {
                 Hint::BackgroundClickOutside => 81,
                 Hint::BackgroundClickUnsupported => 82,
                 Hint::BackgroundClickDownOnly => 83,
+                Hint::FlashNotFound => 84,
+                Hint::FlashDenied => 85,
+                Hint::FlashNotResponding => 86,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1344,6 +1373,8 @@ mod tests {
             Hint::BackgroundClickUserActive,
             Hint::BackgroundClickMinimized,
             Hint::BackgroundClickNotResponding,
+            Hint::FlashNotFound,
+            Hint::FlashNotResponding,
         ] {
             assert_ne!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
@@ -1787,7 +1818,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 84);
+        assert_eq!(Hint::ALL.len(), 87);
     }
 
     /// end_session の文 (D-252): どれも送る前なので、終了は知らせていないと言い、次の手を持つ。見つからない文は隠れた窓の
@@ -1906,6 +1937,39 @@ mod tests {
                 assert!(!hint(h, Surface::Mcp).contains("`ai-cu "), "{h:?}")
             }
         }
+    }
+
+    /// flash の文 (D-264): どれも送る前なので「点滅させていない」で始まり、次の手を持つ
+    #[test]
+    fn flash_hints_say_not_flashed_and_next_steps() {
+        for s in SURFACES {
+            for (h, words) in [
+                (
+                    Hint::FlashNotFound,
+                    &["ウィンドウが無い", "windows", "hwnd を確かめる"][..],
+                ),
+                (Hint::FlashDenied, &["許可されていない", "人間に伝える"]),
+                (
+                    Hint::FlashNotResponding,
+                    &["応答していない", "後からまとめて届く", "1 回だけ", "人間"],
+                ),
+            ] {
+                let text = hint(h, s);
+                assert!(text.starts_with("点滅させていない。"), "{h:?}: {text}");
+                for word in words {
+                    assert!(text.contains(word), "{h:?} {word}: {text}");
+                }
+                assert_eq!(
+                    text.contains("`ai-cu "),
+                    s == Surface::Cli && h != Hint::FlashDenied,
+                    "{h:?}: {text}"
+                );
+            }
+        }
+        assert_eq!(
+            hint(Hint::FlashDenied, Surface::Cli),
+            hint(Hint::FlashDenied, Surface::Mcp)
+        );
     }
 
     /// close、resize、minimize、restore、end_session、background_click の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、
@@ -2133,6 +2197,7 @@ mod tests {
         for word in [
             "process だけ",
             "title は null",
+            "flash",
             "close",
             "人間",
             "error.fix",
