@@ -513,7 +513,8 @@ pub trait Desktop {
     /// `Err(BackendError::Os)` (8)。読み取りだけ
     fn click_receiver(&self, hwnd: usize, p: Point) -> Result<Option<ClickReceiver>, BackendError>;
     /// `receiver` に、左ボタンの押下と離しのメッセージを 1 つずつ、待たずに置く (D-260)。`named` は受け手を探した
-    /// 名指しの窓。受け手の持ち主が読んだときと違えば置かない。入力は送らず、カーソルも前面も動かさない
+    /// 名指しの窓。受け手の持ち主が読んだときと違うか、受け手が今は `named` の中に無いか、点が受け手の中身の外なら
+    /// 置かない。入力は送らず、カーソルも前面も動かさない
     fn post_click(
         &self,
         named: usize,

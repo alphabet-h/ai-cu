@@ -26,11 +26,11 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFEC
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-    ENDSESSION_LOGOFF, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
-    GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetLayeredWindowAttributes,
-    GetWindowDisplayAffinity, GetWindowLongW, GetWindowPlacement, GetWindowRect,
-    GetWindowThreadProcessId, HTCAPTION, InternalGetWindowText, IsHungAppWindow, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, LWA_COLORKEY, PostMessageW,
+    ENDSESSION_LOGOFF, EnumWindows, FindWindowExW, GA_PARENT, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
+    GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
+    GetLayeredWindowAttributes, GetWindowDisplayAffinity, GetWindowLongW, GetWindowPlacement,
+    GetWindowRect, GetWindowThreadProcessId, HTCAPTION, InternalGetWindowText, IsHungAppWindow,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, LWA_COLORKEY, PostMessageW,
     RealChildWindowFromPoint, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SMTO_NORMAL, SW_MINIMIZE,
     SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW,
@@ -1395,7 +1395,8 @@ pub fn show_window_async(hwnd: usize, cmd: ShowCmd) -> Result<bool, u32> {
     Err(e)
 }
 
-/// 子の窓を降りる深さの上限 (D-260)。読む間に窓の親子が変わっても終わるように置く
+/// 子の窓を降りる深さの上限 (D-260)。読む間に窓の親子が変わっても終わるように置く。使い切ったら、途中の窓を受け手に
+/// せず、読めなかったことにする
 const CHILD_DEPTH_MAX: usize = 64;
 
 /// 画面の点 `p` の下の、`hwnd` の中で最も深い子の窓 (無ければ `hwnd` 自身。D-260)。Win32 のボタンは子の窓で、親に
@@ -1423,9 +1424,11 @@ pub fn click_receiver(hwnd: usize, p: Point) -> Result<Option<ClickReceiver>, St
 /// `click_receiver` の本体。名指しの窓があることは呼ぶ側が確かめてある。失敗の理由を文字列で返す。
 fn read_click_receiver(hwnd: usize, p: Point) -> Result<ClickReceiver, String> {
     let mut at = hwnd;
-    for _ in 0..CHILD_DEPTH_MAX {
+    let mut reached = false;
+    // 終わりを確かめる 1 回を足す
+    for _ in 0..=CHILD_DEPTH_MAX {
         let pt = screen_to_client(at as HWND, p)?;
-        // SAFETY: ハンドルの値と POINT の値渡しだけ。無効なハンドルや親の外の点なら null が返る。
+        // SAFETY: ハンドルの値と POINT の値渡しだけで、メモリは参照しない。
         let real = unsafe { RealChildWindowFromPoint(at as HWND, pt) };
         // SAFETY: どちらもハンドルの値を渡すだけ。null や無効なハンドルなら 0 が返り、メモリは参照しない。
         let usable = unsafe { IsWindowVisible(real) != 0 && IsWindowEnabled(real) != 0 };
@@ -1436,8 +1439,14 @@ fn read_click_receiver(hwnd: usize, p: Point) -> Result<ClickReceiver, String> {
         };
         match next_child(at, hwnd_value(real), usable, &skipping) {
             Some(child) => at = child,
-            None => break,
+            None => {
+                reached = true;
+                break;
+            }
         }
+    }
+    if !reached {
+        return Err(format!("子の窓を {CHILD_DEPTH_MAX} 段たどっても終わらない"));
     }
     let h = at as HWND;
     let pt = screen_to_client(h, p)?;
@@ -1514,21 +1523,43 @@ fn click_lparam(p: Point) -> Option<LPARAM> {
     Some(((u32::from(y) << 16) | u32::from(x)) as LPARAM)
 }
 
-/// 置いてよいときの lParam (純関数。D-260)。受け手の今の持ち主 (`owner_pid`。窓が無ければ 0) が、読んだときの
-/// `expected_pid` と違えば (閉じられたか、ハンドルが使い回された) None。
-fn lparam_to_post(expected_pid: u32, owner_pid: u32, client: Point) -> Option<LPARAM> {
-    if expected_pid == 0 || owner_pid != expected_pid {
+/// 置いてよいときの lParam (純関数。D-260)。受け手の今の持ち主 (`owner_pid`。窓が無ければ 0) が、読んだときの pid と
+/// 違えば (閉じられたか、ハンドルが使い回された) None。受け手が今は名指しの窓の中に無い (`in_named` が偽) ときと、
+/// 点が受け手の中身の外のときも None。
+fn lparam_to_post(receiver: &ClickReceiver, owner_pid: u32, in_named: bool) -> Option<LPARAM> {
+    if receiver.pid == 0 || owner_pid != receiver.pid || !in_named || !receiver.in_client {
         return None;
     }
-    click_lparam(client)
+    click_lparam(receiver.client)
+}
+
+/// `hwnd` が `named` 自身か、その子孫か (純関数。D-260)。`parent` は親の窓 (所有者は含まない。無ければ 0)。
+/// `IsChild` を使わないのは、`WS_CHILD` を付けないまま `SetParent` で埋め込まれた子を、子でないと言いうるから (推定)。
+fn is_within(named: usize, hwnd: usize, parent: &dyn Fn(usize) -> usize) -> bool {
+    let mut at = hwnd;
+    for _ in 0..=CHILD_DEPTH_MAX {
+        if at == 0 {
+            return false;
+        }
+        if at == named {
+            return true;
+        }
+        at = parent(at);
+    }
+    false
 }
 
 /// 左ボタンの押下と離しのメッセージを、受け手の窓に 1 つずつ、待たずに置く (`PostMessageW`。D-260)。本物の入力では
-/// なく、カーソルも前面もボタンの状態も動かさないので、効くかはアプリによる。置く直前に受け手の持ち主を見直す
-/// (見直しと置くことの間の競合は残る。`post_close` と同じ)。押下を置けなければ、離しは置かない。
-pub fn post_click(receiver: &ClickReceiver) -> PostedClick {
+/// なく、カーソルも前面もボタンの状態も動かさないので、効くかはアプリによる。置く直前に、受け手の持ち主と、受け手が
+/// 名指しの窓 `named` 自身かその子孫かを見直す (許可を見たのは `named` だけなので。見直しと置くことの間の競合は残る。
+/// `post_close` と同じ)。押下を置けなければ、離しは置かない。
+pub fn post_click(named: usize, receiver: &ClickReceiver) -> PostedClick {
     let h = receiver.hwnd as HWND;
-    let Some(lparam) = lparam_to_post(receiver.pid, window_pid(h), receiver.client) else {
+    let in_named = is_within(named, receiver.hwnd, &|c| {
+        // SAFETY: ハンドルの値と旗を渡すだけで、メモリは参照しない。
+        hwnd_value(unsafe { GetAncestor(c as HWND, GA_PARENT) })
+    });
+    let Some(lparam) = lparam_to_post(receiver, window_pid(h), in_named) else {
         return PostedClick::Nothing;
     };
     // SAFETY: ハンドルの値と整数を渡すだけ (このメッセージの wParam と lParam はポインターではない)。無効なハンドルなら
@@ -1654,13 +1685,58 @@ mod tests {
     #[test]
     fn lparam_to_post_refuses_changed_owner() {
         let p = Point::new(10, 20);
-        assert_eq!(lparam_to_post(7, 7, p), click_lparam(p));
-        assert!(lparam_to_post(7, 7, p).is_some());
-        assert_eq!(lparam_to_post(7, 8, p), None);
-        assert_eq!(lparam_to_post(7, 0, p), None);
-        assert_eq!(lparam_to_post(0, 7, p), None);
-        assert_eq!(lparam_to_post(0, 0, p), None);
-        assert_eq!(lparam_to_post(7, 7, Point::new(32768, 0)), None);
+        let r = |pid| receiver(pid, p, true);
+        assert_eq!(lparam_to_post(&r(7), 7, true), click_lparam(p));
+        assert!(lparam_to_post(&r(7), 7, true).is_some());
+        assert_eq!(lparam_to_post(&r(7), 8, true), None);
+        assert_eq!(lparam_to_post(&r(7), 0, true), None);
+        assert_eq!(lparam_to_post(&r(0), 7, true), None);
+        assert_eq!(lparam_to_post(&r(0), 0, true), None);
+        let far = receiver(7, Point::new(32768, 0), true);
+        assert_eq!(lparam_to_post(&far, 7, true), None);
+    }
+
+    /// 持ち主が同じでも、受け手が名指しの窓の中に無い (親が替わった、同じプロセスでハンドルが使い回された) ときと、
+    /// 点が受け手の中身の外のときは置かない (D-260)
+    #[test]
+    fn lparam_to_post_refuses_receiver_outside_named_or_point_outside_client() {
+        let p = Point::new(10, 20);
+        assert_eq!(lparam_to_post(&receiver(7, p, true), 7, false), None);
+        assert_eq!(lparam_to_post(&receiver(7, p, false), 7, true), None);
+    }
+
+    /// 名指しの窓の中か (D-260)。自身と子孫 (上限の深さまで) は中。別の親の窓、消えた窓、親が輪になった窓は外
+    #[test]
+    fn is_within_follows_parents_up_to_named() {
+        // 3 → 2 → 1 → 100 (デスクトップ) → 0。5 → 100
+        let parent = |h: usize| match h {
+            3 => 2,
+            2 => 1,
+            1 | 5 => 100,
+            _ => 0,
+        };
+        assert!(is_within(1, 1, &parent));
+        assert!(is_within(1, 2, &parent));
+        assert!(is_within(1, 3, &parent));
+        assert!(!is_within(1, 5, &parent));
+        assert!(!is_within(2, 1, &parent));
+        assert!(!is_within(1, 0, &parent));
+        assert!(!is_within(0, 0, &parent));
+        assert!(!is_within(1, 7, &|h| if h == 7 { 8 } else { 7 }));
+        let deep = |h: usize| h - 1;
+        assert!(is_within(1, 1 + CHILD_DEPTH_MAX, &deep));
+        assert!(!is_within(1, 2 + CHILD_DEPTH_MAX, &deep));
+    }
+
+    fn receiver(pid: u32, client: Point, in_client: bool) -> ClickReceiver {
+        ClickReceiver {
+            hwnd: 0,
+            class: String::new(),
+            pid,
+            client,
+            in_client,
+            dpi: Some(96),
+        }
     }
 
     /// 応答の問い合わせの結果 (D-234)。0 が返っても、時間切れ (1460) だけを「応答しない」とし、理由の無い失敗 (0) と

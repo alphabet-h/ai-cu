@@ -5195,5 +5195,10 @@
   - 節を分けない理由: 新しい節を立てると要点版の「要点版に無い節」の並びが伸び、要点版の上限 21000 バイトを越える。要点版への書き足しは利用者に聞く約束なので (D-227)、要点版に入る節は変えていない (操作列の節にまた書き足すときは、節を分け、要点版の扱いを聞く)
   - 文書: README.md、docs/reference の actions・cli・config・development・exit-codes・mcp・safety、docs/design-notes.md (子の窓を選ぶ 2 つの API の違いと、DPI の文脈)、docs/manual-check/CHECKLIST.md の手順 54
   - テスト: src/guide.rs の `guide_mentions_background_click_in_steps_section`。対照 (src/guide.md を 1 か所ずつ壊して `cargo test --lib -- guide_mentions_background_click` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 節 `steps` の項を消す、節 `script` の種類の並びから消す → どちらもこのテスト
+- 追記 (2027-01-01、win32-reviewer のレビュー): must-fix 0 件、should-fix 1 件、nit 5 件。
+  - 直した: `window::post_click` は、名指しの窓も受け取り、置く直前に受け手がその窓自身か子孫かも、親 (`GetAncestor` の `GA_PARENT`。所有者は含まない) を上がって見直す。初めは `IsChild` を使ったが、`WS_CHILD` を付けないまま `SetParent` で埋め込まれた子を子でないと言いうる (推定) と、2 回目のレビュー (must-fix 0 件、should-fix 1 件、nit 3 件) で分かり、替えた。それまでの見直しは pid だけで、読んだ後に子が同じプロセスの別の窓へ移るか、ハンドルが使い回されると、許可を見ていない窓に置きえた。点が受け手の中身の外 (`in_client` が偽) のときも、最下層で置かない。子を 64 段たどっても終わらなければ、途中の窓を受け手にせず 8 (`os_error`) にする
+  - 書き残した: 右から左のレイアウトの窓で、点が横に 1 px ずれうること (推定) を docs/design-notes.md に足した
+  - 見送った: `PostMessageW` の失敗の理由 (`GetLastError`) を結果に出すこと。押下を置けなければ 12 で、成功とは言わない。`post_close` も同じ形 (失敗の理由が読めずに困った事例が出たとき)
+  - テスト: src/win32/window.rs の `lparam_to_post_refuses_receiver_outside_named_or_point_outside_client`。対照 (1 か所ずつ壊して `cargo test --lib -- lparam_to_post` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 名指しの窓の中かを見ない、中身の中かを見ない → どちらもこのテスト。親の上がり方は `is_within_follows_parents_up_to_named` (対照: 自身だけを見る、上がる回数を 1 つ減らす → どちらもこのテスト)。`GetAncestor` の呼び出しと、降りる側の 64 段の打ち切りは、普段の検査では確かめていない。`WS_CHILD` の無い子の実機での確認もしていない
 - 覆る条件: 細部のかっこの中のとおり。効いたかを結果で言えないことで困った事例が出たら、C を足すことを考える
 - 状態: 採用 (2026-12-31。D-028、D-139、D-152、D-172、D-174、D-186、D-247、D-252 の「状態」に追記した)

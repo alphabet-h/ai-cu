@@ -535,9 +535,9 @@ impl Desktop for Win32Desktop {
         named: usize,
         receiver: &ClickReceiver,
     ) -> Result<PostedClick, BackendError> {
-        // 門が見るのは名指しの窓。受け手はその子なので hwnd が違いうる (D-260)
+        // 門が見るのは名指しの窓。受け手がその窓自身か子孫かは、window::post_click が置く直前に確かめる (D-260)
         background_click_allowed(self.fixture_hwnd, named, &ProcessEnv)?;
-        Ok(win32::window::post_click(receiver))
+        Ok(win32::window::post_click(named, receiver))
     }
 
     fn set_clipboard_text(&self, text: &str) -> Result<ClipboardSet, BackendError> {
