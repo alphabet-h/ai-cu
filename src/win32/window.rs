@@ -873,7 +873,8 @@ pub fn stack_windows() -> Result<Vec<StackWindow>, String> {
 /// 0 (ツールウィンドウでない) に読めうるが、その窓は下のとおり落ちる。
 /// プロセスの名前と権限は pid ごとに 1 回だけ読む (1 回の列挙の間にプロセスが終わって pid が再利用されると、後の
 /// 窓に前のプロセスの名前が付きうる。`window_owners` と同じ限界で、極めて稀と推定)。読む途中で閉じられた窓 (pid が 0、最後の `IsWindow` が偽、
-/// または読み終えた後の pid が最初と違う = ハンドルが別の窓に再利用された) は落とす。
+/// または読み終えた後の pid が最初と違う = ハンドルが別のプロセスの窓に再利用された) は落とす。同じプロセスの別の窓に
+/// 再利用されたときは見分けられない (極めて稀と推定)。
 pub fn hidden_top_windows() -> Vec<HiddenWindow> {
     let mut procs: std::collections::HashMap<u32, (String, Option<bool>)> =
         std::collections::HashMap::new();
@@ -881,11 +882,12 @@ pub fn hidden_top_windows() -> Vec<HiddenWindow> {
         .into_iter()
         .filter_map(|v| {
             let h = v as HWND;
-            let is_cloaked = visibility(h)?;
+            // pid は最初に読む: 後の読み (見え方を含む) の間のハンドルの再利用を、最後の読み直しで見つけるため
             let pid = window_pid(h);
             if pid == 0 {
                 return None;
             }
+            let is_cloaked = visibility(h)?;
             // SAFETY: バッファの先頭と、その要素数 (cap) を渡す。関数は cap を超えて書かない。
             let class = read_wide(|p, n| unsafe { GetClassNameW(h, p, n) }, 256);
             let title = window_title(h);
