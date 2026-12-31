@@ -5200,5 +5200,8 @@
   - 書き残した: 右から左のレイアウトの窓で、点が横に 1 px ずれうること (推定) を docs/design-notes.md に足した
   - 見送った: `PostMessageW` の失敗の理由 (`GetLastError`) を結果に出すこと。押下を置けなければ 12 で、成功とは言わない。`post_close` も同じ形 (失敗の理由が読めずに困った事例が出たとき)
   - テスト: src/win32/window.rs の `lparam_to_post_refuses_receiver_outside_named_or_point_outside_client`。対照 (1 か所ずつ壊して `cargo test --lib -- lparam_to_post` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 名指しの窓の中かを見ない、中身の中かを見ない → どちらもこのテスト。親の上がり方は `is_within_follows_parents_up_to_named` (対照: 自身だけを見る、上がる回数を 1 つ減らす → どちらもこのテスト)。`GetAncestor` の呼び出しと、降りる側の 64 段の打ち切りは、普段の検査では確かめていない。`WS_CHILD` の無い子の実機での確認もしていない
+- 追記 (2027-01-01、実機): `python scripts/verify.py --ignored` が通り、tests/fixture_real.rs の `fixture_real_background_click_` で始まる 5 件も通った。裏の窓、覆われた点、子のボタンに届き、前面とカーソルは変わらない。無効な子は飛ばし、DPI 非対応の窓は断る。子のボタンが押下でフォーカスを取って前面が変わることは無かった
+  - 対照: `read_click_receiver` を子へ降りない形に壊して `cargo test --test fixture_real -- --ignored --nocapture --test-threads=1 fixture_real_background_click_presses_child_button` → exit 101。受け手が親の窓になり、ボタンは押されない。sha256 の一致で書き戻した
+  - 手動確認の手順 54: 置くことと断ることは手順どおり。ただし Windows 11 のメモ帳のメニューは、置けたのに開かなかった。決定の時に示した「効かないアプリがある」に当たる。docs/reference/actions.md と docs/design-notes.md に書いた
 - 覆る条件: 細部のかっこの中のとおり。効いたかを結果で言えないことで困った事例が出たら、C を足すことを考える
 - 状態: 採用 (2026-12-31。D-028、D-139、D-152、D-172、D-174、D-186、D-247、D-252 の「状態」に追記した)
