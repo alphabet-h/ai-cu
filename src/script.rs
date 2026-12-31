@@ -823,6 +823,17 @@ pub enum Action {
         #[serde(default = "default_end_session_timeout")]
         timeout_ms: u64,
     },
+    /// 名指しの窓を前面にしないまま、その中の点へ左の押下と離しのメッセージを 1 組だけ置く (D-260)。本物の入力ではないので
+    /// マウスは動かず、効いたかは分からない。操作列だけの操作で、一手ずつのサブコマンドと MCP の道具は無い
+    BackgroundClick {
+        /// 実行ファイル名 (例 `notepad.exe`。大文字小文字と `.exe` の有無は問わない)。`hwnd` の取り違えの歯止め
+        process: String,
+        /// `windows` の hwnd (必須)。process にも合う窓だけに解く
+        hwnd: u64,
+        /// 画面の物理ピクセル (`click` と同じ)
+        x: i32,
+        y: i32,
+    },
 }
 
 /// 操作の種類。設定の `actions` リストで使う名前 (D-028)。
@@ -847,10 +858,11 @@ pub enum ActionKind {
     Minimize,
     Restore,
     EndSession,
+    BackgroundClick,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 19] = [
+    pub const ALL: [ActionKind; 20] = [
         ActionKind::Click,
         ActionKind::DoubleClick,
         ActionKind::Drag,
@@ -870,6 +882,7 @@ impl ActionKind {
         ActionKind::Minimize,
         ActionKind::Restore,
         ActionKind::EndSession,
+        ActionKind::BackgroundClick,
     ];
 
     pub fn name(self) -> &'static str {
@@ -893,6 +906,7 @@ impl ActionKind {
             ActionKind::Minimize => "minimize",
             ActionKind::Restore => "restore",
             ActionKind::EndSession => "end_session",
+            ActionKind::BackgroundClick => "background_click",
         }
     }
 
@@ -909,7 +923,7 @@ impl ActionKind {
 
     /// 本物のマウスかキーボードを動かすか (`focus` は前面を変え、`close` はウィンドウを閉じ、`resize` は窓の大きさを
     /// 変え、`minimize` は窓を最小化し、`restore` は最小化を戻し、`clipboard` はクリップボードを書き換え、`end_session` は
-    /// アプリにサインアウトの知らせを送るが、入力は送らない。`wait_for` は読むだけ。`wait_stable` と `wait_change` は撮るだけ)。
+    /// アプリにサインアウトの知らせを送り、`background_click` は窓に押下のメッセージを置くが、入力は送らない。`wait_for` は読むだけ。`wait_stable` と `wait_change` は撮るだけ)。
     /// 種類を足したときに黙って真にも偽にもならないよう、網羅の match で書く (D-226)
     pub fn is_input(self) -> bool {
         match self {
@@ -928,6 +942,7 @@ impl ActionKind {
             | ActionKind::Minimize
             | ActionKind::Restore
             | ActionKind::EndSession
+            | ActionKind::BackgroundClick
             | ActionKind::Clipboard
             | ActionKind::WaitFor
             | ActionKind::WaitStable
@@ -965,6 +980,7 @@ impl Action {
             Action::Minimize { .. } => ActionKind::Minimize,
             Action::Restore { .. } => ActionKind::Restore,
             Action::EndSession { .. } => ActionKind::EndSession,
+            Action::BackgroundClick { .. } => ActionKind::BackgroundClick,
         }
     }
 
@@ -981,6 +997,7 @@ impl Action {
     }
 
     /// マウスが触れる点 (ドラッグは始点と終点。補間の点は直線上なので、領域の判定は計画側で全点を見る)。
+    /// `background_click` はマウスを動かさないので返さない (点の検証は `validate` が足す。D-260)
     pub fn mouse_points(&self) -> Vec<Point> {
         match self {
             Action::Click { x, y, .. }
@@ -1376,6 +1393,14 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                 ));
             }
             None
+        }
+        Action::BackgroundClick { process, hwnd, .. } => {
+            if process_name_is_empty(process) {
+                return Some(format!(
+                    "background_click の process が{PROCESS_EMPTY_ISSUE}"
+                ));
+            }
+            hwnd_issue("background_click", Some(*hwnd))
         }
         _ => None,
     }
@@ -2042,7 +2067,7 @@ mod tests {
         assert_eq!(ActionKind::Resize.name(), "resize");
         assert_eq!(ActionKind::parse("Resize"), Some(ActionKind::Resize));
         assert!(!ActionKind::Resize.is_input(), "入力は送らない");
-        assert_eq!(ActionKind::ALL.len(), 19);
+        assert_eq!(ActionKind::ALL.len(), 20);
         assert_eq!(ActionKind::ALL[14], ActionKind::Resize);
         let full = one_action(
             r#"{"type":"resize","process":"a","title":"メモ","width":1,"height":16384,"logical":true,"area":"frame"}"#,
@@ -2264,7 +2289,7 @@ mod tests {
             Some(ActionKind::EndSession)
         );
         assert!(!ActionKind::EndSession.is_input(), "入力は送らない");
-        assert_eq!(ActionKind::ALL.last(), Some(&ActionKind::EndSession));
+        assert_eq!(ActionKind::ALL[18], ActionKind::EndSession);
         // 書き出すと、名前が type に戻り、全部の欄が出る
         assert_eq!(
             serde_json::to_value(&a).unwrap(),
@@ -2329,6 +2354,65 @@ mod tests {
         }
         let one = r#"{"type":"end_session","process":"a","hwnd":48,"timeout_ms":1}"#;
         assert_eq!(shape_issue(&one_action(one).unwrap()), None);
+    }
+
+    /// background_click (D-260): 4 つの欄はどれも必須で、ボタンや題名を含む未知の欄は読めない。`hwnd` の 0 と空の
+    /// `process` は形の誤り。入力には数えず、マウスの点も返さない
+    #[test]
+    fn background_click_parses_and_requires_hwnd_and_point() {
+        let json = r#"{"type":"background_click","process":"app.exe","hwnd":48,"x":800,"y":-600}"#;
+        let a = one_action(json).unwrap();
+        assert_eq!(
+            a,
+            Action::BackgroundClick {
+                process: "app.exe".into(),
+                hwnd: 48,
+                x: 800,
+                y: -600,
+            }
+        );
+        assert_eq!(shape_issue(&a), None);
+        assert_eq!(a.kind(), ActionKind::BackgroundClick);
+        assert_eq!(a.type_name(), "background_click");
+        assert_eq!(
+            ActionKind::parse("Background-Click"),
+            Some(ActionKind::BackgroundClick)
+        );
+        assert!(
+            !ActionKind::BackgroundClick.is_input(),
+            "本物の入力は送らない"
+        );
+        assert_eq!(ActionKind::ALL.last(), Some(&ActionKind::BackgroundClick));
+        assert!(a.mouse_points().is_empty(), "マウスは触れない");
+        assert_eq!(
+            serde_json::to_value(&a).unwrap(),
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+
+        for bad in [
+            r#"{"type":"background_click","process":"a","x":1,"y":2}"#,
+            r#"{"type":"background_click","process":"a","hwnd":null,"x":1,"y":2}"#,
+            r#"{"type":"background_click","process":"a","hwnd":1,"y":2}"#,
+            r#"{"type":"background_click","process":"a","hwnd":1,"x":1}"#,
+            r#"{"type":"background_click","hwnd":1,"x":1,"y":2}"#,
+            r#"{"type":"background_click","process":"a","hwnd":1,"x":1,"y":2,"button":"left"}"#,
+            r#"{"type":"background_click","process":"a","hwnd":1,"x":1,"y":2,"title":"t"}"#,
+        ] {
+            assert!(one_action(bad).is_err(), "{bad}");
+        }
+        for (bad, want) in [
+            (
+                r#"{"type":"background_click","process":".exe","hwnd":1,"x":1,"y":2}"#,
+                "background_click の process が空",
+            ),
+            (
+                r#"{"type":"background_click","process":"a","hwnd":0,"x":1,"y":2}"#,
+                "background_click の hwnd は 1 以上",
+            ),
+        ] {
+            let m = shape_issue(&one_action(bad).unwrap()).unwrap_or_else(|| panic!("{bad}"));
+            assert!(m.starts_with(want), "{bad}: {m}");
+        }
     }
 
     /// clipboard (D-157): 文字数は `char` の数で数える (絵文字 1 つは 1。UTF-16 では 2)。65536 個の絵文字は通り、
@@ -2583,7 +2667,7 @@ mod tests {
         assert_eq!(ActionKind::parse("wait-for"), Some(ActionKind::WaitFor));
         assert_eq!(ActionKind::parse("WAIT_FOR"), Some(ActionKind::WaitFor));
         assert!(!ActionKind::WaitFor.is_input(), "読むだけで何も送らない");
-        assert_eq!(ActionKind::ALL.len(), 19);
+        assert_eq!(ActionKind::ALL.len(), 20);
         // 出力 (serialize) では省いた項目を出さず、名前が type に戻る
         let v = serde_json::to_value(&s.actions[0]).unwrap();
         assert_eq!(

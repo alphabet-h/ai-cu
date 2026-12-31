@@ -250,6 +250,7 @@ pub fn validate(script: &Script, policy: &Policy, screen: Option<Rect>) -> Valid
     // 実行には待ち以外の時間もかかる。検証を通った操作列が実行時の期限で必ず止まることのないよう、余裕を見る
     // (focus が前面になるのを待つ上限、close で消えるのを待つ上限と自分の入力の後に置く前の間 (D-174)、resize と minimize と restore の読み直しの上限、clipboard を開き直す上限、
     // wait_for、wait_stable、wait_change、screenshot の settle の timeout_ms、end_session の timeout_ms と送る前の間と締めの余裕 (D-252)、
+    // background_click の置く前の間 (D-260)、
     // find の読み直しの間 (D-254)、scroll の until の timeout_ms と読み直しの間 (D-255) も数える)
     if let Err(d) = policy.check_duration(total_sleep, DEADLINE_MARGIN_MS) {
         let mut issue = Issue::denied(None, d);
@@ -410,6 +411,10 @@ fn check_action_policy(
 ) {
     let mut points: Vec<Point> = plan::mouse_points(steps);
     points.dedup();
+    // マウスは触れないが、裏の窓を押す点も click と同じ判定に通す (領域の規則の抜け道にしない。D-260)
+    if let Action::BackgroundClick { x, y, .. } = action {
+        points.push(Point::new(*x, *y));
+    }
     for p in points {
         if let Some(s) = screen
             && !s.contains(p)
@@ -477,7 +482,8 @@ fn check_action_policy(
         )),
         // 前面にする対象のプロセス (D-050)、閉じる対象のプロセス (D-062)、待つ対象のプロセス (D-068)、
         // 大きさを変える対象のプロセス (D-150)、最小化する対象と戻す対象のプロセス (D-182)、
-        // サインアウトの知らせを送る対象のプロセス (D-252)、要素を読む対象のプロセス (D-254)。
+        // サインアウトの知らせを送る対象のプロセス (D-252)、要素を読む対象のプロセス (D-254)、
+        // 裏の窓を押す対象のプロセス (D-260)。
         // クラスと起動した側は実行時に、探す候補を絞る述語で判定する (通らない窓は無いと数える。D-139)。権限は見つけた窓で判定する
         Action::Focus { process, .. }
         | Action::Close { process, .. }
@@ -486,7 +492,8 @@ fn check_action_policy(
         | Action::Resize { process, .. }
         | Action::Minimize { process, .. }
         | Action::Restore { process, .. }
-        | Action::EndSession { process, .. } => {
+        | Action::EndSession { process, .. }
+        | Action::BackgroundClick { process, .. } => {
             if let Err(d) = policy.check_process(process) {
                 issues.push(Issue::denied(Some(i), d));
             }
@@ -518,7 +525,7 @@ fn check_action_policy(
 ///   連鎖させない)
 /// - 押したままの間の `key` で Alt を含む組 (alt+tab など。前面を移しうる)
 /// - 押したままの間の、前面を変える・窓を消す・押した窓を移しうる操作 (focus、close、resize、minimize、restore、
-///   end_session、click、double_click、drag)
+///   end_session、background_click、click、double_click、drag)
 /// - 押したままの間の操作の手順に、押したままのキーの押下がある (key_down の重ね、key の主キー、type の改行と
 ///   タブを 1 つの判定で見る)。押したままのキーの押下を重ねるのが意味の `key_repeat` は除く (D-256)
 /// - 操作列の終わりで押したままが残る (添字は残ったキーの `key_down`)
@@ -542,6 +549,7 @@ fn check_key_holds(actions: &[Action], plans: &[Vec<Step>], issues: &mut Vec<Iss
                 | Action::Minimize { .. }
                 | Action::Restore { .. }
                 | Action::EndSession { .. }
+                | Action::BackgroundClick { .. }
                 | Action::Click { .. }
                 | Action::DoubleClick { .. }
                 | Action::Drag { .. } => issues.push(Issue::shape(
@@ -1163,6 +1171,50 @@ mod tests {
         assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied));
         assert!(
             v.issues[0].message.contains("end_session"),
+            "{:?}",
+            v.issues
+        );
+    }
+
+    /// background_click (D-260): 対象のプロセスと点を、click と同じ判定に通す (プロセスと領域の規則は 4、画面の外は 3)。
+    /// 押したままのキーの間は書けない (3)
+    #[test]
+    fn background_click_checks_permissions_process_and_point() {
+        let press =
+            r#"{"type":"background_click","process":"Notepad.exe","hwnd":48,"x":150,"y":150}"#;
+        let s = script(press);
+        let screen = Some(Rect::new(0, 0, 1000, 1000));
+        let v = validate(&s, &policy(ENABLED), screen);
+        assert!(v.ok(), "{:?}", v.issues);
+        assert_eq!(v.plans[0].len(), 1);
+
+        for (rules, rule) in [
+            ("[deny]\nprocesses=[\"notepad\"]\n", "deny.processes"),
+            ("[deny]\nactions=[\"click\"]\n", "deny.actions"),
+            ("[deny]\nregions=[\"100,100,100,100\"]\n", "deny.regions"),
+            ("[allow]\nregions=[\"0,0,100,100\"]\n", "allow.regions"),
+        ] {
+            let v = validate(&s, &policy(&format!("{ENABLED}{rules}")), screen);
+            assert_eq!(v.error_kind(), Some(ErrorKind::PolicyDenied), "{rules}");
+            assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+            assert_eq!(v.issues[0].rule, Some(rule), "{:?}", v.issues);
+            assert_eq!(v.issues[0].action_index, Some(0));
+        }
+        // 規則の外の点は通る
+        let elsewhere = policy(&format!("{ENABLED}[deny]\nregions=[\"0,0,100,100\"]\n"));
+        assert!(validate(&s, &elsewhere, screen).ok());
+
+        let v = validate(&s, &policy(ENABLED), Some(Rect::new(0, 0, 100, 100)));
+        assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript));
+        assert!(v.issues[0].message.contains("の外"), "{:?}", v.issues);
+
+        let held = script(&format!("{KD_ENTER},{press},{KU_ENTER}"));
+        let v = validate(&held, &policy(ENABLED), None);
+        assert_eq!(v.error_kind(), Some(ErrorKind::InvalidScript));
+        assert_eq!(v.issues.len(), 1, "{:?}", v.issues);
+        assert_eq!(v.issues[0].action_index, Some(1));
+        assert!(
+            v.issues[0].message.contains("background_click を送れない"),
             "{:?}",
             v.issues
         );

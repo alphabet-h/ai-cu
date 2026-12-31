@@ -196,10 +196,30 @@ pub enum Hint {
     /// scroll の until: 要素が見えないまま止まった (15、`reason: limit_reached` / `not_moving` / `timeout`。D-255)。
     /// 途中まで回した後にも返るので、「何も送っていない」と言う 15 の既定の文は使わない。CLI と MCP で同じ文
     ScrollUntil,
+    /// background_click: 見つからないか、メッセージを置けなかった (12。D-260)。どちらも何も置いていない
+    BackgroundClickNotFound,
+    /// background_click: 対象が許可されていない (7。D-260)
+    BackgroundClickDenied,
+    /// background_click: 対象がダイアログを開いていて無効 (7。`reason: target_disabled`。D-260)
+    BackgroundClickDisabled,
+    /// background_click: 対象が前面で、人が操作中 (10。D-260)
+    BackgroundClickUserActive,
+    /// background_click: 対象が最小化されている (7。`reason: minimized`。D-260)
+    BackgroundClickMinimized,
+    /// background_click: 対象が応答していない (7。`reason: not_responding`。D-260)。置くと後から効いて重なるので置かない
+    BackgroundClickNotResponding,
+    /// background_click: 点が窓の中身の外 (7。`reason: outside_client`。D-260)。CLI と MCP で同じ文
+    BackgroundClickOutside,
+    /// background_click: 点の下が別のプロセスの子の窓か、表示の倍率が画面と違う窓 (7。`reason: other_process_child` /
+    /// `dpi_scaled`。D-260)。CLI と MCP で同じ文
+    BackgroundClickUnsupported,
+    /// background_click: 押下は置いたが、離しを置けなかった (8、partial。D-260)。押下は届くので「押していない」とは
+    /// 言わない。CLI と MCP で同じ文
+    BackgroundClickDownOnly,
 }
 
 impl Hint {
-    pub const ALL: [Hint; 75] = [
+    pub const ALL: [Hint; 84] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -275,8 +295,48 @@ impl Hint {
         Hint::EndSessionDenied,
         Hint::EndSessionUserActive,
         Hint::ScrollUntil,
+        Hint::BackgroundClickNotFound,
+        Hint::BackgroundClickDenied,
+        Hint::BackgroundClickDisabled,
+        Hint::BackgroundClickUserActive,
+        Hint::BackgroundClickMinimized,
+        Hint::BackgroundClickNotResponding,
+        Hint::BackgroundClickOutside,
+        Hint::BackgroundClickUnsupported,
+        Hint::BackgroundClickDownOnly,
     ];
 }
+
+/// background_click: 名指しの窓が無いか、メッセージを置けなかった (12。CLI。D-260)
+pub const BACKGROUND_CLICK_NOT_FOUND_HINT: &str = "押していない。その実行ファイル名と hwnd に合う、見えているウィンドウが無い (もう閉じている場合を含む) か、メッセージを置けなかった (どちらかは error.message)。`ai-cu windows` で名前と hwnd を確かめる";
+/// background_click: 名指しの窓が無いか、メッセージを置けなかった (12。MCP。D-260)
+const MCP_BACKGROUND_CLICK_NOT_FOUND_HINT: &str = "押していない。その実行ファイル名と hwnd に合う、見えているウィンドウが無い (もう閉じている場合を含む) か、メッセージを置けなかった (どちらかは error.message)。windows の道具で名前と hwnd を確かめる";
+/// background_click: 対象が許可されていない (7。D-260)。コマンドの書き方を含まないので CLI と MCP で同じ
+pub const BACKGROUND_CLICK_DENIED_HINT: &str =
+    "押していない。押そうとしたウィンドウが許可されていない。何を許可してほしいかを人間に伝える";
+/// background_click: 対象が無効 (7、`reason: target_disabled`。CLI。D-260)
+pub const BACKGROUND_CLICK_DISABLED_HINT: &str = "押していない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) で、人も中を押せない状態なので押さなかった。`ai-cu windows` と撮影でダイアログを確かめ、どう答えるかは人間に聞く";
+/// background_click: 対象が無効 (7、`reason: target_disabled`。MCP。D-260)
+const MCP_BACKGROUND_CLICK_DISABLED_HINT: &str = "押していない。対象のウィンドウは無効 (多くはダイアログ (保存の確認など) を開いている) で、人も中を押せない状態なので押さなかった。windows の道具と撮影でダイアログを確かめ、どう答えるかは人間に聞く";
+/// background_click: 対象が前面で、人が操作中 (10。CLI。D-260)。close の文 (D-172) の型
+pub const BACKGROUND_CLICK_USER_ACTIVE_HINT: &str = "押していない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので押さなかった。同じ操作列の ai-cu の入力の後に人の入力が無ければ断らない (別の呼び出しの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず background_click だけの操作列を別の呼び出しで再試行する。直前の呼び出しから capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は数秒待って 1 回だけにし、だめなら人間に確かめる";
+/// background_click: 対象が前面で、人が操作中 (10。MCP。D-260、D-186)
+const MCP_BACKGROUND_CLICK_USER_ACTIVE_HINT: &str = "押していない。対象のウィンドウが前面にあり、人がマウスやキーボードを使っている最中なので押さなかった。この MCP の ai-cu の入力 (前の呼び出しを含む) の後に人の入力が無ければ断らない (別のプロセスの ai-cu の入力は人の操作に数える。最初の入力の前 capture.min_idle_ms の内に人の入力があった実行と、途中で人の入力を見た実行では断る)。操作列の途中の 10 なら、入力を打ち直さず background_click だけの操作列を別の呼び出しで再試行する。人の入力の後 capture.min_idle_ms (既定 3 秒) の内に始める操作列は、呼び出しの前に待つか先頭に wait を置く。再試行は status の道具の retry_after_ms だけ待って 1 回だけにし、だめなら人間に確かめる";
+/// background_click: 対象が最小化されている (7、`reason: minimized`。CLI。D-260)
+pub const BACKGROUND_CLICK_MINIMIZED_HINT: &str = "押していない。対象のウィンドウは最小化されている。`ai-cu restore PROCESS --hwnd HWND` (操作列なら restore) で前面を変えずに戻し、find で center を取り直してからやり直す (restore が front_elsewhere で断られたら、人間に戻してもらう)";
+/// background_click: 対象が最小化されている (7、`reason: minimized`。MCP。D-260)
+const MCP_BACKGROUND_CLICK_MINIMIZED_HINT: &str = "押していない。対象のウィンドウは最小化されている。restore の道具 (操作列なら restore) で前面を変えずに戻し、find で center を取り直してからやり直す (restore が front_elsewhere で断られたら、人間に戻してもらう)";
+/// background_click: 対象が応答していない (7、`reason: not_responding`。CLI。D-260)
+pub const BACKGROUND_CLICK_NOT_RESPONDING_HINT: &str = "押していない。対象のウィンドウが応答していない (メッセージを処理していない) ので、押下を置くと後から効いて重なりうるため置かなかった。数秒待って `ai-cu windows` と撮影で応答を確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
+/// background_click: 対象が応答していない (7、`reason: not_responding`。MCP。D-260)
+const MCP_BACKGROUND_CLICK_NOT_RESPONDING_HINT: &str = "押していない。対象のウィンドウが応答していない (メッセージを処理していない) ので、押下を置くと後から効いて重なりうるため置かなかった。数秒待って windows の道具と撮影で応答を確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
+/// background_click: 点が窓の中身の外 (7、`reason: outside_client`。D-260)。コマンドの書き方を含まないので CLI と MCP で同じ
+pub const BACKGROUND_CLICK_OUTSIDE_HINT: &str = "押していない。点が対象のウィンドウの中身の外にある。窓が動いたか大きさが変わったかもしれないので、find で要素の center を取り直してからやり直す。タイトルバー、枠、スクロールバーは background_click では押せない (押すなら focus してから click)";
+/// background_click: 別のプロセスの子の窓か、倍率の違う窓 (7、`reason: other_process_child` / `dpi_scaled`。D-260)。
+/// コマンドの書き方を含まないので CLI と MCP で同じ
+pub const BACKGROUND_CLICK_UNSUPPORTED_HINT: &str = "押していない。この点は background_click では押せない (error.reason が other_process_child なら、点の下が別のプロセスの子の窓。dpi_scaled なら、窓の表示の倍率が画面と違うか確かめられず、押す点がずれうる)。繰り返さず、focus で前面にしてから click する";
+/// background_click: 押下だけ置けた (8、partial。D-260)。コマンドの書き方を含まないので CLI と MCP で同じ
+pub const BACKGROUND_CLICK_DOWN_ONLY_HINT: &str = "押下のメッセージは置いたが、離しは置けなかった。アプリは押されたままだと思っているかもしれない。押し直さず、windows で窓があるかを見て、撮るか find・text で読んで今の状態を確かめる。押されたままに見えるなら人間に伝える";
 
 /// scroll の until: 要素が見えないまま止まった (15。D-255)。コマンドの書き方を含まないので CLI と MCP で同じ
 pub const SCROLL_UNTIL_HINT: &str = "要素が見えないまま scroll を止めた。error.detail.clicks_sent のノッチだけ途中まで回してある (0 なら何も送っていない) ので、同じ操作をそのまま打ち直さず、find か shot で今の位置を見てから次を決める。error.reason が limit_reached なら、clicks の向き (符号) と上限 (絶対値) を見直す。not_moving なら、回す点 (x と y) がスクロールする器の上にあるか、もう端に着いていないかを確かめる。timeout なら timeout_ms を見直す。error.detail.element が null なら、合う要素が木に無いので、要素の名前と種類を確かめる";
@@ -693,6 +753,22 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::EndSessionUserActive => END_SESSION_USER_ACTIVE_HINT,
         // コマンドの書き方を含まない文なので、CLI と MCP で同じ
         Hint::ScrollUntil => SCROLL_UNTIL_HINT,
+        Hint::BackgroundClickNotFound if mcp => MCP_BACKGROUND_CLICK_NOT_FOUND_HINT,
+        Hint::BackgroundClickNotFound => BACKGROUND_CLICK_NOT_FOUND_HINT,
+        // コマンドの書き方を含まない文なので、CLI と MCP で同じ
+        Hint::BackgroundClickDenied => BACKGROUND_CLICK_DENIED_HINT,
+        Hint::BackgroundClickDisabled if mcp => MCP_BACKGROUND_CLICK_DISABLED_HINT,
+        Hint::BackgroundClickDisabled => BACKGROUND_CLICK_DISABLED_HINT,
+        Hint::BackgroundClickUserActive if mcp => MCP_BACKGROUND_CLICK_USER_ACTIVE_HINT,
+        Hint::BackgroundClickUserActive => BACKGROUND_CLICK_USER_ACTIVE_HINT,
+        Hint::BackgroundClickMinimized if mcp => MCP_BACKGROUND_CLICK_MINIMIZED_HINT,
+        Hint::BackgroundClickMinimized => BACKGROUND_CLICK_MINIMIZED_HINT,
+        Hint::BackgroundClickNotResponding if mcp => MCP_BACKGROUND_CLICK_NOT_RESPONDING_HINT,
+        Hint::BackgroundClickNotResponding => BACKGROUND_CLICK_NOT_RESPONDING_HINT,
+        // コマンドの書き方を含まない文なので、CLI と MCP で同じ
+        Hint::BackgroundClickOutside => BACKGROUND_CLICK_OUTSIDE_HINT,
+        Hint::BackgroundClickUnsupported => BACKGROUND_CLICK_UNSUPPORTED_HINT,
+        Hint::BackgroundClickDownOnly => BACKGROUND_CLICK_DOWN_ONLY_HINT,
     }
 }
 
@@ -1182,6 +1258,15 @@ mod tests {
                 Hint::ScrollUntil => 72,
                 Hint::WindowsCloaked => 73,
                 Hint::FocusRefusedSameApp => 74,
+                Hint::BackgroundClickNotFound => 75,
+                Hint::BackgroundClickDenied => 76,
+                Hint::BackgroundClickDisabled => 77,
+                Hint::BackgroundClickUserActive => 78,
+                Hint::BackgroundClickMinimized => 79,
+                Hint::BackgroundClickNotResponding => 80,
+                Hint::BackgroundClickOutside => 81,
+                Hint::BackgroundClickUnsupported => 82,
+                Hint::BackgroundClickDownOnly => 83,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1254,6 +1339,11 @@ mod tests {
             Hint::WatchNotFound,
             Hint::EndSessionNotFound,
             Hint::EndSessionUserActive,
+            Hint::BackgroundClickNotFound,
+            Hint::BackgroundClickDisabled,
+            Hint::BackgroundClickUserActive,
+            Hint::BackgroundClickMinimized,
+            Hint::BackgroundClickNotResponding,
         ] {
             assert_ne!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
@@ -1398,6 +1488,10 @@ mod tests {
                 hint(Hint::EndSessionUserActive, Surface::Mcp),
                 hint(Hint::EndSessionUserActive, Surface::Cli),
             ),
+            (
+                hint(Hint::BackgroundClickUserActive, Surface::Mcp),
+                hint(Hint::BackgroundClickUserActive, Surface::Cli),
+            ),
         ];
         for (mcp, cli) in pairs {
             assert!(mcp.contains("status"), "{mcp}");
@@ -1414,6 +1508,7 @@ mod tests {
             Hint::MinimizeUserActive,
             Hint::RestoreUserActive,
             Hint::EndSessionUserActive,
+            Hint::BackgroundClickUserActive,
         ] {
             assert!(hint(h, Surface::Mcp).contains("retry_after_ms"), "{h:?}");
         }
@@ -1692,7 +1787,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 75);
+        assert_eq!(Hint::ALL.len(), 84);
     }
 
     /// end_session の文 (D-252): どれも送る前なので、終了は知らせていないと言い、次の手を持つ。見つからない文は隠れた窓の
@@ -1738,7 +1833,82 @@ mod tests {
         assert!(!mcp.contains("ai-cu "), "{mcp}");
     }
 
-    /// close、resize、minimize、restore、end_session の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、
+    /// background_click の文 (D-260): 置く前の断りはどれも「押していない」で始まり、次の手を持つ。押下だけ置けた文は
+    /// 「押していない」と言わず、押し直させない
+    #[test]
+    fn background_click_hints_say_not_pressed_and_next_steps() {
+        for s in SURFACES {
+            for (h, words) in [
+                (
+                    Hint::BackgroundClickNotFound,
+                    &["hwnd", "windows", "置けなかった"][..],
+                ),
+                (
+                    Hint::BackgroundClickDenied,
+                    &["許可されていない", "人間に伝える"],
+                ),
+                (
+                    Hint::BackgroundClickDisabled,
+                    &["無効", "ダイアログ", "人間に聞く"],
+                ),
+                (
+                    Hint::BackgroundClickUserActive,
+                    &["前面にあり", "1 回だけ", "人間"],
+                ),
+                (
+                    Hint::BackgroundClickMinimized,
+                    &["restore", "前面を変えずに", "center を取り直して"],
+                ),
+                (
+                    Hint::BackgroundClickNotResponding,
+                    &["応答していない", "重なり", "1 回だけ"],
+                ),
+                (
+                    Hint::BackgroundClickOutside,
+                    &["center を取り直して", "タイトルバー", "枠"],
+                ),
+                (
+                    Hint::BackgroundClickUnsupported,
+                    &[
+                        "other_process_child",
+                        "dpi_scaled",
+                        "繰り返さず",
+                        "focus で前面にしてから click",
+                    ],
+                ),
+            ] {
+                let text = hint(h, s);
+                assert!(text.starts_with("押していない。"), "{h:?}: {text}");
+                for word in words {
+                    assert!(text.contains(word), "{h:?} {word}: {text}");
+                }
+            }
+            let down = hint(Hint::BackgroundClickDownOnly, s);
+            assert!(!down.contains("押していない"), "{down}");
+            for word in [
+                "離しは置けなかった",
+                "押し直さず",
+                "撮るか find・text で読んで",
+            ] {
+                assert!(down.contains(word), "{word}: {down}");
+            }
+        }
+        for h in [
+            Hint::BackgroundClickDenied,
+            Hint::BackgroundClickOutside,
+            Hint::BackgroundClickUnsupported,
+            Hint::BackgroundClickDownOnly,
+        ] {
+            assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
+        }
+        for h in Hint::ALL {
+            if format!("{h:?}").starts_with("BackgroundClick") {
+                assert!(!hint(h, Surface::Mcp).contains("`ai-cu "), "{h:?}")
+            }
+        }
+    }
+
+    /// close、resize、minimize、restore、end_session、background_click の人が操作中の文 (D-172): 同じ操作列の ai-cu の入力の後は断らないと言い、
     /// 前の wait を勧めない。残る 10 の次の手 (入力を打ち直さずにその手だけを別の呼び出しで) を書く。CLI は直前の
     /// 呼び出しの後は始まる前に待つと言い、MCP は前の呼び出しの自分の入力も数えないと言う (D-186)
     #[test]
@@ -1750,6 +1920,7 @@ mod tests {
                 (Hint::MinimizeUserActive, "窓は最小化していない。"),
                 (Hint::RestoreUserActive, "窓は戻していない。"),
                 (Hint::EndSessionUserActive, "終了は知らせていない。"),
+                (Hint::BackgroundClickUserActive, "押していない。"),
             ] {
                 let text = hint(h, s);
                 assert!(text.starts_with(head), "{h:?}: {text}");

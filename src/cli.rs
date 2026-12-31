@@ -2568,7 +2568,17 @@ fn find_fields_text(click: &str, type_names: &str, focused: &str) -> String {
 /// `end_session` の説明 (D-252)。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
 pub(crate) const END_SESSION_NOTE: &str = "サインアウトのときにアプリへ届く知らせ (WM_QUERYENDSESSION で終わってよいかを問い合わせ、返事を見て WM_ENDSESSION で終わるかどうかを伝える) を送り、保存して終わるかを確かめる。使うのは、サインアウトのときの動きを確かめるよう頼まれたときだけ。close で残ったアプリや隠れたアプリを終わらせる代わりに使わない (終わらせ方は人間に聞く)。名指しの窓を持つプロセスの最上位の窓すべて (隠れた窓も) に届くので、同じプロセスの窓は全部閉じうる。保存していない中身が失われうる。入力は送らず、前面は変えない。許可は end_session、close、撮影 (screenshot) の 3 つが要る。cancel: true なら、問い合わせた後に「終わらない」と伝える。結果の end_session[] は、agreed が返事 (true は同意、false は拒んだ窓がある、null は分からない)、told が伝えたこと (ending は終わる、cancelled は終わらない、null は何も伝えていない)、exited がプロセスが終わったか (null は確かめられなかった。終わったなら exit_ms がそれまでの時間)、windows[] が窓ごとの返事と時間。拒まれても残っても成功で返るので、欄を読む。本当のサインアウトと違い、強制終了はしない";
 
-/// `end_session` の `process` の説明 (D-252)。窓は `hwnd` で決まるので、探す順は言わない。
+/// `background_click` の説明 (D-260)。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
+pub(crate) const BACKGROUND_CLICK_ACTION_NOTE: &str = "裏の窓を前面にしないまま、その中の点へ左の押下と離しのメッセージ (WM_LBUTTONDOWN と WM_LBUTTONUP) を 1 組だけ置く。使うのは前面にしたくないときだけで、普段は click を使う。本物の入力ではないので効かないアプリがあり (カーソルの位置や生の入力を読むアプリ、ゲームなど)、効いたかは結果から分からない。find・text か撮影で確かめ、効かなければ繰り返さず、focus してから click する。マウスは動かさず、前面も変えない (押した先のアプリが自分で前面に出ることはある)。フォーカスは普通は移らないので、続けて type や key を送ってもその窓には届かない。窓が他の窓に覆われていても届く。ボタンは左の 1 回だけで、修飾キーと 2 度押しは無い。許可は background_click と click の 2 つが要り、点には画面領域の規則も掛かる。結果の background_clicked[] の receiver は、メッセージを置いた窓 (点の下の最も深い子の窓。無ければ対象の窓)";
+
+/// `background_click` の `hwnd` の説明 (D-260)。省けないので、`HWND_NOTE` とは別に持つ。
+/// `ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
+pub(crate) const BACKGROUND_CLICK_HWND_NOTE: &str = "必須。windows が返した hwnd (1 以上の整数)。process にも合う窓だけに解き、合わなければ見つからないときと同じ。隠れた窓と最小化の窓は押せない";
+
+/// `background_click` の `x` と `y` の説明 (D-260)。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
+pub(crate) const BACKGROUND_CLICK_POINT_NOTE: &str = "画面の物理ピクセル (click と同じ。find の center をそのまま渡せる)。窓の中身の中だけで、タイトルバーと枠は断る";
+
+/// `end_session` と `background_click` (D-260) の `process` の説明 (D-252)。窓は `hwnd` で決まるので、探す順は言わない。
 /// `ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
 pub(crate) const END_SESSION_PROCESS_NOTE: &str = "hwnd の窓の実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)。違う名前なら見つからないときと同じ (hwnd の取り違えの歯止め)";
 
@@ -2596,7 +2606,7 @@ pub(crate) const KEY_HOLD_NOTE: &str = "修飾キーを含まない 1 キー (�
 
 /// `key_down` で押したままの間に書けない操作の列 (D-189)。正は `validate` の `check_key_holds`。
 /// `ai-cu schema` の備考と MCP の `run` の `key_down` の説明が使う (1 か所)
-pub(crate) const KEY_HOLD_BLOCKED_NOTE: &str = "同じキーの押下 (key、type の改行・タブ。重ねるなら key_repeat)、Alt を含む key、focus・close・resize・minimize・restore・end_session・click・double_click・drag";
+pub(crate) const KEY_HOLD_BLOCKED_NOTE: &str = "同じキーの押下 (key、type の改行・タブ。重ねるなら key_repeat)、Alt を含む key、focus・close・resize・minimize・restore・end_session・background_click・click・double_click・drag";
 
 /// `key_repeat` の説明 (D-256)。`ai-cu schema` の備考と MCP の `run` の操作の説明が使う (1 か所)
 pub(crate) const KEY_REPEAT_NOTE: &str = "key_down で押したままのキーの押下だけを、離さずに重ねて送る (アプリには押しっぱなしの自動の繰り返しに見える)。key_down と key_up の間にだけ書ける (押したままでないキーは断る)。待ちや find の間は繰り返しが止まる (押したままではある)。interval_ms は押下の前の待ち";
@@ -2678,6 +2688,7 @@ pub fn schema() -> Value {
             "minimize": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、minimized の title は null", "hwnd": HWND_NOTE, "備考": "窓を最小化する (入力は送らない)。対象 (か対象が開いたダイアログ) が前面なら、人の最小化のボタンと同じく前面は次の窓に移る (許可の外の窓に移れば、続く入力は 7。そのときは focus する)。前面でなければ前面は変えない。前面だった窓なら、続く restore は、その後に人の入力が無く前面が替わらなければ通る。もう最小化なら何も送らず成功 (changed: false)。最大化の窓も最小化する。無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding)、対象が前面で人が操作中なら 10、見つからなければ 12。成功の出力の minimized[] に changed、reached (1 秒のうちに最小化に届いたか)、maximized が入る", "例": { "type": "minimize", "process": "notepad.exe" } },
             "restore": { "process": "実行ファイル名 (focus と同じ探し方。合う窓のうち最小化の窓を先に選ぶ)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最小化の窓 (無ければ最前のウィンドウ)。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、restored の title は null", "hwnd": HWND_NOTE, "備考": "最小化の窓を前面を変えずに戻す (入力は送らない。前面にするのは続く focus)。前面が ai-cu を起動した側 (端末) か対象と同じプロセスの窓のときだけ戻す。そうでなければ (前面が無いときも) 7 (reason front_elsewhere。error.detail に前面の window と foreground_is_host。人間に頼むか、端末か同じアプリが前面のときにやり直す)。ただし自分の minimize で前面が移っただけなら断らない (前面だった窓を同じ操作列 (MCP では前の呼び出しも) で最小化し、その後に人の入力が無く、前面が移った先のままのとき)。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding)、人が操作中なら前面によらず 10、見つからなければ 12、ロック中は 14。成功の出力の restored[] に changed、reached (1 秒のうちに最小化でなくなったか)、maximized (戻した後に最大化か) が入る", "例": { "type": "restore", "process": "notepad.exe" } },
             "end_session": { "process": END_SESSION_PROCESS_NOTE, "hwnd": END_SESSION_HWND_NOTE, "cancel": "真偽 (既定 false)。true なら、返事によらず「終わらない」と伝える (サインアウトが取り消されたときの動きを確かめる)", "timeout_ms": format!("問い合わせ、知らせ、プロセスの終わりを待つ長さの合計の上限 (既定 {DEFAULT_END_SESSION_TIMEOUT_MS}、1 以上 {MAX_SINGLE_WAIT_MS} 以下。{wait_total}。{})。超えても失敗にせず、その時点の状態を返す", end_session_budget_note()), "備考": format!("{END_SESSION_NOTE}。操作列だけの操作 (一手ずつのサブコマンドは無い)。窓が見つからないか、プロセスを開けなければ 12、送らない相手 (シェルなど。error.message に理由) なら 7、同じプロセスの窓が前面で人が操作中 (capture.min_idle_ms) なら 10 で、どれも何も送らない。送り始めた後に止めると 6 で、結果の end_session[] に最後の状態が入る (伝えた「終わる」は取り消せない)"), "例": { "type": "end_session", "process": "app.exe", "hwnd": 1234 } },
+            "background_click": { "process": END_SESSION_PROCESS_NOTE, "hwnd": BACKGROUND_CLICK_HWND_NOTE, "x": format!("整数。{BACKGROUND_CLICK_POINT_NOTE}"), "y": format!("整数。{BACKGROUND_CLICK_POINT_NOTE}"), "備考": format!("{BACKGROUND_CLICK_ACTION_NOTE}。操作列だけの操作 (一手ずつのサブコマンドは無い)。窓が見つからないか、メッセージを置けなければ 12、押せない窓か点なら 7 (reason は minimized、not_responding、target_disabled、outside_client (中身の外)、other_process_child (点の下が別のプロセスの子の窓)、dpi_scaled (窓の表示の倍率が画面と違う))、対象が前面で人が操作中 (capture.min_idle_ms) なら 10 で、どれも何も置かない。押下は置けて離しを置けなければ 8 (partial は true。押し直さない)"), "例": { "type": "background_click", "process": "app.exe", "hwnd": 1234, "x": 800, "y": 600 } },
             "clipboard": { "text": format!("置く文 (1 以上 {CLIPBOARD_MAX_CHARS} 以下の文字。数えるのは文字 (char) で UTF-16 の単位ではない。設定の limits.max_text_len も掛かり、超えれば 4。改行とタブ以外の制御文字は 3。改行 (LF・CR) を含めば enter、タブを含めば tab のキーの規則も掛かる (断られれば 4))"), "備考": "クリップボードに CF_UNICODETEXT で置く。単独の LF と CR は CRLF にそろえる。Win+V の履歴とクラウドの同期から外す印を付ける。元の中身は戻さない (失われる)。入力は送らず、前面も変えない。貼るのは続く key ctrl+v (届く先の判定とパスワード欄の判定は key が通す)。入力の前に置く ([clipboard, click 欄, key ctrl+v])。人が操作中 (capture.min_idle_ms。ai-cu 自身の入力の直後も含む) なら 10 で何も置かない。別のアプリがクリップボードを開いていて 1 秒試し直しても開けなければ 8 (reason clipboard_busy。中身は変わらない)。空にした後に置けなければ 8 (partial。クリップボードは空)。成功の出力の clipboard[] に chars (CRLF にそろえた後の文字数)、lines、history_excluded が入る (置いた文は出さない)。置いた文は他のアプリから読めるので、秘密を置かない", "例": { "type": "clipboard", "text": "1 行目\n2 行目" } }
         },
         "key_names": format!("{}。修飾: {}", usable_key_names(), usable_modifier_names()),
@@ -6037,6 +6048,10 @@ mod tests {
         // end_session の項目の例も 1 操作として読める (D-252)
         let end = json!({ "version": 1, "actions": [s["actions"]["end_session"]["例"].clone()] });
         assert!(Script::from_json(&end.to_string()).is_ok(), "{end}");
+        // background_click の項目の例も 1 操作として読める (D-260)
+        let press =
+            json!({ "version": 1, "actions": [s["actions"]["background_click"]["例"].clone()] });
+        assert!(Script::from_json(&press.to_string()).is_ok(), "{press}");
         // scroll の項目の例は until つきで、1 操作として読める (D-255)
         let scroll = json!({ "version": 1, "actions": [s["actions"]["scroll"]["例"].clone()] });
         let scroll = Script::from_json(&scroll.to_string()).unwrap();
@@ -6237,6 +6252,83 @@ mod tests {
         for name in ["end-session", "end_session"] {
             assert!(cmd.find_subcommand(name).is_none(), "{name}");
         }
+    }
+
+    /// background_click の書式 (D-260): 備考が共有の定数を持ち、使う場面、効かないことがあること、2 つの許可を言う。
+    /// `hwnd` は必須。一手ずつのサブコマンドは無い
+    #[test]
+    fn schema_background_click_explains_limits_and_permissions() {
+        use crate::error::reason;
+        for word in [
+            "前面にしたくないときだけ",
+            "普段は click を使う",
+            "本物の入力ではないので効かないアプリがあり",
+            "効いたかは結果から分からない",
+            "繰り返さず、focus してから click する",
+            "許可は background_click と click の 2 つ",
+            "画面領域の規則",
+            "receiver",
+        ] {
+            assert!(
+                BACKGROUND_CLICK_ACTION_NOTE.contains(word),
+                "{word}: {BACKGROUND_CLICK_ACTION_NOTE}"
+            );
+        }
+        let s = schema();
+        let press = &s["actions"]["background_click"];
+        let text = |k: &str| press[k].as_str().unwrap();
+        assert!(
+            text("備考").contains(BACKGROUND_CLICK_ACTION_NOTE),
+            "{press}"
+        );
+        for why in [
+            reason::OUTSIDE_CLIENT,
+            reason::OTHER_PROCESS_CHILD,
+            reason::DPI_SCALED,
+        ] {
+            assert!(text("備考").contains(why), "{why}: {press}");
+        }
+        assert!(text("hwnd").contains("必須"), "{press}");
+        assert!(!text("hwnd").contains("省略可"), "{press}");
+        assert!(!text("hwnd").contains("hidden_windows"), "{press}");
+        assert_eq!(text("process"), END_SESSION_PROCESS_NOTE);
+        for k in ["x", "y"] {
+            assert!(text(k).contains("find の center"), "{press}");
+        }
+        let held = s["actions"]["key_down"]["備考"].as_str().unwrap();
+        assert!(held.contains("・background_click・"), "{held}");
+        let cmd = Cli::command();
+        for name in ["background-click", "background_click"] {
+            assert!(cmd.find_subcommand(name).is_none(), "{name}");
+        }
+    }
+
+    /// `run --dry-run` の background_click (D-260) は、計画の 1 手を出すだけで、窓も読まず何も置かない
+    #[test]
+    fn background_click_dry_run_posts_nothing() {
+        let env = pixel_env("cli-background-click-dry", ENABLED);
+        let file = unique_temp_dir("cli-background-click-script").join("s.json");
+        std::fs::write(
+            &file,
+            r#"{"version":1,"actions":[{"type":"background_click","process":"notepad.exe","hwnd":32,"x":10,"y":20}]}"#,
+        )
+        .unwrap();
+        let world = World::new().shared();
+        match pixel_go(&["run", file.to_str().unwrap(), "--dry-run"], &env, &world) {
+            Outcome::Json { code: 0, value, .. } => {
+                assert_eq!(value["dry_run"], true, "{value}");
+                assert_eq!(
+                    value["plan"][0]["steps"],
+                    json!([{ "step": "background_click", "process": "notepad.exe", "hwnd": 32, "x": 10, "y": 20 }]),
+                    "{value}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let w = world.borrow();
+        assert!(w.posted_clicks.is_empty());
+        assert_eq!(w.find_window_calls, 0);
+        assert!(w.sent.is_empty());
     }
 
     /// key_down / key_up (D-189) は操作の種類 (ActionKind) に無い型の名前なので、別に見る。keys の説明は

@@ -6,8 +6,8 @@ use serde::Serialize;
 use crate::config::normalize_process;
 use crate::device::{
     BackendError, ClipboardSet, Clock, CoverTraits, Desktop, ExitState, ExitWatch, HelperOutcome,
-    Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink, ShowCmd, StackWindow,
-    TopWindow, WindowInfo, WindowPresence,
+    Image, Indicator, InputDesktop, InputEvent, InputLock, InputSink, PostedClick, ShowCmd,
+    StackWindow, TopWindow, WindowInfo, WindowPresence,
 };
 use crate::elements::{
     ElementQuery, Elements, FIND_LIMIT_MAX, FOUND_RUN_CAP_NOTE, FocusedElement, REREAD_PAUSE_MS,
@@ -70,6 +70,8 @@ pub(crate) const CLOSE_NOT_RESPONDING_NOTE: &str = "対象は WM_CLOSE を置い
 pub(crate) const END_SESSION_LEFT_NOTE: &str = "知らせの処理は終わったが、プロセスは動いている。本当のサインアウトでは、ここで OS がプロセスを終わらせうる (裏で保存を続けていれば失われる)";
 /// end_session: 知らせの処理が終わったと確かめられないままプロセスが残ったときの `end_session[].note` (D-252)
 pub(crate) const END_SESSION_BUSY_NOTE: &str = "知らせの処理が終わったと確かめられない。保存の途中かもしれないので、数秒おいて windows で見直す";
+/// background_click: 実行の最初の `background_clicked[].note` (D-260)
+pub(crate) const BACKGROUND_CLICK_NOTE: &str = "本物の入力ではなく、押下と離しのメッセージを置いただけ。効いたかはここから分からないので、find・text か撮影で確かめる。効かなければ繰り返さず、focus してから click する";
 /// ai-cu を起動した側 (エージェント、シェル、端末。親プロセスの連鎖) のウィンドウ (D-055)
 pub const HOST_WINDOW_HINT: &str = "何も送っていない。届く先が ai-cu を起動した側 (エージェント、シェル、端末) のウィンドウなので、設定にかかわらず送らない。先に focus で対象のアプリを前面にしてから送る";
 /// 撮影と要素の読み取りの対象が、ai-cu を起動した側のウィンドウ (D-055)
@@ -582,14 +584,14 @@ pub fn check_named_process(policy: &Policy, process: &str) -> Result<(), AppErro
         .map_err(|d| d.into_error(ErrorKind::PolicyDenied))
 }
 
-/// focus / close / resize / minimize / end_session の結果に出す窓の題名 (D-152)。撮影の許可 (`windows` と同じ) が
-/// 無ければ None (JSON の null) にし、許可された窓の題名を読ませない。5 つの結果 (`FocusInfo`、`CloseInfo`、
-/// `ResizeInfo`、`ShowInfo`、`EndSessionInfo`) が通る
+/// focus / close / resize / minimize / end_session / background_click の結果に出す窓の題名 (D-152)。撮影の許可 (`windows` と同じ) が
+/// 無ければ None (JSON の null) にし、許可された窓の題名を読ませない。6 つの結果 (`FocusInfo`、`CloseInfo`、
+/// `ResizeInfo`、`ShowInfo`、`EndSessionInfo`、`BackgroundClickInfo`) が通る
 fn shown_title(policy: &Policy, w: &WindowInfo) -> Option<String> {
     policy.titles_readable().then(|| w.title.clone())
 }
 
-/// focus / close / resize / minimize / end_session の失敗の message に書く対象の表示 (D-152)。撮影の許可が無ければ題名を外し、
+/// focus / close / resize / minimize / end_session / background_click の失敗の message に書く対象の表示 (D-152)。撮影の許可が無ければ題名を外し、
 /// process と hwnd だけにする
 fn target_label(policy: &Policy, w: &WindowInfo) -> String {
     if policy.titles_readable() {
@@ -1153,6 +1155,31 @@ pub struct EndSessionWindow {
     pub end_ms: Option<u64>,
 }
 
+/// `background_click` で押下と離しのメッセージを置いた窓の記録 (D-260)。置いたことだけを言い、効いたかは言わない
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BackgroundClickInfo {
+    pub action_index: usize,
+    /// 名指しの窓
+    pub hwnd: usize,
+    pub process: String,
+    /// 名指しの窓の題名。撮影の許可が無ければ None で、キーを省かず `null` を出す (D-152)
+    pub title: Option<String>,
+    /// 頼まれた点 (画面の物理ピクセル)
+    pub x: i32,
+    pub y: i32,
+    pub receiver: ReceiverInfo,
+    /// 読み方と次の手 (`BACKGROUND_CLICK_NOTE`)。実行の最初の項目にだけ付け、ほかはキーごと省く
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<&'static str>,
+}
+
+/// `background_click` のメッセージを置いた窓 (D-260)。点の下の最も深い子の窓で、子が無ければ名指しの窓自身
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReceiverInfo {
+    pub hwnd: usize,
+    pub class: String,
+}
+
 impl EndSessionInfo {
     /// 送り始めた時点の記録。まだ何も分かっていない
     fn new(
@@ -1299,6 +1326,9 @@ pub struct RunReport {
     /// `end_session` でサインアウトの知らせを送ったプロセス (操作の順。D-252)。無ければ出力に出さない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub end_session: Vec<EndSessionInfo>,
+    /// `background_click` で押下のメッセージを置いた窓 (操作の順。D-260)。無ければ出力に出さない
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub background_clicked: Vec<BackgroundClickInfo>,
     /// `clipboard` で文字を置いた記録 (操作の順。D-157)。無ければ出力に出さない。置いた文は入れない
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub clipboard: Vec<ClipboardInfo>,
@@ -1628,7 +1658,7 @@ fn own_input_is_last(idle_ms: u64, since_own_ms: u64) -> bool {
 /// 自分の入力の後に人の入力があったか (D-172、D-186): `capture.min_idle_ms` の内に入力があり (`user_active`)、
 /// その最後の入力が自分の入力の束ではない (`own_input_is_last` が偽)。`since_own_ms` は自分の入力の束を送り終えた
 /// 時刻からの経過で、None (自分の入力が無い、または免除しない) なら `user_active` と同じ。close・resize・minimize・
-/// restore・end_session の無操作の判定と、実行の最初の束の前の人の入力の読みが共有する
+/// restore・end_session・background_click の無操作の判定と、実行の最初の束の前の人の入力の読みが共有する
 fn human_input_after_own(idle_ms: u64, min_idle_ms: u64, since_own_ms: Option<u64>) -> bool {
     user_active(idle_ms, min_idle_ms)
         && !since_own_ms.is_some_and(|since| own_input_is_last(idle_ms, since))
@@ -1935,7 +1965,7 @@ struct State {
     own_input_end_ms: Option<u64>,
     /// この実行で人の入力を見たか (D-172)。入力の束を送る直前の読みで、実行の前の `capture.min_idle_ms` の内
     /// (取り込んだ時刻があれば、その後の入力に限る。D-186) か、前の束の後に入力があった (または読めなかった) なら
-    /// 立てる。立てば close・resize・minimize・restore・end_session の免除をしない
+    /// 立てる。立てば close・resize・minimize・restore・end_session・background_click の免除をしない
     human_input_seen: bool,
     /// この実行で入力の束を送ったか (D-186)。持ち越しの書き戻しと、最初の束の前の読みの判定に使う (時刻の比較では
     /// 同じミリ秒に送ったときに見落とすので、真偽で持つ)。後始末の束では立てない
@@ -2127,7 +2157,7 @@ impl State {
         self.stray = (0, 0);
     }
 
-    /// close・resize・minimize・restore・end_session の無操作の判定で、自分の入力の後とみなす起点 (D-172)。同じ実行か、
+    /// close・resize・minimize・restore・end_session・background_click の無操作の判定で、自分の入力の後とみなす起点 (D-172)。同じ実行か、
     /// MCP では持ち越した前の呼び出しの時刻 (D-186)。人の入力を見た実行では None
     fn own_input_exemption(&self) -> Option<u64> {
         if self.human_input_seen {
@@ -2325,7 +2355,7 @@ struct Ctx<'h> {
     /// 次の手の文を選ぶ呼ばれ方 (D-056)
     surface: Surface,
     executed: usize,
-    /// 今の操作 (plans の 1 要素) の副作用 (入力のバッチ、前面化の依頼、WM_CLOSE、サインアウトの知らせ) を一部でも起こしたか (D-065)。
+    /// 今の操作 (plans の 1 要素) の副作用 (入力のバッチ、前面化の依頼、WM_CLOSE、サインアウトの知らせ、押下のメッセージ) を一部でも起こしたか (D-065)。
     /// 各操作の頭で false にする
     partial: bool,
     /// 今の操作で送り終えた入力の束の数 (D-168)。各操作の頭で 0 にする。repeat の key と key_repeat の `keys_sent` と、
@@ -2349,6 +2379,7 @@ struct Ctx<'h> {
     minimized: Vec<ShowInfo>,
     restored: Vec<ShowInfo>,
     end_session: Vec<EndSessionInfo>,
+    background_clicked: Vec<BackgroundClickInfo>,
     clipboard: Vec<ClipboardInfo>,
     /// run の残りの `trace` の名前の文字数 (始めは `MAX_TRACE_CHARS`)。trace つきの wait_for が記録を返すたびに、
     /// 残した件の名前の文字数を引く (D-169)
@@ -2373,6 +2404,7 @@ impl Ctx<'_> {
             minimized: std::mem::take(&mut self.minimized),
             restored: std::mem::take(&mut self.restored),
             end_session: std::mem::take(&mut self.end_session),
+            background_clicked: std::mem::take(&mut self.background_clicked),
             clipboard: std::mem::take(&mut self.clipboard),
             elapsed_ms: self.before.elapsed_ms + now_ms.saturating_sub(self.start_ms),
             error_shot: None,
@@ -2429,6 +2461,14 @@ struct EndSessionSpec<'a> {
     hwnd: u64,
     cancel: bool,
     timeout_ms: u64,
+}
+
+/// `background_click` の指定 (`Step::BackgroundClick` のフィールドの借用。D-260)
+struct BackgroundClickSpec<'a> {
+    process: &'a str,
+    hwnd: u64,
+    /// 画面の物理ピクセル
+    point: Point,
 }
 
 /// 設定にかかわらず、サインアウトの知らせを送らないプロセスか (D-252)。`windows` は同じプロセスの最上位の窓すべて。
@@ -2806,7 +2846,7 @@ impl Executor<'_> {
     /// `execute_with` に加えて、失敗の次の手 (hint) の文を `opts.surface` (CLI か MCP か) で選び (D-056)、
     /// 画面を変える操作の前に枠と予告の間を入れる (D-093。残す時間と予告の省略は `opts`)。
     /// 判定と送るものは `surface` に依らない。
-    /// 画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard、end_session) を含む実行は、検証の後で入力の錠 (別の ai-cu との排他) を取ってから
+    /// 画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard、end_session、background_click) を含む実行は、検証の後で入力の錠 (別の ai-cu との排他) を取ってから
     /// 操作の前の判定に進み、成否によらず終わりに解く (D-113)
     pub fn execute_on(
         &mut self,
@@ -2882,6 +2922,7 @@ impl Executor<'_> {
                     | Step::Restore { .. }
                     | Step::Clipboard { .. }
                     | Step::EndSession { .. }
+                    | Step::BackgroundClick { .. }
             )
         });
         // 内側が枠を自分で解いたか、操作の後に止められたか (枠の後始末を 1 回にする)
@@ -3034,7 +3075,7 @@ impl Executor<'_> {
             Ok(cursor) => {
                 state.watch_from(Some(cursor));
             }
-            // close、resize、minimize、clipboard、end_session、wait、wait_for、find だけの操作列は、入力デスクトップが使えない (ロック中) ときもマウスの監視なしで進む。
+            // close、resize、minimize、clipboard、end_session、background_click、wait、wait_for、find だけの操作列は、入力デスクトップが使えない (ロック中) ときもマウスの監視なしで進む。
             // 読めるようになったら check_stop が監視を始める (D-066、D-068)
             Err(BackendError::DesktopUnavailable(_)) if !needs_desktop => {}
             Err(e) => return Err(backend_error(e)),
@@ -3044,8 +3085,8 @@ impl Executor<'_> {
             Some(spec) => Some((spec, self.resolve_watched_window(spec, opts)?)),
             None => None,
         };
-        // 枠と予告の間 (D-093)。画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard、end_session) があり、始めのカーソルが読めた
-        // (マウスの監視がある) ときだけ。ロック中に監視なしで始まる close や resize や minimize や clipboard や end_session だけの操作列では出さない
+        // 枠と予告の間 (D-093)。画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard、end_session、background_click) があり、始めのカーソルが読めた
+        // (マウスの監視がある) ときだけ。ロック中に監視なしで始まる close や resize や minimize や clipboard や end_session や background_click だけの操作列では出さない
         let shown = changes_screen && self.policy.indicator_enabled() && state.prev.is_some();
         if shown {
             let lead_ms = self.policy.indicator_lead_ms();
@@ -3116,6 +3157,7 @@ impl Executor<'_> {
             minimized: Vec::new(),
             restored: Vec::new(),
             end_session: Vec::new(),
+            background_clicked: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -3467,7 +3509,7 @@ impl Executor<'_> {
                             }
                             return Err(backend_error(e).at(i));
                         }
-                        // 送り終えた時刻 (close や end_session などの無操作の判定で、自分の入力の後を見分ける。D-172)。
+                        // 送り終えた時刻 (close や end_session や background_click などの無操作の判定で、自分の入力の後を見分ける。D-172)。
                         // 送ったことは真偽でも持つ (持ち越しの書き戻し。D-186)。自分の minimize の記録の起点も
                         // 進める (自分の束を人の入力に数えない。D-230)
                         let sent_ms = self.clock.now_ms();
@@ -3611,6 +3653,21 @@ impl Executor<'_> {
                             timeout_ms: *timeout_ms,
                         };
                         self.end_session(i, &spec, state, ctx)
+                            .map_err(|e| e.at(i))?
+                    }
+                    // close と同じく入力を送らないので、入力デスクトップの判定は通さない (D-260)
+                    Step::BackgroundClick {
+                        process,
+                        hwnd,
+                        x,
+                        y,
+                    } => {
+                        let spec = BackgroundClickSpec {
+                            process,
+                            hwnd: *hwnd,
+                            point: Point::new(*x, *y),
+                        };
+                        self.background_click(i, &spec, state, ctx)
                             .map_err(|e| e.at(i))?
                     }
                     // 読むだけなので、入力デスクトップの判定は通さない (ロック中も読める。D-068)
@@ -3811,8 +3868,8 @@ impl Executor<'_> {
         surface: Surface,
         on_move: MouseMove,
     ) -> Result<bool, AppError> {
-        // 監視なしで始めた (ロック中の close、resize、minimize、clipboard、end_session、wait、wait_for、find だけの操作列。
-        // D-066、D-068、D-150、D-157、D-182、D-252、D-254) か、前面の待ちの後の置き直し (D-167): 読めるようになった時点の点から監視を始める
+        // 監視なしで始めた (ロック中の close、resize、minimize、clipboard、end_session、background_click、wait、wait_for、find だけの操作列。
+        // D-066、D-068、D-150、D-157、D-182、D-252、D-254、D-260) か、前面の待ちの後の置き直し (D-167): 読めるようになった時点の点から監視を始める
         if state.prev.is_none() && state.expected.is_none() {
             match self.desktop.cursor_pos() {
                 Ok(p) => {
@@ -4686,7 +4743,8 @@ impl Executor<'_> {
         Ok(())
     }
 
-    /// 窓を閉じるメッセージ (`close` の WM_CLOSE、`end_session` の知らせ) を送る前の間 (D-174、D-252)。同じ実行 (MCP では
+    /// 窓へのメッセージ (`close` の WM_CLOSE、`end_session` の知らせ、`background_click` の押下) を送る前の間 (D-174、
+    /// D-252、D-260)。同じ実行 (MCP では
     /// 取り込んだ前の呼び出しも。D-186) で自分の入力を送ったなら、送り終えてから `CLOSE_AFTER_OWN_INPUT_MS` 経つまで
     /// 待つ。送ったメッセージは、入力の列に残る打鍵より先に取り出される (GetMessage の順)。人の入力を見たかによらず
     /// 生の時刻を見る。wait と同じく停止と人のマウスを見て、止まれば何も送らない。待つ間の人のキー入力は、この後の
@@ -4908,6 +4966,182 @@ impl Executor<'_> {
             info.update(progress, exit, elapsed);
         }
         exit
+    }
+
+    /// 名指しの窓を前面にしないまま、その中の点へ左の押下と離しのメッセージを 1 組だけ置く (D-260)。入力は送らず、
+    /// マウスも前面も動かさない。置くのは点の下の最も深い子の窓 (`Desktop::click_receiver`) で、他の窓に覆われていても
+    /// 届く。アプリが処理するかは分からないので、待たずに、置いたことだけを `background_clicked` に残す。
+    /// 断りの順は、許可 (4)、見つからない (12)、押してよい相手か (7)、最小化・応答しない・無効 (7)、人が操作中 (10)、
+    /// 点の下の受け手 (7) で、ここまでは何も置いていない。点が中身にあるかは受け手で見る
+    fn background_click(
+        &mut self,
+        i: usize,
+        spec: &BackgroundClickSpec<'_>,
+        state: &mut State,
+        ctx: &mut Ctx<'_>,
+    ) -> Result<(), AppError> {
+        let surface = ctx.surface;
+        let point = spec.point;
+        let not_found = |message: String| {
+            AppError::new(ErrorKind::WindowNotFound, message)
+                .with_hint(hint(Hint::BackgroundClickNotFound, surface))
+        };
+        let refused = |message: String, why: &'static str, next: Hint| {
+            AppError::new(ErrorKind::ForegroundGuard, message)
+                .with_reason(why)
+                .with_hint(hint(next, surface))
+        };
+        // 検証の守りの重ね (探す前に)
+        self.policy
+            .check_action_kind(ActionKind::BackgroundClick)
+            .and_then(|()| self.policy.check_point(point))
+            .map_err(|d| d.into_error(ErrorKind::PolicyDenied))?;
+        // 名指しの候補は resize と同じ (D-139、D-180)
+        let (policy, host_pids, self_hwnd) = (self.policy, ctx.host_pids, ctx.self_hwnd);
+        let hwnd = Some(spec.hwnd);
+        let Some(w) = self
+            .desktop
+            .find_window(
+                spec.process,
+                None,
+                &|w| named_target_admitted(policy, w, host_pids, self_hwnd, hwnd),
+                false,
+            )
+            .map_err(backend_error)?
+        else {
+            return Err(not_found(format!(
+                "押す対象が見つからない (process={:?}{})。{NAMED_WINDOW_SCOPE_NOTE}",
+                spec.process,
+                hwnd_shown(hwnd)
+            )));
+        };
+        // 押してよい相手か。close と同じ判定 (設定、自分の端末、起動した側、管理者権限)
+        self.check_window(&w.info, ctx, "押す対象", Hint::BackgroundClickDenied)?;
+        // 撮影の許可が無ければ題名を外す (D-152)
+        let describe = target_label(policy, &w.info);
+        self.wait_after_own_input(state, ctx)?;
+        let Some(g) = self
+            .desktop
+            .window_geometry(w.info.hwnd)
+            .map_err(backend_error)?
+        else {
+            return Err(not_found(format!(
+                "対象 ({describe}) の状態を読む前に窓が消えた"
+            )));
+        };
+        if g.minimized {
+            return Err(refused(
+                format!("対象 ({describe}) は最小化されているので押さない"),
+                reason::MINIMIZED,
+                Hint::BackgroundClickMinimized,
+            ));
+        }
+        // 応答しない窓へ置いた押下は列に残り、後から効いて送り直しと重なるので置かない (resize と同じ)
+        if g.hung {
+            return Err(refused(
+                format!("対象 ({describe}) は応答していない。押下のメッセージを置いていない"),
+                reason::NOT_RESPONDING,
+                Hint::BackgroundClickNotResponding,
+            ));
+        }
+        self.refuse_if_disabled_or_active(
+            &w.info,
+            &describe,
+            "押さない",
+            (
+                Hint::BackgroundClickDisabled,
+                Hint::BackgroundClickUserActive,
+            ),
+            surface,
+            state.own_input_exemption(),
+        )?;
+        let Some(receiver) = self
+            .desktop
+            .click_receiver(w.info.hwnd, point)
+            .map_err(backend_error)?
+        else {
+            return Err(not_found(format!(
+                "対象 ({describe}) の点の下を読む前に窓が消えた"
+            )));
+        };
+        if !receiver.in_client {
+            return Err(refused(
+                format!(
+                    "点 ({}, {}) は対象 ({describe}) の中身の外にあるので押さない",
+                    point.x, point.y
+                ),
+                reason::OUTSIDE_CLIENT,
+                Hint::BackgroundClickOutside,
+            ));
+        }
+        // 名指しの許可はその窓の持ち主のもの。別のプロセスの子の窓は許可を見ていない
+        if receiver.pid != w.info.pid {
+            return Err(refused(
+                format!(
+                    "点 ({}, {}) の下は、対象 ({describe}) の中にある別のプロセスの窓 (hwnd={:#x}, pid={}) なので押さない",
+                    point.x, point.y, receiver.hwnd, receiver.pid
+                ),
+                reason::OTHER_PROCESS_CHILD,
+                Hint::BackgroundClickUnsupported,
+            ));
+        }
+        // 倍率が違うと、置いた座標をアプリが別の点と読む。読めないときも同じ側に倒す
+        if receiver.dpi.is_none() || receiver.dpi != g.dpi {
+            let shown =
+                |dpi: Option<u32>| dpi.map_or("読めない".to_string(), |d| d.to_string());
+            return Err(refused(
+                format!(
+                    "点 ({}, {}) の下の窓の DPI ({}) が、対象 ({describe}) の載っている画面の DPI ({}) と同じだと確かめられないので押さない",
+                    point.x,
+                    point.y,
+                    shown(receiver.dpi),
+                    shown(g.dpi)
+                ),
+                reason::DPI_SCALED,
+                Hint::BackgroundClickUnsupported,
+            ));
+        }
+        match self
+            .desktop
+            .post_click(w.info.hwnd, &receiver)
+            .map_err(backend_error)?
+        {
+            PostedClick::Nothing => Err(not_found(format!(
+                "対象 ({describe}) に押下のメッセージを置けなかった (閉じられたか、置けない相手)"
+            ))),
+            PostedClick::DownOnly => {
+                // 押下は届く (D-065)
+                ctx.partial = true;
+                Err(AppError::new(
+                    ErrorKind::OsError,
+                    format!(
+                        "対象 ({describe}) に押下は置いたが、離しを置けなかった。窓が閉じたか、メッセージの列が一杯"
+                    ),
+                )
+                .with_hint(hint(Hint::BackgroundClickDownOnly, surface)))
+            }
+            PostedClick::Both => {
+                ctx.partial = true;
+                let note = ctx
+                    .background_clicked
+                    .is_empty()
+                    .then_some(BACKGROUND_CLICK_NOTE);
+                ctx.background_clicked.push(BackgroundClickInfo {
+                    action_index: i,
+                    hwnd: w.info.hwnd,
+                    title: shown_title(policy, &w.info),
+                    process: w.info.process,
+                    x: point.x,
+                    y: point.y,
+                    receiver: ReceiverInfo {
+                        hwnd: receiver.hwnd,
+                        class: receiver.class,
+                    },
+                    note,
+                });
+                Ok(())
+            }
+        }
     }
 
     /// 窓に触れる操作 (close、resize) の前の 2 つの判定 (D-062、D-150)。無効な窓 (モーダルのダイアログを開いている。
@@ -9937,6 +10171,558 @@ mod tests {
         }
     }
 
+    // ---- background_click (D-260) ----
+
+    /// メモ帳の窓 0x20 の中身の点を押す `background_click`
+    const PRESS_A: &str =
+        r#"{"type":"background_click","process":"notepad.exe","hwnd":32,"x":150,"y":200}"#;
+
+    /// メモ帳 (0x20、画面の DPI 120、中身は (108, 131) から) が裏にある world。前面は端末
+    fn press_world() -> World {
+        let mut w = World::new();
+        w.foreground = Some(terminal());
+        w.top = vec![top(0x20, "notepad.exe", "a.txt")];
+        w.geometry
+            .insert(0x20, geometry(Rect::new(100, 100, 800, 600), Some(120)));
+        w
+    }
+
+    /// `press_world` の窓の中の、同じプロセスの子のボタン
+    fn button_receiver() -> crate::device::ClickReceiver {
+        crate::device::ClickReceiver {
+            hwnd: 0x21,
+            class: "Button".into(),
+            pid: 4242,
+            client: Point::new(5, 6),
+            in_client: true,
+            dpi: Some(120),
+        }
+    }
+
+    fn press(world: &Rc<RefCell<World>>, actions: &str) -> Result<RunReport, AppError> {
+        let p = policy(ENABLED);
+        exec(world, &p, &mut StopSet::new(), &script(actions)).0
+    }
+
+    /// 何も置かずに断った失敗。種類と理由と次の手を見て、置く口に触れていないことと、`partial` が偽であることを確かめる
+    fn assert_not_pressed(
+        world: &Rc<RefCell<World>>,
+        e: &AppError,
+        (kind, why, next): (ErrorKind, Option<&str>, Hint),
+        case: &str,
+    ) {
+        assert_eq!(e.kind, kind, "{case}: {e}");
+        assert_eq!(e.reason, why, "{case}: {e}");
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(hint(next, Surface::Cli)),
+            "{case}: {e}"
+        );
+        assert_eq!(e.action_index, Some(0), "{case}");
+        assert_eq!(progress(e)["partial"], false, "{case}");
+        assert!(progress(e).get("background_clicked").is_none(), "{case}");
+        let w = world.borrow();
+        assert!(w.posted_clicks.is_empty(), "{case}");
+        assert!(w.sent.is_empty(), "{case}");
+    }
+
+    /// D-260: 点の下の子の窓に 1 組だけ置く。入力は送らず、前面も変えない。結果には名指しの窓、頼まれた点、受け手が入る。
+    /// background_click の無い操作列には `background_clicked` のキーが無い
+    #[test]
+    fn background_click_posts_once_and_reports_receiver() {
+        let mut w = press_world();
+        w.click_receiver = Some(button_receiver());
+        let world = w.shared();
+        let report = press(&world, PRESS_A).unwrap();
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["background_clicked"],
+            serde_json::json!([{
+                "action_index": 0, "hwnd": 32, "process": "notepad.exe", "title": "a.txt",
+                "x": 150, "y": 200, "receiver": { "hwnd": 33, "class": "Button" },
+                "note": BACKGROUND_CLICK_NOTE
+            }])
+        );
+        {
+            let w = world.borrow();
+            assert_eq!(w.posted_clicks, vec![(0x20, button_receiver())]);
+            assert!(w.sent.is_empty(), "入力を送らない: {:?}", w.sent);
+            assert!(w.focus_calls.is_empty(), "前面にしない");
+            assert_eq!(w.foreground.as_ref().unwrap().hwnd, 0x10);
+        }
+
+        // 子が無ければ、受け手は名指しの窓自身
+        let world = press_world().shared();
+        let report = press(&world, PRESS_A).unwrap();
+        assert_eq!(
+            report.background_clicked[0].receiver,
+            ReceiverInfo {
+                hwnd: 0x20,
+                class: "TargetClass".into(),
+            }
+        );
+        assert_eq!(
+            world.borrow().posted_clicks[0].1.client,
+            Point::new(42, 69),
+            "置く座標は受け手の中身から"
+        );
+
+        let r = press(&world, r#"{"type":"wait","ms":1}"#).unwrap();
+        let json = serde_json::to_value(r).unwrap();
+        assert!(json.get("background_clicked").is_none());
+    }
+
+    /// D-260: 読み方の文は、実行の最初の項目にだけ付ける
+    #[test]
+    fn background_click_note_is_on_first_item_only() {
+        let world = press_world().shared();
+        let r = press(&world, &format!("{PRESS_A},{PRESS_A}")).unwrap();
+        let notes: Vec<_> = r.background_clicked.iter().map(|b| b.note).collect();
+        assert_eq!(notes, vec![Some(BACKGROUND_CLICK_NOTE), None]);
+        assert_eq!(r.background_clicked[1].action_index, 1);
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json["background_clicked"][1].get("note").is_none());
+        for word in [
+            "本物の入力ではなく",
+            "効いたかはここから分からない",
+            "繰り返さず",
+        ] {
+            assert!(BACKGROUND_CLICK_NOTE.contains(word), "{word}");
+        }
+    }
+
+    /// D-152、D-260: 撮影の許可が無くても押せるが、題名は伏せる (キーは残す)
+    #[test]
+    fn background_click_hides_title_without_capture_permission() {
+        let world = press_world().shared();
+        let p = policy("[general]\ninput_enabled = true\n");
+        let (r, _) = exec(&world, &p, &mut StopSet::new(), &script(PRESS_A));
+        let json = serde_json::to_value(r.unwrap()).unwrap();
+        let item = json["background_clicked"][0].as_object().unwrap();
+        assert_eq!(item.get("title"), Some(&serde_json::Value::Null));
+        assert_eq!(item["process"], "notepad.exe");
+
+        // 失敗の文にも題名を書かない
+        world.borrow_mut().disabled = vec![0x20];
+        let (r, _) = exec(&world, &p, &mut StopSet::new(), &script(PRESS_A));
+        let e = r.unwrap_err();
+        assert!(!e.message.contains("a.txt"), "{}", e.message);
+    }
+
+    /// D-139、D-260: 無い hwnd、名前の合わない hwnd、起動した側と TUI の端末の窓、クラスの拒否は、窓が無いときと同じ 12
+    #[test]
+    fn background_click_not_found_is_12() {
+        let s = script(PRESS_A);
+        let run =
+            |world: &Rc<RefCell<World>>, p: &Policy, me: Option<&WindowInfo>, hosts: &[u32]| {
+                exec_with(world, p, &mut StopSet::new(), &s, me, hosts)
+                    .0
+                    .unwrap_err()
+            };
+        let enabled = policy(ENABLED);
+        let not_found = (
+            ErrorKind::WindowNotFound,
+            None,
+            Hint::BackgroundClickNotFound,
+        );
+        let mut other_hwnd = press_world();
+        other_hwnd.top[0].info.hwnd = 0x30;
+        let mut other_name = press_world();
+        other_name.top[0].info.process = "mspaint.exe".into();
+        let me = press_world().top[0].info.clone();
+        let denied = class_denied_policy();
+        for (case, w, p, me, hosts) in [
+            ("無い hwnd", other_hwnd, &enabled, None, &[][..]),
+            ("名前が違う", other_name, &enabled, None, &[]),
+            ("起動した側", press_world(), &enabled, None, &[4242]),
+            ("TUI の端末", press_world(), &enabled, Some(&me), &[]),
+            ("クラスの拒否", press_world(), &denied, None, &[]),
+        ] {
+            let world = w.shared();
+            let e = run(&world, p, me, hosts);
+            assert_not_pressed(&world, &e, not_found, case);
+            assert_like_absent(&e, &absent_err(p, &s));
+        }
+    }
+
+    /// D-260: 見つけた後、置く前に窓が消えたら 12 で、何も置いていない
+    #[test]
+    fn background_click_target_gone_before_press_is_12() {
+        let mut no_geometry = press_world();
+        no_geometry.geometry.clear();
+        let mut no_receiver = press_world();
+        no_receiver.click_receiver_gone = true;
+        for (case, w) in [("状態", no_geometry), ("点の下", no_receiver)] {
+            let world = w.shared();
+            let e = press(&world, PRESS_A).unwrap_err();
+            let want = (
+                ErrorKind::WindowNotFound,
+                None,
+                Hint::BackgroundClickNotFound,
+            );
+            assert_not_pressed(&world, &e, want, case);
+            assert!(e.message.contains("窓が消えた"), "{}", e.message);
+        }
+    }
+
+    /// D-260 の守りの重ね: 検証を通さずに実行器へ渡しても、2 つの許可のどちらかが無いか、点が拒否の領域にあれば、
+    /// 窓を探す前に 4
+    #[test]
+    fn background_click_refuses_without_permission_at_entry() {
+        for (table, rule) in [
+            ("[allow]\nactions=[\"background_click\"]", "allow.actions"),
+            ("[allow]\nactions=[\"click\"]", "allow.actions"),
+            ("[deny]\nregions=[\"140,190,20,20\"]", "deny.regions"),
+        ] {
+            let p = policy(&format!("{ENABLED}{table}\n"));
+            // 無い窓でも 4 のまま (12 にしない)
+            for world in [press_world().shared(), World::new().shared()] {
+                let e = exec_unvalidated(&world, &p, &script(PRESS_A)).unwrap_err();
+                assert_eq!(e.kind, ErrorKind::PolicyDenied, "{table}: {e}");
+                assert_eq!(e.action_index, Some(0), "{table}");
+                assert_eq!(deny_rule(&e), Some(rule), "{table}");
+                let w = world.borrow();
+                assert_eq!(w.find_window_calls, 0, "探す前に断る: {table}");
+                assert!(w.posted_clicks.is_empty(), "{table}");
+            }
+        }
+    }
+
+    /// D-260: 理由が重なったときは、決めた順の先の方を言う
+    #[test]
+    fn background_click_refusal_order_is_fixed() {
+        let mut minimized = press_world();
+        minimized.geometry.get_mut(&0x20).unwrap().minimized = true;
+        minimized.disabled = vec![0x20];
+        let mut hung = press_world();
+        hung.geometry.get_mut(&0x20).unwrap().hung = true;
+        hung.disabled = vec![0x20];
+        // 対象が前面で、人が操作中
+        let in_use = || {
+            let mut w = press_world();
+            w.foreground = Some(w.top[0].info.clone());
+            w.idle_ms = 1000;
+            w
+        };
+        let mut disabled = in_use();
+        disabled.disabled = vec![0x20];
+        let mut active = in_use();
+        active.click_receiver = Some(crate::device::ClickReceiver {
+            in_client: false,
+            ..button_receiver()
+        });
+        let mut outside = press_world();
+        outside.click_receiver = Some(crate::device::ClickReceiver {
+            pid: 9,
+            in_client: false,
+            ..button_receiver()
+        });
+        let mut child = press_world();
+        child.click_receiver = Some(crate::device::ClickReceiver {
+            pid: 9,
+            dpi: Some(96),
+            ..button_receiver()
+        });
+        let guard = ErrorKind::ForegroundGuard;
+        for (case, w, kind, why, next) in [
+            (
+                "最小化と無効",
+                minimized,
+                guard,
+                Some(reason::MINIMIZED),
+                Hint::BackgroundClickMinimized,
+            ),
+            (
+                "応答しないと無効",
+                hung,
+                guard,
+                Some(reason::NOT_RESPONDING),
+                Hint::BackgroundClickNotResponding,
+            ),
+            (
+                "無効と操作中",
+                disabled,
+                guard,
+                Some(reason::TARGET_DISABLED),
+                Hint::BackgroundClickDisabled,
+            ),
+            (
+                "操作中と中身の外",
+                active,
+                ErrorKind::UserActive,
+                None,
+                Hint::BackgroundClickUserActive,
+            ),
+            (
+                "中身の外と別プロセスの子",
+                outside,
+                guard,
+                Some(reason::OUTSIDE_CLIENT),
+                Hint::BackgroundClickOutside,
+            ),
+            (
+                "別プロセスの子と倍率の違い",
+                child,
+                guard,
+                Some(reason::OTHER_PROCESS_CHILD),
+                Hint::BackgroundClickUnsupported,
+            ),
+        ] {
+            let world = w.shared();
+            let e = press(&world, PRESS_A).unwrap_err();
+            assert_not_pressed(&world, &e, (kind, why, next), case);
+        }
+    }
+
+    /// D-260: 押せない窓と点は 7 で、理由ごとの次の手を付け、何も置かない
+    #[test]
+    fn background_click_refusals_post_nothing() {
+        let with = |change: &dyn Fn(&mut World)| {
+            let mut w = press_world();
+            change(&mut w);
+            w
+        };
+        let receiver = |dpi: Option<u32>| {
+            Some(crate::device::ClickReceiver {
+                dpi,
+                ..button_receiver()
+            })
+        };
+        for (case, w, why, next) in [
+            (
+                "管理者権限",
+                with(&|w| w.top[0].info.elevated = Some(true)),
+                None,
+                Hint::Elevated,
+            ),
+            (
+                "最小化",
+                with(&|w| w.geometry.get_mut(&0x20).unwrap().minimized = true),
+                Some(reason::MINIMIZED),
+                Hint::BackgroundClickMinimized,
+            ),
+            (
+                "応答しない",
+                with(&|w| w.geometry.get_mut(&0x20).unwrap().hung = true),
+                Some(reason::NOT_RESPONDING),
+                Hint::BackgroundClickNotResponding,
+            ),
+            (
+                "無効",
+                with(&|w| w.disabled = vec![0x20]),
+                Some(reason::TARGET_DISABLED),
+                Hint::BackgroundClickDisabled,
+            ),
+            (
+                "中身の外",
+                with(&|w| {
+                    // 点 (150, 200) がタイトルバーに来る
+                    w.geometry
+                        .insert(0x20, geometry(Rect::new(100, 180, 800, 600), Some(120)));
+                }),
+                Some(reason::OUTSIDE_CLIENT),
+                Hint::BackgroundClickOutside,
+            ),
+            (
+                "倍率の違い",
+                with(&|w| w.click_receiver = receiver(Some(96))),
+                Some(reason::DPI_SCALED),
+                Hint::BackgroundClickUnsupported,
+            ),
+            (
+                "受け手の DPI が読めない",
+                with(&|w| w.click_receiver = receiver(None)),
+                Some(reason::DPI_SCALED),
+                Hint::BackgroundClickUnsupported,
+            ),
+            (
+                "画面の DPI が読めない",
+                with(&|w| {
+                    w.geometry.get_mut(&0x20).unwrap().dpi = None;
+                    w.click_receiver = receiver(Some(120));
+                }),
+                Some(reason::DPI_SCALED),
+                Hint::BackgroundClickUnsupported,
+            ),
+            (
+                "どちらの DPI も読めない",
+                with(&|w| w.geometry.get_mut(&0x20).unwrap().dpi = None),
+                Some(reason::DPI_SCALED),
+                Hint::BackgroundClickUnsupported,
+            ),
+        ] {
+            let world = w.shared();
+            let e = press(&world, PRESS_A).unwrap_err();
+            assert_not_pressed(&world, &e, (ErrorKind::ForegroundGuard, why, next), case);
+        }
+    }
+
+    /// D-260: 名指しの窓の中に別のプロセスの子の窓があれば、その許可を見ていないので置かない
+    #[test]
+    fn background_click_refuses_child_of_other_process() {
+        let mut w = press_world();
+        w.click_receiver = Some(crate::device::ClickReceiver {
+            pid: 9,
+            ..button_receiver()
+        });
+        let world = w.shared();
+        let e = press(&world, PRESS_A).unwrap_err();
+        let want = (
+            ErrorKind::ForegroundGuard,
+            Some(reason::OTHER_PROCESS_CHILD),
+            Hint::BackgroundClickUnsupported,
+        );
+        assert_not_pressed(&world, &e, want, "別プロセスの子");
+        assert!(e.message.contains("別のプロセスの窓"), "{}", e.message);
+    }
+
+    /// D-260: 点の上に許可の外の窓が重なっていても、名指しの窓に置く (覆っている窓には何も届かない)
+    #[test]
+    fn background_click_ignores_covering_window() {
+        let mut w = press_world();
+        w.windows_at = vec![(Rect::new(0, 0, 1000, 1000), chrome())];
+        let world = w.shared();
+        let p = policy(&format!("{ENABLED}[allow]\nprocesses=[\"notepad\"]\n"));
+        let (r, _) = exec(&world, &p, &mut StopSet::new(), &script(PRESS_A));
+        assert_eq!(r.unwrap().background_clicked[0].receiver.hwnd, 0x20);
+        assert_eq!(world.borrow().posted_clicks.len(), 1);
+    }
+
+    /// D-260: 人が操作中で断るのは、対象が前面のときだけ (10)。別の窓が前面なら置く
+    #[test]
+    fn background_click_user_active_only_when_target_in_front() {
+        let mut w = press_world();
+        w.foreground = Some(w.top[0].info.clone());
+        w.idle_ms = 1000;
+        let world = w.shared();
+        let e = press(&world, PRESS_A).unwrap_err();
+        let want = (ErrorKind::UserActive, None, Hint::BackgroundClickUserActive);
+        assert_not_pressed(&world, &e, want, "前面");
+        assert_eq!(e.kind.exit_code(), 10);
+
+        world.borrow_mut().foreground = Some(terminal());
+        press(&world, PRESS_A).unwrap();
+        assert_eq!(world.borrow().posted_clicks.len(), 1);
+    }
+
+    /// D-174、D-260: 同じ実行の type の直後は、送り終えてから CLOSE_AFTER_OWN_INPUT_MS 経つまで待ってから置く (先に
+    /// 送った打鍵を押下が追い越さない)。自分の入力の後なので、対象が前面でも 10 にしない (D-172)。入力の無い実行では
+    /// 待たない
+    #[test]
+    fn background_click_waits_after_own_input() {
+        let mut w = own_input_world();
+        w.geometry
+            .insert(0x20, geometry(Rect::new(100, 100, 800, 600), Some(120)));
+        let world = w.shared();
+        press(
+            &world,
+            &format!(r#"{{"type":"type","text":"ab"}},{PRESS_A}"#),
+        )
+        .unwrap();
+        {
+            let w = world.borrow();
+            assert_eq!(w.sent.len(), 2);
+            let gap = w.post_click_at_ms[0] - *w.sent_at_ms.last().unwrap();
+            let want = CLOSE_AFTER_OWN_INPUT_MS..CLOSE_AFTER_OWN_INPUT_MS + STOP_POLL_MS;
+            assert!(want.contains(&gap), "{gap}");
+        }
+
+        let world = press_world().shared();
+        let start = world.borrow().now_ms;
+        press(&world, PRESS_A).unwrap();
+        let at = world.borrow().post_click_at_ms[0] - start;
+        assert!(at < STOP_POLL_MS, "{at}");
+    }
+
+    /// D-260: 押下だけ置けたら 8 で、押下は届くので `partial` は真。結果の項目は積まない
+    #[test]
+    fn background_click_down_only_is_8_and_partial() {
+        let mut w = press_world();
+        w.post_click_result = PostedClick::DownOnly;
+        let world = w.shared();
+        let e = press(&world, PRESS_A).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::OsError, "{e}");
+        assert_eq!(e.kind.exit_code(), 8);
+        // 途中まで行った失敗なので、進み具合の文 (D-065) が頭に付く
+        let next = e.hint.as_deref().unwrap();
+        assert!(
+            next.ends_with(hint(Hint::BackgroundClickDownOnly, Surface::Cli)),
+            "{next}"
+        );
+        assert!(
+            e.message
+                .contains("押下は置いたが、離しを置けなかった。窓が閉じたか、メッセージの列が一杯"),
+            "{}",
+            e.message
+        );
+        assert_eq!(progress(&e)["partial"], true);
+        assert!(progress(&e).get("background_clicked").is_none());
+        assert_eq!(world.borrow().posted_clicks.len(), 1, "置き直さない");
+    }
+
+    /// D-260: 1 つも置けなければ 12 で、`partial` は偽。前に置けた項目は失敗の JSON に残る
+    #[test]
+    fn background_click_post_failure_is_12_and_not_partial() {
+        let mut w = press_world();
+        w.post_click_result = PostedClick::Nothing;
+        let world = w.shared();
+        let e = press(&world, PRESS_A).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::WindowNotFound, "{e}");
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(hint(Hint::BackgroundClickNotFound, Surface::Cli))
+        );
+        assert!(e.message.contains("置けなかった"), "{}", e.message);
+        assert_eq!(progress(&e)["partial"], false);
+        assert_eq!(world.borrow().posted_clicks.len(), 1, "試すのは 1 回だけ");
+
+        let world = press_world().shared();
+        let e = press(
+            &world,
+            &format!(
+                r#"{PRESS_A},{{"type":"background_click","process":"notepad.exe","hwnd":48,"x":1,"y":2}}"#
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(e.action_index, Some(1));
+        let p = progress(&e);
+        assert_eq!(p["executed"], 1);
+        assert_eq!(p["background_clicked"][0]["hwnd"], 32, "{p}");
+    }
+
+    /// D-260: 入力のバッチが無くても画面を変えるので、枠を出し、入力の錠を取る
+    #[test]
+    fn background_click_takes_lock_and_shows_frame() {
+        let world = press_world().shared();
+        assert_eq!(press(&world, PRESS_A).unwrap().background_clicked.len(), 1);
+        let w = world.borrow();
+        assert_eq!(w.shows.len(), 1);
+        assert_eq!(w.releases, vec![0]);
+        assert_eq!(w.lock_try_calls, 1);
+        assert_eq!(lock_releases(&w), 1);
+        assert!(w.sent.is_empty());
+    }
+
+    /// D-260: ロック中 (カーソルが 5 で読めず、前面が無い) でも、background_click だけの操作列は監視なしで置く
+    #[test]
+    fn preflight_background_click_only_runs_unmonitored_while_locked() {
+        for actions in [
+            PRESS_A.to_string(),
+            format!(r#"{{"type":"wait","ms":200}},{PRESS_A}"#),
+        ] {
+            let mut w = press_world();
+            w.foreground = None;
+            w.input_desktop = Ok(winlogon());
+            w.cursor_fail_after_reads = Some((0, cursor_locked()));
+            let world = w.shared();
+            let report = press(&world, &actions).unwrap_or_else(|e| panic!("{actions}: {e}"));
+            assert_eq!(report.background_clicked.len(), 1, "{actions}");
+            let w = world.borrow();
+            assert_eq!(w.posted_clicks.len(), 1);
+            assert!(w.sent.is_empty());
+            assert_eq!(w.keys_held_calls, 0, "入力が無いので keys_held を見ない");
+        }
+    }
+
     // ---- resize (D-150) ----
 
     /// 外側 `outer` の窓の大きさの読み。枠は外側から左右と下に 7 px 内側 (差 14x7)、中身は左右 8 px、上 31 px、
@@ -13517,6 +14303,7 @@ mod tests {
                 minimized: Vec::new(),
                 restored: Vec::new(),
                 end_session: Vec::new(),
+                background_clicked: Vec::new(),
                 clipboard: Vec::new(),
                 trace_chars_left: MAX_TRACE_CHARS,
                 trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -17106,6 +17893,7 @@ mod tests {
             minimized: Vec::new(),
             restored: Vec::new(),
             end_session: Vec::new(),
+            background_clicked: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: MAX_TRACE_CHARS,
             trace_entries_left: MAX_TRACE_ENTRIES_PER_RUN,
@@ -20732,6 +21520,7 @@ mod tests {
             minimized: Vec::new(),
             restored: Vec::new(),
             end_session: Vec::new(),
+            background_clicked: Vec::new(),
             clipboard: Vec::new(),
             trace_chars_left: chars_left,
             trace_entries_left: entries_left,

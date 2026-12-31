@@ -163,7 +163,7 @@ impl Policy {
 
     /// 操作の種類を、層ごとの総スイッチ、`deny.actions`、`allow.actions` で判定する。
     /// 画面を読む待ち (`wait_for`、`wait_stable`、`wait_change`) は、通った後に撮影の許可も求める (D-153)。
-    /// `end_session` は、通った後に `close` と撮影の許可も求める (D-252)
+    /// `end_session` は、通った後に `close` と撮影の許可も求める (D-252)。`background_click` は `click` の許可も求める (D-260)
     pub fn check_action_kind(&self, kind: ActionKind) -> Check {
         // wait は何も動かさないので、総スイッチと actions の次元の対象外
         if kind == ActionKind::Wait {
@@ -273,6 +273,17 @@ impl Policy {
                     );
                     d
                 });
+        }
+        // background_click は窓の中を押す。click を断った設定での回り道にならないよう、自分の名前の許可に加えて
+        // click の許可も求める (D-260。D-157 と同じ形で、断った軸の rule と fix を写す)
+        if kind == ActionKind::BackgroundClick {
+            return self.check_action_kind(ActionKind::Click).map_err(|mut d| {
+                d.message = format!(
+                    "background_click は窓の中を押すので click と同じ許可が要る: {}",
+                    d.message
+                );
+                d
+            });
         }
         Ok(())
     }
@@ -597,7 +608,7 @@ impl Policy {
                 "limits.max_duration_ms",
                 format!("を {need} 以上にする"),
                 format!(
-                    "待ちの合計 {total_sleep_ms} ms (focus、close、resize、minimize、restore、clipboard、end_session、wait_for、wait_stable、wait_change、screenshot の settle、scroll の until の待ちの上限と、scroll の until と find の読み直しの間を含む) と実行の余裕 {margin_ms} ms が limits.max_duration_ms ({limit}) を超える"
+                    "待ちの合計 {total_sleep_ms} ms (focus、close、resize、minimize、restore、clipboard、end_session、background_click、wait_for、wait_stable、wait_change、screenshot の settle、scroll の until の待ちの上限と、scroll の until と find の読み直しの間を含む) と実行の余裕 {margin_ms} ms が limits.max_duration_ms ({limit}) を超える"
                 ),
             ));
         }
@@ -1487,6 +1498,64 @@ mod tests {
             policy(&[&format!("{ENABLED}[deny]\nactions = [\"end_session\"]\n")])
                 .check_action_kind(ActionKind::Close)
                 .is_ok()
+        );
+    }
+
+    /// background_click は、自分の名前に加えて click の許可が要る (D-260)。通るのは allow.actions が空か、2 つが
+    /// そろうときだけ。断るときは、断った軸の rule と fix を写す
+    #[test]
+    fn background_click_needs_click_permission() {
+        let kind = ActionKind::BackgroundClick;
+        let click_head = "background_click は窓の中を押すので click と同じ許可が要る: ";
+        let check = |toml: String| policy(&[&toml]).check_action_kind(kind);
+
+        assert!(check(ENABLED.to_string()).is_ok(), "allow.actions が空");
+        assert!(
+            check(format!(
+                "{ENABLED}[allow]\nactions = [\"background_click\", \"click\"]\n"
+            ))
+            .is_ok()
+        );
+
+        // 1 つを欠く allow.actions と、1 つを書いた deny.actions
+        for (missing, rest, head) in [
+            ("background_click", "click", "操作 background_click は"),
+            ("click", "background_click", click_head),
+        ] {
+            for (toml, rule, fix) in [
+                (
+                    format!("{ENABLED}[allow]\nactions = [\"{rest}\"]\n"),
+                    "allow.actions",
+                    format!("に {missing} を足す"),
+                ),
+                (
+                    format!("{ENABLED}[deny]\nactions = [\"{missing}\"]\n"),
+                    "deny.actions",
+                    format!("から {missing} を外す"),
+                ),
+            ] {
+                let d = check(toml).unwrap_err();
+                assert_eq!(d.rule, Some(rule), "{missing}");
+                assert!(
+                    d.fix.as_deref().unwrap().contains(&fix),
+                    "{missing}: {:?}",
+                    d.fix
+                );
+                assert!(d.message.starts_with(head), "{missing}: {}", d.message);
+            }
+        }
+
+        let d = check("[general]\ncapture_enabled = true\n".into()).unwrap_err();
+        assert_eq!(d.rule, Some("general.input_enabled"));
+        // 撮影の許可は要らない
+        assert!(check("[general]\ninput_enabled = true\n".into()).is_ok());
+        // background_click を断っても、click は断らない
+        assert!(
+            policy(&[&format!(
+                "{ENABLED}[deny]\nactions = [\"background_click\"]\n"
+            )])
+            .check_action_kind(ActionKind::Click)
+            .is_ok()
         );
     }
 
