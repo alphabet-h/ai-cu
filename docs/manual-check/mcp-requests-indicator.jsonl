@@ -1,4 +1,4 @@
-# 手順 29 の (c)。人の GO の後に走らせる (空のメモ帳「タイトルなし」を開いておく。端末が前面のままでよい)。id 5・6 の wait_for (20 秒ずつ、読むだけ) の間は呼び出しで枠が延びて出続け、id 7 の key は予告を省く。id 8 の wait_for (40 秒) で、待ちの始めから約 30 秒で枠が消えるのを見て、id 9 の key でまた予告に入る (D-107)
+# 手順 29 の (c)。人の GO の後に走らせる (空のメモ帳「タイトルなし」を開いておく。端末が前面のままでよい)。id 5・6 の wait_for (20 秒ずつ、読むだけ) の間は呼び出しで枠が延びて出続け、id 7 の key は予告を省く。id 8 の wait_for (40 秒) でも、待ちの終わりまで枠が出続け、id 9 の key は予告を省く (D-107、D-263)
 {"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"status","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"focus","arguments":{"process":"notepad.exe","title":"メモ帳"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}

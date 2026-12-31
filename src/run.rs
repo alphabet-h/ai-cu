@@ -197,6 +197,9 @@ fn target_admits(desktop: &dyn Desktop, t: &InputTarget, w: &WindowInfo) -> bool
 /// 待ちの途中で停止要因を確かめる間隔
 pub const STOP_POLL_MS: u64 = 50;
 
+/// 待つ間に枠の残す時間を延ばす間隔。D-263
+const FRAME_KEEP_EVERY_MS: u64 = 1000;
+
 /// 前面の窓を最小化した後、OS が次の窓を前面にするのを読み直して待つ上限 (D-230)。最小化に届くのを待った分と
 /// 合わせて `SHOW_SETTLE_MS` までなので、時間の予算は増えない
 const FRONT_MOVE_WAIT_MS: u64 = 500;
@@ -1944,6 +1947,15 @@ fn with_progress(
     e.with_progress(progress)
 }
 
+/// 前の呼び出しが残した枠を、待つ間も延ばし続けるための記録 (`Executor::keep_frame`。D-263)
+#[derive(Debug, Clone, Copy)]
+struct FrameKeep {
+    /// 延ばす長さ (`ExecOptions::linger_ms`)
+    linger_ms: u64,
+    /// 最後に延ばした時計の時刻。始めは実行の始めの時刻 (始めの 1 回は MCP の側が延ばしている。D-107)
+    last_ms: u64,
+}
+
 /// 押下中のキーとボタン、カーソルの予定位置。
 #[derive(Debug, Default)]
 struct State {
@@ -1980,6 +1992,9 @@ struct State {
     /// 人のマウスで止めるのは、ai-cu の枠が見えているときだけ (D-233)。待つか読むだけの実行 (`wait_only`) で、
     /// TUI からの実行 (`skip_lead`) でないとき真。`execute_checked` の頭で決める
     mouse_stop_needs_frame: bool,
+    /// 停止の確認で、出ている枠を延ばすか (D-263)。枠を自分で出していない実行で、残す時間があり、設定で枠を
+    /// 切っていないときだけ Some。`execute_checked` で決める
+    frame_keep: Option<FrameKeep>,
 }
 
 /// 待つか読むだけの実行か (D-233、D-254): `on_error` が無く、手順が `wait`、`wait_for`、`wait_stable`、`wait_change`、
@@ -2317,7 +2332,8 @@ pub struct ExecOptions<'w> {
     pub host_pids: &'w [u32],
     /// 失敗の次の手 (hint) の文を選ぶ呼ばれ方 (D-056)
     pub surface: Surface,
-    /// 実行の後に枠を残す時間 (ミリ秒)。止められた実行の後は 0 にする (D-093)
+    /// 実行の後に枠を残す時間 (ミリ秒)。止められた実行の後は 0 にする (D-093)。枠を自分で出していない実行では、
+    /// 待つ間に、出ている枠を延ばす長さにも使う (0 なら延ばさない。D-263)
     pub linger_ms: u64,
     /// 予告の間を省く (TUI。枠は出す。D-093)。待つか読むだけの実行でも、枠の見え方によらず人のマウスで止める (D-233)
     pub skip_lead: bool,
@@ -3088,6 +3104,13 @@ impl Executor<'_> {
         // 枠と予告の間 (D-093)。画面を変える操作 (入力のバッチ、focus、close、resize、minimize、restore、clipboard、end_session、background_click) があり、始めのカーソルが読めた
         // (マウスの監視がある) ときだけ。ロック中に監視なしで始まる close や resize や minimize や clipboard や end_session や background_click だけの操作列では出さない
         let shown = changes_screen && self.policy.indicator_enabled() && state.prev.is_some();
+        // 枠を自分で出していない実行は、前の呼び出しが残した枠を待つ間も延ばす (D-263)。始めの 1 回は MCP の側が
+        // 延ばしているので、ここでは延ばさない。自分で出した枠は期限まで出たままなので要らない
+        state.frame_keep =
+            (!shown && linger_ms > 0 && self.policy.indicator_enabled()).then(|| FrameKeep {
+                linger_ms,
+                last_ms: self.clock.now_ms(),
+            });
         if shown {
             let lead_ms = self.policy.indicator_lead_ms();
             // 錠を待った実行は、枠の経過でも TUI (skip_lead。カウントダウンは待ちより前に終わっている) でも縮めず、
@@ -3818,11 +3841,27 @@ impl Executor<'_> {
     }
 
     /// 停止の確認: 停止の要求と期限 (`check_stop_without_mouse`)、続けて人のマウス (`check_user_mouse`。
-    /// 待つか読むだけの実行では、ai-cu の枠が見えているときだけ止める。D-233)
+    /// 待つか読むだけの実行では、ai-cu の枠が見えているときだけ止める。D-233)。どれでも止まらなければ、出ている枠の
+    /// 残す時間を延ばす (`keep_frame`。D-263)
     fn check_stop(&mut self, state: &mut State, ctx: &Ctx<'_>) -> Result<(), AppError> {
         self.check_stop_without_mouse(ctx)?;
-        self.check_user_mouse(state, ctx.surface, MouseMove::Stop)
-            .map(|_| ())
+        self.check_user_mouse(state, ctx.surface, MouseMove::Stop)?;
+        self.keep_frame(state);
+        Ok(())
+    }
+
+    /// 前の呼び出しが残した枠の残す時間を、`FRAME_KEEP_EVERY_MS` ごとに今から `linger_ms` 後まで延ばす (D-263)。
+    /// 見えていなければ何も出さない (`Indicator::extend`)。主スレッドが固まれば延長も止まるので、枠は最後の延長から
+    /// `linger_ms` で消える (D-107)
+    fn keep_frame(&mut self, state: &mut State) {
+        let Some(keep) = state.frame_keep.as_mut() else {
+            return;
+        };
+        let now = self.clock.now_ms();
+        if now.saturating_sub(keep.last_ms) >= FRAME_KEEP_EVERY_MS {
+            self.indicator.extend(keep.linger_ms);
+            keep.last_ms = now;
+        }
     }
 
     /// 停止の要求 (目印のファイル、MCP の取り消しと EOF) と実行の期限。人のマウスは見ない。
@@ -3953,7 +3992,9 @@ impl Executor<'_> {
     }
 
     /// `sleep` と同じ刻みで待つが、人のマウスは見ない (停止の要求と期限だけ。D-167)。前面の待ちは人のクリックを
-    /// 待つので、その間のマウスの移動で 6 にしない。待ち終えたら呼び手がマウスの見張りの基準を置き直す
+    /// 待つので、その間のマウスの移動で 6 にしない。待ち終えたら呼び手がマウスの見張りの基準を置き直す。
+    /// 枠も延ばさない (`keep_frame` を呼ばない): 人のクリックを待つ間に「マウスを動かすと止まる」の札を出し続けると、
+    /// 触ってよい時に触るなと言うことになる (利用者の決定。D-263)
     fn sleep_unwatched(&mut self, ms: u64, ctx: &Ctx<'_>) -> Result<(), AppError> {
         let mut left = ms;
         while left > 0 {
@@ -6758,6 +6799,7 @@ mod tests {
     use crate::config::{Config, Layer};
     use crate::estop::StopSource;
     use crate::hint::REGION_OUTSIDE_WINDOW_HINT;
+    use crate::win32::overlay::OverlayState;
 
     use crate::testing::{
         LockEvent, MemoryImages, MockClock, MockDesktop, MockIndicator, MockInputLock, MockSink,
@@ -24192,6 +24234,252 @@ mod tests {
         assert_eq!(e.kind.exit_code(), 6);
         let w = world.borrow();
         assert!(w.shows.is_empty(), "枠を新しく出さない");
+        assert_eq!(w.releases, vec![0], "残っている枠を消す");
+    }
+
+    /// MCP の常駐が残す時間 (長い待ちの間の延長の長さにもなる。D-263)
+    const MCP_LINGER: u64 = crate::runner::MCP_OVERLAY_LINGER_MS;
+
+    /// 本物の枠の状態機械 (`OverlayState`) を World の時計で動かす枠 (D-263)
+    struct StateIndicator {
+        world: Rc<RefCell<World>>,
+        state: Rc<RefCell<OverlayState>>,
+    }
+
+    impl Indicator for StateIndicator {
+        fn shown_for_ms(&self) -> Option<u64> {
+            let now = self.world.borrow().now_ms;
+            self.state.borrow().visible(now).then_some(now)
+        }
+
+        fn show(&mut self, deadline_ms: u64) {
+            let now = self.world.borrow().now_ms;
+            self.state.borrow_mut().show(now, deadline_ms);
+        }
+
+        fn release(&mut self, linger_ms: u64) {
+            let now = self.world.borrow().now_ms;
+            self.state.borrow_mut().release(now, linger_ms);
+        }
+
+        fn extend(&mut self, linger_ms: u64) {
+            let now = self.world.borrow().now_ms;
+            self.state.borrow_mut().extend(now, linger_ms);
+        }
+
+        fn beep(&mut self) {}
+    }
+
+    /// 停止の確認のたびに、時刻と枠が見えているかを残す停止要因 (止めない)
+    struct ReadFrameAtPolls {
+        world: Rc<RefCell<World>>,
+        state: Rc<RefCell<OverlayState>>,
+        seen: Rc<RefCell<Vec<(u64, bool)>>>,
+    }
+
+    impl StopSource for ReadFrameAtPolls {
+        fn poll(&mut self) -> Option<StopReason> {
+            let now = self.world.borrow().now_ms;
+            self.seen
+                .borrow_mut()
+                .push((now, self.state.borrow().visible(now)));
+            None
+        }
+    }
+
+    /// 前の呼び出しが残した枠は、残す時間より長い 1 回の待ちの間も終わりまで見え続け、待ちが終われば残す時間で消える (D-263)
+    #[test]
+    fn long_wait_keeps_released_frame_visible() {
+        const WAIT_MS: u64 = 70_000;
+        let world = World::new().shared();
+        let state = Rc::new(RefCell::new(OverlayState::new()));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut ind = StateIndicator {
+            world: world.clone(),
+            state: state.clone(),
+        };
+        ind.show(MCP_LINGER);
+        ind.release(MCP_LINGER);
+        let mut stops = StopSet::new();
+        stops.push(Box::new(ReadFrameAtPolls {
+            world: world.clone(),
+            state: state.clone(),
+            seen: seen.clone(),
+        }));
+        Executor {
+            policy: &policy(&format!("{ENABLED}[limits]\nmax_duration_ms = 200000\n")),
+            sink: &mut MockSink(world.clone()),
+            desktop: &MockDesktop(world.clone()),
+            clock: &mut MockClock(world.clone()),
+            stops: &mut stops,
+            images: &mut MemoryImages::default(),
+            indicator: &mut ind,
+            input_lock: &mut MockInputLock(world.clone()),
+            carry: None,
+        }
+        .execute_on(
+            &script(&format!(r#"{{"type":"wait","ms":{WAIT_MS}}}"#)),
+            &lead_opts(MCP_LINGER, false),
+        )
+        .unwrap();
+        let seen = seen.borrow();
+        assert!(
+            seen.last().is_some_and(|&(at, _)| at >= WAIT_MS),
+            "待ちの終わりまで読んでいる: {:?}",
+            seen.last()
+        );
+        let gone = seen.iter().find(|(_, visible)| !visible);
+        assert_eq!(gone, None, "待ちの途中で枠が消えた");
+        let end = world.borrow().now_ms;
+        assert!(state.borrow().visible(end), "待ちの終わり");
+        assert!(
+            !state.borrow().visible(end + MCP_LINGER),
+            "待ちが終われば、残す時間のうちに消える"
+        );
+    }
+
+    /// 待つ間の延長は約 1 秒に 1 回で、待ちの種類によらない。枠は新しく出さず、解きもしない (D-263)
+    #[test]
+    fn long_wait_extends_frame_once_a_second() {
+        for (w, json, met) in [
+            (
+                World::new(),
+                r#"{"type":"wait","ms":5000}"#.to_string(),
+                true,
+            ),
+            (
+                wait_world(),
+                wait_json(r#","title":"zzz-ai-cu-none""#, 5000),
+                false,
+            ),
+            (
+                World::new(),
+                screen_json("wait_change", r#","timeout_ms":5000"#),
+                false,
+            ),
+        ] {
+            let world = w.shared();
+            let r = exec_opts(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(&json),
+                &lead_opts(MCP_LINGER, false),
+            );
+            match r {
+                Ok(_) => assert!(met, "{json}"),
+                Err(e) => {
+                    assert!(!met, "{json}: {e}");
+                    wait_timeout(&e);
+                }
+            }
+            let w = world.borrow();
+            assert!(w.now_ms >= 5000, "{json}: {}", w.now_ms);
+            assert!(
+                (4..=5).contains(&w.extends.len()),
+                "{json}: {:?}",
+                w.extends
+            );
+            assert!(w.extends.iter().all(|&ms| ms == MCP_LINGER), "{json}");
+            assert!(w.shows.is_empty(), "{json}: 新しく出さない");
+            assert!(w.releases.is_empty(), "{json}: {:?}", w.releases);
+        }
+    }
+
+    /// 間隔に届かない短い待ちでは延ばさない (始めと終わりの延長は MCP の側がする。D-107、D-263)
+    #[test]
+    fn short_wait_does_not_extend_frame() {
+        let world = World::new().shared();
+        exec_opts(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"wait","ms":500}"#),
+            &lead_opts(MCP_LINGER, false),
+        )
+        .unwrap();
+        assert_eq!(world.borrow().extends, Vec::<u64>::new());
+    }
+
+    /// 残す時間が 0 (CLI、TUI) か、設定で枠を切っていれば、長い待ちでも延ばさない (D-263)
+    #[test]
+    fn wait_does_not_extend_frame_without_linger_or_indicator() {
+        for (p, linger_ms) in [
+            (policy(ENABLED), 0),
+            (indicator_policy("enabled = false\n"), MCP_LINGER),
+        ] {
+            let world = World::new().shared();
+            exec_opts(
+                &world,
+                &p,
+                &mut StopSet::new(),
+                &script(r#"{"type":"wait","ms":5000}"#),
+                &lead_opts(linger_ms, false),
+            )
+            .unwrap();
+            assert_eq!(
+                world.borrow().extends,
+                Vec::<u64>::new(),
+                "linger_ms={linger_ms}"
+            );
+        }
+    }
+
+    /// 人が窓を前面にするのを待つ間 (`foreground`) は延ばさない: 人のクリックを待つので、「マウスを動かすと止まる」の
+    /// 札を出し続けない (利用者の決定。D-263)
+    #[test]
+    fn foreground_wait_does_not_extend_frame() {
+        let world = wait_world().shared();
+        let r = exec_opts(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&fg_wait(5000)),
+            &lead_opts(MCP_LINGER, false),
+        );
+        assert_eq!(wait_timeout(&r.unwrap_err())["unmet"], "foreground");
+        let w = world.borrow();
+        assert!(w.now_ms >= 5000, "{}", w.now_ms);
+        assert_eq!(w.extends, Vec::<u64>::new());
+    }
+
+    /// 枠を自分で出した実行は、期限まで枠が出たままなので、中の待ちで延ばさない (D-263)
+    #[test]
+    fn run_with_own_frame_does_not_extend() {
+        let world = World::new().shared();
+        exec_opts(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&format!(r#"{CLICK},{{"type":"wait","ms":5000}}"#)),
+            &lead_opts(MCP_LINGER, false),
+        )
+        .unwrap();
+        let w = world.borrow();
+        assert_eq!(w.shows.len(), 1);
+        assert_eq!(w.extends, Vec::<u64>::new());
+        assert_eq!(w.releases, vec![MCP_LINGER]);
+    }
+
+    /// 延ばした後に止められた待ちは枠を消し、その後に延ばさない (D-107、D-263)
+    #[test]
+    fn stopped_wait_releases_frame_after_extending() {
+        let world = World::new().shared();
+        let mut stops = StopSet::new();
+        // 操作の前と 50 ms ごとの確認で 60 回通し、始めから 3000 ms の確認で止める
+        stops.push(Box::new(StopAfterPolls(60)));
+        let r = exec_opts(
+            &world,
+            &policy(ENABLED),
+            &mut stops,
+            &script(r#"{"type":"wait","ms":10000}"#),
+            &lead_opts(MCP_LINGER, false),
+        );
+        assert_eq!(r.unwrap_err().kind, ErrorKind::Stopped);
+        let w = world.borrow();
+        assert_eq!(w.now_ms, 3000);
+        assert!(!w.extends.is_empty(), "止まる前に延ばしている");
+        assert_eq!(w.indicator_calls.last(), Some(&"release"));
         assert_eq!(w.releases, vec![0], "残っている枠を消す");
     }
 
