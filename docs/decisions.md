@@ -5151,3 +5151,39 @@
 - 手動確認: docs/manual-check/CHECKLIST.md の手順 15 の、終了コード 11 の期待値に 2 つの欄を足した
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (D-156、D-159、D-199 に追記した)
+
+### D-260 前面にしないまま、名指しの窓の中の点へ左の押下を 1 回送る操作 `background_click` を足す (窓へメッセージを置く)
+- 日付: 2026-12-31
+- 場面: `click` は本物のマウスを動かすので、押した窓が前面に来る。裏で起きて 1 度も前面になっていない窓を、前面にしないまま押したいとき、今は ai-cu の外の手で代えるしかなく、許可、停止、記録が効かない
+- 本人 (利用者) が決めたこと (2026-12-31):
+  - 方式: 窓へメッセージを置く (`WM_LBUTTONDOWN` と `WM_LBUTTONUP` を 1 組。`close` と同じ送り方)。本物の入力ではないので効かないアプリがあり、効いたかは結果から分からない (この点を示したうえでの選択)
+  - 許可: `background_click` と `click` の両方が `allow.actions` / `deny.actions` で通るときだけ。設定の書式は変えない。`allow.actions` が空の設定では、更新しただけで使えるようになる (この点を示したうえでの選択)
+  - 使える場所: 操作列だけ (CLI の `run` と MCP の `run`)。サブコマンドも専用の MCP の道具も足さない
+- 選択肢: A 窓へメッセージを置く / B 前面にして本物の入力で押してから、前面を元に戻す / C UI Automation の Invoke で押す
+- 判断: A (○)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - 名前は `background_click`、結果は最上位の `background_clicked[]`。`click` と別の種類なので、設定で別に断れる (別の名を望まれたとき)
+  - 欄は `process`、`hwnd`、`x`、`y` で、どれも必須。左ボタンの 1 回だけ。修飾キーは、アプリが `GetKeyState` で読むのでメッセージでは作れない (右や 2 度押しが要る場面が出たとき)
+  - `x`、`y` は `click` と同じ画面の物理ピクセルで、`find` の `center` をそのまま渡せる。画面の外は 3、`allow.regions` / `deny.regions` は 4 で断り、領域の規則の抜け道にしない (画面からはみ出した窓の中を押したい場面が出たとき)
+  - 窓が他の窓に覆われていても断らず、結果にも書かない。覆っている窓には何も届かない (覆る条件なし)
+  - 窓の許可は `close`、`minimize` と同じ判定 (`named_target_admitted` と `check_window`) を使う (覆る条件なし)
+  - 断る順: 見つからない 12 → 許可の外 7 → 自分の入力の後の間 → 消えた 12 → 最小化 7 `minimized` → 応答しない 7 `not_responding` → 無効 7 `target_disabled` → 対象が前面で人が操作中 10 → 点が中身の外 7 `outside_client` → 受け手が別プロセス 7 `other_process_child` → 倍率が違う 7 `dpi_scaled`。どれも何も置いていない (覆る条件なし)
+  - 受け手は、点の下の最も深い子の窓。Win32 のボタンは子の窓で、親に置いても押されない。無効の子と見えない子は飛ばす (覆る条件なし)
+  - 子は段ごとに `RealChildWindowFromPoint` で選び、返りの子が見えないか無効のときだけ `ChildWindowFromPointEx` (見えない・無効・透過を飛ばす) で選び直す。前者は枠のコントロール (グループボックス) の後ろのボタンを返し、後者は見えない子と無効の子を飛ばす旗を持つ (実機テストで違う子が選ばれたとき)
+  - 受け手のプロセスが名指しの窓と違えば送らない。許可は名指しの窓のプロセスで判定していて、埋め込まれた別プロセスの窓は許可を見ていない (別プロセスの子を持つアプリで要る場面が出たら、子のプロセスにも許可を掛けて通す案を考える)
+  - 受け手の `GetDpiForWindow` と、窓が載る画面の有効 DPI (`WindowGeometry::dpi`) が違うか、どちらかが読めなければ送らない。受け手の座標の読みは受け手の DPI の文脈で決まり、置いたメッセージの座標を OS が直すかを文書で確かめられていない。違う所を押すより断る (実機で座標のずれ方を測って、直し方が決まったとき)
+  - 押下の前に `WM_MOUSEMOVE` を置かず、離しは続けてすぐ置く (動きが無いと効かないアプリの要望が出たとき)
+  - 離しだけ置けなかったら 8 (`os_error`) で `partial: true`。押下は届いたので「何もしていない」とは言えない (覆る条件なし)
+  - 結果は「置いた」だけを言い、最初の項目に `note` を付ける (覆る条件なし)
+  - `is_input` は偽。画面の縁の枠、入力の錠、`general.input_enabled`、開発シェルの拒否、フィクスチャの絞りは `close` と同じ。操作列の `target` は掛けず、入力デスクトップの判定も通さない。`key_down` で押したままの間は書けない (3) (覆る条件なし)
+  - 置く直前に受け手の持ち主の pid を見直し、読んだときと違えば置かない。座標が lParam の符号つき 16 ビットに収まらなければ、切り詰めると別の点になるので置かない (覆る条件なし)
+- 根拠: A は `close` (`WM_CLOSE`) と同じ道で、前面もカーソルも動かさず、待たずに戻る。B は前面を 1 度取るので目的に合わず、前面ロックで断られうる (D-020)。前面を元に戻せる保証も無い。C は、Invoke のパターンを持つ要素にしか効かず、自前で描くアプリの要素の多くに届かない (推定)。Win32 の API の振る舞いは Microsoft Learn の RealChildWindowFromPoint、ChildWindowFromPointEx、MapWindowPoints、GetDpiForWindow、WM_LBUTTONDOWN を読んだ
+- 限界:
+  - カーソルの位置を自分で読むアプリ、生の入力を読むアプリ、ゲームには効かないことがある
+  - タイトルバー、枠、スクロールバーなど、中身の外は押せない
+  - 文字だけの部品 (Win32 の static) の上の点は、その部品が受け手になり、後ろの親には届かない (`RealChildWindowFromPoint` は static を返す)
+  - 選び直しではグループボックスが受け手になることがあり、何も押されない
+  - 応答が遅い窓では、結果が返った後に押下が処理される。押した先のアプリが自分で前面に出ることもある
+  - 持ち主の見直しと置くことの間に窓が替わる競合は残る (`close` と同じ)
+- 追記 (2027-01-01、実装のステップ 1): Win32 の境界 (`src/win32/window.rs` の `click_receiver` と `post_click`) と、trait `Desktop` の同じ名前の 2 つの口を入れた。操作列からはまだ使えない。降りる深さの上限は 64。テストは src/win32/window.rs の `click_lparam_packs_signed_words`、`next_child_reselects_only_when_child_is_hidden_or_disabled`、`lparam_to_post_refuses_changed_owner` と、src/backend.rs の `forbid_real_input_background_click_refused_in_dev_shell_and_limited_to_fixture`。対照 (1 か所ずつ壊して `cargo test --lib -- click_lparam next_child lparam_to_post background_click` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): `click_lparam` の x を 16 ビットに切り詰めない → 1 つ目。`next_child` で親か null のときも選び直す、使えない子へそのまま降りる → どちらも 2 つ目。`lparam_to_post` の pid の比べを外す → 3 つ目。`background_click_allowed` の別の窓の腕を `Ok` にする → 4 つ目
+- 覆る条件: 細部のかっこの中のとおり。効いたかを結果で言えないことで困った事例が出たら、C を足すことを考える
+- 状態: 採用 (2026-12-31。実装中)

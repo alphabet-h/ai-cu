@@ -206,6 +206,33 @@ pub enum ShowCmd {
     ShowNoActivate,
 }
 
+/// 点の下でメッセージを受ける窓 (`Desktop::click_receiver`。`background_click` が使う。D-260)
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClickReceiver {
+    /// 名指しの窓の中で、点の下の最も深い子の窓。子が無ければ名指しの窓自身
+    pub hwnd: usize,
+    pub class: String,
+    /// 受け手の持ち主。名指しの窓と違えば、許可を見ていない別のプロセスの子
+    pub pid: u32,
+    /// 点を受け手の中身 (client area) の左上からの座標に直したもの
+    pub client: Point,
+    /// 点が受け手の中身の中にあり、メッセージに載る (16 ビットに収まる) か
+    pub in_client: bool,
+    /// 受け手の `GetDpiForWindow` (DPI 非対応の窓は 96)。読めなければ None
+    pub dpi: Option<u32>,
+}
+
+/// 押下と離しのメッセージを置いた結果 (`Desktop::post_click`。D-260)。言えるのは置けたかまでで、効いたかは分からない
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostedClick {
+    /// 押下と離しを置いた
+    Both,
+    /// 押下は置いたが、離しを置けなかった
+    DownOnly,
+    /// 何も置いていない
+    Nothing,
+}
+
 /// クリップボードに文字を置いた結果 (`Desktop::set_clipboard_text`。D-157)。開く前の失敗 (形式の登録、置き場の確保、
 /// 持ち主の窓) と、開いた後の `EmptyClipboard` 自身の失敗は `Err(BackendError::Os)` で、中身は変わらない
 /// (`EmptyClipboard` の失敗で中身が残るかは文書に無いので、変わっていない扱いにする。推定)
@@ -481,6 +508,17 @@ pub trait Desktop {
     /// (届いたかは `window_geometry` の `minimized` で読み直す)。窓が無い (閉じられた) なら `Ok(false)` (呼ぶ側は 12)、
     /// それ以外の OS の失敗は `Err(BackendError::Os)` (8)。入力は送らない。前面を動かすのは `ShowCmd::Minimize` だけ
     fn show_window(&self, hwnd: usize, cmd: ShowCmd) -> Result<bool, BackendError>;
+    /// 画面の点 `p` の下の、`hwnd` の中で最も深い子の窓 (無ければ `hwnd` 自身。D-260)。無効の子と見えない子は飛ばす。
+    /// `hwnd` を覆う別の窓は見ない。窓が無ければ `Ok(None)` (呼ぶ側は 12)、窓はあるのに読めなければ
+    /// `Err(BackendError::Os)` (8)。読み取りだけ
+    fn click_receiver(&self, hwnd: usize, p: Point) -> Result<Option<ClickReceiver>, BackendError>;
+    /// `receiver` に、左ボタンの押下と離しのメッセージを 1 つずつ、待たずに置く (D-260)。`named` は受け手を探した
+    /// 名指しの窓。受け手の持ち主が読んだときと違えば置かない。入力は送らず、カーソルも前面も動かさない
+    fn post_click(
+        &self,
+        named: usize,
+        receiver: &ClickReceiver,
+    ) -> Result<PostedClick, BackendError>;
     /// クリップボードに `text` (改行は呼ぶ側が CRLF にそろえたもの) を `CF_UNICODETEXT` で置き、Win+V の履歴と
     /// クラウドの同期から外す印を付ける (D-157)。入力は送らず、前面も Z 順も変えない。結果の形は `ClipboardSet`
     fn set_clipboard_text(&self, text: &str) -> Result<ClipboardSet, BackendError>;

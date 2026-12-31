@@ -82,6 +82,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::geometry::{Point, Rect};
 use crate::script::Button;
+use crate::win32::window::MK_LBUTTON;
 
 /// フィクスチャの塗りの色 (撮影のテストで照合する)
 pub const FIXTURE_RGB: (u8, u8, u8) = (0x22, 0x88, 0xDD);
@@ -135,7 +136,6 @@ pub const FIXTURE_CLIP_HIDDEN_TEXT: &str = "ai-cu fixture hidden";
 /// 動く (D-255)
 pub const FIXTURE_SCROLL_STEP_PX: i32 = 40;
 
-const MK_LBUTTON: usize = 0x0001;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
 /// `FixtureWindow::set_region` で付ける窓のリージョン (D-112 の実機テスト用)。`Clear` は外す、`Rect` は窓の左上

@@ -22,28 +22,34 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_NATIVE, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
     ENDSESSION_LOGOFF, EnumWindows, FindWindowExW, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE,
     GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow, GetLayeredWindowAttributes,
     GetWindowDisplayAffinity, GetWindowLongW, GetWindowPlacement, GetWindowRect,
     GetWindowThreadProcessId, HTCAPTION, InternalGetWindowText, IsHungAppWindow, IsIconic,
-    IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, LWA_COLORKEY, PostMessageW, SMTO_ABORTIFHUNG,
-    SMTO_ERRORONEXIT, SMTO_NORMAL, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
-    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW, SendNotifyMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WM_CLOSE,
-    WM_ENDSESSION, WM_NCHITTEST, WM_NULL, WM_QUERYENDSESSION, WPF_RESTORETOMAXIMIZED, WS_CAPTION,
-    WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, LWA_COLORKEY, PostMessageW,
+    RealChildWindowFromPoint, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SMTO_NORMAL, SW_MINIMIZE,
+    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW,
+    SendNotifyMessageW, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE,
+    WINDOWPLACEMENT, WM_CLOSE, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_NULL,
+    WM_QUERYENDSESSION, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_LAYERED, WS_EX_LAYOUTRTL,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 
 use crate::device::{
-    CoverTraits, HiddenWindow, ShowCmd, StackWindow, TopWindow, WindowGeometry, WindowInfo,
-    WindowOwner, WindowPlacement, WindowPresence,
+    ClickReceiver, CoverTraits, HiddenWindow, PostedClick, ShowCmd, StackWindow, TopWindow,
+    WindowGeometry, WindowInfo, WindowOwner, WindowPlacement, WindowPresence,
 };
 use crate::end_session::SendOutcome;
 use crate::geometry::{Point, Rect};
+
+/// マウスのメッセージの wParam の「左ボタンが押されている」(Microsoft Learn の WM_LBUTTONDOWN)。windows-sys では今の
+/// features に無いので、値をここに置く (D-260)
+pub(crate) const MK_LBUTTON: usize = 0x0001;
 
 /// 閉じ忘れを防ぐハンドルの持ち主。
 struct OwnedHandle(HANDLE);
@@ -1389,6 +1395,154 @@ pub fn show_window_async(hwnd: usize, cmd: ShowCmd) -> Result<bool, u32> {
     Err(e)
 }
 
+/// 子の窓を降りる深さの上限 (D-260)。読む間に窓の親子が変わっても終わるように置く
+const CHILD_DEPTH_MAX: usize = 64;
+
+/// 画面の点 `p` の下の、`hwnd` の中で最も深い子の窓 (無ければ `hwnd` 自身。D-260)。Win32 のボタンは子の窓で、親に
+/// 置いたマウスのメッセージでは押されないので、受け手まで降りる。`hwnd` を覆う別の窓は見ない。窓が無ければ `Ok(None)`、
+/// 窓はあるのに受け手を読めなければ `Err`。読み取りだけで、入力は送らない。
+/// 点が 16 ビットに収まるかの判定は `click_lparam` だけに置く (`in_client` に含める)。
+pub fn click_receiver(hwnd: usize, p: Point) -> Result<Option<ClickReceiver>, String> {
+    let gone = || {
+        // SAFETY: ハンドルの値を渡すだけ。無効なハンドルなら 0 が返り、メモリは参照しない。
+        unsafe { IsWindow(hwnd as HWND) == 0 }
+    };
+    if gone() {
+        return Ok(None);
+    }
+    match read_click_receiver(hwnd, p) {
+        // 読みの失敗と、読めた後のどちらも、間に名指しの窓が消えていたら「窓が無い」にする
+        _ if gone() => Ok(None),
+        Ok(r) => Ok(Some(r)),
+        Err(e) => Err(format!(
+            "窓 (hwnd {hwnd:#x}) の中で押下を受ける窓を読めない: {e}"
+        )),
+    }
+}
+
+/// `click_receiver` の本体。名指しの窓があることは呼ぶ側が確かめてある。失敗の理由を文字列で返す。
+fn read_click_receiver(hwnd: usize, p: Point) -> Result<ClickReceiver, String> {
+    let mut at = hwnd;
+    for _ in 0..CHILD_DEPTH_MAX {
+        let pt = screen_to_client(at as HWND, p)?;
+        // SAFETY: ハンドルの値と POINT の値渡しだけ。無効なハンドルや親の外の点なら null が返る。
+        let real = unsafe { RealChildWindowFromPoint(at as HWND, pt) };
+        // SAFETY: どちらもハンドルの値を渡すだけ。null や無効なハンドルなら 0 が返り、メモリは参照しない。
+        let usable = unsafe { IsWindowVisible(real) != 0 && IsWindowEnabled(real) != 0 };
+        let skipping = || {
+            let flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT;
+            // SAFETY: ハンドルの値、POINT の値渡し、旗だけ。無効なハンドルや親の外の点なら null が返る。
+            hwnd_value(unsafe { ChildWindowFromPointEx(at as HWND, pt, flags) })
+        };
+        match next_child(at, hwnd_value(real), usable, &skipping) {
+            Some(child) => at = child,
+            None => break,
+        }
+    }
+    let h = at as HWND;
+    let pt = screen_to_client(h, p)?;
+    let client = Point::new(pt.x, pt.y);
+    let mut c = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: 書き込み可能な RECT を渡すだけ。失敗したら 0 が返る。
+    if unsafe { GetClientRect(h, &mut c) } == 0 {
+        return Err("GetClientRect が失敗した".to_string());
+    }
+    let inside = rect_of(&c).is_some_and(|r| r.contains(client));
+    let pid = window_pid(h);
+    if pid == 0 {
+        return Err("受け手の窓の持ち主を読めない".to_string());
+    }
+    // SAFETY: ハンドルの値を渡すだけ。無効なハンドルなら 0 が返る。
+    let dpi = unsafe { GetDpiForWindow(h) };
+    Ok(ClickReceiver {
+        hwnd: at,
+        // SAFETY: バッファの先頭と、その要素数 (cap) を渡す。関数は cap を超えて書かない。
+        class: read_wide(|p, n| unsafe { GetClassNameW(h, p, n) }, 256),
+        pid,
+        client,
+        in_client: inside && click_lparam(client).is_some(),
+        dpi: (dpi > 0).then_some(dpi),
+    })
+}
+
+/// 次に降りる子の窓 (純関数。D-260)。`real` は `RealChildWindowFromPoint` の返り、`real_usable` はそれが見えて有効か、
+/// `skipping` は見えない・無効・透過の子を飛ばす選び直し。0 は null。`real` が親自身か null なら、選び直さずに終わる
+/// (選び直すと、`RealChildWindowFromPoint` が避けたグループボックスが受け手になる)。
+fn next_child(
+    parent: usize,
+    real: usize,
+    real_usable: bool,
+    skipping: &dyn Fn() -> usize,
+) -> Option<usize> {
+    let child = |h: usize| (h != 0 && h != parent).then_some(h);
+    let real = child(real)?;
+    if real_usable {
+        Some(real)
+    } else {
+        child(skipping())
+    }
+}
+
+/// 画面の点を窓の中身の座標に直す。`ScreenToClient` は右から左のレイアウトの窓で使えない (Microsoft Learn の Remarks) ので
+/// `MapWindowPoints` を使う。0 が返ったときの見分けは `read_geometry` と同じ。
+fn screen_to_client(h: HWND, p: Point) -> Result<POINT, String> {
+    let mut pt = POINT { x: p.x, y: p.y };
+    // SAFETY: 整数を 1 つ渡し、呼んだスレッドの最後のエラーの値を書き換えるだけ。メモリは参照しない。
+    unsafe { SetLastError(0) };
+    // SAFETY: pt は書き込み可能な POINT 1 つで、点の数に 1 を渡す。hWndFrom の null は画面座標を意味する。
+    let mapped = unsafe { MapWindowPoints(std::ptr::null_mut(), h, &mut pt, 1) };
+    if mapped == 0 {
+        // SAFETY: 引数を持たず、呼んだスレッドの最後のエラーの値を読むだけ。
+        let err = unsafe { GetLastError() };
+        if err != 0 {
+            return Err(format!("MapWindowPoints が失敗した (GetLastError {err})"));
+        }
+    }
+    Ok(pt)
+}
+
+/// マウスのメッセージの lParam (純関数。D-260)。下位 16 ビットが x、上位 16 ビットが y で、どちらも符号つき。
+/// 収まらない座標は、切り詰めると別の点になるので None。
+fn click_lparam(p: Point) -> Option<LPARAM> {
+    let x = i16::try_from(p.x).ok()? as u16;
+    let y = i16::try_from(p.y).ok()? as u16;
+    Some(((u32::from(y) << 16) | u32::from(x)) as LPARAM)
+}
+
+/// 置いてよいときの lParam (純関数。D-260)。受け手の今の持ち主 (`owner_pid`。窓が無ければ 0) が、読んだときの
+/// `expected_pid` と違えば (閉じられたか、ハンドルが使い回された) None。
+fn lparam_to_post(expected_pid: u32, owner_pid: u32, client: Point) -> Option<LPARAM> {
+    if expected_pid == 0 || owner_pid != expected_pid {
+        return None;
+    }
+    click_lparam(client)
+}
+
+/// 左ボタンの押下と離しのメッセージを、受け手の窓に 1 つずつ、待たずに置く (`PostMessageW`。D-260)。本物の入力では
+/// なく、カーソルも前面もボタンの状態も動かさないので、効くかはアプリによる。置く直前に受け手の持ち主を見直す
+/// (見直しと置くことの間の競合は残る。`post_close` と同じ)。押下を置けなければ、離しは置かない。
+pub fn post_click(receiver: &ClickReceiver) -> PostedClick {
+    let h = receiver.hwnd as HWND;
+    let Some(lparam) = lparam_to_post(receiver.pid, window_pid(h), receiver.client) else {
+        return PostedClick::Nothing;
+    };
+    // SAFETY: ハンドルの値と整数を渡すだけ (このメッセージの wParam と lParam はポインターではない)。無効なハンドルなら
+    // 0 が返り、メモリは参照しない。
+    if unsafe { PostMessageW(h, WM_LBUTTONDOWN, MK_LBUTTON, lparam) } == 0 {
+        return PostedClick::Nothing;
+    }
+    // SAFETY: 上と同じ。離しの wParam は、押されているボタンが無いので 0。
+    if unsafe { PostMessageW(h, WM_LBUTTONUP, 0, lparam) } == 0 {
+        return PostedClick::DownOnly;
+    }
+    PostedClick::Both
+}
+
 /// ウィンドウが入力を受け付ける (無効になっていない) か (D-062)。モーダルのダイアログ (保存の確認など) を開いている
 /// 間、持ち主のウィンドウは無効になり、その「閉じる」ボタンは押せない。`close` はそれに合わせて断る。
 /// 既に無いハンドル (見つけた後に閉じられた) は「無効」と区別するため true を返す (続く `post_close` が失敗して 12 になる)。
@@ -1467,6 +1621,46 @@ mod tests {
                 .unwrap_or(Err(5))
         });
         (name, calls)
+    }
+
+    /// 押下の座標の詰め方 (D-260)。負の座標は 16 ビットの符号つきで詰め、相手の半分を汚さない。収まらなければ None
+    #[test]
+    fn click_lparam_packs_signed_words() {
+        let at = |x, y| click_lparam(Point::new(x, y));
+        assert_eq!(at(10, 20), Some(0x0014_000A));
+        assert_eq!(at(-5, -7), Some(0xFFF9_FFFB));
+        assert_eq!(at(-5, 7), Some(0x0007_FFFB));
+        assert_eq!(at(32767, -32768), Some(0x8000_7FFF));
+        assert_eq!(at(32768, 0), None);
+        assert_eq!(at(0, -32769), None);
+    }
+
+    /// 子の窓の選び方 (D-260)。選び直すのは、返りの子が見えないか無効のときだけ
+    #[test]
+    fn next_child_reselects_only_when_child_is_hidden_or_disabled() {
+        let (parent, child, other) = (0x10, 0x20, 0x30);
+        let never = || -> usize { panic!("選び直さない") };
+        for usable in [true, false] {
+            assert_eq!(next_child(parent, parent, usable, &never), None);
+            assert_eq!(next_child(parent, 0, usable, &never), None);
+        }
+        assert_eq!(next_child(parent, child, true, &never), Some(child));
+        assert_eq!(next_child(parent, child, false, &|| parent), None);
+        assert_eq!(next_child(parent, child, false, &|| 0), None);
+        assert_eq!(next_child(parent, child, false, &|| other), Some(other));
+    }
+
+    /// 置く直前の見直し (D-260)。受け手の持ち主が替わったか、窓が無いか、座標が収まらなければ置かない
+    #[test]
+    fn lparam_to_post_refuses_changed_owner() {
+        let p = Point::new(10, 20);
+        assert_eq!(lparam_to_post(7, 7, p), click_lparam(p));
+        assert!(lparam_to_post(7, 7, p).is_some());
+        assert_eq!(lparam_to_post(7, 8, p), None);
+        assert_eq!(lparam_to_post(7, 0, p), None);
+        assert_eq!(lparam_to_post(0, 7, p), None);
+        assert_eq!(lparam_to_post(0, 0, p), None);
+        assert_eq!(lparam_to_post(7, 7, Point::new(32768, 0)), None);
     }
 
     /// 応答の問い合わせの結果 (D-234)。0 が返っても、時間切れ (1460) だけを「応答しない」とし、理由の無い失敗 (0) と
