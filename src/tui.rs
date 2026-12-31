@@ -30,9 +30,9 @@ use crate::error::AppError;
 use crate::geometry::Rect;
 use crate::keys::KeyCombo;
 use crate::plan::normalize_newlines_crlf;
-use crate::run::{BackgroundClickInfo, EndSessionInfo, RunReport};
+use crate::run::{BackgroundClickInfo, EndSessionInfo, FlashInfo, RunReport};
 use crate::runner::{FirstBatch, PreflightReport, ScriptRunner};
-use crate::script::{Action, ActionKind, Button, ClickModifier, Script};
+use crate::script::{Action, ActionKind, Button, ClickModifier, FLASH_INTERVAL_DEFAULT_MS, Script};
 
 pub mod theme;
 pub use theme::{Theme, ThemeEnv};
@@ -355,7 +355,7 @@ impl Field {
                 "道具の名前を , で区切る。",
             ],
             Field::IndicatorEnabled => vec![
-                "有効にすると、画面を変える操作 (マウス、キー、文字入力、focus、close、resize、minimize、restore、clipboard、end_session、background_click) の前に、画面の縁に青い枠と案内の札を出す。",
+                "有効にすると、画面を変える操作 (マウス、キー、文字入力、focus、close、resize、minimize、restore、clipboard、end_session、background_click、flash) の前に、画面の縁に青い枠と案内の札を出す。",
                 "枠が出ていなければ予告の間を待ってから動かす。無効なら予告の間も音も無い。",
                 "どれかの層で有効なら出す (追加の層 (--config など) に [indicator] が無ければ、その層は既定の有効で加わる)。",
             ],
@@ -1525,6 +1525,7 @@ impl App {
                 }
                 lines.extend(r.end_session.iter().map(end_session_line));
                 lines.extend(r.background_clicked.iter().map(background_click_line));
+                lines.extend(r.flashed.iter().map(flash_line));
                 // 置いた文そのものは結果に無い (D-157)。数と印だけを出す
                 for c in &r.clipboard {
                     lines.push(format!(
@@ -2849,6 +2850,21 @@ fn raw_summary(a: &Action) -> String {
             x,
             y,
         } => format!("{kind} {process}{} ({x}, {y})", hwnd_label(Some(*hwnd))),
+        Action::Flash {
+            process,
+            title,
+            hwnd,
+            count,
+            interval_ms,
+        } => {
+            let h = hwnd_label(*hwnd);
+            let title = title
+                .as_deref()
+                .map(|t| format!(" \"{t}\""))
+                .unwrap_or_default();
+            let ms = interval_ms.unwrap_or(FLASH_INTERVAL_DEFAULT_MS);
+            format!("{kind} {process}{title}{h} {count} 回 ({ms} ms)")
+        }
     }
 }
 
@@ -2918,7 +2934,7 @@ fn element_filter_label(f: &crate::script::ElementFilter) -> String {
     format!(" element={}", parts.join("/"))
 }
 
-/// 結果の行に出す窓の題名 (close、resize、minimize、restore、end_session、background_click)。撮影の許可が無く実行器が伏せた (None) なら「(題名は伏せた)」(D-152)
+/// 結果の行に出す窓の題名 (close、resize、minimize、restore、end_session、background_click、flash)。撮影の許可が無く実行器が伏せた (None) なら「(題名は伏せた)」(D-152)
 fn result_title(title: Option<&str>) -> String {
     match title {
         Some(t) => format!("\"{t}\""),
@@ -2958,6 +2974,18 @@ fn background_click_line(b: &BackgroundClickInfo) -> String {
         b.x,
         b.y,
         b.receiver.class
+    )
+}
+
+/// `flash` の結果の 1 行 (D-264)。終わりを待たないので、始めたことまでしか言わない
+fn flash_line(f: &FlashInfo) -> String {
+    format!(
+        "点滅を始めた actions[{}]: {} {} {} 回 ({} ms)",
+        f.action_index,
+        f.process,
+        result_title(f.title.as_deref()),
+        f.count,
+        f.interval_ms
     )
 }
 
@@ -3145,6 +3173,9 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
         Some(FirstBatch::BackgroundClick) => {
             "最初の操作は background_click: 前面は変えず、対象の窓の中に押下のメッセージを置く (最小化・無効・応答しない窓や、中身の外の点なら 7、前面で人が使っていれば 10、見つからなければ 12 で止まる)".into()
         }
+        Some(FirstBatch::Flash) => {
+            "最初の操作は flash: 前面は変えず、対象の窓とタスクバーのボタンを点滅させる (許可の外か応答しない窓なら 7、見つからなければ 12 で止まる)".into()
+        }
         // clipboard はバッチを作らない (D-157)。clipboard を含むなら、そう書く。find (D-254) は要素の読み取り
         None if r.clipboards > 0 => {
             "入力のバッチは無い (待ち、撮影、要素の読み取り、clipboard だけ)".into()
@@ -3191,6 +3222,12 @@ fn confirm_lines(r: &PreflightReport) -> Vec<String> {
         lines.push(format!(
             "⚠ background_click が {} 件: 裏の窓の中を押す (前面は変えない。効いたかは結果に出ない)",
             r.background_clicks
+        ));
+    }
+    if r.flashes > 0 {
+        lines.push(format!(
+            "⚠ flash が {} 件: 窓とタスクバーのボタンを点滅させる (終わりを待たずに次へ進む。止めても残りの回数は続く)",
+            r.flashes
         ));
     }
     if r.unrestricted {
@@ -7429,6 +7466,7 @@ mod tests {
                 restored: Vec::new(),
                 end_session: Vec::new(),
                 background_clicked: Vec::new(),
+                flashed: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1,
                 error_shot: None,
@@ -7516,6 +7554,7 @@ mod tests {
                 restored: Vec::new(),
                 end_session: Vec::new(),
                 background_clicked: Vec::new(),
+                flashed: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -7613,6 +7652,7 @@ mod tests {
                 restored: Vec::new(),
                 end_session: vec![e],
                 background_clicked: Vec::new(),
+                flashed: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -7708,6 +7748,7 @@ mod tests {
                     },
                     note: None,
                 }],
+                flashed: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1,
                 error_shot: None,
@@ -7723,6 +7764,75 @@ mod tests {
             ] {
                 assert!(has(&text, word), "{word}: {text}");
             }
+        }
+    }
+
+    /// flash (D-264): 確認の画面は、点滅させることと、終わりを待たないことを言う。結果の画面は「始めた」と言い、終わったとは
+    /// 言わない。伏せた題名は伏せたと言う
+    #[test]
+    fn tui_confirm_and_result_describe_flash() {
+        let r = report(
+            r#"{"type":"flash","process":"notepad.exe","title":"a.txt","hwnd":32,"count":3,"interval_ms":200},{"type":"flash","process":"notepad.exe","count":1}"#,
+            ENABLED,
+        );
+        assert_eq!(r.first_batch, Some(FirstBatch::Flash));
+        assert_eq!(r.flashes, 2);
+        let lines = confirm_lines(&r).join("\n");
+        for word in [
+            "最初の操作は flash: 前面は変えず、対象の窓とタスクバーのボタンを点滅させる",
+            "flash が 2 件: ",
+            "止めても残りの回数は続く",
+        ] {
+            assert!(lines.contains(word), "{word}: {lines}");
+        }
+        assert!(!lines.contains("要素の読み取りだけ"), "{lines}");
+        assert_eq!(
+            action_summary(&r.script.actions[0]),
+            "flash notepad.exe \"a.txt\" hwnd=0x20 3 回 (200 ms)"
+        );
+        assert_eq!(
+            action_summary(&r.script.actions[1]),
+            "flash notepad.exe 1 回 (500 ms)"
+        );
+
+        for (title, shown) in [(Some("a.txt"), "\"a.txt\""), (None, "(題名は伏せた)")] {
+            let mut a = app();
+            a.on_run_finished(Ok(crate::run::RunReport {
+                executed: 1,
+                screenshots: Vec::new(),
+                focused: Vec::new(),
+                typed_into: Vec::new(),
+                closed: Vec::new(),
+                waited: Vec::new(),
+                found: Vec::new(),
+                scrolled: Vec::new(),
+                resized: Vec::new(),
+                minimized: Vec::new(),
+                restored: Vec::new(),
+                end_session: Vec::new(),
+                background_clicked: Vec::new(),
+                flashed: vec![FlashInfo {
+                    action_index: 0,
+                    hwnd: 0x20,
+                    process: "notepad.exe".into(),
+                    title: title.map(str::to_string),
+                    count: 3,
+                    interval_ms: 200,
+                }],
+                clipboard: Vec::new(),
+                elapsed_ms: 1,
+                error_shot: None,
+                watch_responding: None,
+            }));
+            let text = draw(&a, 120, 32);
+            for word in [
+                "点滅を始めた actions[0]: notepad.exe",
+                shown,
+                "3 回 (200 ms)",
+            ] {
+                assert!(has(&text, word), "{word}: {text}");
+            }
+            assert!(!has(&text, "点滅した"), "{text}");
         }
     }
 
@@ -7775,6 +7885,7 @@ mod tests {
                 restored: Vec::new(),
                 end_session: Vec::new(),
                 background_clicked: Vec::new(),
+                flashed: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -7850,6 +7961,7 @@ mod tests {
                 restored: Vec::new(),
                 end_session: Vec::new(),
                 background_clicked: Vec::new(),
+                flashed: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -7925,6 +8037,7 @@ mod tests {
                 restored: vec![m],
                 end_session: Vec::new(),
                 background_clicked: Vec::new(),
+                flashed: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 1000,
                 error_shot: None,
@@ -8038,6 +8151,7 @@ mod tests {
             restored: Vec::new(),
             end_session: Vec::new(),
             background_clicked: Vec::new(),
+            flashed: Vec::new(),
             clipboard: vec![crate::run::ClipboardInfo {
                 action_index: 0,
                 chars: 8,
@@ -8086,10 +8200,11 @@ mod tests {
                 text.lines().any(|l| l.contains("[ ] minimize")),
                 "minimize は出す\n{text}"
             );
-            // minimize は ALL の末尾から 4 つ目 (後ろは restore、end_session、background_click)。先頭から上へ 4 つ
+            // minimize は ALL の末尾から 5 つ目 (後ろは restore、end_session、background_click、flash)。先頭から上へ 5 つ
             // (末尾へ回る) で選ぶ
             let kinds = checklist_kinds();
-            assert_eq!(kinds[kinds.len() - 4], ActionKind::Minimize);
+            assert_eq!(kinds[kinds.len() - 5], ActionKind::Minimize);
+            a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Up));
@@ -8124,10 +8239,11 @@ mod tests {
                 text.lines().any(|l| l.contains("[ ] restore")),
                 "restore は出す\n{text}"
             );
-            // restore は ALL の末尾から 3 つ目 (後ろは end_session と background_click)。先頭から上へ 3 つ (末尾へ回る)
+            // restore は ALL の末尾から 4 つ目 (後ろは end_session、background_click、flash)。先頭から上へ 4 つ (末尾へ回る)
             // で選ぶ
             let kinds = checklist_kinds();
-            assert_eq!(kinds[kinds.len() - 3], ActionKind::Restore);
+            assert_eq!(kinds[kinds.len() - 4], ActionKind::Restore);
+            a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Up));
             a.update(&press(KeyCode::Up));
@@ -8318,6 +8434,7 @@ mod tests {
                 restored: Vec::new(),
                 end_session: Vec::new(),
                 background_clicked: Vec::new(),
+                flashed: Vec::new(),
                 clipboard: Vec::new(),
                 elapsed_ms: 3000,
                 error_shot: None,
@@ -8430,6 +8547,7 @@ mod tests {
             restored: Vec::new(),
             end_session: Vec::new(),
             background_clicked: Vec::new(),
+            flashed: Vec::new(),
             clipboard: Vec::new(),
             elapsed_ms: 1234,
             error_shot: None,
@@ -8693,9 +8811,9 @@ mod tests {
             let line = action_summary(action);
             assert!(line.contains(action.kind().name()), "{line}");
         }
-        // example に無い種類 (drag、scroll、double_click、move、close、wait_for、end_session、background_click) も 1 行要約に種類の名前が出る
+        // example に無い種類 (drag、scroll、double_click、move、close、wait_for、end_session、background_click、flash) も 1 行要約に種類の名前が出る
         let drag = crate::script::Script::from_json(
-            r#"{"version":1,"actions":[{"type":"drag","from":{"x":1,"y":2},"to":{"x":3,"y":4}},{"type":"scroll","clicks":-2},{"type":"double_click","x":5,"y":6},{"type":"move","x":7,"y":8},{"type":"close","process":"notepad.exe","title":"メモ"},{"type":"wait_for","process":"notepad.exe","title":"メモ","element":{"name":"保存","type":"button"},"text":"保存しました","absent":true},{"type":"wait_for","process":"notepad.exe"},{"type":"end_session","process":"notepad.exe","hwnd":1},{"type":"background_click","process":"notepad.exe","hwnd":1,"x":2,"y":3}]}"#,
+            r#"{"version":1,"actions":[{"type":"drag","from":{"x":1,"y":2},"to":{"x":3,"y":4}},{"type":"scroll","clicks":-2},{"type":"double_click","x":5,"y":6},{"type":"move","x":7,"y":8},{"type":"close","process":"notepad.exe","title":"メモ"},{"type":"wait_for","process":"notepad.exe","title":"メモ","element":{"name":"保存","type":"button"},"text":"保存しました","absent":true},{"type":"wait_for","process":"notepad.exe"},{"type":"end_session","process":"notepad.exe","hwnd":1},{"type":"background_click","process":"notepad.exe","hwnd":1,"x":2,"y":3},{"type":"flash","process":"notepad.exe","count":1}]}"#,
         )
         .unwrap();
         for action in &drag.actions {

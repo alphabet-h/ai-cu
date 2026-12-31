@@ -25,12 +25,12 @@ use crate::cli::{
     BACKGROUND_CLICK_ACTION_NOTE, BACKGROUND_CLICK_HWND_NOTE, BACKGROUND_CLICK_POINT_NOTE,
     CLICK_MODIFIERS_NOTE, CLOSE_EXIT_NOTE, ConfigCmd, Context, DEFAULT_STEP_SETTLE_MS,
     DRAG_KEYS_NOTE, END_SESSION_HWND_NOTE, END_SESSION_NOTE, END_SESSION_PROCESS_NOTE,
-    FIND_ACTION_NOTE, KEY_HOLD_BLOCKED_NOTE, KEY_HOLD_NOTE, KEY_REPEAT_NOTE, KEY_SYMBOL_NOTE,
-    Outcome, PIXEL_MAX_POINTS, SCROLL_UNTIL_NOTE, SettleOpt, ShotSpec, TYPE_IME_NOTE,
-    TYPED_INTO_NOTE, click_modifier_names, config_cmd, end_session_budget_note, find_cmd,
-    find_fields_note_mcp, key_repeat_count_note, key_repeat_interval_note, pixel, run_script,
-    scroll_until_budget_note, shot, step_with_shot, text_cmd, tree_cmd, window_allowed,
-    windows_cmd, with_policy,
+    FIND_ACTION_NOTE, FLASH_ACTION_NOTE, KEY_HOLD_BLOCKED_NOTE, KEY_HOLD_NOTE, KEY_REPEAT_NOTE,
+    KEY_SYMBOL_NOTE, Outcome, PIXEL_MAX_POINTS, SCROLL_UNTIL_NOTE, SettleOpt, ShotSpec,
+    TYPE_IME_NOTE, TYPED_INTO_NOTE, click_modifier_names, config_cmd, end_session_budget_note,
+    find_cmd, find_fields_note_mcp, flash_count_note, flash_interval_note, key_repeat_count_note,
+    key_repeat_interval_note, pixel, run_script, scroll_until_budget_note, shot, step_with_shot,
+    text_cmd, tree_cmd, window_allowed, windows_cmd, with_policy,
 };
 use crate::config::{ConfigPaths, DefaultLocator, EnvLookup};
 use crate::device::{BackendError, FrameState, HeldInputs, Image, InputDesktop, WindowInfo};
@@ -56,10 +56,11 @@ use crate::script::{
     Action, ActionKind, Button, ClickModifier, DEFAULT_DRAG_MS, DEFAULT_DRAG_STEPS,
     DEFAULT_END_SESSION_TIMEOUT_MS, DEFAULT_KEY_INTERVAL_MS, DEFAULT_SETTLE_TIMEOUT_MS,
     DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS, DEFAULT_WAIT_FOR_TIMEOUT_MS,
-    DEFAULT_WATCH_THRESHOLD_MS, ElementFilter, InputTarget, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS,
-    MAX_KEY_REPEAT, MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MAX_TRACE_NAME_CHARS,
-    MAX_TRACE_NAMES, MAX_WATCH_THRESHOLD_MS, MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, Pos,
-    Region, ResizeArea, SCRIPT_VERSION, Script, ScrollUntil, WatchResponding, WindowTarget,
+    DEFAULT_WATCH_THRESHOLD_MS, ElementFilter, FLASH_COUNT_MAX, FLASH_INTERVAL_MAX_MS,
+    FLASH_INTERVAL_MIN_MS, InputTarget, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT,
+    MAX_SCROLL_CLICKS, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS, MAX_TRACE_NAME_CHARS, MAX_TRACE_NAMES,
+    MAX_WATCH_THRESHOLD_MS, MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, Pos, Region,
+    ResizeArea, SCRIPT_VERSION, Script, ScrollUntil, WatchResponding, WindowTarget,
 };
 
 pub const SERVER_NAME: &str = "ai-cu";
@@ -546,7 +547,7 @@ fn schema_window_hwnd() -> Value {
     json!({ "type": "integer", "minimum": 1, "description": "window の窓の hwnd (windows が返した 10 進の整数)。window (と window_title) にも合う窓だけ。同じ題名の窓が複数あるときに狙いを選ぶ。window が要る" })
 }
 
-/// focus、resize、minimize、restore の title (D-152)。`schema_window_title` は shot / find / text / tree / wait_for と共有なので変えない
+/// focus、resize、minimize、restore、flash の title (D-152、D-264)。`schema_window_title` は shot / find / text / tree / wait_for と共有なので変えない
 fn schema_named_title() -> Value {
     json!({ "type": "string", "description": "対象の題名に含む文字列 (大文字小文字を無視)。撮影の許可 (general.capture_enabled と actions の screenshot) が要り、無いと policy_denied (4)。そのときは省いて process だけで名指しする (結果の title は null)" })
 }
@@ -868,6 +869,7 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "description": "最小化の窓を前面を変えずに戻す (入力は送らない。前面にするのは続く focus。最大化のまま最小化された窓は最大化に戻り、OS が前面にもすることがある (同じアプリの別の窓が前面のときに確かめた))。合う窓のうち最小化の窓を先に選ぶ。前面があなたの端末か対象と同じアプリでなければ foreground_guard (reason front_elsewhere。人間に頼む。自分の minimize で前面が移っただけなら断らない)。人が操作中なら前面によらず user_active。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。結果の restored[] に changed、reached (最小化でなくなったか)、maximized", "properties": { "type": t("restore"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd() }, "required": ["type", "process"] },
             { "type": "object", "additionalProperties": false, "description": END_SESSION_NOTE, "properties": { "type": t("end_session"), "process": { "type": "string", "description": END_SESSION_PROCESS_NOTE }, "hwnd": { "type": "integer", "minimum": 1, "description": END_SESSION_HWND_NOTE }, "cancel": { "type": "boolean", "description": "true なら、返事によらず「終わらない」と伝える (既定 false。サインアウトが取り消されたときの動きを確かめる)" }, "timeout_ms": schema_end_session_timeout() }, "required": ["type", "process", "hwnd"] },
             { "type": "object", "additionalProperties": false, "description": BACKGROUND_CLICK_ACTION_NOTE, "properties": { "type": t("background_click"), "process": { "type": "string", "description": END_SESSION_PROCESS_NOTE }, "hwnd": { "type": "integer", "minimum": 1, "description": BACKGROUND_CLICK_HWND_NOTE }, "x": schema_int(&format!("X。{BACKGROUND_CLICK_POINT_NOTE}")), "y": schema_int(&format!("Y。{BACKGROUND_CLICK_POINT_NOTE}")) }, "required": ["type", "process", "hwnd", "x", "y"] },
+            { "type": "object", "additionalProperties": false, "description": FLASH_ACTION_NOTE, "properties": { "type": t("flash"), "process": schema_window(), "title": schema_named_title(), "hwnd": schema_hwnd(), "count": { "type": "integer", "minimum": 1, "maximum": FLASH_COUNT_MAX, "description": flash_count_note() }, "interval_ms": { "type": "integer", "minimum": FLASH_INTERVAL_MIN_MS, "maximum": FLASH_INTERVAL_MAX_MS, "description": flash_interval_note() } }, "required": ["type", "process", "count"] },
         ]
     })
 }
@@ -1162,7 +1164,7 @@ pub fn tools() -> Vec<Value> {
             "run",
             "操作列を実行する",
             &format!(
-                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_repeat、key_up、wait、screenshot、focus、close、resize、minimize、restore、end_session、background_click、clipboard、find、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。exited はプロセスも終わったか、exit_code はその終了コード。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。background_click があれば background_clicked (効いたかは分からない)。type、key、key_down、key_repeat があれば typed_into (打ち始めにフォーカスがあった要素。窓そのものなら note が付く。意図した欄と違えば text で確かめる)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio。find があれば found (その時点の要素の一覧)。until つきの scroll があれば scrolled (回した数と見えた要素))。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。watch_responding を書けば窓が応答しなかった区間が watch_responding に入る。{LEAD_NOTE}"
+                "操作の配列を順に実行する (click、double_click、drag、move、scroll、type、key、key_down、key_repeat、key_up、wait、screenshot、focus、close、resize、minimize、restore、end_session、background_click、flash、clipboard、find、wait_for、wait_stable、wait_change)。wait_stable は画面が落ち着くまで、wait_change は変わるまで待つ (region か window を 100 ms ごとに撮って比べる。UIA に要素を出さないアプリの描画待ちに使う。時間切れは wait_timeout で unmet が stable / change)。決まった短い手順に向く (1 回の呼び出しで済む)。先頭に focus を置く。target を書くと、run の入力を 1 つのアプリに限る。クライアントの制限時間 (Codex は既定 60 秒) に収まる長さにする。dry_run なら装置に触れず、検証と展開した手順 (plan) だけを返す。screenshot の path に mcp:inline を書くとファイルに保存せず結果の image だけになる。失敗の結果では image を捨てるクライアントがある (撮り直せない画面は path にも保存する)。結果は executed、screenshots (screenshot に settle を付けると、撮る前に落ち着くのを待ち settled と settle_ms が付く)、focused、elapsed_ms (close があれば closed。gone は見える窓から消えたか (破棄とは限らない)、hidden が true なら隠れただけでプロセスは動いている。exited はプロセスも終わったか、exit_code はその終了コード。gone が false なら撮って確かめる。残った窓の responding が false なら処理の途中かもしれないので、数秒おいて windows で見直す (残った相手がダイアログか、応答しないなら note に理由と次の手)。resize があれば resized (exact が false なら実際の大きさを見る)。minimize があれば minimized、restore があれば restored (reached が false なら windows で minimized を確かめる)。clipboard があれば clipboard (chars と lines。置いた文は出さない)。background_click があれば background_clicked (効いたかは分からない)。flash があれば flashed (送った窓)。type、key、key_down、key_repeat があれば typed_into (打ち始めにフォーカスがあった要素。窓そのものなら note が付く。意図した欄と違えば text で確かめる)。wait_for、wait_stable、wait_change があれば waited。画面の待ちは rect と、wait_change なら changed_ratio。find があれば found (その時点の要素の一覧)。until つきの scroll があれば scrolled (回した数と見えた要素))。失敗でも、操作に入った後なら executed (どこまで実行したか) と partial が返る (無ければ何も送っていない)。1 以上か partial なら操作ごと打ち直さない。on_error を書けば失敗の後に 1 枚撮り error_shot に入る。watch_responding を書けば窓が応答しなかった区間が watch_responding に入る。{LEAD_NOTE}"
             ),
             json!({ "type": "object", "additionalProperties": false, "properties": { "actions": { "type": "array", "minItems": 1, "items": schema_action() }, "on_error": schema_on_error(), "target": schema_target(), "watch_responding": schema_watch_responding(), "dry_run": schema_dry_run(), "inline": schema_inline() }, "required": ["actions"] }),
             input_tool(false),
@@ -9987,6 +9989,46 @@ mod tests {
         assert!(Script::from_json(&s.to_string()).is_ok());
     }
 
+    /// flash は操作列だけにある (D-264): run の書式と説明に在り、必須は process と count で、説明は `ai-cu schema` と同じ
+    /// 定数 (中身は cli の同名のテストが見る)。同じ名前の道具は無い
+    #[test]
+    fn schema_flash_explains_timing_and_permission() {
+        let v = schema_action()["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["type"]["const"] == "flash")
+            .expect("flash が無い")
+            .clone();
+        assert_eq!(v["required"], json!(["type", "process", "count"]));
+        assert_eq!(v["additionalProperties"], false);
+        let props = v["properties"].as_object().unwrap();
+        assert_eq!(
+            props.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from(["type", "process", "title", "hwnd", "count", "interval_ms"])
+        );
+        assert_eq!(v["description"], FLASH_ACTION_NOTE);
+        for (k, min, max, note) in [
+            ("count", 1, 10, flash_count_note()),
+            ("interval_ms", 100, 1000, flash_interval_note()),
+        ] {
+            assert_eq!(props[k]["minimum"], min, "{v}");
+            assert_eq!(props[k]["maximum"], max, "{v}");
+            assert_eq!(props[k]["description"], note, "{v}");
+        }
+        let t = tools();
+        let run = t.iter().find(|t| t["name"] == "run").unwrap();
+        let d = run["description"].as_str().unwrap();
+        for word in ["、flash、", "flashed ("] {
+            assert!(d.contains(word), "{word}: {d}");
+        }
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
+        assert!(t.iter().all(|t| t["name"] != "flash"));
+        // 説明のとおりの形が操作列として読める
+        let s = json!({ "version": 1, "actions": [{ "type": "flash", "process": "app.exe", "count": 3 }] });
+        assert!(Script::from_json(&s.to_string()).is_ok());
+    }
+
     /// focus の道具の説明に、常駐の MCP では端末が前面でも断られうることと、そのときの手を書く
     #[test]
     fn focus_tool_description_mentions_mcp_limit() {
@@ -10063,7 +10105,10 @@ mod tests {
             let has = desc(title).contains("general.capture_enabled");
             assert_eq!(
                 has,
-                matches!(kind, "focus" | "resize" | "close" | "minimize" | "restore"),
+                matches!(
+                    kind,
+                    "focus" | "resize" | "close" | "minimize" | "restore" | "flash"
+                ),
                 "{kind}"
             );
         }

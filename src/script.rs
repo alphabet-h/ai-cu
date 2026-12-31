@@ -299,6 +299,14 @@ pub const MAX_KEY_INTERVAL_MS: u64 = 1000;
 /// `key_down` で同時に押したままにできるキーの数の上限 (D-189)。要る場面 (Enter を押したまま字) の 1 キーに
 /// 余裕を持たせた推定の値
 pub const MAX_HELD_KEYS: usize = 4;
+/// `flash` の `count` の上限 (D-264)。点滅は実行の後も OS が続け、途中で止める口が無いので、短い時間に収める
+pub const FLASH_COUNT_MAX: u32 = 10;
+/// `flash` の `interval_ms` の下限 (D-264)。速すぎる点滅を避ける
+pub const FLASH_INTERVAL_MIN_MS: u32 = 100;
+/// `flash` の `interval_ms` の上限 (D-264)
+pub const FLASH_INTERVAL_MAX_MS: u32 = 1000;
+/// `flash` の `interval_ms` を省いたときの値 (D-264)。OS の既定 (0) はカーソルの点滅の速さで、利用者の設定で変わるので使わない
+pub const FLASH_INTERVAL_DEFAULT_MS: u32 = 500;
 
 fn default_key_repeat() -> u32 {
     1
@@ -834,6 +842,23 @@ pub enum Action {
         x: i32,
         y: i32,
     },
+    /// 許可されたアプリの窓の題名の帯とタスクバーのボタンを、決めた回数だけ点滅させる (`FlashWindowEx`。D-264)。入力は送らず、
+    /// 前面も変えない。終わりを待たずに次へ進む。操作列だけの操作で、一手ずつのサブコマンドと MCP の道具は無い
+    Flash {
+        /// 実行ファイル名 (`focus` と同じ探し方)
+        process: String,
+        /// 題名に含む文字列 (大文字小文字を無視)。省略すると、そのプロセスの最前のウィンドウ
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// `windows` の hwnd。process (と title) にも合う窓だけに解く (D-180)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
+        /// 点滅の回数 (1 以上 `FLASH_COUNT_MAX` 以下)
+        count: u32,
+        /// 点滅の速さ (ミリ秒)。省略すると `FLASH_INTERVAL_DEFAULT_MS`
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_ms: Option<u32>,
+    },
 }
 
 /// 操作の種類。設定の `actions` リストで使う名前 (D-028)。
@@ -859,10 +884,11 @@ pub enum ActionKind {
     Restore,
     EndSession,
     BackgroundClick,
+    Flash,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 20] = [
+    pub const ALL: [ActionKind; 21] = [
         ActionKind::Click,
         ActionKind::DoubleClick,
         ActionKind::Drag,
@@ -883,6 +909,7 @@ impl ActionKind {
         ActionKind::Restore,
         ActionKind::EndSession,
         ActionKind::BackgroundClick,
+        ActionKind::Flash,
     ];
 
     pub fn name(self) -> &'static str {
@@ -907,6 +934,7 @@ impl ActionKind {
             ActionKind::Restore => "restore",
             ActionKind::EndSession => "end_session",
             ActionKind::BackgroundClick => "background_click",
+            ActionKind::Flash => "flash",
         }
     }
 
@@ -923,7 +951,7 @@ impl ActionKind {
 
     /// 本物のマウスかキーボードを動かすか (`focus` は前面を変え、`close` はウィンドウを閉じ、`resize` は窓の大きさを
     /// 変え、`minimize` は窓を最小化し、`restore` は最小化を戻し、`clipboard` はクリップボードを書き換え、`end_session` は
-    /// アプリにサインアウトの知らせを送り、`background_click` は窓に押下のメッセージを置くが、入力は送らない。`wait_for` は読むだけ。`wait_stable` と `wait_change` は撮るだけ)。
+    /// アプリにサインアウトの知らせを送り、`background_click` は窓に押下のメッセージを置き、`flash` は窓を点滅させるが、入力は送らない。`wait_for` は読むだけ。`wait_stable` と `wait_change` は撮るだけ)。
     /// 種類を足したときに黙って真にも偽にもならないよう、網羅の match で書く (D-226)
     pub fn is_input(self) -> bool {
         match self {
@@ -943,6 +971,7 @@ impl ActionKind {
             | ActionKind::Restore
             | ActionKind::EndSession
             | ActionKind::BackgroundClick
+            | ActionKind::Flash
             | ActionKind::Clipboard
             | ActionKind::WaitFor
             | ActionKind::WaitStable
@@ -981,6 +1010,7 @@ impl Action {
             Action::Restore { .. } => ActionKind::Restore,
             Action::EndSession { .. } => ActionKind::EndSession,
             Action::BackgroundClick { .. } => ActionKind::BackgroundClick,
+            Action::Flash { .. } => ActionKind::Flash,
         }
     }
 
@@ -1401,6 +1431,34 @@ pub fn shape_issue(action: &Action) -> Option<String> {
                 ));
             }
             hwnd_issue("background_click", Some(*hwnd))
+        }
+        Action::Flash {
+            process,
+            title,
+            hwnd,
+            count,
+            interval_ms,
+        } => {
+            if process_name_is_empty(process) {
+                return Some(format!("flash の process が{PROCESS_EMPTY_ISSUE}"));
+            }
+            if title.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                return Some("flash の title は省略するか、空でない文字列にする".into());
+            }
+            if let Some(m) = hwnd_issue("flash", *hwnd) {
+                return Some(m);
+            }
+            if !(1..=FLASH_COUNT_MAX).contains(count) {
+                return Some(format!("flash の count は 1 以上 {FLASH_COUNT_MAX} 以下"));
+            }
+            if interval_ms
+                .is_some_and(|ms| !(FLASH_INTERVAL_MIN_MS..=FLASH_INTERVAL_MAX_MS).contains(&ms))
+            {
+                return Some(format!(
+                    "flash の interval_ms は {FLASH_INTERVAL_MIN_MS} 以上 {FLASH_INTERVAL_MAX_MS} 以下"
+                ));
+            }
+            None
         }
         _ => None,
     }
@@ -2067,7 +2125,7 @@ mod tests {
         assert_eq!(ActionKind::Resize.name(), "resize");
         assert_eq!(ActionKind::parse("Resize"), Some(ActionKind::Resize));
         assert!(!ActionKind::Resize.is_input(), "入力は送らない");
-        assert_eq!(ActionKind::ALL.len(), 20);
+        assert_eq!(ActionKind::ALL.len(), 21);
         assert_eq!(ActionKind::ALL[14], ActionKind::Resize);
         let full = one_action(
             r#"{"type":"resize","process":"a","title":"メモ","width":1,"height":16384,"logical":true,"area":"frame"}"#,
@@ -2382,7 +2440,7 @@ mod tests {
             !ActionKind::BackgroundClick.is_input(),
             "本物の入力は送らない"
         );
-        assert_eq!(ActionKind::ALL.last(), Some(&ActionKind::BackgroundClick));
+        assert_eq!(ActionKind::ALL[19], ActionKind::BackgroundClick);
         assert!(a.mouse_points().is_empty(), "マウスは触れない");
         assert_eq!(
             serde_json::to_value(&a).unwrap(),
@@ -2412,6 +2470,94 @@ mod tests {
         ] {
             let m = shape_issue(&one_action(bad).unwrap()).unwrap_or_else(|| panic!("{bad}"));
             assert!(m.starts_with(want), "{bad}: {m}");
+        }
+    }
+
+    /// flash (D-264): 必須は `process` と `count` だけ。回数と速さの範囲の外、空の名前と題名、`hwnd` の 0 は形の誤りで、
+    /// 未知の欄は読めない。入力には数えず、マウスの点も返さない
+    #[test]
+    fn flash_parses_and_checks_ranges() {
+        let a = one_action(r#"{"type":"flash","process":"app.exe","count":3}"#).unwrap();
+        assert_eq!(
+            a,
+            Action::Flash {
+                process: "app.exe".into(),
+                title: None,
+                hwnd: None,
+                count: 3,
+                interval_ms: None,
+            }
+        );
+        assert_eq!(shape_issue(&a), None);
+        assert_eq!(a.kind(), ActionKind::Flash);
+        assert_eq!(a.type_name(), "flash");
+        assert_eq!(ActionKind::parse("Flash"), Some(ActionKind::Flash));
+        assert!(!ActionKind::Flash.is_input(), "入力は送らない");
+        assert_eq!(ActionKind::ALL.last(), Some(&ActionKind::Flash));
+        assert!(a.mouse_points().is_empty());
+        assert_eq!(
+            serde_json::to_value(&a).unwrap(),
+            serde_json::json!({"type": "flash", "process": "app.exe", "count": 3}),
+            "省いた欄は書き出さない"
+        );
+        let full = r#"{"type":"flash","process":"app.exe","title":"メモ","hwnd":48,"count":3,"interval_ms":200}"#;
+        let a = one_action(full).unwrap();
+        assert_eq!(shape_issue(&a), None);
+        assert_eq!(
+            serde_json::to_value(&a).unwrap(),
+            serde_json::from_str::<serde_json::Value>(full).unwrap()
+        );
+
+        for ok in [
+            r#""count":1"#,
+            r#""count":10"#,
+            r#""count":1,"interval_ms":100"#,
+            r#""count":1,"interval_ms":1000"#,
+        ] {
+            let a = one_action(&format!(r#"{{"type":"flash","process":"a",{ok}}}"#)).unwrap();
+            assert_eq!(shape_issue(&a), None, "{ok}");
+        }
+        for (bad, want) in [
+            (
+                r#""process":"a","count":0"#,
+                "flash の count は 1 以上 10 以下",
+            ),
+            (
+                r#""process":"a","count":11"#,
+                "flash の count は 1 以上 10 以下",
+            ),
+            (
+                r#""process":"a","count":1,"interval_ms":0"#,
+                "flash の interval_ms は 100 以上 1000 以下",
+            ),
+            (
+                r#""process":"a","count":1,"interval_ms":99"#,
+                "flash の interval_ms は 100 以上 1000 以下",
+            ),
+            (
+                r#""process":"a","count":1,"interval_ms":1001"#,
+                "flash の interval_ms は 100 以上 1000 以下",
+            ),
+            (r#""process":".exe","count":1"#, "flash の process が空"),
+            (r#""process":"a","title":" ","count":1"#, "flash の title"),
+            (
+                r#""process":"a","hwnd":0,"count":1"#,
+                "flash の hwnd は 1 以上",
+            ),
+        ] {
+            let a = one_action(&format!(r#"{{"type":"flash",{bad}}}"#)).unwrap();
+            let m = shape_issue(&a).unwrap_or_else(|| panic!("{bad}"));
+            assert!(m.starts_with(want), "{bad}: {m}");
+        }
+        for bad in [
+            r#""process":"a""#,
+            r#""count":1"#,
+            r#""process":"a","count":-1"#,
+            r#""process":"a","count":1,"stop":true"#,
+            r#""process":"a","count":1,"x":1"#,
+        ] {
+            let json = format!(r#"{{"type":"flash",{bad}}}"#);
+            assert!(one_action(&json).is_err(), "{bad}");
         }
     }
 
@@ -2667,7 +2813,7 @@ mod tests {
         assert_eq!(ActionKind::parse("wait-for"), Some(ActionKind::WaitFor));
         assert_eq!(ActionKind::parse("WAIT_FOR"), Some(ActionKind::WaitFor));
         assert!(!ActionKind::WaitFor.is_input(), "読むだけで何も送らない");
-        assert_eq!(ActionKind::ALL.len(), 20);
+        assert_eq!(ActionKind::ALL.len(), 21);
         // 出力 (serialize) では省いた項目を出さず、名前が type に戻る
         let v = serde_json::to_value(&s.actions[0]).unwrap();
         assert_eq!(

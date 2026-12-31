@@ -2048,7 +2048,7 @@
 - 変わる表面: 終了コードは、クラスで断られる窓、起動した側の窓、TUI の端末を名指しすると 4 / 7 だったのが 12 (focus は 11 の `not_found`、TUI からの撮影は今まで撮れていたのが 12)。`wait_for` (`absent` が false) では同じ窓が待たずの 4 / 7 から時間切れの 15 に変わる。`find` / `tree` / `text` / 単独の `shot --window` で許可の外のプロセスを名指しすると、窓が無くても 4 (今までは窓が無ければ 12)。12 / 11 / 15 の message の末尾 (hint は変えない)
 - 限界: `wait_for` は許可の外と起動した側の窓を「無い」と数えるので、`absent: true` は最初の確認で満たされうる。`absent: false` は時間切れまで待って 15 になる (許可の外の窓の有無を答えると、それ自体が漏れになる)。述語は窓の判定 (設定のプロセスとクラス、起動した側) だけで、撮影の許可 (`capture_enabled`) は見ない。だから撮影を切って入力だけを許した設定では、`windows` は一覧を出さない (4) のに、`focus` と `close` は許可された窓を名前で見つけ、結果 (`focused`、`closed`) にその題名を返す (D-139 より前からの形。題名を返すのは部分一致の取り違えに気づくため。D-050)。入力の結果の題名に撮影の許可を求めるかは別に決める
 - 目標外: 名前だけの判定の 4 を 12 に寄せない。`windows` 自身の出力、撮影の機密の窓の判定 (D-077)、撮影の隠れの 7 (D-135)、入力のガードの 7 (座標の下の窓) は変えない
-- 状態: 採用 (D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。限界の撮影の許可の軸は D-152 で閉じた: 撮影の許可が無ければ focus / close / resize の題名を伏せ、title の名指しを 4 で断る。名指しの述語は D-180 で named_target_admitted (named_window_admitted に hwnd の一致を足したもの) にした。windows の述語は変えない。D-252 の `end_session` は、`hwnd` で隠れた窓 (`hidden_windows` に出る窓) も名指せる。述語は同じ named_target_admitted で、違うのは候補の集め方と、見つからないときの文の結びだけ)。D-260 の `background_click` も、同じ named_target_admitted で名指す (`hwnd` が必須で、`windows` に出る窓だけ)
+- 状態: 採用 (D-143 でポップアップらしい窓を同じく一致する他の窓より後に回す。ポップアップの中身を読むときは title で絞る。限界の撮影の許可の軸は D-152 で閉じた: 撮影の許可が無ければ focus / close / resize の題名を伏せ、title の名指しを 4 で断る。名指しの述語は D-180 で named_target_admitted (named_window_admitted に hwnd の一致を足したもの) にした。windows の述語は変えない。D-252 の `end_session` は、`hwnd` で隠れた窓 (`hidden_windows` に出る窓) も名指せる。述語は同じ named_target_admitted で、違うのは候補の集め方と、見つからないときの文の結びだけ)。D-260 の `background_click` も、同じ named_target_admitted で名指す (`hwnd` が必須で、`windows` に出る窓だけ)。D-264 の `flash` も、`minimize` と同じ名指し (`title` と `hwnd` は省ける) を使う
 
 ### D-140 `mcp --log` を `.log` のファイルに絞って各行をエスケープし、設定の TOML の誤りの文から元の行を外す
 - 日付: 2026-11-15
@@ -2349,7 +2349,7 @@
 - 覆る条件: 同じプロセスの複数の窓を題名で選び分けたい入力だけの使い方が出たとき。入力だけの設定で窓を閉じたい用途が出たとき。呼び出し側が `null` の title を扱えない報告。撮影の許可の軸が他に増えたとき
 - 限界: process だけの名指しの成否で「その実行ファイルの許可された窓があるか」は分かる (入力の許可の範囲で、題名ではない)
 - 目標外: 撮影の許可があるときの挙動、`windows`・`find`・`text`・`tree`・撮影 (既に撮影の許可が要る)、`wait_for` (総スイッチは見るが、actions の軸は `wait_for` の名。細部のとおり先送り)、入力のガードの 7 の文
-- 状態: 採用 (D-139 の限界の「入力の結果の題名に撮影の許可を求めるかは別に決める」をこれで決めた)。細部で先送りした `wait_for` は D-153 で決めた (`wait_stable` / `wait_change` とともに撮影の許可も求める)。hwnd の名指しは撮影の許可なしで使える (題名に依らない。D-180)。`end_session` (D-252) も撮影の許可を求めるので、題名を見ずに閉じる手は増えない。D-260 の `background_click` も、撮影の許可が無ければ結果の `title` を null にし、message から題名を外す
+- 状態: 採用 (D-139 の限界の「入力の結果の題名に撮影の許可を求めるかは別に決める」をこれで決めた)。細部で先送りした `wait_for` は D-153 で決めた (`wait_stable` / `wait_change` とともに撮影の許可も求める)。hwnd の名指しは撮影の許可なしで使える (題名に依らない。D-180)。`end_session` (D-252) も撮影の許可を求めるので、題名を見ずに閉じる手は増えない。D-260 の `background_click` も、撮影の許可が無ければ結果の `title` を null にし、message から題名を外す。D-264 の `flash` も、撮影の許可が無ければ `title` の名指しを 4 で断り、結果の `title` を null にする
 
 ### D-153 画面を読む待ち (`wait_for`、`wait_stable`、`wait_change`) に、自分の名前の許可に加えて撮影 (`screenshot`) の許可も求める
 - 日付: 2026-11-17
@@ -2804,7 +2804,7 @@
   - 束ごとの読みが遅さや失敗の元になる報告
   - 別の呼び出しの直後に close したい要望 (実行をまたいで時刻を持ち越す)
   - 呼び出し側が判定の中身 (免除したか) を知りたい報告
-- 状態: 採用 (D-062 の実装レビューの追記の「判定は緩めず」を、close と resize について置き換える。D-062・D-150・D-157 の状態に追記した。D-174 で、同じ実行の自分の入力の後の close は送り終えてから 200 ms 空けて WM_CLOSE を置くので、場面の「打った直後 (数十 ms 以内) に閉じる」間は作れなくなった (その間の close は配られていない入力を追い越しており、元から「打った字が保存されるか」を確かめられていなかった)。実機テストの doc もそれに合わせて直す。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すようにした (覆る条件「別の呼び出しの直後に close したい要望」に当たった)。D-252 で、同じ免除を `end_session` にも掛けた。前面かどうかは、窓ではなくプロセスで見る)。D-260 で、同じ免除を `background_click` にも掛けた
+- 状態: 採用 (D-062 の実装レビューの追記の「判定は緩めず」を、close と resize について置き換える。D-062・D-150・D-157 の状態に追記した。D-174 で、同じ実行の自分の入力の後の close は送り終えてから 200 ms 空けて WM_CLOSE を置くので、場面の「打った直後 (数十 ms 以内) に閉じる」間は作れなくなった (その間の close は配られていない入力を追い越しており、元から「打った字が保存されるか」を確かめられていなかった)。実機テストの doc もそれに合わせて直す。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すようにした (覆る条件「別の呼び出しの直後に close したい要望」に当たった)。D-252 で、同じ免除を `end_session` にも掛けた。前面かどうかは、窓ではなくプロセスで見る)。D-260 で、同じ免除を `background_click` にも掛けた。D-264 の `flash` には、人が操作中かの判定そのものを掛けない
 
 ### D-173 wait_change の実機テストは、隠すまでの待ちを撮影の所要から決める
 - 日付: 2026-12-06
@@ -2863,7 +2863,7 @@
   - 呼び出し側が待ったかを知りたい報告。手引きの `close` の段落を読んで取り違えた報告。説明を読んでも取り違えた報告
   - 実機テストの対照で落ちない、または直した後でも落ちるとき (眠りの長さを見直す)
   - D-062 が覆るとき (B を考え直す)
-- 状態: 採用 (D-062 と D-172 の状態に追記した。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すので、取り込んだときは別の呼び出しの後の close も送り終えてから 200 ms 空けて置く。D-252 で、同じ 200 ms の間を `end_session` にも掛けた (close と同じ関数))。D-260 で、同じ 200 ms の間を `background_click` にも掛けた (close と同じ関数)
+- 状態: 採用 (D-062 と D-172 の状態に追記した。D-186 で、MCP の常駐の間は前の呼び出しの自分の入力の時刻も持ち越すので、取り込んだときは別の呼び出しの後の close も送り終えてから 200 ms 空けて置く。D-252 で、同じ 200 ms の間を `end_session` にも掛けた (close と同じ関数))。D-260 で、同じ 200 ms の間を `background_click` にも掛けた (close と同じ関数)。D-264 の `flash` では、この間を空けない (点滅は打鍵の結果を変えない)
 - 追記 (実機の確かめ、2026-12-06): 実装は d6cb9c1 (待ち)、3667411 (フィクスチャのキーを押したときの眠りと実機テスト)、4216d19 (説明文)。実機テストの見積もり (待ち 0 なら c が消える) を対照で確かめた: 待ちを一時的に 0 にすると `FIXTURE close_after_own_type_keys exit=0 downs=2 ups=1 chars=ab sleeps=2` で落ち (exit 101)、200 ms に戻すと `downs=3 ups=3 chars=abc sleeps=3` で通った (via: `cargo test --test fixture_real fixture_real_close_after_own_type_delivers_all_keys -- --ignored --nocapture --test-threads=1 --exact`。戻した後 `git diff` は空)。重い検査 (`python scripts/verify.py --ignored`) は HEAD 4216d19 で全手順 ok (実機 78 passed)。win32-reviewer のレビューは must-fix なし (should-fix の「眠りが効いたかを数える」と nit 2 つを 3667411 に反映)
 
 ### D-175 操作列の focus の直後のマウスの束は、点の下に前の前面の窓が残る間 500 ms まで解き直す
@@ -5204,7 +5204,7 @@
   - 対照: `read_click_receiver` を子へ降りない形に壊して `cargo test --test fixture_real -- --ignored --nocapture --test-threads=1 fixture_real_background_click_presses_child_button` → exit 101。受け手が親の窓になり、ボタンは押されない。sha256 の一致で書き戻した
   - 手動確認の手順 54: 置くことと断ることは手順どおり。ただし Windows 11 のメモ帳のメニューは、置けたのに開かなかった。決定の時に示した「効かないアプリがある」に当たる。docs/reference/actions.md と docs/design-notes.md に書いた
 - 覆る条件: 細部のかっこの中のとおり。効いたかを結果で言えないことで困った事例が出たら、C を足すことを考える
-- 状態: 採用 (2026-12-31。D-028、D-139、D-152、D-172、D-174、D-186、D-247、D-252 の「状態」に追記した)。要点版への書き足しを本人に聞く約束は、D-262 で「上限 21000 バイトを超えるときだけ聞く」に変わった
+- 状態: 採用 (2026-12-31。D-028、D-139、D-152、D-172、D-174、D-186、D-247、D-252 の「状態」に追記した)。要点版への書き足しを本人に聞く約束は、D-262 で「上限 21000 バイトを超えるときだけ聞く」に変わった。D-264 の `flash` で操作列の節にまた書き足し、「節を分け、要点版の扱いを聞く」の条件に当たったが、節 `script` が 8000 バイトに収まり、要点版も変えないので、分けず、聞かなかった
 
 ### D-261 ガード hook の速さのテストの重い 3 形は繰り返しの数を減らし、静かなときの大きい方を約 2 秒にそろえる
 - 日付: 2027-01-01
@@ -5276,3 +5276,56 @@
   - `keep_frame` を停止の判定より先に呼ぶ → 落ちるテストは無い (`cargo test --lib` の全体が exit 0)。止まる周回で延ばしても、直後の `release(0)` で消えるので害が無い
 - 覆る条件: 決めたことと細部のかっこの中のとおり
 - 状態: 採用 (D-107、D-233 の「状態」に追記した)
+
+### D-264 許可された窓を、決めた回数だけ点滅させる操作 `flash` を操作列に足す
+- 日付: 2027-01-01
+- 場面: 別のプロジェクトの画面の受け入れで、「窓が点滅してもフォーカスの読みが崩れない」ことを確かめるために、ai-cu の外の自前のスクリプトで `FlashWindowEx` を呼んだ。許可、停止、記録が効かず、裏で走らせるので操作列と時刻を合わせる手間もあった
+- 本人 (利用者) が決めたこと (2027-01-01):
+  - 形: 操作列だけに足す (CLI の `run` と MCP の `run`)。`process` と `count` が必須で、`title`、`hwnd`、`interval_ms` は省ける。`count` には上限を置く。結果は最上位の `flashed[]` で、すぐ次の操作へ進む。サブコマンドも専用の MCP の道具も足さない。終わった後もタスクバーのボタンの色が、その窓を前面にするまで残ることがある (この点を示したうえでの選択)
+  - 許可: `allow.actions` / `deny.actions` の `flash` と、窓の許可で決める。ほかの操作の許可は重ねない。設定の書式は変えない。`allow.actions` が空の設定では、更新しただけで使えるようになる (この点を示したうえでの選択)
+- 選択肢: A `FlashWindowEx` を回数つきで 1 回呼び、待たずに次へ進む / B 点滅が終わるまで待ってから次へ進む / C 前面になるまで続ける指定 (`FLASHW_TIMERNOFG`) も持つ
+- 判断: A (◎)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - `count` は 1 以上 10 以下、`interval_ms` は 100 以上 1000 以下で、省略は 500。外れは 3。実行の後も OS が続けるので、長さを有限の短い時間 (最長 約 20 秒) に収める (もっと長い、または速い点滅が要る場面が出たとき)
+  - 省略時の速さは ai-cu が決めて渡し、OS の既定 (`dwTimeout` の 0) は使わない。0 はカーソルの点滅の速さで、利用者の設定で変わり、呼び手が終わりの時刻を見積もれない (覆る条件なし)
+  - 題名の帯とタスクバーのボタンの両方 (`FLASHW_ALL`)。片方だけの指定、止める指定 (`FLASHW_STOP`)、続ける指定 (`FLASHW_TIMER`、`FLASHW_TIMERNOFG`) は持たない (片方だけ、または途中で止めたい場面が出たとき)
+  - 名指しは `minimize` と同じ判定 (`named_target_admitted` と `check_window`) を使う。最小化の窓も候補 (覆る条件なし)
+  - 断る順: 題名での名指しに撮影の許可が無い 4 → 見つからない 12 → 許可の外 7 → 消えた 12 → 応答しない 7 `not_responding` → 送る直前に消えたか持ち主が替わった 12。どれも何も送っていない (覆る条件なし)
+  - 応答しない窓は断る。知らせが列に残り、起きた後にまとめて届くので、確かめの役に立たない (覆る条件なし)
+  - 最小化した窓、無効な窓、前面の窓は断らない。押しも閉じもしない (覆る条件なし)
+  - 対象が前面で人が操作中かの判定は掛けない。前面も入力も動かさず、打鍵を奪わない。予告の間に人の入力が続いたときの 10 (`lead_input`) は、画面を変える他の操作と同じく掛かる (点滅で人の作業が妨げられた報告)
+  - 自分の入力の後の間 (D-174) は空けず、時間の予算は 0。点滅は打鍵の結果を変えない (覆る条件なし)
+  - 点滅の終わりを待たない。待ちたければ `wait` を書く。目安は `count` x 2 x `interval_ms` (覆る条件なし)
+  - 実行が終わっても、緊急停止で止まっても、残りの回数だけ点滅は続く。止める後始末はしない。後始末を足すと、停止の経路で窓へ触る (停止の後の点滅が困る報告)
+  - 結果は送ったことだけを言う。`FlashWindowEx` の戻り値は、呼ぶ前に題名の帯が活性として描かれていたかで、成否ではないので出さない (覆る条件なし)
+  - Win32 の境界は、送る直前に、窓があり持ち主の pid が読んだときと同じことを見直し、違えば送らない (覆る条件なし)
+  - `is_input` は偽。画面の縁の枠、入力の錠、`general.input_enabled`、開発シェルの拒否、フィクスチャの絞りは `close` と同じ。操作列の `target` は掛けず、入力デスクトップの判定も通さない。`key_down` で押したままの間は書けない (3) (覆る条件なし)
+- 根拠: 要望は、同じ操作列で点滅と `find` を並べること。B はそれができない。C は終わりが無く、ai-cu には途中で止める口が無い。窓の活性の状態を変えないこと、`uCount` と `dwTimeout` の意味、最小化の窓にも使えること、戻り値の意味は、Microsoft Learn の FlashWindowEx と FLASHWINFO を読んだ
+- 限界:
+  - 点滅したかは結果から分からない。`FlashWindowEx` の戻り値からは失敗を見分けられない
+  - 途中の `flash` は、前の点滅の残りを置き換える
+  - 持ち主の見直しと呼び出しの間に窓が替わる競合は残る (`close` と同じ)
+  - 点滅の後、タスクバーのボタンの色がいつまで残るかは測っていない (文書では、前面にするまで)
+- 追記 (2027-01-01、実装のステップ 1): Win32 の境界 (`src/win32/window.rs` の `flash`) と、trait `Desktop` の口 `flash_window` を入れた。操作列からはまだ使えない。持ち主の比べは、`presence_of` の中から純関数 `same_owner` に切り出した (振る舞いは同じ)。実の窓での動きはまだ確かめていない
+  - テスト: src/win32/window.rs の `flash_info_uses_all_flags_and_given_count`、`flash_refuses_changed_owner_or_missing_window` と、src/backend.rs の `forbid_real_input_flash_refused_in_dev_shell_and_limited_to_fixture`
+  - 対照 (1 か所ずつ壊して `cargo test --lib -- flash` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): `dwFlags` に `FLASHW_TIMER` を足す → 1 つ目。`same_owner` の pid の比べを外す、`flash` から持ち主の見直しを外す → どちらも 2 つ目。`flash_allowed` の別の窓の腕を `Ok` にする、`flash_window` から門の呼び出しを外す → どちらも 3 つ目
+- 追記 (2027-01-01、実装のステップ 2): 操作列の書式、検証、許可、実行器、結果の `flashed[]`、次の手、確認の画面、`ai-cu schema` と MCP の `run` の説明を入れた。範囲と省略時の値は src/script.rs の定数 `FLASH_COUNT_MAX`、`FLASH_INTERVAL_MIN_MS`、`FLASH_INTERVAL_MAX_MS`、`FLASH_INTERVAL_DEFAULT_MS` に置き、説明の数もそこから組む。設定で許可の外の窓は名指しの候補に入らず 12 になる (D-139) ので、断る順の「許可の外 7」に実際に当たるのは、OS のゴーストの窓と管理者権限の窓。`ai-cu schema` の表が `json!` の展開の深さの既定 (128) を超えたので、src/lib.rs に `recursion_limit = "256"` を付けた。文書と手引きはステップ 4 で直す
+  - テスト (書式と許可): src/script.rs の `flash_parses_and_checks_ranges`、src/plan.rs の `plan_flash_is_single_step_with_default_interval`、src/validate.rs の `flash_checks_process_title_and_held_keys`、src/policy.rs の `flash_needs_only_its_own_permission`
+  - テスト (実行器。src/run.rs): `flash_sends_once_and_reports`、`flash_hides_title_without_capture_permission`、`flash_not_found_gone_or_owner_changed_is_12`、`flash_refuses_denied_and_hung_without_sending`、`flash_refuses_without_permission_at_entry`、`flash_does_not_wait_after_own_input`、`flash_allows_minimized_disabled_and_active_front`、`flash_failure_later_keeps_flashed`、`flash_takes_lock_and_shows_frame`、`preflight_flash_only_runs_unmonitored_while_locked`
+  - テスト (説明と画面): src/hint.rs の `flash_hints_say_not_flashed_and_next_steps`、src/tui.rs の `tui_confirm_and_result_describe_flash`、src/cli.rs の `flash_dry_run_sends_nothing`、src/cli.rs と src/mcp.rs の `schema_flash_explains_timing_and_permission`
+  - 対照 (1 か所ずつ壊して `cargo test --lib -- flash` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): `check_action_kind` で `click` の許可も求める → `flash_needs_only_its_own_permission`。`check_key_holds` から外す、対象のプロセスの検証から外す → どちらも `flash_checks_process_title_and_held_keys`。応答しない窓の判定を外す → `flash_refuses_denied_and_hung_without_sending`。実行器の入口の `check_action_kind` を外す、`refuse_title_naming` を外す → どちらも `flash_refuses_without_permission_at_entry`。送れなかった (`Ok(false)`) を成功に扱う → `flash_not_found_gone_or_owner_changed_is_12`。`refuse_if_disabled_or_active` を足す → `flash_allows_minimized_disabled_and_active_front`。`changes_screen` から外す → `flash_takes_lock_and_shows_frame`。`interval_ms` の下限を外す → `flash_parses_and_checks_ranges`。省略時の値を 0 にする → `plan_flash_is_single_step_with_default_interval`。`shown_title` を通さない → `flash_hides_title_without_capture_permission`。自分の入力の後の間を空ける → `flash_does_not_wait_after_own_input`。`ai-cu schema` の `title` の説明から撮影の許可の句を消す → `schema_title_mentions_capture_permission`。題名での名指しの拒否の次の手 (D-152 の hint。title を外せば通る操作に `minimize`、`restore`、`flash` を足した) から `flash` を消す → `title_naming_hint_is_one_text_on_both_surfaces`
+- 追記 (2027-01-01、実装のステップ 3): フィクスチャ限定の実機テストを 3 つ足した。フィクスチャの窓は、受けた `WM_NCACTIVATE` の wParam を `events()` とは別に記録する (窓を開くときや前面が移るときにも届くので、混ぜると、記録が空なのを確かめる既存のテストが変わる)。実機の結果は未実施 (ビルドだけを確かめた)
+  - 実機テスト (tests/fixture_real.rs。`#[ignore]`): `fixture_real_flash_reaches_background_fixture` (裏の窓に 7 件が非活性から交互に届き、終わりを待たずに戻り、前面とカーソルが動かない)、`fixture_real_flash_keeps_foreground_when_target_in_front` (前面の窓は活性で終わり、前面のまま)、`fixture_real_flash_refuses_hung_fixture` (応答しない窓は 7 `not_responding` で、起きた後にも何も届かない)
+  - テスト (記録の一覧): src/win32/fixture_window.rs の `nc_activations_keep_order_per_window_outside_events`
+  - 対照 (記録の一覧。1 か所ずつ壊して `cargo test --lib -- nc_activations` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 活性の真偽を逆にする、窓ごとの絞りを外す、消すときにほかの窓の分も消す、`events` にも記録する → どれも `nc_activations_keep_order_per_window_outside_events`。実機テストの対照 (`uCount` を 1 に固定して 1 つ目が落ちるか) は未実施
+- 追記 (2027-01-01、実装のステップ 4): 手引きと文書を書いた。実機のテストと手動確認の手順 55 は未実施
+  - 手引き: 使う場面、例、許可、終わりの目安は節 `steps` (一手ずつ操作する) に書き、節 `script` (操作列 JSON) には種類の並びの名前と欄だけを足した。`steps` は 6647 から 7585 バイト、`script` は 7763 から 7843 バイト (上限は 8000 のまま)、全文は 58284 から 59302 バイト、31053 から 31579 字 (上限は 45000 字。via: `git show HEAD:src/guide.md` と今の src/guide.md を見出しで切って UTF-8 のバイト数を数えた使い捨てのスクリプトと、`wc -c -m src/guide.md`)
+  - 節を分けない理由: D-260 は「操作列の節にまた書き足すときは、節を分け、要点版の扱いを聞く」を残していて、今回それに当たる。足すのは名前と欄だけで節 `script` が上限に収まるので、分けない。要点版に入る節は変えておらず、大きさも 19733 バイトのまま (上限 21000) なので、本人にも聞かない (D-262) (節 `script` が 8000 バイトを超えるとき。残りは 157 バイトなので、次に種類を足すときは節を分ける見込み)
+  - 文書: README.md、docs/reference の actions・cli・config・development・exit-codes・mcp・safety、docs/design-notes.md (点滅で窓に届く知らせ、応答しない窓、戻り値の測り)、docs/manual-check/CHECKLIST.md の手順 55
+  - テスト: src/guide.rs の `guide_mentions_flash_in_steps_section` (範囲と省略時の値が書式の定数と同じことも見る)。対照 (src/guide.md を 1 か所ずつ壊して `cargo test --lib -- guide_mentions_flash` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 節 `steps` の項を消す、節 `script` の種類の並びから消す、`count` の上限の数を変える → どれもこのテスト
+- 追記 (2027-01-01、検査): フィクスチャ限定の実機テスト 3 つを走らせ、下の 2 点をテストの側で直してから 3 つとも通った (`cargo test --test fixture_real -- --ignored --nocapture --test-threads=1 fixture_real_flash` が exit 0)。手動確認の手順 55 は未実施
+  - 前面の窓の点滅は、非活性から交互に 2N 回の後、今の状態 (活性) に戻す 1 回が届き、終わりは活性が 2 つ続く (N が 2 で 0、1、0、1、1)。「最後まで交互」という期待が誤りだったので、`fixture_real_flash_keeps_foreground_when_target_in_front` は届いた 5 件をそのまま確かめる
+  - 前面を移した後の活性の知らせが、記録を捨てた後に遅れて届くことがあった。点滅を送る前に、200 ms の間どちらの窓にも届かなくなるまで捨て直す (上限 5 秒)
+  - 対照: `uCount` を 1 に固定する → `fixture_real_flash_reaches_background_fixture` が、届いた知らせ 3 件 (期待は 7 件) で落ちた (exit 101)。sha256 の一致で書き戻した
+  - unsafe のレビュー (win32-reviewer): must-fix と should-fix は無し。nit 1 件 (戻り値の説明の「失敗は返らない」は文書に無い言い切り) を、注釈、docs/design-notes.md、この判断の限界で直した
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用 (2027-01-01。D-139、D-152、D-172、D-174、D-260 の「状態」に追記した)

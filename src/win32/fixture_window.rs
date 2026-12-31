@@ -30,6 +30,8 @@
 //! `button_clicks` は子のボタンが押された数を返し、`set_child_enabled` は子を無効にする (`background_click` の実機テスト用。
 //! D-260)。
 //!
+//! `nc_activations` は題名の帯の活性の知らせ (`WM_NCACTIVATE`) を受けた順に返す (`flash` の実機テスト用。D-264)。
+//!
 //! `set_region` はフィクスチャに窓のリージョン (`SetWindowRgn`) を付け外しする (撮影の覆いの判定の実機テスト用。D-112)。
 //!
 //! `open_with_caption` は窓の上端の帯 (`FIXTURE_CAPTION_HEIGHT`) を `WM_NCHITTEST` で `HTCAPTION` にして、タイトルバーの
@@ -77,10 +79,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WHEEL_DELTA, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY,
     WM_ENDSESSION, WM_ERASEBKGND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_IME_COMPOSITION,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
-    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCHITTEST,
+    WM_PAINT, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTEXT, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 
 use crate::geometry::{Point, Rect};
@@ -293,6 +296,37 @@ fn button_clicks_of(hwnd: usize) -> usize {
         .iter()
         .find(|(h, _)| *h == hwnd)
         .map_or(0, |(_, n)| *n)
+}
+
+/// 題名の帯の活性の知らせ (`WM_NCACTIVATE`) の wParam (真なら活性) を、受けた順にフィクスチャのハンドルつきで記録する
+/// (`nc_activations`。D-264)。窓を開くときや前面が移るときにも届くので、`FixtureEvent` には入れない (記録が空なのを
+/// 確かめる既にあるテストを変えない)。Drop が外す
+static NC_ACTIVATIONS: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+
+/// `NC_ACTIVATIONS` を取る。毒されていても中身を使う (`stalled` と同じ。窓の手続きの中で panic させない)
+fn nc_activation_log() -> MutexGuard<'static, Vec<(usize, bool)>> {
+    NC_ACTIVATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `hwnd` が受けた `WM_NCACTIVATE` を記録する (D-264)
+fn record_nc_activation(hwnd: HWND, wparam: WPARAM) {
+    nc_activation_log().push((hwnd as usize, wparam != 0));
+}
+
+/// `hwnd` が受けた活性の知らせ。受けた順 (D-264)
+fn nc_activations_of(hwnd: usize) -> Vec<bool> {
+    nc_activation_log()
+        .iter()
+        .filter(|(h, _)| *h == hwnd)
+        .map(|(_, active)| *active)
+        .collect()
+}
+
+/// `hwnd` の活性の知らせの記録だけを消す (D-264)
+fn forget_nc_activations(hwnd: usize) {
+    nc_activation_log().retain(|(h, _)| *h != hwnd);
 }
 
 /// サインアウトの知らせへの答え方 (`FixtureWindow::set_end_session`。D-252)
@@ -601,6 +635,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         ),
         // 数えるだけで、下の既定の処理に進む (D-260)
         WM_COMMAND => count_button_click(hwnd, wparam, lparam),
+        // 記録するだけで、下の既定の処理に進む (帯の描き替えと活性の答えは既定の処理。D-264)
+        WM_NCACTIVATE => record_nc_activation(hwnd, wparam),
         // IME のメッセージは記録だけして、下の既定の処理に進む (確定の文字を WM_CHAR にするのも既定の処理)。
         // IME を外したフィクスチャには届かない (D-133)
         WM_IME_STARTCOMPOSITION => record(hwnd, FixtureEvent::ImeStart),
@@ -1399,6 +1435,16 @@ impl FixtureWindow {
         button_clicks_of(self.hwnd)
     }
 
+    /// 受けた `WM_NCACTIVATE` の wParam (真なら活性)。受けた順で、開いてからか `clear_nc_activations` から後の分 (D-264)
+    pub fn nc_activations(&self) -> Vec<bool> {
+        nc_activations_of(self.hwnd)
+    }
+
+    /// `nc_activations` の記録を空にする (窓を開くときと前面が移るときにも届くので、測る直前に呼ぶ。D-264)
+    pub fn clear_nc_activations(&self) {
+        forget_nc_activations(self.hwnd);
+    }
+
     /// 子つきのフィクスチャの子 (`id` は `FIXTURE_BUTTON_ID` など) の題名を `text` に書き換える (wait_for の trace の
     /// 実機テスト用。ボタンなら UIA の名前が変わる。D-169)。`GetDlgItem` で子を引き、`WM_SETTEXT` を送る (BUTTON と EDIT 用。0 を失敗と見る)。
     /// 子が無い・フィクスチャが閉じ始めた・子の持ち主が自プロセスでない・書き換えが失敗した (2 秒で処理されない
@@ -1833,6 +1879,8 @@ impl Drop for FixtureWindow {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // 窓が閉じるときにも活性の知らせが届きうるので、窓のスレッドが終わってから消す (D-264)
+        forget_nc_activations(self.hwnd);
     }
 }
 
@@ -1946,6 +1994,31 @@ mod tests {
         assert_eq!(button_clicks_of(PARENT), 2);
         assert_eq!(button_clicks_of(OTHER), 0);
         button_click_counts().retain(|(h, _)| *h != PARENT);
+    }
+
+    /// 活性の知らせは受けた順にフィクスチャごとに分けて残り、消すのも名指した窓の分だけで、`events` の記録には
+    /// 混ざらない (D-264)。窓は作らず、番号は一覧の照合にだけ使う
+    #[test]
+    fn nc_activations_keep_order_per_window_outside_events() {
+        const FLASHED: usize = 0xDEAD_0031;
+        const OTHER: usize = 0xDEAD_0032;
+        for w in [0, 1, 0] {
+            record_nc_activation(FLASHED as HWND, w);
+        }
+        record_nc_activation(OTHER as HWND, 1);
+        assert_eq!(nc_activations_of(FLASHED), [false, true, false]);
+        assert_eq!(nc_activations_of(OTHER), [true]);
+        assert!(
+            !EVENTS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(h, _)| [FLASHED, OTHER].contains(h))
+        );
+        forget_nc_activations(FLASHED);
+        assert!(nc_activations_of(FLASHED).is_empty());
+        assert_eq!(nc_activations_of(OTHER), [true]);
+        forget_nc_activations(OTHER);
     }
 
     /// 4 辺は右と下を含まない形 (x + w、y + h)。空の範囲と i32 に収まらない辺は掛けない (D-151)

@@ -1559,6 +1559,33 @@ mod tests {
         );
     }
 
+    /// flash に要るのは自分の名前の許可だけ (D-264)。ほかの操作の許可は重ねず、撮影の許可も求めない。`allow.actions` が空の
+    /// 設定では通る
+    #[test]
+    fn flash_needs_only_its_own_permission() {
+        let check = |toml: String| policy(&[&toml]).check_action_kind(ActionKind::Flash);
+        assert!(check(ENABLED.to_string()).is_ok(), "allow.actions が空");
+        assert!(check(format!("{ENABLED}[allow]\nactions = [\"flash\"]\n")).is_ok());
+        assert!(check("[general]\ninput_enabled = true\n".into()).is_ok());
+        for (toml, rule) in [
+            (
+                format!("{ENABLED}[deny]\nactions = [\"flash\"]\n"),
+                "deny.actions",
+            ),
+            (
+                format!("{ENABLED}[allow]\nactions = [\"click\", \"minimize\"]\n"),
+                "allow.actions",
+            ),
+            (
+                "[general]\ncapture_enabled = true\n".to_string(),
+                "general.input_enabled",
+            ),
+        ] {
+            let d = check(toml).unwrap_err();
+            assert_eq!(d.rule, Some(rule), "{}", d.message);
+        }
+    }
+
     /// 画面を読む待ちの撮影の判定 (D-153) は全ての層に掛かり、撮影を断った層の rule と fix を写す。
     /// 基本の層が待ちと screenshot を許しても、追加の層が screenshot を外せば (allow.actions に無い、
     /// deny.actions にある) 断り、fix は追加の層を指す。基本の層が screenshot を外せば、追加の層が何を

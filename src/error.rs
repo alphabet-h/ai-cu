@@ -194,7 +194,7 @@ pub mod reason {
     pub const MINIMIZED: &str = "minimized";
     /// resize (7): 対象が最大化されている (D-150)。ai-cu は復元しない
     pub const MAXIMIZED: &str = "maximized";
-    /// resize、minimize、restore、background_click (7): 対象が応答していない (`IsHungAppWindow`。D-150、D-182、D-260)。要求が後から効いて重なるので送らない
+    /// resize、minimize、restore、background_click、flash (7): 対象が応答していない (`IsHungAppWindow`。D-150、D-182、D-260、D-264)。要求が後から効いて重なるので送らない
     pub const NOT_RESPONDING: &str = "not_responding";
     /// focus: 呼んだ後に対象が閉じられた (または題名が変わった)
     pub const CLOSED: &str = "closed";

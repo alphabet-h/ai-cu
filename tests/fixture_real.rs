@@ -25,6 +25,7 @@
 //!   取らずに窓を出す (親が、子を起こす前に取って持っている。子が取りに行っても取れず、60 秒で諦めて失敗になる)
 //! - `background_click` のテストは、自前のフィクスチャの窓にだけ押下のメッセージを置く。本物の入力は送らない (前面にする
 //!   `activate` を除く。D-260)
+//! - `flash` のテストは、自前のフィクスチャの窓だけを点滅させる。入力は送らない (前面にする `activate` を除く。D-264)
 //! - サインアウトの知らせは、名指しした窓のプロセスの最上位の窓すべてに届く。送るのは自分で起こした子の窓だけで、テストの
 //!   プロセス自身にも、ほかのアプリにも送らない (D-252)
 
@@ -3350,6 +3351,169 @@ fn fixture_real_background_click_refuses_dpi_unaware() {
     assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
     assert_eq!(e.reason, Some(reason::DPI_SCALED), "{e}");
     assert_eq!(ev, vec![], "何も届かない");
+}
+
+// ---- flash (D-264) ----
+
+/// `flash` の実機テストの点滅の速さ (ミリ秒)
+const FLASH_TEST_INTERVAL_MS: u32 = 100;
+/// 点滅の知らせが届かなくなったと見る、静かな長さ
+const FLASH_QUIET: Duration = Duration::from_millis(500);
+/// 点滅の知らせが落ち着くのを待つ上限
+const FLASH_SETTLE_LIMIT: Duration = Duration::from_secs(5);
+/// 応答しない窓を断るテストで窓のスレッドを眠らせる長さ (OS が固まったと見るまで約 5 秒)
+const FLASH_STALL: Duration = Duration::from_secs(9);
+
+/// 点滅の終わりの目安 (`count` x 2 x 間隔)
+fn flash_length(count: u32) -> Duration {
+    Duration::from_millis(u64::from(count * 2 * FLASH_TEST_INTERVAL_MS))
+}
+
+/// `flash` 1 つを、フィクスチャ `f` を名指しして、`f` だけに限った装置で実行する
+fn flash(f: &Fixture, count: u32) -> Result<RunReport, AppError> {
+    f.execute(&format!(
+        r#"{{"type":"flash","process":"{}","hwnd":{},"count":{count},"interval_ms":{FLASH_TEST_INTERVAL_MS}}}"#,
+        test_exe_name(),
+        f.win.hwnd()
+    ))
+}
+
+/// 窓を開いて前面を移した分の活性の知らせを捨てる。前面を移した後の知らせは遅れて届くことがあるので、200 ms の間
+/// どちらの窓にも届かなくなるまで、`FLASH_SETTLE_LIMIT` を上限に捨て直す
+fn quiet_nc_activations(windows: [&Fixture; 2]) {
+    let start = Instant::now();
+    loop {
+        for f in windows {
+            f.win.clear_nc_activations();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let late = windows.map(|f| f.win.nc_activations());
+        if late.iter().all(Vec::is_empty) {
+            return;
+        }
+        println!("FIXTURE flash late_activations={late:?}");
+        assert!(
+            start.elapsed() < FLASH_SETTLE_LIMIT,
+            "前提: 点滅の前に活性の知らせが届き続けている: {late:?}"
+        );
+    }
+}
+
+/// `count` 回の点滅の長さを待ってから、`f` の活性の知らせが `FLASH_QUIET` の間増えなくなるまで待って返す
+fn nc_activations_after_flash(f: &Fixture, count: u32) -> Vec<bool> {
+    std::thread::sleep(flash_length(count));
+    let start = Instant::now();
+    let mut seen = f.win.nc_activations();
+    let mut since = Instant::now();
+    while since.elapsed() < FLASH_QUIET {
+        assert!(
+            start.elapsed() < FLASH_SETTLE_LIMIT,
+            "点滅が終わらない: {seen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        let now = f.win.nc_activations();
+        if now != seen {
+            seen = now;
+            since = Instant::now();
+        }
+    }
+    seen
+}
+
+/// 裏の窓 B が 3 回点滅し、活性の知らせが 7 件、非活性から交互に届いて非活性で終わる。操作列は点滅の終わりを待たずに
+/// 戻り、前面 (A) もカーソルも動かず、A には活性の知らせが届かない (D-264)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_flash_reaches_background_fixture() {
+    let (a, b) = front_and_background("flash-a", "flash-b", Kids::None, 700);
+    let cursor_before = input::cursor_pos().expect("カーソルの読み");
+    quiet_nc_activations([&a, &b]);
+    let r = flash(&b, 3);
+    let at_return = b.win.nc_activations();
+    let r = r.expect("裏の窓の flash");
+    let seen = nc_activations_after_flash(&b, 3);
+    let front = a.win.nc_activations();
+    let fg_same = a.is_foreground();
+    let cursor_after = input::cursor_pos().expect("カーソルの読み");
+    println!(
+        "FIXTURE flash background at_return={at_return:?} seen={seen:?} front={front:?} fg_same={fg_same} cursor={cursor_before:?}->{cursor_after:?} elapsed_ms={}",
+        r.elapsed_ms
+    );
+    assert_eq!(r.executed, 1);
+    assert_eq!(r.flashed.len(), 1, "{:?}", r.flashed);
+    let info = &r.flashed[0];
+    assert_eq!(
+        (info.hwnd, info.count, info.interval_ms),
+        (b.win.hwnd(), 3, FLASH_TEST_INTERVAL_MS),
+        "{info:?}"
+    );
+    assert_eq!(
+        seen,
+        [false, true, false, true, false, true, false],
+        "B が 3 回点滅する"
+    );
+    assert!(
+        at_return.len() < seen.len(),
+        "点滅の終わりを待って戻った: {at_return:?}"
+    );
+    assert_eq!(front, Vec::<bool>::new(), "A には何も届かない");
+    assert!(fg_same, "前面は A のまま");
+    assert_eq!(cursor_after, cursor_before, "カーソルは動かない");
+}
+
+/// 前面の窓 A を点滅させても前面は A のままで、活性の知らせは非活性から交互に 2N 回届き、最後に今の状態 (活性) へ戻す
+/// 1 回が届く (D-264)。2N 回目も活性なので、終わりは活性が 2 つ続く
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_flash_keeps_foreground_when_target_in_front() {
+    let (a, b) = front_and_background("flash-front-a", "flash-front-b", Kids::None, 700);
+    quiet_nc_activations([&a, &b]);
+    let r = flash(&a, 2).expect("前面の窓の flash");
+    let seen = nc_activations_after_flash(&a, 2);
+    let other = b.win.nc_activations();
+    let fg_same = a.is_foreground();
+    println!("FIXTURE flash front seen={seen:?} other={other:?} fg_same={fg_same}");
+    assert_eq!(r.flashed.len(), 1, "{:?}", r.flashed);
+    assert_eq!(
+        seen,
+        [false, true, false, true, true],
+        "A が 2 回点滅し、活性に戻る"
+    );
+    assert_eq!(other, Vec::<bool>::new(), "B には何も届かない");
+    assert!(fg_same, "前面は A のまま");
+}
+
+/// OS が固まったと見る窓は 7 `not_responding` で断り、点滅を送らない (D-264)。眠る間は送っていても記録されないので、
+/// 眠りが明けて、点滅の長さより長く待ってから、記録が空であることを見る。固まった窓の代わりに OS が出すゴーストとの
+/// 前面の行き来が記録に混ざらないよう、眠らせるのは裏の窓 B
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_flash_refuses_hung_fixture() {
+    let (a, b) = front_and_background("flash-hung-a", "flash-hung-b", Kids::None, 700);
+    assert!(b.win.stall(FLASH_STALL), "眠りの印が立たない");
+    assert!(
+        wait_until(Duration::from_secs(8), || b.win.is_hung()),
+        "8 秒待っても OS が固まったと見ない"
+    );
+    b.win.clear_nc_activations();
+    let r = flash(&b, 2);
+    let (hung_after, stalled_after) = (b.win.is_hung(), b.win.is_stalled());
+    let woke = wait_until(FLASH_STALL, || !b.win.is_stalled());
+    std::thread::sleep(flash_length(2) + FLASH_QUIET);
+    let seen = b.win.nc_activations();
+    println!(
+        "FIXTURE flash hung result={r:?} hung_after={hung_after} stalled_after={stalled_after} woke={woke} seen={seen:?} fg_same={}",
+        a.is_foreground()
+    );
+    assert!(
+        hung_after && stalled_after,
+        "flash の間に眠りが明けた (空振り)"
+    );
+    assert!(woke, "眠りが明けない");
+    let e = r.expect_err("応答しない窓は断る");
+    assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+    assert_eq!(e.reason, Some(reason::NOT_RESPONDING), "{e}");
+    assert_eq!(seen, Vec::<bool>::new(), "起きた後にも何も届かない");
 }
 
 /// `minimize` の操作 1 つの JSON (D-182)。題名の一部 `fixture {name}` で名指しする

@@ -39,10 +39,12 @@ use crate::script::{
     Action, ActionKind, Button, CLIPBOARD_MAX_CHARS, ClickModifier, DEFAULT_DRAG_MS,
     DEFAULT_DRAG_STEPS, DEFAULT_END_SESSION_TIMEOUT_MS, DEFAULT_KEY_INTERVAL_MS,
     DEFAULT_SETTLE_TIMEOUT_MS, DEFAULT_SHOT_SCALE, DEFAULT_STABLE_MS, DEFAULT_TYPE_INTERVAL_MS,
-    DEFAULT_WAIT_FOR_TIMEOUT_MS, DEFAULT_WATCH_THRESHOLD_MS, ElementFilter, ErrorShot, InputTarget,
-    MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS, MAX_STABLE_MS,
-    MAX_WATCH_THRESHOLD_MS, MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError, PROCESS_EMPTY_ISSUE,
-    Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION, Script, ScrollUntil, Settle, WindowTarget,
+    DEFAULT_WAIT_FOR_TIMEOUT_MS, DEFAULT_WATCH_THRESHOLD_MS, ElementFilter, ErrorShot,
+    FLASH_COUNT_MAX, FLASH_INTERVAL_DEFAULT_MS, FLASH_INTERVAL_MAX_MS, FLASH_INTERVAL_MIN_MS,
+    InputTarget, MAX_CLICK_HOLD_MS, MAX_KEY_INTERVAL_MS, MAX_KEY_REPEAT, MAX_SINGLE_WAIT_MS,
+    MAX_STABLE_MS, MAX_WATCH_THRESHOLD_MS, MIN_STABLE_MS, MIN_WATCH_THRESHOLD_MS, OnError,
+    PROCESS_EMPTY_ISSUE, Pos, RESIZE_MAX, Region, ResizeArea, SCRIPT_VERSION, Script, ScrollUntil,
+    Settle, WindowTarget,
 };
 use crate::ui_read::{FindRead, read_find, read_with_reread, resolve_ui_window};
 use crate::validate::{Validation, validate};
@@ -2578,6 +2580,22 @@ pub(crate) const BACKGROUND_CLICK_HWND_NOTE: &str = "必須。windows が返し�
 /// `background_click` の `x` と `y` の説明 (D-260)。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
 pub(crate) const BACKGROUND_CLICK_POINT_NOTE: &str = "画面の物理ピクセル (click と同じ。find の center をそのまま渡せる)。窓の中身の中だけで、タイトルバーと枠は断る";
 
+/// `flash` の説明 (D-264)。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
+pub(crate) const FLASH_ACTION_NOTE: &str = "窓の題名の帯とタスクバーのボタンを、決めた回数だけ点滅させる (FlashWindowEx)。使うのは、点滅の間もアプリの動きやフォーカスの読みが崩れないかを確かめるとき。人への通知には使わない。入力は送らず、前面も変えない。点滅の終わりを待たずにすぐ次の操作へ進むので、続けて find などを書ける。終わりの目安は count x 2 x interval_ms ミリ秒で、待つなら wait を書く。同じ窓に途中でもう 1 度 flash すると、前の残りは捨てて新しい指定で始まる。実行が終わっても、途中で止めても、残りの回数は続く。終わった後も、タスクバーのボタンの色が、その窓を前面にするまで残ることがある。最小化の窓や前面の窓にも使える。許可は flash の 1 つ (対象の窓の許可は別に掛かり、title で名指すなら撮影の許可も要る)。結果の flashed[] は送ったことだけを言い、点滅したかは分からない";
+
+/// `flash` の `count` の説明 (D-264)。範囲は定数から組む。`ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
+pub(crate) fn flash_count_note() -> String {
+    format!("必須。点滅の回数 (1 以上 {FLASH_COUNT_MAX} 以下)")
+}
+
+/// `flash` の `interval_ms` の説明 (D-264)。範囲と省略時の値は定数から組む。`ai-cu schema` と MCP の `run` の操作の
+/// 説明が使う (1 か所)
+pub(crate) fn flash_interval_note() -> String {
+    format!(
+        "点滅の速さ (ミリ秒。{FLASH_INTERVAL_MIN_MS} 以上 {FLASH_INTERVAL_MAX_MS} 以下。省略すると {FLASH_INTERVAL_DEFAULT_MS})"
+    )
+}
+
 /// `end_session` と `background_click` (D-260) の `process` の説明 (D-252)。窓は `hwnd` で決まるので、探す順は言わない。
 /// `ai-cu schema` と MCP の `run` の操作の説明が使う (1 か所)
 pub(crate) const END_SESSION_PROCESS_NOTE: &str = "hwnd の窓の実行ファイル名 (例 notepad.exe。大文字小文字と .exe の有無は問わない)。違う名前なら見つからないときと同じ (hwnd の取り違えの歯止め)";
@@ -2606,7 +2624,7 @@ pub(crate) const KEY_HOLD_NOTE: &str = "修飾キーを含まない 1 キー (�
 
 /// `key_down` で押したままの間に書けない操作の列 (D-189)。正は `validate` の `check_key_holds`。
 /// `ai-cu schema` の備考と MCP の `run` の `key_down` の説明が使う (1 か所)
-pub(crate) const KEY_HOLD_BLOCKED_NOTE: &str = "同じキーの押下 (key、type の改行・タブ。重ねるなら key_repeat)、Alt を含む key、focus・close・resize・minimize・restore・end_session・background_click・click・double_click・drag";
+pub(crate) const KEY_HOLD_BLOCKED_NOTE: &str = "同じキーの押下 (key、type の改行・タブ。重ねるなら key_repeat)、Alt を含む key、focus・close・resize・minimize・restore・end_session・background_click・flash・click・double_click・drag";
 
 /// `key_repeat` の説明 (D-256)。`ai-cu schema` の備考と MCP の `run` の操作の説明が使う (1 か所)
 pub(crate) const KEY_REPEAT_NOTE: &str = "key_down で押したままのキーの押下だけを、離さずに重ねて送る (アプリには押しっぱなしの自動の繰り返しに見える)。key_down と key_up の間にだけ書ける (押したままでないキーは断る)。待ちや find の間は繰り返しが止まる (押したままではある)。interval_ms は押下の前の待ち";
@@ -2689,6 +2707,7 @@ pub fn schema() -> Value {
             "restore": { "process": "実行ファイル名 (focus と同じ探し方。合う窓のうち最小化の窓を先に選ぶ)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最小化の窓 (無ければ最前のウィンドウ)。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、restored の title は null", "hwnd": HWND_NOTE, "備考": "最小化の窓を前面を変えずに戻す (入力は送らない。前面にするのは続く focus)。前面が ai-cu を起動した側 (端末) か対象と同じプロセスの窓のときだけ戻す。そうでなければ (前面が無いときも) 7 (reason front_elsewhere。error.detail に前面の window と foreground_is_host。人間に頼むか、端末か同じアプリが前面のときにやり直す)。ただし自分の minimize で前面が移っただけなら断らない (前面だった窓を同じ操作列 (MCP では前の呼び出しも) で最小化し、その後に人の入力が無く、前面が移った先のままのとき)。最小化でなければ何も送らず成功 (changed: false。最大化は解かない)。無効な窓は 7 (target_disabled)、応答しない窓は 7 (not_responding)、人が操作中なら前面によらず 10、見つからなければ 12、ロック中は 14。成功の出力の restored[] に changed、reached (1 秒のうちに最小化でなくなったか)、maximized (戻した後に最大化か) が入る", "例": { "type": "restore", "process": "notepad.exe" } },
             "end_session": { "process": END_SESSION_PROCESS_NOTE, "hwnd": END_SESSION_HWND_NOTE, "cancel": "真偽 (既定 false)。true なら、返事によらず「終わらない」と伝える (サインアウトが取り消されたときの動きを確かめる)", "timeout_ms": format!("問い合わせ、知らせ、プロセスの終わりを待つ長さの合計の上限 (既定 {DEFAULT_END_SESSION_TIMEOUT_MS}、1 以上 {MAX_SINGLE_WAIT_MS} 以下。{wait_total}。{})。超えても失敗にせず、その時点の状態を返す", end_session_budget_note()), "備考": format!("{END_SESSION_NOTE}。操作列だけの操作 (一手ずつのサブコマンドは無い)。窓が見つからないか、プロセスを開けなければ 12、送らない相手 (シェルなど。error.message に理由) なら 7、同じプロセスの窓が前面で人が操作中 (capture.min_idle_ms) なら 10 で、どれも何も送らない。送り始めた後に止めると 6 で、結果の end_session[] に最後の状態が入る (伝えた「終わる」は取り消せない)"), "例": { "type": "end_session", "process": "app.exe", "hwnd": 1234 } },
             "background_click": { "process": END_SESSION_PROCESS_NOTE, "hwnd": BACKGROUND_CLICK_HWND_NOTE, "x": format!("整数。{BACKGROUND_CLICK_POINT_NOTE}"), "y": format!("整数。{BACKGROUND_CLICK_POINT_NOTE}"), "備考": format!("{BACKGROUND_CLICK_ACTION_NOTE}。操作列だけの操作 (一手ずつのサブコマンドは無い)。窓が見つからないか、メッセージを置けなければ 12、押せない窓か点なら 7 (reason は minimized、not_responding、target_disabled、outside_client (中身の外)、other_process_child (点の下が別のプロセスの子の窓)、dpi_scaled (窓の表示の倍率が画面と違う))、対象が前面で人が操作中 (capture.min_idle_ms) なら 10 で、どれも何も置かない。押下は置けて離しを置けなければ 8 (partial は true。押し直さない)"), "例": { "type": "background_click", "process": "app.exe", "hwnd": 1234, "x": 800, "y": 600 } },
+            "flash": { "process": "実行ファイル名 (focus と同じ探し方)", "title": "省略可。題名に含む文字列 (大文字小文字を無視)。省略するとそのプロセスの最前のウィンドウ。撮影の許可 (general.capture_enabled と actions の screenshot) が無いと、title の指定は 4 で、flashed の title は null", "hwnd": HWND_NOTE, "count": flash_count_note(), "interval_ms": flash_interval_note(), "備考": format!("{FLASH_ACTION_NOTE}。操作列だけの操作 (一手ずつのサブコマンドは無い)。窓が見つからないか、送る前に消えれば 12、許可の外の窓か応答しない窓 (reason は not_responding) なら 7 で、どれも何も送らない"), "例": { "type": "flash", "process": "app.exe", "count": 3, "interval_ms": 200 } },
             "clipboard": { "text": format!("置く文 (1 以上 {CLIPBOARD_MAX_CHARS} 以下の文字。数えるのは文字 (char) で UTF-16 の単位ではない。設定の limits.max_text_len も掛かり、超えれば 4。改行とタブ以外の制御文字は 3。改行 (LF・CR) を含めば enter、タブを含めば tab のキーの規則も掛かる (断られれば 4))"), "備考": "クリップボードに CF_UNICODETEXT で置く。単独の LF と CR は CRLF にそろえる。Win+V の履歴とクラウドの同期から外す印を付ける。元の中身は戻さない (失われる)。入力は送らず、前面も変えない。貼るのは続く key ctrl+v (届く先の判定とパスワード欄の判定は key が通す)。入力の前に置く ([clipboard, click 欄, key ctrl+v])。人が操作中 (capture.min_idle_ms。ai-cu 自身の入力の直後も含む) なら 10 で何も置かない。別のアプリがクリップボードを開いていて 1 秒試し直しても開けなければ 8 (reason clipboard_busy。中身は変わらない)。空にした後に置けなければ 8 (partial。クリップボードは空)。成功の出力の clipboard[] に chars (CRLF にそろえた後の文字数)、lines、history_excluded が入る (置いた文は出さない)。置いた文は他のアプリから読めるので、秘密を置かない", "例": { "type": "clipboard", "text": "1 行目\n2 行目" } }
         },
         "key_names": format!("{}。修飾: {}", usable_key_names(), usable_modifier_names()),
@@ -6054,6 +6073,9 @@ mod tests {
         let press =
             json!({ "version": 1, "actions": [s["actions"]["background_click"]["例"].clone()] });
         assert!(Script::from_json(&press.to_string()).is_ok(), "{press}");
+        // flash の項目の例も 1 操作として読める (D-264)
+        let flash = json!({ "version": 1, "actions": [s["actions"]["flash"]["例"].clone()] });
+        assert!(Script::from_json(&flash.to_string()).is_ok(), "{flash}");
         // scroll の項目の例は until つきで、1 操作として読める (D-255)
         let scroll = json!({ "version": 1, "actions": [s["actions"]["scroll"]["例"].clone()] });
         let scroll = Script::from_json(&scroll.to_string()).unwrap();
@@ -6329,6 +6351,74 @@ mod tests {
         }
         let w = world.borrow();
         assert!(w.posted_clicks.is_empty());
+        assert_eq!(w.find_window_calls, 0);
+        assert!(w.sent.is_empty());
+    }
+
+    /// flash の書式 (D-264): 備考が共有の定数を持ち、すぐ次へ進むこと、終わりの目安、残りの扱い、許可、残る色を言う。
+    /// 範囲と省略時の値も言う。一手ずつのサブコマンドは無い
+    #[test]
+    fn schema_flash_explains_timing_and_permission() {
+        for word in [
+            "人への通知には使わない",
+            "入力は送らず、前面も変えない",
+            "すぐ次の操作へ進む",
+            "count x 2 x interval_ms",
+            "前の残りは捨てて",
+            "途中で止めても、残りの回数は続く",
+            "色が、その窓を前面にするまで残ることがある",
+            "許可は flash の 1 つ",
+            "点滅したかは分からない",
+        ] {
+            assert!(
+                FLASH_ACTION_NOTE.contains(word),
+                "{word}: {FLASH_ACTION_NOTE}"
+            );
+        }
+        let s = schema();
+        let flash = &s["actions"]["flash"];
+        let text = |k: &str| flash[k].as_str().unwrap();
+        for word in [FLASH_ACTION_NOTE, "not_responding", "12"] {
+            assert!(text("備考").contains(word), "{word}: {flash}");
+        }
+        assert!(text("count").contains("1 以上 10 以下"), "{flash}");
+        assert!(
+            text("interval_ms").contains("100 以上 1000 以下"),
+            "{flash}"
+        );
+        assert!(text("interval_ms").contains("省略すると 500"), "{flash}");
+        for k in ["title", "hwnd"] {
+            assert!(text(k).starts_with("省略可"), "{flash}");
+        }
+        let held = s["actions"]["key_down"]["備考"].as_str().unwrap();
+        assert!(held.contains("・flash・"), "{held}");
+        assert!(Cli::command().find_subcommand("flash").is_none());
+    }
+
+    /// `run --dry-run` の flash (D-264) は、速さの省略を解いた計画の 1 手を出すだけで、窓も読まず何も送らない
+    #[test]
+    fn flash_dry_run_sends_nothing() {
+        let env = pixel_env("cli-flash-dry", ENABLED);
+        let file = unique_temp_dir("cli-flash-script").join("s.json");
+        std::fs::write(
+            &file,
+            r#"{"version":1,"actions":[{"type":"flash","process":"notepad.exe","count":3}]}"#,
+        )
+        .unwrap();
+        let world = World::new().shared();
+        match pixel_go(&["run", file.to_str().unwrap(), "--dry-run"], &env, &world) {
+            Outcome::Json { code: 0, value, .. } => {
+                assert_eq!(value["dry_run"], true, "{value}");
+                assert_eq!(
+                    value["plan"][0]["steps"],
+                    json!([{ "step": "flash", "process": "notepad.exe", "count": 3, "interval_ms": 500 }]),
+                    "{value}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let w = world.borrow();
+        assert!(w.flash_calls.is_empty());
         assert_eq!(w.find_window_calls, 0);
         assert!(w.sent.is_empty());
     }
@@ -7866,11 +7956,11 @@ mod tests {
         assert!(title.contains("届く前に閉じうる"), "{title}");
     }
 
-    /// `schema()` の focus / close / resize / minimize / restore の title は撮影の許可が要ることを書き、wait_for には書かない (D-152)
+    /// `schema()` の focus / close / resize / minimize / restore / flash の title は撮影の許可が要ることを書き、wait_for には書かない (D-152)
     #[test]
     fn schema_title_mentions_capture_permission() {
         let s = schema();
-        for kind in ["focus", "close", "resize", "minimize", "restore"] {
+        for kind in ["focus", "close", "resize", "minimize", "restore", "flash"] {
             let title = s["actions"][kind]["title"].as_str().unwrap();
             assert!(title.contains("general.capture_enabled"), "{kind}: {title}");
         }

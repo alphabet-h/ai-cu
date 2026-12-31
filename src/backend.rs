@@ -540,6 +540,18 @@ impl Desktop for Win32Desktop {
         Ok(win32::window::post_click(named, receiver))
     }
 
+    fn flash_window(
+        &self,
+        hwnd: usize,
+        pid: u32,
+        count: u32,
+        interval_ms: u32,
+    ) -> Result<bool, BackendError> {
+        // 門を先に通す (show_window と同じ形)。開発シェルとフィクスチャ以外の窓では Win32 を呼ばずに断る (D-264)
+        flash_allowed(self.fixture_hwnd, hwnd, &ProcessEnv)?;
+        Ok(win32::window::flash(hwnd, pid, count, interval_ms))
+    }
+
     fn set_clipboard_text(&self, text: &str) -> Result<ClipboardSet, BackendError> {
         // 門を先に通す (resize と同じ形)。開発シェルでは Win32 を呼ばずに断る (D-157)
         clipboard_allowed(self.fixture_hwnd.is_some(), &ProcessEnv)?;
@@ -889,6 +901,26 @@ pub fn background_click_allowed(
         ))),
         None if dev_forbid_active(env) => Err(BackendError::Forbidden(format!(
             "開発シェル ({}) では裏の窓を押さない。フィクスチャ限定のテストを使う",
+            crate::config::ENV_DEV_FORBID
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// `flash` の最下層の拒否 (D-264。`show_window_allowed` と同じ形)。開発シェルでは窓を点滅させない。
+/// フィクスチャ専用の装置はフィクスチャの hwnd だけに送る。純粋な判定なので単体でテストする。
+pub fn flash_allowed(
+    fixture_hwnd: Option<usize>,
+    hwnd: usize,
+    env: &dyn EnvLookup,
+) -> Result<(), BackendError> {
+    match fixture_hwnd {
+        Some(f) if f == hwnd => Ok(()),
+        Some(f) => Err(BackendError::OutOfScope(format!(
+            "点滅させる対象 (hwnd {hwnd:#x}) がフィクスチャ (hwnd {f:#x}) ではない"
+        ))),
+        None if dev_forbid_active(env) => Err(BackendError::Forbidden(format!(
+            "開発シェル ({}) ではウィンドウを点滅させない。フィクスチャ限定のテストを使う",
             crate::config::ENV_DEV_FORBID
         ))),
         None => Ok(()),
@@ -2151,6 +2183,29 @@ mod tests {
         let desktop = Win32Desktop::for_fixture(scope());
         assert!(matches!(
             desktop.post_click(0xDEAD, &nowhere),
+            Err(BackendError::OutOfScope(_))
+        ));
+    }
+
+    /// flash の最下層 (D-264): 開発シェルでは点滅させない。フィクスチャ専用の装置はフィクスチャの hwnd だけ
+    #[test]
+    fn forbid_real_input_flash_refused_in_dev_shell_and_limited_to_fixture() {
+        let dev = MapEnv::new(&[(ENV_DEV_FORBID, "1")]);
+        assert!(matches!(
+            flash_allowed(None, 0x10, &dev),
+            Err(BackendError::Forbidden(m)) if m.contains("点滅させない")
+        ));
+        assert!(flash_allowed(None, 0x10, &MapEnv::default()).is_ok());
+        assert!(flash_allowed(Some(0x10), 0x10, &dev).is_ok());
+        assert!(matches!(
+            flash_allowed(Some(0x10), 0x20, &MapEnv::default()),
+            Err(BackendError::OutOfScope(_))
+        ));
+        // フィクスチャ専用の装置は、フィクスチャ以外を点滅させない (Win32 を呼ぶ前に断る)。pid は、門が壊れていても
+        // どの窓にも届かない値 (0) にする
+        let desktop = Win32Desktop::for_fixture(scope());
+        assert!(matches!(
+            desktop.flash_window(0xDEAD, 0, 1, 100),
             Err(BackendError::OutOfScope(_))
         ));
     }

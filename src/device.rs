@@ -520,6 +520,16 @@ pub trait Desktop {
         named: usize,
         receiver: &ClickReceiver,
     ) -> Result<PostedClick, BackendError>;
+    /// 窓の題名の帯とタスクバーのボタンを `count` 回、`interval_ms` の速さで点滅させる (`FlashWindowEx`。D-264)。
+    /// 待たずに戻り、点滅は OS が裏で続ける。戻り値は送ったか。窓が無いか、持ち主が `pid` と違えば、送らずに
+    /// `Ok(false)` (呼ぶ側は 12)。入力は送らず、前面も窓の活性も変えない
+    fn flash_window(
+        &self,
+        hwnd: usize,
+        pid: u32,
+        count: u32,
+        interval_ms: u32,
+    ) -> Result<bool, BackendError>;
     /// クリップボードに `text` (改行は呼ぶ側が CRLF にそろえたもの) を `CF_UNICODETEXT` で置き、Win+V の履歴と
     /// クラウドの同期から外す印を付ける (D-157)。入力は送らず、前面も Z 順も変えない。結果の形は `ClipboardSet`
     fn set_clipboard_text(&self, text: &str) -> Result<ClipboardSet, BackendError>;

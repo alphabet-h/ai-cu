@@ -519,6 +519,57 @@ mod tests {
         assert!(!guide_summary().contains("background_click"));
     }
 
+    /// `flash` (D-264) は、節 `script` では種類の並びに名前と欄だけを挙げ、使う場面、例、許可、終わりの目安は節 `steps` に
+    /// 書く。例は操作列の 1 操作として読める。要点版には入れない
+    #[test]
+    fn guide_mentions_flash_in_steps_section() {
+        let s = guide_section("steps").unwrap();
+        let line = s
+            .lines()
+            .find(|l| l.contains("`flash`"))
+            .expect("flash の項がある");
+        for word in [
+            "フォーカスの読みが崩れないか",
+            "人への通知には使わない",
+            "許可は `flash` の 1 つ",
+            "終わりを待たずに次の操作へ進む",
+            "`count` x 2 x `interval_ms` ミリ秒",
+            "`flashed[]` は送ったことだけを言う",
+        ] {
+            assert!(line.contains(word), "{word}: {line}");
+        }
+        // 範囲と省略時の値は、書式の定数と同じ
+        use crate::script::{
+            FLASH_COUNT_MAX, FLASH_INTERVAL_DEFAULT_MS, FLASH_INTERVAL_MAX_MS,
+            FLASH_INTERVAL_MIN_MS,
+        };
+        for range in [
+            format!("`count` は 1〜{FLASH_COUNT_MAX}、"),
+            format!(
+                "`interval_ms` は {FLASH_INTERVAL_MIN_MS}〜{FLASH_INTERVAL_MAX_MS} (省略は {FLASH_INTERVAL_DEFAULT_MS})"
+            ),
+        ] {
+            assert!(line.contains(&range), "{range}: {line}");
+        }
+        let (_, rest) = line.split_once("(例 `").expect("例がある");
+        let (example, _) = rest.split_once('`').expect("例の終わりがある");
+        let script = format!(r#"{{"version": 1, "actions": [{example}]}}"#);
+        let script = crate::script::Script::from_json(&script).expect("例が操作列として読める");
+        assert_eq!(script.actions[0].type_name(), "flash");
+        assert_eq!(crate::script::shape_issue(&script.actions[0]), None);
+
+        let script = guide_section("script").unwrap();
+        let kinds = script
+            .lines()
+            .find(|l| l.starts_with("- 種類: "))
+            .expect("種類の項がある");
+        assert!(
+            kinds.contains("`flash` (`process`、`count`、省略可の `title`、`hwnd`、`interval_ms`)"),
+            "{kinds}"
+        );
+        assert!(!guide_summary().contains("flash"));
+    }
+
     /// 欄の一覧と調べ方は節 `error_detail` と `status` にあり、要点版にはその節を指す文と、読み落とすと事故か拒否になる
     /// 規則だけが残る (D-262)
     #[test]

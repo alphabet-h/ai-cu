@@ -26,18 +26,19 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFEC
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-    ENDSESSION_LOGOFF, EnumWindows, FindWindowExW, GA_PARENT, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE,
-    GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect, GetForegroundWindow,
-    GetLayeredWindowAttributes, GetWindowDisplayAffinity, GetWindowLongW, GetWindowPlacement,
-    GetWindowRect, GetWindowThreadProcessId, HTCAPTION, InternalGetWindowText, IsHungAppWindow,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, LWA_ALPHA, LWA_COLORKEY, PostMessageW,
-    RealChildWindowFromPoint, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SMTO_NORMAL, SW_MINIMIZE,
-    SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW,
-    SendNotifyMessageW, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE,
-    WINDOWPLACEMENT, WM_CLOSE, WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_NULL,
-    WM_QUERYENDSESSION, WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_LAYERED, WS_EX_LAYOUTRTL,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
+    ENDSESSION_LOGOFF, EnumWindows, FLASHW_ALL, FLASHWINFO, FindWindowExW, FlashWindowEx,
+    GA_PARENT, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetClientRect, GetForegroundWindow, GetLayeredWindowAttributes, GetWindowDisplayAffinity,
+    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HTCAPTION,
+    InternalGetWindowText, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+    LWA_ALPHA, LWA_COLORKEY, PostMessageW, RealChildWindowFromPoint, SMTO_ABORTIFHUNG,
+    SMTO_ERRORONEXIT, SMTO_NORMAL, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW, SendNotifyMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WM_CLOSE,
+    WM_ENDSESSION, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_NULL, WM_QUERYENDSESSION,
+    WPF_RESTORETOMAXIMIZED, WS_CAPTION, WS_EX_LAYERED, WS_EX_LAYOUTRTL, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP, WindowFromPoint,
 };
 
 use crate::device::{
@@ -1601,7 +1602,7 @@ pub fn presence_of(hwnd: usize, pid: u32) -> WindowPresence {
         let mut owner = 0u32;
         // SAFETY: owner は書き込み可能な u32 で、呼び出しの間だけ使われる。ハンドルが無効なら 0 が返り、owner は 0 のまま。
         unsafe { GetWindowThreadProcessId(h, &mut owner) };
-        owner != 0 && owner == pid
+        same_owner(owner, pid)
     };
     if !alive_same_owner() {
         return WindowPresence::Destroyed;
@@ -1616,6 +1617,40 @@ pub fn presence_of(hwnd: usize, pid: u32) -> WindowPresence {
     } else {
         WindowPresence::Destroyed
     }
+}
+
+/// 窓の今の持ち主の pid `owner` (読めなければ 0) が、覚えている `expected` と同じか (純関数。D-264)。
+/// 0 は「窓が無い」なので、両方 0 でも同じとは言わない。
+fn same_owner(owner: u32, expected: u32) -> bool {
+    owner != 0 && owner == expected
+}
+
+/// 点滅の指定を組む (純関数。D-264)。題名の帯とタスクバーのボタンの両方を `count` 回、`interval_ms` の速さで。
+/// 終わりの無い指定 (`FLASHW_TIMER`、`FLASHW_TIMERNOFG`) は付けない。
+fn flash_info(hwnd: usize, count: u32, interval_ms: u32) -> FLASHWINFO {
+    FLASHWINFO {
+        cbSize: size_of::<FLASHWINFO>() as u32,
+        hwnd: hwnd as HWND,
+        dwFlags: FLASHW_ALL,
+        uCount: count,
+        dwTimeout: interval_ms,
+    }
+}
+
+/// 窓を `count` 回だけ点滅させる (`FlashWindowEx`。D-264)。すぐ戻り、点滅は OS が裏で続ける。入力は送らず、窓の活性も
+/// 前面も変えない。戻り値は送ったか。直前に持ち主を見直し、窓が無いか持ち主が `pid` でなければ、送らずに false
+/// (見直しと呼び出しの間に窓が替わる競合は残る。`post_close` と同じ)。
+/// `FlashWindowEx` の戻り値は見ない。呼ぶ前に題名の帯が活性として描かれていたかを言うだけで、失敗の示し方は文書に無い
+/// (Microsoft Learn の FlashWindowEx の Return value)。
+pub fn flash(hwnd: usize, pid: u32, count: u32, interval_ms: u32) -> bool {
+    if presence_of(hwnd, pid) == WindowPresence::Destroyed {
+        return false;
+    }
+    let info = flash_info(hwnd, count, interval_ms);
+    // SAFETY: info は cbSize を正しく入れた FLASHWINFO で、呼び出しの間だけ読まれる。中のハンドルは値として渡すだけで、
+    // 無効になっていてもメモリは参照しない。
+    unsafe { FlashWindowEx(&info) };
+    true
 }
 
 /// 所有者の連鎖の根 (`GA_ROOTOWNER`)。所有者が無ければ (または無効なハンドルなら) そのまま返す。読み取りだけ。
@@ -1737,6 +1772,29 @@ mod tests {
             in_client,
             dpi: Some(96),
         }
+    }
+
+    /// 点滅の指定 (D-264)。題名の帯とタスクバーの両方で、終わりの無い指定を付けず、回数と速さをそのまま渡す
+    #[test]
+    fn flash_info_uses_all_flags_and_given_count() {
+        let i = flash_info(0x10, 3, 200);
+        assert_eq!(i.cbSize as usize, size_of::<FLASHWINFO>());
+        assert_eq!(i.hwnd as usize, 0x10);
+        assert_eq!(i.dwFlags, FLASHW_ALL);
+        assert_eq!(i.uCount, 3);
+        assert_eq!(i.dwTimeout, 200);
+    }
+
+    /// 送る直前の見直し (D-264)。持ち主が替わったか、窓が無ければ点滅させない
+    #[test]
+    fn flash_refuses_changed_owner_or_missing_window() {
+        assert!(same_owner(7, 7));
+        assert!(!same_owner(8, 7));
+        assert!(!same_owner(0, 7));
+        assert!(!same_owner(7, 0));
+        assert!(!same_owner(0, 0));
+        // どの窓でもないハンドル。見直しが壊れていても、どの窓にも届かない
+        assert!(!flash(0, 1, 1, 100));
     }
 
     /// 応答の問い合わせの結果 (D-234)。0 が返っても、時間切れ (1460) だけを「応答しない」とし、理由の無い失敗 (0) と

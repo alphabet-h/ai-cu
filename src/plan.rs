@@ -7,7 +7,8 @@ use crate::elements::REREAD_PAUSE_MS;
 use crate::geometry::{Point, Rect};
 use crate::keys::KeyCombo;
 use crate::script::{
-    Action, Button, ClickModifier, ElementFilter, FindFilter, ResizeArea, Settle, WindowTarget,
+    Action, Button, ClickModifier, ElementFilter, FLASH_INTERVAL_DEFAULT_MS, FindFilter,
+    ResizeArea, Settle, WindowTarget,
 };
 
 const VK_RETURN: u16 = 0x0D;
@@ -230,6 +231,19 @@ pub enum Step {
         hwnd: u64,
         x: i32,
         y: i32,
+    },
+    /// 許可されたアプリの窓を、決めた回数だけ点滅させる (D-264)。入力は送らず、前面も変えない。終わりを待たないので、
+    /// 時間の予算には数えない
+    Flash {
+        process: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// 名指しの hwnd (D-180)。指定したときだけ出力に出す
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hwnd: Option<u64>,
+        count: u32,
+        /// 省略を解いた後の値
+        interval_ms: u32,
     },
     /// `until` つきの scroll の最初の見る (D-255)。要素がもう見えていれば、後ろの束を送らずに操作を終える。読むだけで
     /// 何も送らない。後ろに、1 ノッチの束と `ScrollLook` が上限のノッチ数だけ続く
@@ -811,6 +825,19 @@ pub fn plan(action: &Action) -> Result<Vec<Step>, String> {
             x: *x,
             y: *y,
         }],
+        Action::Flash {
+            process,
+            title,
+            hwnd,
+            count,
+            interval_ms,
+        } => vec![Step::Flash {
+            process: process.clone(),
+            title: title.clone(),
+            hwnd: *hwnd,
+            count: *count,
+            interval_ms: interval_ms.unwrap_or(FLASH_INTERVAL_DEFAULT_MS),
+        }],
     })
 }
 
@@ -930,7 +957,8 @@ mod tests {
             {"type":"minimize","process":"a"},
             {"type":"restore","process":"a"},
             {"type":"end_session","process":"a","hwnd":1},
-            {"type":"background_click","process":"a","hwnd":1,"x":1,"y":2}]}"#,
+            {"type":"background_click","process":"a","hwnd":1,"x":1,"y":2},
+            {"type":"flash","process":"a","count":1}]}"#,
         )
         .unwrap();
         for a in &s.actions {
@@ -1726,6 +1754,16 @@ mod tests {
                 "restore",
             ),
             (
+                Action::Flash {
+                    process: "a".into(),
+                    title: None,
+                    hwnd: Some(48),
+                    count: 1,
+                    interval_ms: None,
+                },
+                "flash",
+            ),
+            (
                 Action::WaitFor {
                     process: "a".into(),
                     title: None,
@@ -1854,6 +1892,35 @@ mod tests {
             keys: "enter".into(),
         };
         assert_eq!(settle_before_next(&action, Some(&key)), None);
+    }
+
+    /// flash は入力のバッチにならず、マウスの点も待ちも持たない。省いた速さは 500 ms に解く。終わりを待たないので、
+    /// 時間の予算は 0 (D-264)
+    #[test]
+    fn plan_flash_is_single_step_with_default_interval() {
+        for (given, want) in [(None, 500), (Some(200), 200)] {
+            let action = Action::Flash {
+                process: "app.exe".into(),
+                title: Some("メモ".into()),
+                hwnd: Some(48),
+                count: 10,
+                interval_ms: given,
+            };
+            let steps = plan(&action).unwrap();
+            assert_eq!(
+                steps,
+                vec![Step::Flash {
+                    process: "app.exe".into(),
+                    title: Some("メモ".into()),
+                    hwnd: Some(48),
+                    count: 10,
+                    interval_ms: want,
+                }]
+            );
+            assert!(mouse_points(&steps).is_empty());
+            assert_eq!(total_sleep_ms(&steps), 0, "待ちではない");
+            assert_eq!(time_budget_ms(&steps), 0);
+        }
     }
 
     /// clipboard の改行は CRLF にそろう (単独の LF と CR だけを変え、既にある CRLF に CR を重ねない。D-157)
