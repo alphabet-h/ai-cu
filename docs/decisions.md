@@ -1299,7 +1299,7 @@
 - 判断: A (○。利用者が /autopilot の ② で選んだ)。細部 (自分で決めた): `src/guide.md` は全文の正として 1 つのまま、要点版は `GUIDE_SUMMARY_SECTIONS` に並べた節の見出しで全文から切り出す純関数で作り、頭に全文の出し方と要点版に無い節の名前を書く。要点版に残すのは、読み落とすと事故か拒否になる規則の節 (要点、最初に確かめること、座標、前面化、終わり方の例 (close の規則と結果の読み方)、終了コードと次の手、してはいけないこと、MCP の節)。上限は全文 45000 バイト、要点版 20000 バイトをテストで見張る
 - 根拠: D-060 が分けなかった理由 (要点版だけを読んだ AI が事故か拒否になる規則を落とす) は、その規則の節を要点版に残せば当たらない。中身を 2 箇所に書かないので、要点版と全文が食い違わない。C は D-060 の追記で「次は選び直す」と決めた手で、機能を足すたびに削る手間が続く。D は上限を見直しの合図にした D-060 の作りを緩める
 - 覆る条件: 要点版だけを読んだ AI が、全文にしか無い手順を知らずに誤った報告が来たとき (節を要点版に移す)。全文か要点版が上限を超えたとき
-- 状態: 一部置換 (要点版の上限 20000 バイトは D-114 で 21000 に置き換えた。分ける判断は採用のまま。全文の上限 45000 バイトは D-182 で 48000 に置き換え、D-187 で 49000 に置き換え、D-190 で 50000 に置き換え、D-195 で 51000 に、D-247 で 60000 に置き換えた。要点版と全文に加えて、節ごとに読む口を D-247 で足した)
+- 状態: 一部置換 (要点版の上限 20000 バイトは D-114 で 21000 に置き換えた。分ける判断は採用のまま。全文の上限 45000 バイトは D-182 で 48000 に置き換え、D-187 で 49000 に置き換え、D-190 で 50000 に置き換え、D-195 で 51000 に、D-247 で 60000 に置き換えた。要点版と全文に加えて、節ごとに読む口を D-247 で足した)。D-262 で、要点版に入る節の本文にも規則だけを書くとし、規則でない段落 2 つを節 `error_detail` と `status` へ移した。全文の上限は 60000 バイトから 45000 字に置き換えた
 - 追記 (2026-11-03、実装): 9e66cc0 で実装し、cd4b41e で close の説明を足した後の大きさは、全文 30453 バイト (`wc -c src/guide.md`)、要点版 18423 バイト (`cargo run --quiet -- guide > target/verify/guide-summary.md` の後に `wc -c target/verify/guide-summary.md`)。4 巡目の設計レビューの指摘で、要点版に「終わり方の例」(close を人の窓やタブに使わない規則と結果の読み方) を入れた
 
 ### D-098 MCP の `instructions` の 1 段落目の直後と、手引きの前書きに、困ったこと・回り道・読み違いを頼まれなくても作者の課題管理の道具 (`project: ai-cu`) に送る 1 行を置く
@@ -4038,7 +4038,7 @@
   - 前に削る案を退けた判断 (D-097 の C、D-114 の C、D-187) との関係: 退けたのは、機能を 1 つ足す帳尻合わせに、そのたびに削る手。今回は機能を足さない独立の見直しで、数回分の余白をまとめて作る。要点版の節も対象に含むが、落とすのは上の 3 種だけで、規則、節の選び方、上限は変えない。D-187 の覆る条件「先に全文の節を削る見直しをする」に沿う
   - 削った後の大きさは、全文 48883 バイト (via: `wc -c src/guide.md`)、要点版 20414 バイト (via: `cargo run --quiet -- guide > target/verify/guide-summary.md` の後に `wc -c target/verify/guide-summary.md`)。機能 1 つの書き足しは数百バイト (推定) なので、数回分になる
 - 覆る条件: 余白を使い切ったとき (C を本人に聞く)。次の 1 機能で余白を使い切ったとき、または同じ削りが機能ごとに要るようになったとき (この手を見直す)。細部はかっこの中のとおり
-- 状態: 一部置換 (選択肢 C を D-247 で採り、大きさの見張りを節ごとの上限に移して、全文の上限を 60000 にした。重なりを削ったことと、判断の番号を書かないことは採用のまま。D-249 で要点版が 20992 バイトになり、余白は 8 バイト。D-252 で本人に聞いて 7 バイト足し、20999 バイト、余白は 1 バイト。次に要点版へ書き足すときも、上限か削りかを本人に聞く)
+- 状態: 一部置換 (選択肢 C を D-247 で採り、大きさの見張りを節ごとの上限に移して、全文の上限を 60000 にした。重なりを削ったことと、判断の番号を書かないことは採用のまま。D-249 で要点版が 20992 バイトになり、余白は 8 バイト。D-252 で本人に聞いて 7 バイト足し、20999 バイト、余白は 1 バイト。次に要点版へ書き足すときも、上限か削りかを本人に聞く)。D-262 で本人が、要点版への書き足しは上限 21000 バイトを超えるときだけ聞く、に改めた。全文の上限 60000 バイトも D-262 で 45000 字に置き換えた
 - 追記 (2026-12-27、D-246): 覆る条件「余白を使い切ったとき」に当たったので本人に聞いた。本人の決定は「今回は手引きに書かず、余白の見直し (主題ごとに読む口を含む) は別にする」。上限と手引きはそのまま
 
 ### D-228 `find` が位置の無い要素だけ、`tree` が窓の枠だけを返したときも、500 ms 置いて 1 回読み直し、`note` の頭で伝える (D-185 の延長)
@@ -4552,7 +4552,7 @@
   - 節の名前は CLI と MCP の表面になるので、後から変えると呼び手が壊れる
 - テスト: `guide_sections_match_headings`、`guide_sections_cover_the_whole_guide`、`guide_split_ignores_headings_in_code_fence`、`guide_section_*`、`guide_cross_references_name_existing_sections`、`guide_steps_section_mentions_typed_into`、`guide_sections_stay_within_size_budget`、`guide_summary_keeps_flagged_sections_only_and_stays_within_size_budget` (src/guide.rs)、`guide_without_setup_is_the_ai_guide` (src/cli.rs)、`validate_child_guide_is_markdown_for_ai_and_errors_carry_hints` (tests/cli_child.rs)、`tools_guide_schema_has_section_enum`、`mcp_guide_and_config_are_results_without_devices`、`mcp_guide_section_works_with_broken_config`、`pointers_to_guide_name_existing_sections` (src/mcp.rs)
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-097、D-190、D-195、D-227、D-246 に追記した)。D-260 では、上限ちょうどになった操作列の節を分けず、項を 1 つ節 `steps` へ移して空きを作った
+- 状態: 採用 (D-097、D-190、D-195、D-227、D-246 に追記した)。D-260 では、上限ちょうどになった操作列の節を分けず、項を 1 つ節 `steps` へ移して空きを作った。D-262 で、全文の上限 60000 バイトを 45000 字に置き換え、節を 2 つ (`error_detail`、`status`) 足した。節の上限 8000 バイトは採用のまま
 
 ### D-248 前面の待ちを、CLI の `wait-for --retry-for-ms` で 10 分より長く ai-cu の中で待つ
 - 日付: 2026-12-27
@@ -4656,7 +4656,7 @@
   - 実機で通った。`close` の長さは、すぐ終わる子で 51 ミリ秒、300 ミリ秒後に終わる子で 354 ミリ秒、3 秒後に終わる子で 1010 ミリ秒 (via: `python scripts/verify.py --ignored` の `FIXTURE close exit` の行、2026-12-28、Windows 11)。対照: `watch_exit` が、窓が在るときに `Ok(None)` を返す形に壊すと、`fixture_real_close_reports_exit_code_of_child_process` が `exited` の断言で落ちた
 - 対照 (1 か所ずつ壊して `cargo test --lib -- run::tests::close_ exit_` が落ちるのを見て、sha256 の一致で書き戻した): 終了コードの 259 を「動いている」と読む → `exit_handle_reads_code_of_ended_process`、開いた後の持ち主の読み直しを外す → `watch_exit_is_none_when_window_is_not_owned_by_pid`、開くのを `WM_CLOSE` を置いた後に移す → `close_opens_exit_watch_before_posting`、窓が消えてから数え直す → `close_reports_still_running_after_shared_limit`、項目を積むのを待った後に移す → `close_stopped_while_waiting_for_exit_keeps_closed_entry`、待つ間に人のマウスも見る → `close_exit_wait_leaves_user_mouse_to_next_action`、待つ間の停止の要求を見ない → `close_stopped_while_waiting_for_exit_keeps_closed_entry`、待つ間の期限切れを 6 にする、期限が来ても待ち続ける → どちらも `close_exit_wait_ends_at_deadline_without_failing`。文は、手引きを前の 2 文に戻す → `guide_mentions_close_exit_code`、schema の `close` から `CLOSE_EXIT_NOTE` を外す、`CLOSE_EXIT_NOTE` から人間に聞く文を消す、`null` の説明を消す → どれも `schema_close_explains_hidden`、MCP の `close` から外す、`run` から `exited` と `exit_code` の句を外す → どちらも `close_and_run_tool_descriptions_explain_hidden` (3 つのテストの名前を渡した `cargo test --lib`)
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-032、D-062、D-096、D-227、D-234、D-244 の「状態」に追記した。D-252 で `end_session` も `watch_exit` を使うので、最下層の門の覆る条件 (`close` の外でも終わりを待つ機能) に当たり、見直した。`watch_exit` の門は `close_allowed` のまま変えない。`end_session` は、同じ `hwnd` で `end_session_allowed` を通った後にだけ呼ぶので、「閉じる」と言う断りの文は出ない。人のマウスを見ない待ちは `close` の 1 秒までのままで、`timeout_ms` の全額になりうる `end_session` の待ちには広げない)
+- 状態: 採用 (D-032、D-062、D-096、D-227、D-234、D-244 の「状態」に追記した。D-252 で `end_session` も `watch_exit` を使うので、最下層の門の覆る条件 (`close` の外でも終わりを待つ機能) に当たり、見直した。`watch_exit` の門は `close_allowed` のまま変えない。`end_session` は、同じ `hwnd` で `end_session_allowed` を通った後にだけ呼ぶので、「閉じる」と言う断りの文は出ない。人のマウスを見ない待ちは `close` の 1 秒までのままで、`timeout_ms` の全額になりうる `end_session` の待ちには広げない)。要点版への書き足しを本人に聞く約束は、D-262 で「上限 21000 バイトを超えるときだけ聞く」に変わった
 
 ### D-250 日本語の変換中に候補の窓が撮る対象を覆ったときは、隠れの 7 の `visible` をその窓から直接読み、MCP の hint で次の手を言い分ける (判定は変えない)
 - 日付: 2026-12-28
@@ -4712,7 +4712,7 @@
   - 実機テストの対照 (上と同じコマンドを、1 か所ずつ壊して主エージェントが打った。どちらも候補の窓が重なった回で、exit 101): 直接の読みを外す → 7 の detail が `window` と `point` だけになり、「一覧に出ない覆う窓でも visible がある」で落ちた。本番の装置の `stack_window` を `Ok(None)` にする → 「本番の装置で覆う窓を直接読める」で落ちた
 - 文書: 次の手は手引きの節 `steps` と docs/reference/exit-codes.md、`visible` と `see_through` の定義と省く条件は docs/reference/cli.md、機密の判定の限界は docs/reference/safety.md (docs/reference/config.md から指す)、実機テストは docs/reference/development.md、測った事実は docs/design-notes.md に書いた。手引きの全文は 52472 バイト (前は 51583。上限 60000)、要点版は 20992 バイトのまま (via: `cargo run --quiet -- guide > target/verify/250s4-guide-summary.md` の後に `wc -c target/verify/250s4-guide-summary.md src/guide.md`)
 - 覆る条件: 細部のかっこの中のとおり
-- 状態: 採用 (D-077、D-135 の「状態」に追記した。2026-12-28 に D-251 で、限界の「機密の判定は `explorer.exe` を deny に書いても候補の窓を見つけられない」を直した。`region` だけの撮影に候補の窓が写ることも、D-251 の実機テストで確かめた。候補の窓は `stack_windows` に `listed` が偽の項として入るので、通常の装置では、隠れの 7 の `visible` と `see_through` は一覧の側から出る (値は同じ)。直接の読み (`stack_window`) は、たどりでも見つからなかった窓 (D-251 の限界) と、フィクスチャ専用の装置のために残る)
+- 状態: 採用 (D-077、D-135 の「状態」に追記した。2026-12-28 に D-251 で、限界の「機密の判定は `explorer.exe` を deny に書いても候補の窓を見つけられない」を直した。`region` だけの撮影に候補の窓が写ることも、D-251 の実機テストで確かめた。候補の窓は `stack_windows` に `listed` が偽の項として入るので、通常の装置では、隠れの 7 の `visible` と `see_through` は一覧の側から出る (値は同じ)。直接の読み (`stack_window`) は、たどりでも見つからなかった窓 (D-251 の限界) と、フィクスチャ専用の装置のために残る)。要点版への書き足しを本人に聞く約束は、D-262 で「上限 21000 バイトを超えるときだけ聞く」に変わった
 
 ### D-251 deny に書いた窓が OS の窓の一覧 (`EnumWindows`) に出なくても、撮影の機密の判定で見つける
 - 日付: 2026-12-28
@@ -5204,7 +5204,7 @@
   - 対照: `read_click_receiver` を子へ降りない形に壊して `cargo test --test fixture_real -- --ignored --nocapture --test-threads=1 fixture_real_background_click_presses_child_button` → exit 101。受け手が親の窓になり、ボタンは押されない。sha256 の一致で書き戻した
   - 手動確認の手順 54: 置くことと断ることは手順どおり。ただし Windows 11 のメモ帳のメニューは、置けたのに開かなかった。決定の時に示した「効かないアプリがある」に当たる。docs/reference/actions.md と docs/design-notes.md に書いた
 - 覆る条件: 細部のかっこの中のとおり。効いたかを結果で言えないことで困った事例が出たら、C を足すことを考える
-- 状態: 採用 (2026-12-31。D-028、D-139、D-152、D-172、D-174、D-186、D-247、D-252 の「状態」に追記した)
+- 状態: 採用 (2026-12-31。D-028、D-139、D-152、D-172、D-174、D-186、D-247、D-252 の「状態」に追記した)。要点版への書き足しを本人に聞く約束は、D-262 で「上限 21000 バイトを超えるときだけ聞く」に変わった
 
 ### D-261 ガード hook の速さのテストの重い 3 形は繰り返しの数を減らし、静かなときの大きい方を約 2 秒にそろえる
 - 日付: 2027-01-01
@@ -5220,3 +5220,28 @@
 - 確かめ: 作業領域の使い捨てのスクリプト control_quad.py で、hook とテストの写しを 3 形だけに絞り、`violation` の頭に CPU 時間で `C * len(command) ** 2` 秒の空回し (線形の分の 8 倍) を足した。3 つとも `ratio` の文で落ちた (比 45.1、51.0、49.1)。空回しなしの同じ写しは通った。大きい方が上限のそばに来るので、写しの `CPU_CEILING` は 1000 にした
 - 覆る条件: n を減らした後の形が、hook を変えていない回にまた上限で落ちたとき (D を考える)。読みが増えて、静かなときの大きい方が 2 秒を大きく超えたとき (その形の n を減らす)。n の直しが何度も要るとき。この 3 形で、減らす前の n なら見つかった二乗の退行を見逃した事例が出たとき
 - 状態: 採用 (D-205 の細部。D-205 の「状態」に追記した)
+
+### D-262 手引きの要点版から、規則でない段落 2 つを節 `error_detail` と `status` へ移して余白を作り、全文の上限を字数で見張る
+- 日付: 2027-01-01
+- 場面: 手引きの要点版が 20983 バイト (via: 変更の前の `cargo run --quiet -- guide > target/verify/guide-summary.md` の後に `wc -c target/verify/guide-summary.md`) で、上限 21000 まで 17 バイトになり、次に書き足せない。全文も 57900 バイト (via: `wc -c src/guide.md`) で上限 60000 に近い。D-227 の「次に要点版へ書き足すときも、上限か削りかを本人に聞く」に当たった
+- 本人 (利用者) が決めたこと:
+  - 余白は、規則でない段落を別の節へ移して作る。要点版から `error.detail` の欄の一覧と、MCP の `status` で青枠や待ちの長さを調べる話を外し、新しい節 `error_detail` と `status` にする (外に見える節の名前が 2 つ増えることの了承)。要点版の上限 21000 バイトは据え置く
+  - 要点版への書き足しは、上限 21000 バイトを超えるときだけ本人に聞く。内に収まる分は、AI が基準 (読み落とすと事故か拒否になる規則だけ。D-097) に照らして決める。D-227 の「書き足すときも聞く」を改める
+- 選択肢: A 規則でない段落を節へ移す / B 要点版の上限を 23000 に上げる / C 重なりをもう一度削る
+- 判断: A (◎)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - 移すだけで、事実は落とさない。`error.detail` の段落は一字も変えずに移す。`status` の 2 文は、節だけで読めるように主語を補う (覆る条件なし)
+  - 要点版には、移した先の節を名前で指す文を残す。きっかけが要点版に無いと、節があることに気づけない (指す文があっても節が読まれず、読み違えた報告)
+  - 10 と 14 で断られたら再試行の前に `status` を読む文は、要点版に残す。読み落とすと、待つべきときに繰り返す (覆る条件なし)
+  - 2 つの節は `###` にし、`error_detail` は `exit_codes` の、`status` は `mcp` の子として、親の本文の最後に置く。途中に置くと、後ろの段落まで要点版から外れる。子にすると、親の節の末尾に名前が出る (覆る条件なし)
+  - 名前は、結果の欄の `error_detail` と、MCP の道具の `status` にそろえる。断り書きの補足は `status` にだけ「枠と待ちの長さ」と付ける。CLI に同じ名前のコマンドが無く、名前だけでは中身が分からない (名前から節を当てられず引き直した報告)
+  - 全文の上限は、60000 バイトから 45000 字に替える。守るのは、Claude Code が結果をファイルに逃がす 2 つの境目のうち、変数で変えられない 50000 字の方で (docs/design-notes.md の Claude Code の項)、単位が字だから。60000 バイトは約 32000 字で、境目の約 6 割で止まる。50000 から 5000 字の余裕を取るのは、客が結果に付ける分と、字の数え方の違いのため。もう 1 つの 25000 トークンは超えうるが、逃がされた結果は読めるので受け入れる (D-247 と同じ) (全文が 45000 字を超えたとき。50000 字より下でも逃がされて読まれなかった報告)
+  - 節の上限 8000 バイトと、要点版の上限の単位 (バイト) は変えない (覆る条件なし)
+  - 要点版に入る節へ書き足す前に見る基準 (規則だけを書き、欄の一覧や調べ方は `###` の節に置く) を、`GuideSection.summary` の doc コメントに書く。基準は D-097 にあるが、書き足す場所からは見えにくく、規則でない段落が溜まった (基準を書いても、規則でない段落がまた溜まったとき)
+  - 要点版のほかの文 (`windows[]` の欄の説明など) は動かさない。座標と前面の判断に使う欄で、本人が選んだ範囲の外 (次に余白を使い切ったとき)
+- 根拠: 文を縮める手 (C) は D-227 で採り、すぐ使い切った。B は、読む量が増え、規則でない段落が溜まるのを止めない。A は、量ではなく置き場を D-097 の基準に戻す
+- 大きさ: 要点版は 20983 から 19733 バイト (余白 1267 バイト。via: `cargo run --quiet -- guide > target/verify/guide-summary.md` の後に `wc -c target/verify/guide-summary.md`)。全文は 57900 から 58284 バイト、30861 から 31053 字 (via: `wc -c -m src/guide.md`)
+- 限界: 要点版だけを読む AI は、`error.detail` の欄の意味 (例: `visible` が見えている部分の外接矩形であること) を知らない。失敗の `hint` が次の手を言うので、拒否を突破する向きの誤りにはならない見込み (推定)
+- テスト: 足したもの `guide_summary_points_to_detail_and_status_sections` (src/guide.rs)。見る先を節 `error_detail` に替えたもの `guide_error_detail_section_mentions_occluded_keys` (前の名前は `guide_summary_mentions_occluded_detail_keys`)、`guide_mentions_wait_for_foreground` (src/cli.rs)、`guide_mentions_scroll_until_in_find_section_and_exit_15` (src/guide.rs)。子の節を足したもの `guide_section_with_children_lists_them_without_their_body`、字数に替えたもの `guide_sections_stay_within_size_budget` (src/guide.rs)
+- 対照 (1 か所ずつ壊して `cargo test --lib -- guide` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した): 表で `error_detail` を要点版に入れる、見出し `error_detail` を `error.fix` の段落の前へ移す、要点版の節 `status` を指す文を消す → どれも `guide_summary_points_to_detail_and_status_sections`。段落から `see_through` を消す → `guide_error_detail_section_mentions_occluded_keys`。`unmet` の並びから `foreground` を消す → `guide_mentions_wait_for_foreground`。全文の上限を今の字数 − 1 に下げる → `guide_sections_stay_within_size_budget`
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用 (D-097、D-227、D-247、D-249、D-250、D-260 の「状態」に追記した)

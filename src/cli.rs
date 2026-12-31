@@ -2931,7 +2931,8 @@ mod tests {
     }
 
     /// 手引きの全文は wait_for の foreground と CLI の `--foreground` を書き、要点版は focus の断りの次の手として
-    /// wait_for の foreground で待つことを指し、windows で確かめる旧い句を含まない (D-167)
+    /// wait_for の foreground で待つことを指し、windows で確かめる旧い句を含まない (D-167)。15 の `unmet` の並びは
+    /// 節 `error_detail` にある (D-262)
     #[test]
     fn guide_mentions_wait_for_foreground() {
         assert!(
@@ -2946,7 +2947,8 @@ mod tests {
             s.contains("`wait_for` の `foreground` で待ってから続ける"),
             "{s}"
         );
-        assert!(s.contains("`text` / `foreground`"), "{s}");
+        let detail = guide_section("error_detail").expect("節 error_detail がある");
+        assert!(detail.contains("`text` / `foreground`"), "{detail}");
         assert!(
             !s.contains("`windows` で対象の `foreground` が true"),
             "{s}"
@@ -3215,11 +3217,11 @@ mod tests {
         assert!(!row.contains("復元してもらう"), "{row}");
     }
 
-    /// 要点版の `error.detail` の状況の行は、撮影の 7 の隠れの覆う窓と `see_through` を挙げる (D-135)。起動した側の
+    /// 節 `error_detail` の `error.detail` の状況の行は、撮影の 7 の隠れの覆う窓と `see_through` を挙げる (D-135)。起動した側の
     /// 窓は名指しで探さず 12 になり、撮影の 7 の `window` には出ないので、その行に挙げない (D-139)
     #[test]
-    fn guide_summary_mentions_occluded_detail_keys() {
-        let s = guide_summary();
+    fn guide_error_detail_section_mentions_occluded_keys() {
+        let s = guide_section("error_detail").expect("節 error_detail がある");
         let lines: Vec<&str> = s
             .lines()
             .filter(|l| l.starts_with("`error.detail` の状況"))

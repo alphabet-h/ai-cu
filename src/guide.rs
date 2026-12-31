@@ -10,7 +10,8 @@ pub struct GuideSection {
     pub name: &'static str,
     /// `guide.md` の見出しの行そのもの (`#` を含む)
     pub heading: &'static str,
-    /// 要点版に入れるか。読み落とすと事故か拒否になる規則の節だけを真にする (D-097)
+    /// 要点版に入れるか。読み落とすと事故か拒否になる規則の節だけを真にする (D-097)。
+    /// 真の節の本文にも、その規則だけを書く。欄の一覧や調べ方は `###` の節に置き、本文からは節の名前で指す (D-262)
     summary: bool,
     /// 要点版の断り書きで名前に添える補足。名前だけで分かるなら空
     gloss: &'static str,
@@ -69,8 +70,18 @@ pub const GUIDE_SECTIONS: &[GuideSection] = &[
     ),
     in_summary("close", "## 終わり方の例 (保存せずに閉じる)"),
     in_summary("exit_codes", "## 終了コードと次の手"),
+    more(
+        "error_detail",
+        "### 失敗の詳しい欄を読む (error_detail)",
+        "",
+    ),
     in_summary("rules", "## してはいけないこと"),
     in_summary("mcp", "## MCP の道具として呼ばれているとき"),
+    more(
+        "status",
+        "### 枠と待ちの長さを調べる (status)",
+        "枠と待ちの長さ",
+    ),
 ];
 
 /// 分けた 1 節。`body` は見出しの行から、次の見出しの行の前まで
@@ -244,6 +255,8 @@ mod tests {
                 "この節の続きは別に読む: `key_down`、`resize`、`minimize`、`restore`、`clipboard`",
             ),
             ("find", "この節の続きは別に読む: `wait_for`、`pixel`"),
+            ("exit_codes", "この節の続きは別に読む: `error_detail`"),
+            ("mcp", "この節の続きは別に読む: `status`"),
         ] {
             let s = guide_section(name).unwrap();
             assert!(!s.lines().any(|l| l.starts_with("### ")), "{s}");
@@ -379,7 +392,7 @@ mod tests {
     }
 
     /// `until` つきの `scroll` (D-255) は、節 `find` の `clipped` の項に使い方と例を書く。例は操作列の 1 操作として読める。
-    /// 要点版に入る終了コードの節は、15 が回した後でも返ることと、`error.detail` の欄を言う
+    /// 要点版に入る終了コードの節は、15 が回した後でも返ることを言い、`error.detail` の欄は節 `error_detail` が言う
     #[test]
     fn guide_mentions_scroll_until_in_find_section_and_exit_15() {
         let s = guide_section("find").unwrap();
@@ -420,7 +433,8 @@ mod tests {
         ] {
             assert!(row.contains(word), "{word}: {row}");
         }
-        let detail = summary
+        let section = guide_section("error_detail").expect("節 error_detail がある");
+        let detail = section
             .lines()
             .find(|l| l.starts_with("`error.detail` の状況"))
             .expect("error.detail の段落がある");
@@ -505,6 +519,43 @@ mod tests {
         assert!(!guide_summary().contains("background_click"));
     }
 
+    /// 欄の一覧と調べ方は節 `error_detail` と `status` にあり、要点版にはその節を指す文と、読み落とすと事故か拒否になる
+    /// 規則だけが残る (D-262)
+    #[test]
+    fn guide_summary_points_to_detail_and_status_sections() {
+        let s = guide_summary();
+        assert!(
+            !s.lines().any(|l| l.starts_with("`error.detail` の状況")),
+            "{s}"
+        );
+        assert!(!s.contains("indicator.frame"), "{s}");
+        assert!(s.contains("節 `error_detail`"), "{s}");
+        let pointer = s
+            .split(['。', '\n'])
+            .find(|l| l.contains("節 `status`"))
+            .expect("節 status を指す文がある");
+        for word in ["青枠", "`lead_ms`"] {
+            assert!(pointer.contains(word), "{word}: {pointer}");
+        }
+        assert!(
+            s.lines()
+                .any(|l| l.contains("10 や 14 で断られたら") && l.contains("`retry_after_ms`")),
+            "{s}"
+        );
+        for head in ["`error.fix` が無いとき", "前面化について"] {
+            assert!(s.lines().any(|l| l.starts_with(head)), "{head}: {s}");
+        }
+
+        let status = guide_section("status").expect("節 status がある");
+        for word in [
+            "`indicator.frame`",
+            "`lead_ms`",
+            "30 秒で待ちきれなければ 16",
+        ] {
+            assert!(status.contains(word), "{word}: {status}");
+        }
+    }
+
     #[test]
     fn guide_section_unknown_is_none() {
         for name in ["tree", "", "Resize"] {
@@ -512,8 +563,8 @@ mod tests {
         }
     }
 
-    /// 大きさは読む単位の節で見張る。全文の上限は、Claude Code が結果をファイルに逃がす 50000 字より下に収まる
-    /// 大きさ (D-247)。最初の節は「要点」(D-097)
+    /// 大きさは読む単位の節で見張る (D-247)。全文は字数で見張る。Claude Code が結果をファイルに逃がす 2 つの境目のうち、
+    /// 変数で変えられない 50000 字の方を守るため (D-262)。最初の節は「要点」(D-097)
     #[test]
     fn guide_sections_stay_within_size_budget() {
         let (_, parts) = split_sections(GUIDE);
@@ -526,10 +577,10 @@ mod tests {
                 p.body.len()
             );
         }
+        let chars = GUIDE.chars().count();
         assert!(
-            GUIDE.len() <= 60_000,
-            "手引きの全文が {} バイトになった。D-247 を見直す",
-            GUIDE.len()
+            chars <= 45_000,
+            "手引きの全文が {chars} 字になった。D-262 を見直す"
         );
     }
 
