@@ -456,7 +456,8 @@ pub fn looks_popup(hwnd: usize) -> bool {
 }
 
 /// 題名があり、ツールウィンドウ (`WS_EX_TOOLWINDOW`) でない窓の形か (`windows` の一覧に入る形。設定は見ない)。
-/// `top_level_windows_detailed` の絞り込みと、撮影の隠れの判定の読み (`cover_traits`。D-142) の両方が使う
+/// `top_level_windows_detailed` の絞り込み、撮影の隠れの判定の読み (`cover_traits`。D-142)、隠れた窓の `plain_top`
+/// (`hidden_top_windows`。D-257) の 3 つが使う
 pub fn listed_style(titled: bool, ex: u32) -> bool {
     titled && ex & WS_EX_TOOLWINDOW == 0
 }
@@ -867,7 +868,9 @@ pub fn stack_windows() -> Result<Vec<StackWindow>, String> {
 /// 見えないトップレベルの窓 (`IsWindowVisible` が偽か、見えるが cloaked。D-099)。順は `EnumWindows` の順 (Z 順。
 /// 前面から奥へ)。見えているかの読みは `shown` と同じ (`visibility`)。許可では絞らず、IME の窓などの雑音も呼ぶ側が
 /// 除く。読み取りだけで、入力も撮影もしない。
-/// 題名は `window_title` で読む (メッセージを送らない。D-099、D-105)。
+/// 題名は `window_title` で読む (メッセージを送らない。D-099、D-105)。`plain_top` は題名と拡張スタイルから
+/// `listed_style` で決める (D-257)。拡張スタイルは最後の `IsWindow` と pid の読み直しより前に読む: 閉じられた窓は
+/// 0 (ツールウィンドウでない) に読めうるが、その窓は下のとおり落ちる。
 /// プロセスの名前と権限は pid ごとに 1 回だけ読む (1 回の列挙の間にプロセスが終わって pid が再利用されると、後の
 /// 窓に前のプロセスの名前が付きうる。`window_owners` と同じ限界で、極めて稀と推定)。読む途中で閉じられた窓 (pid が 0、最後の `IsWindow` が偽、
 /// または読み終えた後の pid が最初と違う = ハンドルが別の窓に再利用された) は落とす。
@@ -886,6 +889,7 @@ pub fn hidden_top_windows() -> Vec<HiddenWindow> {
             // SAFETY: バッファの先頭と、その要素数 (cap) を渡す。関数は cap を超えて書かない。
             let class = read_wide(|p, n| unsafe { GetClassNameW(h, p, n) }, 256);
             let title = window_title(h);
+            let plain_top = listed_style(!title.is_empty(), ex_style(h));
             let (process, elevated) = procs
                 .entry(pid)
                 .or_insert_with(|| process_info(pid))
@@ -904,6 +908,7 @@ pub fn hidden_top_windows() -> Vec<HiddenWindow> {
                     elevated,
                 },
                 cloaked: is_cloaked,
+                plain_top,
             })
         })
         .collect()

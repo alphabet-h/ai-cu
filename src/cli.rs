@@ -1830,6 +1830,7 @@ pub(crate) fn window_allowed(policy: &Policy, info: &WindowInfo, host_pids: &[u3
 /// `ai-cu windows`: 許可されたアプリのウィンドウの一覧。題名には画面上の情報が含まれうるので、撮影と同じ許可を求める。
 /// ai-cu を起動した側のウィンドウ (D-055) は、許可されていないものと同じく一覧に出さない。
 /// `include_hidden` のときだけ、許可済みのプロセスの隠れた窓 (`hidden_windows` と `hidden_windows_truncated`。D-099) を足す。
+/// 許可済みで cloaked の窓を持つプロセス (`cloaked_allowed`。D-257) は常に出すので、隠れた窓は旗によらず読む。
 pub(crate) fn windows_cmd(
     policy: &Policy,
     include_hidden: bool,
@@ -1850,12 +1851,10 @@ pub(crate) fn windows_cmd(
     let all = desktop.top_windows().map_err(backend_error)?;
     // 隠れた窓は一覧のすぐ後に読む。読む間に見え方が変わった窓は、windows と hidden_windows の両方に出るか、
     // どちらにも出ないことがある (D-099)
-    let hidden_list = if include_hidden {
-        Some(desktop.hidden_windows().map_err(backend_error)?)
-    } else {
-        None
-    };
+    let hidden_list = desktop.hidden_windows().map_err(backend_error)?;
+    let own_pid = std::process::id();
     let hidden_allowed = hidden_allowed_processes(policy, &owners, &all, &ctx.host_pids);
+    let cloaked_allowed = cloaked_allowed_processes(policy, &hidden_list, &ctx.host_pids, own_pid);
     let mut hidden = 0usize;
     let mut out = Vec::new();
     let rect_json = |r: Rect| json!({ "x": r.x, "y": r.y, "w": r.w, "h": r.h });
@@ -1898,31 +1897,51 @@ pub(crate) fn windows_cmd(
         "windows": out,
         "other_windows": hidden,
         "hidden_allowed": hidden_allowed,
+        "cloaked_allowed": cloaked_allowed,
         "note": "座標は物理ピクセル。前面にするには操作列の focus を使う (CLI として呼ぶたびに起動されるときは、ai-cu を呼んだ端末が前面なら、隠れていても効く。常駐の MCP では端末が前面でも断られることがある。最小化の窓は restore で戻してから focus する。restore が front_elsewhere なら人間に戻してもらう)。click_point は題名の帯の点 (互換のため残している)",
     });
     let mut hidden_shown = false;
-    if let Some(list) = &hidden_list {
-        let (rows, truncated) =
-            hidden_windows_json(policy, list, &ctx.host_pids, std::process::id());
+    if include_hidden {
+        let (rows, truncated) = hidden_windows_json(policy, &hidden_list, &ctx.host_pids, own_pid);
         hidden_shown = !rows.is_empty();
         value["hidden_windows"] = json!(rows);
         value["hidden_windows_truncated"] = json!(truncated);
     }
-    // 一覧が空のときだけ、理由を分けて次の手を言う (D-074)。hidden_allowed が空で、隠れた窓が結果にそのまま
-    // 出ているなら、「許可に無いか起動していない」とは言わない (D-099)
-    if empty {
-        let kind = if !hidden_allowed.is_empty() {
-            Some(Hint::WindowsHiddenAllowed)
-        } else if hidden_shown {
-            None
-        } else {
-            Some(Hint::WindowsEmpty)
-        };
-        if let Some(kind) = kind {
-            value["hint"] = json!(hint(kind, ctx.surface));
-        }
+    if let Some(kind) = windows_hint(
+        empty,
+        !hidden_allowed.is_empty(),
+        hidden_shown,
+        !cloaked_allowed.is_empty(),
+    ) {
+        value["hint"] = json!(hint(kind, ctx.surface));
     }
     Ok(Outcome::ok(value))
+}
+
+/// `windows` の結果に付ける `hint` の選び方 (純関数。上から最初に当たるもの。D-257)。`empty` は一覧が空、
+/// `hidden_allowed` と `cloaked` はその欄 (`cloaked` は `cloaked_allowed`) が空でない、`hidden_shown` は
+/// `hidden_windows` に 1 件以上出ている。
+/// 1. 一覧が空で、許可済みのプロセスの窓が隠れている (D-074)
+/// 2. 隠れた窓が結果にそのまま出ているなら、何も言わない (D-099)
+/// 3. 許可済みで cloaked の窓を持つプロセスがある。一覧が空でなくても言う (D-257)
+/// 4. 一覧が空で、許可に無いか、まだ起動していない (D-074)
+fn windows_hint(
+    empty: bool,
+    hidden_allowed: bool,
+    hidden_shown: bool,
+    cloaked: bool,
+) -> Option<Hint> {
+    if empty && hidden_allowed {
+        Some(Hint::WindowsHiddenAllowed)
+    } else if hidden_shown {
+        None
+    } else if cloaked {
+        Some(Hint::WindowsCloaked)
+    } else if empty {
+        Some(Hint::WindowsEmpty)
+    } else {
+        None
+    }
 }
 
 /// `hidden_windows` の件数の上限 (D-099)。超えた分は捨てて `hidden_windows_truncated` を真にする
@@ -1931,8 +1950,25 @@ const HIDDEN_WINDOWS_LIMIT: usize = 200;
 /// 毎スレッドに OS が作る見えない窓のクラス (正規化済みの小文字。推定。D-099)。`hidden_windows` から除く
 const HIDDEN_NOISE_CLASSES: &[&str] = &["ime", "msctfime ui"];
 
+/// 隠れた窓を結果に数えてよいか (D-099): ai-cu 自身のもの (`own_pid`) でなく、見える一覧と同じ許可 (`window_allowed`) を
+/// 通り、雑音のクラスでも枠のクラスでもない。`hidden_windows` と `cloaked_allowed` (D-257) が共有する
+fn hidden_window_admitted(
+    policy: &Policy,
+    info: &WindowInfo,
+    host_pids: &[u32],
+    own_pid: u32,
+) -> bool {
+    use crate::config::normalize_class;
+    if info.pid == own_pid || !window_allowed(policy, info, host_pids) {
+        return false;
+    }
+    let class = normalize_class(&info.class);
+    !HIDDEN_NOISE_CLASSES.contains(&class.as_str())
+        && class != normalize_class(crate::win32::overlay::OVERLAY_CLASS)
+}
+
 /// `windows` の `hidden_windows` (D-099): 隠れた窓のうち、ai-cu 自身のもの (`own_pid`) でなく、見える一覧と同じ許可
-/// (`window_allowed`) を通り、雑音のクラスでも枠のクラス (別の ai-cu プロセスが隠したまま持つ枠。D-093) でもないものを、
+/// (`window_allowed`) を通り、雑音のクラスでも枠のクラス (別の ai-cu プロセスが隠したまま持つ枠。D-093) でもないもの (`hidden_window_admitted`) を、
 /// 順を保って `{hwnd, process, class, title, state}` にする。上限を超えたら前から残し、2 つ目の値を真にする
 fn hidden_windows_json(
     policy: &Policy,
@@ -1940,16 +1976,10 @@ fn hidden_windows_json(
     host_pids: &[u32],
     own_pid: u32,
 ) -> (Vec<Value>, bool) {
-    use crate::config::normalize_class;
-    let overlay = normalize_class(crate::win32::overlay::OVERLAY_CLASS);
     let mut rows = Vec::new();
     let mut truncated = false;
     for h in hidden {
-        if h.info.pid == own_pid || !window_allowed(policy, &h.info, host_pids) {
-            continue;
-        }
-        let class = normalize_class(&h.info.class);
-        if HIDDEN_NOISE_CLASSES.contains(&class.as_str()) || class == overlay {
+        if !hidden_window_admitted(policy, &h.info, host_pids, own_pid) {
             continue;
         }
         if rows.len() == HIDDEN_WINDOWS_LIMIT {
@@ -1978,22 +2008,53 @@ fn hidden_allowed_processes(
     host_pids: &[u32],
 ) -> Vec<String> {
     use crate::config::normalize_process;
-    let named = policy.named_allowed_processes();
     let visible: std::collections::HashSet<String> = top
         .iter()
         .map(|w| normalize_process(&w.info.process))
         .collect();
+    named_processes_in_order(
+        policy,
+        owners
+            .iter()
+            .filter(|o| !host_pids.contains(&o.pid))
+            .map(|o| o.process.as_str())
+            .filter(|p| !visible.contains(&normalize_process(p))),
+    )
+}
+
+/// `windows` の `cloaked_allowed` (D-257): 見えるが cloaked (別の仮想デスクトップなど) で、今のデスクトップにあれば一覧に
+/// 出る形 (`plain_top`) の窓を持つ、設定の `allow.processes` に名前のある許可済みのプロセス。同じ実行ファイル名の見える
+/// 窓があっても出す (`hidden_allowed` には出ない場面)。窓の絞り込みは `hidden_windows` と同じ (`hidden_window_admitted`)
+fn cloaked_allowed_processes(
+    policy: &Policy,
+    hidden: &[HiddenWindow],
+    host_pids: &[u32],
+    own_pid: u32,
+) -> Vec<String> {
+    named_processes_in_order(
+        policy,
+        hidden
+            .iter()
+            .filter(|h| h.cloaked && h.plain_top)
+            .filter(|h| hidden_window_admitted(policy, &h.info, host_pids, own_pid))
+            .map(|h| h.info.process.as_str()),
+    )
+}
+
+/// 実行ファイル名のうち、設定の `allow.processes` に名前のある許可済みのもの (`named_allowed_processes`) を、正規化した
+/// 名前で重ねを除き (最初の書き方を残す)、正規化した名前の順に返す。読めなかった名前 (空) は除く。`hidden_allowed`
+/// (D-074) と `cloaked_allowed` (D-257) が共有する
+fn named_processes_in_order<'a>(
+    policy: &Policy,
+    processes: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    use crate::config::normalize_process;
+    let named = policy.named_allowed_processes();
     let mut found: Vec<(String, String)> = Vec::new();
-    for o in owners {
-        if o.process.is_empty() || host_pids.contains(&o.pid) {
-            continue;
-        }
-        let norm = normalize_process(&o.process);
-        if !named.contains(&norm) || visible.contains(&norm) {
-            continue;
-        }
-        if !found.iter().any(|(n, _)| *n == norm) {
-            found.push((norm, o.process.clone()));
+    for p in processes.filter(|p| !p.is_empty()) {
+        let norm = normalize_process(p);
+        if named.contains(&norm) && !found.iter().any(|(n, _)| *n == norm) {
+            found.push((norm, p.to_string()));
         }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -5360,13 +5421,17 @@ mod tests {
         assert_eq!(value["hint"], crate::hint::WINDOWS_EMPTY_HINT, "{value}");
     }
 
-    /// 隠れた窓 (D-099 のテスト用)
+    /// 隠れた窓 (D-099、D-257 のテスト用)。題名のあるツールウィンドウでない窓 (`plain_top` が真) にする
     fn hid(hwnd: usize, pid: u32, process: &str, class: &str, cloaked: bool) -> HiddenWindow {
         let mut info = crate::testing::window(process, class);
         info.hwnd = hwnd;
         info.pid = pid;
         info.title = format!("{process} の隠れた題名 {hwnd}");
-        HiddenWindow { info, cloaked }
+        HiddenWindow {
+            info,
+            cloaked,
+            plain_top: true,
+        }
     }
 
     /// `windows` を引数つきで床のファイルとモックの世界で呼び、結果を返す (D-099 のテスト用)
@@ -5590,6 +5655,158 @@ mod tests {
             hwnds(&format!("{ENABLED}[allow]\nclasses=[\"Tauri Window\"]\n")),
             vec![json!(42), json!(43)]
         );
+    }
+
+    /// 見える app.exe の窓が 1 つある世界 (D-257 のテスト用)。持ち主にも置く
+    fn world_with_visible_app(hidden: Vec<HiddenWindow>) -> World {
+        let mut w = World::new();
+        w.top = vec![top(1, "app.exe", Rect::new(100, 100, 800, 600))];
+        w.window_owners = vec![owner(4242, "app.exe")];
+        w.hidden_listing = hidden;
+        w
+    }
+
+    /// 同じアプリの別の窓が見えている間に、1 つが cloaked になった場面 (D-257): 一覧は空でなく hidden_allowed も空だが、
+    /// cloaked_allowed に名前が出て、hint が落ちたと決めないよう言う
+    #[test]
+    fn windows_cli_cloaked_allowed_names_process_with_another_visible_window() {
+        let w = world_with_visible_app(vec![hid(22, 4242, "app.exe", "Cls", true)]);
+        let value = windows_value(&format!("{ENABLED}{ALLOW_APP}"), w, vec![]);
+        assert_eq!(value["windows"].as_array().unwrap().len(), 1, "{value}");
+        assert_eq!(value["hidden_allowed"], json!([]), "{value}");
+        assert_eq!(value["cloaked_allowed"], json!(["app.exe"]), "{value}");
+        assert_eq!(value["hint"], crate::hint::WINDOWS_CLOAKED_HINT, "{value}");
+        assert!(value.get("hidden_windows").is_none(), "{value}");
+    }
+
+    /// 数えない窓 (D-257)。外れる理由は窓ごとに 1 つだけにして、1 つずつ別の名前にする (名前はどれも、許可外の窓を
+    /// 除いて allow.processes にある)
+    #[test]
+    fn windows_cli_cloaked_allowed_skips_noise_and_disallowed() {
+        let mut plain_off = hid(32, 1002, "tool.exe", "Cls", true);
+        plain_off.plain_top = false;
+        let w = world_with_visible_app(vec![
+            hid(31, 1001, "hidden.exe", "Cls", false),
+            plain_off,
+            hid(33, 1003, "secret.exe", "Cls", true),
+            hid(34, 50, "host.exe", "Cls", true),
+            hid(35, std::process::id(), "own.exe", "Cls", true),
+            hid(36, 1006, "ime.exe", "IME", true),
+            hid(37, 1007, "msctf.exe", "MSCTFIME UI", true),
+            hid(38, 1008, "frame.exe", "ai_cu_overlay", true),
+        ]);
+        let value = windows_value(
+            &format!(
+                "{ENABLED}[allow]\nprocesses=[\"app\",\"hidden\",\"tool\",\"host\",\"own\",\"ime\",\"msctf\",\"frame\"]\n"
+            ),
+            w,
+            vec![50],
+        );
+        assert_eq!(value["windows"].as_array().unwrap().len(), 1, "{value}");
+        assert_eq!(value["cloaked_allowed"], json!([]), "{value}");
+        assert!(value.get("hint").is_none(), "{value}");
+        assert!(!value.to_string().contains("secret.exe"), "{value}");
+    }
+
+    /// 重ねは正規化した名前で 1 件 (最初の書き方)、並びは正規化した名前の順 (D-257)
+    #[test]
+    fn windows_cli_cloaked_allowed_dedups_and_sorts() {
+        let w = world_with_visible_app(vec![
+            hid(41, 1001, "Example-App.EXE", "Cls", true),
+            hid(42, 1002, "example-app", "Cls", true),
+            hid(43, 1003, "alpha.exe", "Cls", true),
+        ]);
+        let value = windows_value(
+            &format!("{ENABLED}[allow]\nprocesses=[\"app\",\"example-app\",\"alpha\"]\n"),
+            w,
+            vec![],
+        );
+        // 元の書き方で並べると "E" < "a" で逆になる
+        assert_eq!(
+            value["cloaked_allowed"],
+            json!(["alpha.exe", "Example-App.EXE"]),
+            "{value}"
+        );
+    }
+
+    /// プロセスの制限が無い設定では cloaked_allowed は常に空で、hint は今までどおり (D-257)
+    #[test]
+    fn windows_cli_cloaked_allowed_is_empty_without_process_allow_list() {
+        let cloaked = || vec![hid(51, 1001, "app.exe", "Cls", true)];
+        let value = windows_value(ENABLED, world_with_visible_app(cloaked()), vec![]);
+        assert_eq!(value["cloaked_allowed"], json!([]), "{value}");
+        assert!(value.get("hint").is_none(), "{value}");
+        let mut w = World::new();
+        w.hidden_listing = cloaked();
+        let value = windows_value(ENABLED, w, vec![]);
+        assert_eq!(value["windows"], json!([]), "{value}");
+        assert_eq!(value["cloaked_allowed"], json!([]), "{value}");
+        assert_eq!(value["hint"], crate::hint::WINDOWS_EMPTY_HINT, "{value}");
+    }
+
+    /// クラスの規則で外れる cloaked の窓は数えない (D-257)。規則を外した対では数える
+    #[test]
+    fn windows_cli_cloaked_allowed_respects_class_rules() {
+        let run = |rules: &str| {
+            let w = world_with_visible_app(vec![hid(61, 1001, "app.exe", "Secret", true)]);
+            windows_value(&format!("{ENABLED}{ALLOW_APP}{rules}"), w, vec![])
+        };
+        for rules in ["[deny]\nclasses=[\"Secret\"]\n", "classes=[\"Notepad\"]\n"] {
+            let value = run(rules);
+            assert_eq!(value["cloaked_allowed"], json!([]), "{rules}: {value}");
+        }
+        assert_eq!(run("")["cloaked_allowed"], json!(["app.exe"]));
+    }
+
+    /// `windows_hint` の 16 通り (D-257)。列は、一覧が空、hidden_allowed がある、hidden_windows に出ている、
+    /// cloaked_allowed がある
+    #[test]
+    fn windows_hint_covers_every_case() {
+        const HIDDEN: Option<Hint> = Some(Hint::WindowsHiddenAllowed);
+        const CLOAKED: Option<Hint> = Some(Hint::WindowsCloaked);
+        const EMPTY: Option<Hint> = Some(Hint::WindowsEmpty);
+        let table = [
+            (true, true, true, true, HIDDEN),
+            (true, true, true, false, HIDDEN),
+            (true, true, false, true, HIDDEN),
+            (true, true, false, false, HIDDEN),
+            (true, false, true, true, None),
+            (true, false, true, false, None),
+            (true, false, false, true, CLOAKED),
+            (true, false, false, false, EMPTY),
+            (false, true, true, true, None),
+            (false, true, true, false, None),
+            (false, true, false, true, CLOAKED),
+            (false, true, false, false, None),
+            (false, false, true, true, None),
+            (false, false, true, false, None),
+            (false, false, false, true, CLOAKED),
+            (false, false, false, false, None),
+        ];
+        let mut cases = std::collections::HashSet::new();
+        for (empty, hidden_allowed, hidden_shown, cloaked, want) in table {
+            cases.insert((empty, hidden_allowed, hidden_shown, cloaked));
+            assert_eq!(
+                windows_hint(empty, hidden_allowed, hidden_shown, cloaked),
+                want,
+                "empty={empty} hidden_allowed={hidden_allowed} hidden_shown={hidden_shown} cloaked={cloaked}"
+            );
+        }
+        assert_eq!(cases.len(), 16, "表に重ねがある");
+    }
+
+    /// 旗つきで cloaked の窓が hidden_windows に出ていれば、cloaked_allowed は出て hint は出ない (D-257)
+    #[test]
+    fn windows_cli_include_hidden_shows_cloaked_allowed_without_hint() {
+        let value = windows_json(
+            &["windows", "--include-hidden"],
+            &format!("{ENABLED}{ALLOW_APP}"),
+            world_with_visible_app(vec![hid(22, 4242, "app.exe", "Cls", true)]),
+            vec![],
+        );
+        assert_eq!(value["hidden_windows"][0]["state"], "cloaked", "{value}");
+        assert_eq!(value["cloaked_allowed"], json!(["app.exe"]), "{value}");
+        assert!(value.get("hint").is_none(), "{value}");
     }
 
     #[test]

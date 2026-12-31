@@ -638,7 +638,7 @@ target/release/ai-cu.exe close notepad.exe --title タイトルなし
 ```
 - [ ] (6) `close` は終了コード `0` で `closed[0].gone` が true。`wait_absent.code` が 0、`wait_absent.json` の `waited[0]` に `window` キーが無い (ウィンドウ自身が消えた)、`elapsed_ms` が `close` までの時間 (20000 未満)
 
-## 22. 隠れた許可済みのアプリ (windows の hidden_allowed、D-074)
+## 22. 隠れた許可済みのアプリ (windows の hidden_allowed と cloaked_allowed、D-074、D-257)
 
 手順 0 の設定のまま。役の分け方: AI は読むだけのコマンド (`config show`、`windows`) とメモ帳の起動 (`Start-Process notepad`) だけを行い、入力は送らない。
 仮想デスクトップの作成、メモ帳の送り出し、片付け (タスクビュー) と、窓をトレイから出す・隠す操作は人が行う (Win+ は ai-cu の組み込みの拒否で AI は送れない)。
@@ -653,12 +653,13 @@ GO は最初に 1 回もらい、人の操作は AI の合図で行い、AI が 
 ```powershell
 & $cu windows; $LASTEXITCODE
 ```
-- [ ] (1) メモ帳を開いた状態 (無ければ AI が `Start-Process notepad`) で: 終了コード `0`、`windows` にメモ帳が出て、`hidden_allowed` に `notepad.exe` が無い
-- [ ] (2) 人が Win+Tab のタスクビューで「新しいデスクトップ」を作り、メモ帳を右クリック →「移動先」→ 新しいデスクトップへ送り (端末のあるデスクトップは選んだまま)、Esc で閉じた後、同じコマンドで: `windows` にメモ帳が無く、`hidden_allowed` に `notepad.exe` がある。`windows` が空なら `hint` が隠れている側の文 (「hidden_allowed のプロセスは動いているが、ウィンドウが隠れている」)。空でなければ `hint` のキーが無い
+- [ ] (1) メモ帳を開いた状態 (無ければ AI が `Start-Process notepad`) で: 終了コード `0`、`windows` にメモ帳が出て、`hidden_allowed` にも `cloaked_allowed` にも `notepad.exe` が無い
+- [ ] (2) 人が Win+Tab のタスクビューで「新しいデスクトップ」を作り、メモ帳を右クリック →「移動先」→ 新しいデスクトップへ送り (端末のあるデスクトップは選んだまま)、Esc で閉じた後、同じコマンドで: `windows` にメモ帳が無く、`hidden_allowed` と `cloaked_allowed` の両方に `notepad.exe` がある。`windows` が空なら `hint` が隠れている側の文 (「hidden_allowed のプロセスは動いているが、ウィンドウが隠れている」)。空でなければ `hint` が cloaked の文 (「cloaked_allowed のプロセスは動いているが、一覧に出ない窓がある」)
 - [ ] (3) 人が Win+Tab で新しいデスクトップを × で閉じる (中の窓は残ったデスクトップに戻る)。同じコマンドで (1) と同じ結果に戻る
+- [ ] (3b) メモ帳の窓を 2 つ開き (AI が `Start-Process notepad` をもう 1 回。タブで開いて窓が増えなければ、人がタブを引き出して窓に分ける)、人が (2) と同じやり方で片方だけを新しいデスクトップへ送った後、同じコマンドで: `windows` に残りの 1 つが出て、`hidden_allowed` に `notepad.exe` が無く、`cloaked_allowed` に `notepad.exe` があり、`hint` が cloaked の文 (D-257 の場面)。片付けは (3) と同じ
 - [ ] (4) トレイに隠れるアプリ (利用者のアプリなど) が動いていて基本の層の allow にあれば必ず: 人がトレイから主ウィンドウを出した後 (アイコンのメニューやホバーは閉じる) は一覧に出て `hidden_allowed` に無く、窓をトレイに隠した後は同じコマンドで `hidden_allowed` にその実行ファイル名がある (D-074 の推定「トレイのアプリは隠し窓を持つ」をここで確かめる。無ければ D-074 の覆る条件として記録する)
 - [ ] (5) 任意: 基本の層の allow に CalculatorApp.exe があれば (足すのも電卓を開くのも人が行う。AI は設定を書き換えない)、電卓が見えている間に `windows` を呼び、`hidden_allowed` に CalculatorApp.exe が出るかを記録する (出れば D-074 の覆る条件。ストアのアプリは見える枠の持ち主が ApplicationFrameHost.exe。win32-reviewer の指摘)
-- [ ] どの段でも、`hidden_allowed` に基本の層の allow に無い名前が出ない。読み取りだけで入力は送らない
+- [ ] どの段でも、`hidden_allowed` と `cloaked_allowed` に基本の層の allow に無い名前が出ない。読み取りだけで入力は送らない
 
 ## 23. deny のウィンドウを撮影から外す (D-077)
 

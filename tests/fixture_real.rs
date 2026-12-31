@@ -4984,6 +4984,10 @@ fn fixture_real_hidden_top_windows_include_hidden_fixture() {
         cloaked_ok,
         "cloak の間は隠れた窓の側に cloaked: true で入る: {shown} {hidden:?}"
     );
+    assert!(
+        hidden.as_ref().is_some_and(|h| !h.plain_top),
+        "このフィクスチャはツールウィンドウなので、一覧に出る形ではない (D-257): {hidden:?}"
+    );
     let (shown, hidden) = wait_lists(&|s, h| s && h.is_none());
     assert!(
         shown && hidden.is_none(),
@@ -4993,7 +4997,9 @@ fn fixture_real_hidden_top_windows_include_hidden_fixture() {
     let (shown, _) = in_lists();
     assert!(!shown, "SW_HIDE の後は見える列挙に入らない");
     assert!(!f.win.is_visible(), "SW_HIDE の後は見えない");
+    let start = std::time::Instant::now();
     let hidden = window::hidden_top_windows();
+    let hidden_ms = start.elapsed().as_secs_f64() * 1000.0;
     let me = std::process::id();
     let found = hidden
         .iter()
@@ -5020,8 +5026,64 @@ fn fixture_real_hidden_top_windows_include_hidden_fixture() {
     }
     let own = hidden.iter().filter(|h| h.info.pid == me).count();
     println!(
-        "FIXTURE hidden_top_windows total={} own={own} own_classes={own_classes:?}",
+        "FIXTURE hidden_top_windows total={} own={own} own_classes={own_classes:?} hidden_top_windows_ms={hidden_ms:.1}",
         hidden.len()
+    );
+}
+
+/// 一覧に出る形の窓 (題名があり、ツールウィンドウでない) を cloak すると、`windows` の一覧の元
+/// (`top_level_windows_detailed`) から消え、隠れた窓の側に `cloaked: true`、`plain_top: true` で入る。戻すと逆になる
+/// (`cloaked_allowed` の材料。D-257)。読み取りだけ (cloak するのは自分の窓)
+#[test]
+#[ignore = "実機のフィクスチャ限定。cargo test -- --ignored --test-threads=1"]
+fn fixture_real_cloaked_title_bar_window_is_plain_top() {
+    let f = Fixture::open_with_title_bar("cloaked-title-bar");
+    let hwnd = f.win.hwnd();
+    let in_lists = || {
+        let listed = window::top_level_windows_detailed()
+            .iter()
+            .any(|w| w.info.hwnd == hwnd);
+        let hidden = window::hidden_top_windows()
+            .into_iter()
+            .find(|h| h.info.hwnd == hwnd);
+        (listed, hidden)
+    };
+    // 付け外しの直後に DWM の読みが変わっているかは文書に無いので、条件がそろうまで 1 秒まで読み直す
+    let wait_lists = |ok: &dyn Fn(bool, &Option<ai_cu::device::HiddenWindow>) -> bool| {
+        let start = std::time::Instant::now();
+        loop {
+            let (listed, hidden) = in_lists();
+            if ok(listed, &hidden) || start.elapsed() > std::time::Duration::from_secs(1) {
+                return (listed, hidden);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let (listed, hidden) = in_lists();
+    assert!(
+        listed && hidden.is_none(),
+        "見えている間は一覧だけに入る: {listed} {hidden:?}"
+    );
+    let away = |l: bool, h: &Option<ai_cu::device::HiddenWindow>| {
+        !l && h.as_ref().is_some_and(|h| h.cloaked)
+    };
+    assert!(f.win.set_cloak(true), "DWMWA_CLOAK を受け付ける");
+    let (listed, hidden) = wait_lists(&away);
+    // 断言の前に戻す
+    assert!(f.win.set_cloak(false), "cloak を戻せる");
+    println!("FIXTURE cloaked_title_bar listed={listed} hidden={hidden:?}");
+    assert!(
+        away(listed, &hidden),
+        "cloak の間は一覧から消え、cloaked: true で隠れた窓の側に入る: {listed} {hidden:?}"
+    );
+    assert!(
+        hidden.as_ref().is_some_and(|h| h.plain_top),
+        "一覧に出る形の窓: {hidden:?}"
+    );
+    let (listed, hidden) = wait_lists(&|l, h| l && h.is_none());
+    assert!(
+        listed && hidden.is_none(),
+        "cloak を戻すと一覧に戻り、隠れた窓の側から消える: {listed} {hidden:?}"
     );
 }
 
