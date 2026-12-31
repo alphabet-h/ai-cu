@@ -129,6 +129,8 @@ pub struct CoverTraits {
 pub struct HiddenWindow {
     pub info: WindowInfo,
     pub cloaked: bool,
+    /// 題名があり、ツールウィンドウでない (見えていれば `windows` の一覧に入る形。`CoverTraits::plain_top` と同じ定義。D-257)
+    pub plain_top: bool,
 }
 
 /// `close` の後のウィンドウの状態 (`Desktop::window_presence`。D-062、D-096)。

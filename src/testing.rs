@@ -1909,7 +1909,8 @@ fn test_tmp_root() -> PathBuf {
         .join("test-tmp")
 }
 
-/// `target/test-tmp/<名前>-<プロセス ID>-<時刻>` を作って返す。テストは毎回新しい場所を使う。
+/// `target/test-tmp/<名前>-<プロセス ID>-<時刻>-<通し番号>` を作って返す。テストは毎回新しい場所を使う。
+/// 時刻だけでは、同じ名前で同時に始まったテストが同じ場所になり、設定ファイルを書き潰し合う (D-257)。
 /// プロセスの最初の呼び出しで、target/test-tmp の 24 時間より古いものを 2 秒まで消す。
 /// 失敗したテストの場所は 1 日残る (D-087)。
 pub fn unique_temp_dir(name: &str) -> PathBuf {
@@ -1924,7 +1925,9 @@ pub fn unique_temp_dir(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = root.join(format!("{name}-{}-{nanos}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = root.join(format!("{name}-{}-{nanos}-{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("target/test-tmp を作れない");
     dir
 }
@@ -2392,6 +2395,36 @@ mod tests {
     }
 
     use std::time::{Duration, SystemTime};
+
+    /// 同じ名前で同時に呼んでも、別の場所になる (D-257)。1 回ごとにスレッドをそろえてから呼ぶ (そろえないと、
+    /// フォルダを作る時間で呼び出しがばらけ、時刻だけの名前でも重ならない)
+    #[test]
+    fn unique_temp_dir_is_unique_across_threads() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 20;
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let threads: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let gate = gate.clone();
+                std::thread::spawn(move || {
+                    let one = |_| {
+                        gate.wait();
+                        unique_temp_dir("unique-dir")
+                    };
+                    (0..ROUNDS).map(one).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let dirs: std::collections::HashSet<PathBuf> = threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        assert_eq!(dirs.len(), THREADS * ROUNDS);
+        // 1 回の実行で溜まる数を増やさない (D-087)。中身は空
+        for dir in dirs {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
 
     /// root の兄弟 (`<root の名前>-<suffix>`) のパス。test-tmp の直下に置き、24 時間後に本番の掃除で消える
     fn sibling(root: &std::path::Path, suffix: &str) -> PathBuf {

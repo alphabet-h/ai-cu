@@ -1006,6 +1006,7 @@
 - 追記 (2026-10-22、手動確認): CHECKLIST の手順 22 を 15ef59c の release で行い、NG 無し。利用者のアプリ (close-to-tray) はトレイに隠すと `hidden_allowed` に出て、主ウィンドウを出すと一覧に移って消えた。「トレイに隠れるアプリは見えない窓を持つ」の推定は利用者のアプリで成り立った。仮想デスクトップは、人が移ると端末を見られなくなるので、メモ帳だけを別のデスクトップへ送る手順に直した。ストアのアプリ (電卓) の恐れは未確認のまま
 - 追記 (2026-11-03): 一覧が空のときの hint は、`windows` の `include_hidden` で隠れた窓が出て `hidden_allowed` が空なら出さない (D-099 で狭めた)
 - 追記 (2026-12-11): 空のときの 2 つの hint に、持ち主の実行ファイル名が allow.processes の名前と違う窓は一覧に出ず other_windows に数えられることの 1 文を足した (D-179)
+- 追記 (2026-12-31): 一覧が空でないときも、`cloaked_allowed` (許可済みで cloaked の窓を持つプロセス) が空でなければ hint が出る (D-257)
 
 ### D-075 撮影の保存先を `.png` に限り、PNG でない既存ファイルを上書きせず、`[capture] save_dirs` を書いた層ではそのフォルダの下だけに保存させる
 - 日付: 2026-10-22
@@ -1321,6 +1322,7 @@
 - 状態: 採用 (2026-11-03。見える窓の経路の題名の読みを D-105 で `InternalGetWindowText` にそろえた。隠れた窓は読むだけだったが、覆る条件「隠れた窓を操作したい要望」に当たり、D-252 で操作列の `end_session` だけが `hidden_windows` の `hwnd` を名指せるようにした。ほかの操作は今も名指せない)
 - 追記 (2026-11-03、実装): 52a4ae9 (装置)、41742b4 (CLI と MCP)、bb4e538 (説明)、06c4f29 (win32-reviewer の指摘の直し)。変えた所は src/device.rs (`HiddenWindow`、`Desktop::hidden_windows`)、src/win32/window.rs (判定の元の純関数 `hidden_state`、読みをまとめた `visibility`、`shown`、`hidden_top_windows`、`window_pid`。`top_level_windows_detailed` と `stack_window` は `shown` を呼ぶ形にした)、src/win32/fixture_window.rs (実機テスト用の `set_cloak`)、src/backend.rs (`listing_allowed` の門)、src/testing.rs (`World::hidden_listing`)、src/cli.rs (`windows --include-hidden`、`hidden_windows_json`、hint の選び方)、src/mcp.rs (`include_hidden` の引数と説明)、src/hint.rs、src/guide.md、README.md。win32-reviewer の 1 回目の指摘で、隠れた窓の題名を `GetWindowTextW` (自プロセスの窓には時間切れなしの WM_GETTEXT を送る) から `InternalGetWindowText` (送らない) に替え、プロセスの読みを pid ごとに 1 回にし、読み終えた後の pid の読み直しを足した (2 回目は must-fix・should-fix なし。見える窓の経路の同じ恐れは別の課題)。雑音のクラスの推定 (`IME`、`MSCTFIME UI`) は実機テストの出力 `FIXTURE hidden_top_windows total=503 own=3 own_classes=["MSCTFIME UI", "IME"]` で当たっていたので一覧は直していない。テストは src/win32/window.rs の `hidden_state_splits_shown_hidden_and_cloaked`、src/backend.rs の `hidden_windows_refused_by_fixture_desktop_like_top_windows`、src/cli.rs の `windows_cli_include_hidden_lists_allowed_hidden_and_cloaked_windows`、`windows_cli_include_hidden_without_process_allow_list_lists_any_process`、`windows_cli_without_include_hidden_has_no_hidden_keys`、`windows_cli_include_hidden_truncates_at_200`、`windows_cli_include_hidden_still_needs_capture_permission`、`windows_cli_include_hidden_respects_window_rules`、src/hint.rs の `windows_hidden_allowed_hint_mentions_include_hidden`、src/mcp.rs の `mcp_windows_include_hidden_returns_hidden_windows`、`mcp_windows_rejects_bad_include_hidden`、実機 (`#[ignore]`) の tests/fixture_real.rs の `fixture_real_hidden_top_windows_include_hidden_fixture` (見えている間・cloak の間・戻した後・SW_HIDE の後で `stack_windows` と `hidden_top_windows` のちょうど一方に入る)。対照はどれも落ちた: `hidden_state` の cloaked の分岐、backend の門、自分の pid の除外、`OVERLAY_CLASS` の除外、hint の分岐、雑音のクラスの除外、`window_allowed` を 1 つずつ外すと対応するテストが exit 101。実機は見えているかの判定を外す (`visibility(h)?` を `unwrap_or(false)`) と「見えている間は見える列挙だけに入る」で落ちた (作業領域のスクリプト)。重い検査は `python scripts/verify.py --ignored` が HEAD 06c4f29 で全段 ok (fixture_real 38 passed)。手引きは `wc -c src/guide.md` で全文 31322 バイト、`target/release/ai-cu.exe guide > target/verify/guide-summary.md` の後の `wc -c target/verify/guide-summary.md` で要点版 19292 バイト (上限 45000 と 20000)。手動確認 (CHECKLIST) は足していない
 - 追記 (2026-11-04、D-105): 追記にある見える窓の経路の同じ恐れは、題名の読みを src/win32/window.rs の `window_title` 1 か所 (`InternalGetWindowText`) にまとめて扱う。`hidden_top_windows` も同じ関数を呼ぶ
+- 追記 (2026-12-31): 隠れた窓は旗によらず毎回読み、cloaked の窓を持つプロセスの名前を `cloaked_allowed` に出す。一覧が空でないときも、それが空でなければ hint が出る。`hidden_windows` に窓が出ているときに hint を出さないのは今のまま (D-257)
 
 ### D-100 1 つの操作の中のキーの束は、最初の束で通した前面の窓のプロセス (pid) に固定し、途中で別のプロセスが前面になったら 7 (`reason: target_changed`) で残りを送らずに止める (D-033 に条件を足す)
 - 日付: 2026-11-03
@@ -5061,3 +5063,32 @@
 - 対照 (説明と手引きの分。1 か所ずつ壊して `cargo test --lib <テスト名>` が exit 101 になるのを見て、sha256 の一致で書き戻した): MCP の書式から `key_repeat` を外す → `mcp_run_schema_lists_key_repeat`。手引きの例を消す → `guide_key_down_section_shows_key_repeat`。`schema` の `repeat` を「残りの回数だけ」の文にする、数え方から「key_up より前に無ければ減らさない」を落とす (`hint::KEY_REPEAT_LEFT_NOTE` とずれる) → どちらも `schema_lists_key_repeat`
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (D-168、D-189、D-246 の「状態」に追記した)
+
+### D-257 `windows` の結果に、許可済みで cloaked の窓を持つプロセス (`cloaked_allowed`) を足し、一覧が空でなくても `hint` で伝える
+- 日付: 2026-12-31
+- 場面: 別のプロジェクトの受け入れで、同じアプリの窓を 2 つ出し、`windows` を読み直すと 1 つ目が一覧から消えていた。`hidden_allowed` は空で `hint` も無く、アプリが落ちたと思ってプロセスとログを調べた。実際は窓が cloaked だった (別の仮想デスクトップにあったと見られる。推測)。`hidden_allowed` は見える窓が 1 つも無いプロセスだけを出す (D-074) ので、同じ実行ファイル名の別の窓が見えていると、消えた窓の手がかりが無い
+- 本人 (利用者) が決めたこと (2026-12-31): この件に着手する。`windows` の結果に手がかりの欄か文を足し、`window_not_found` の hint にも理由を足す (外に見える出力の追加を含めて了承)
+- 選択肢: A 新しい欄 `cloaked_allowed` と、それが空でないときの `hint` / B 既定の結果に、`hidden_windows` の cloaked の窓を並べる / C `hidden_allowed` の意味を「隠れた窓を持つプロセス」に広げる
+- 判断: A (○)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - `cloaked_allowed` は実行ファイル名の配列で、`hidden_allowed` と同じく常に出す。窓そのものは `include_hidden` で読める (名前だけでは、どの窓が消えたか分からず困った報告)
+  - `hint` は、上から最初に当たるものを出す: 一覧が空で `hidden_allowed` が空でない → 今の「隠れている」の文。`hidden_windows` に 1 件以上出ている → 無し (D-099 と同じ)。`cloaked_allowed` が空でない → 新しい文 (一覧が空でなくても)。一覧が空 → 今の「許可に無いか、まだ起動していない」の文。それ以外 → 無し (毎回出る文が邪魔だという報告)
+  - 一覧が空で `hidden_allowed` も空、`cloaked_allowed` が空でないとき (見える窓がクラスの規則で外れた場合など) は新しい文にする。起動していないと言うと事実と違う (覆る条件なし)
+  - 数えるのは、見えるが cloaked で、題名があり、ツールウィンドウでない窓 (今のデスクトップにあれば一覧に出る形) だけ。絞らないと、常駐の部品の窓でいつも手がかりが出る (題名の無い窓やツールウィンドウが消えて困った報告)
+  - 名前は `allow.processes` に書かれたものだけ。窓の許可 (クラスの規則、起動した側の除外、ai-cu 自身の除外、IME と枠のクラスの除外) は `hidden_windows` と同じ判定を共有する。制限の無い設定では、OS の部品の cloaked の窓がいつも混じるので常に空にする (制限の無い設定で同じ読み違えが起きた報告)
+  - cloaked の理由の値は読み分けず、文でも「別の仮想デスクトップにあるなど」と言って断定しない。仮想デスクトップの COM (`IVirtualDesktopManager`) は使わない (理由を取り違えて困った報告)
+  - `window_not_found` の既定の hint (CLI と MCP) に、cloaked の窓も見つからないので `hidden_windows` に無いことを見るまで落ちたと決めない、の 1 文を足す。確かめる先を `cloaked_allowed` にしないのは、プロセスの制限が無い設定では常に空で、題名の無い窓も載らず、空を「落ちた」と読ませるため。`focus`、`close` などの専用の「見つからない」の文と、message の末尾の注記は変えない。専用の文は `windows` で確かめるよう言い、その結果が手がかりを出す (`focus` や `close` の「見つからない」で、落ちたと読み違えた報告)
+  - 手引き (`guide`) は変えない。今の文は事実のままで、新しい手がかりは `hint` が自分で説明する (要点版の上限を見直すとき)
+- 根拠: 機械が読める欄なら、文を読まずに分岐できる (D-074 と同じ)。B は、操作で名指しできない窓の hwnd と題名が既定で増え、D-099 の「旗が無ければ出さない」を覆す。C は、トレイの部品の隠し窓でいつも出るうえ、今の意味で分岐している呼び手を壊す。数える窓の形は、この PC の窓を読んで決めた (docs/design-notes.md の cloaked の窓の項)
+- 限界:
+  - プロセスの制限が無い設定では `cloaked_allowed` は常に空 (`include_hidden` では見える)
+  - cloaked の理由は見分けない。中断中のストアのアプリの窓も当たりうる
+  - 読む間に cloaked になった窓は、一覧と `cloaked_allowed` の両方に出るか、どちらにも出ないことがある (D-099 と同じ)
+  - `windows` を呼ぶたびに隠れた窓も読むので、その分だけ時間が延びる。隠れた窓 520 個の読み 1 回で 9.0 ms だった (この PC での 1 回の計測。デバッグビルド。2026-12-31)
+    (via: `cargo test --test fixture_real -- --ignored --nocapture --test-threads=1 fixture_real_hidden_top_windows_include_hidden_fixture` の `FIXTURE hidden_top_windows total=520 ... hidden_top_windows_ms=9.0`)
+- テスト (モック): `windows_cli_cloaked_allowed_names_process_with_another_visible_window` (場面そのもの)、`windows_cli_cloaked_allowed_skips_noise_and_disallowed`、`windows_cli_cloaked_allowed_dedups_and_sorts`、`windows_cli_cloaked_allowed_is_empty_without_process_allow_list`、`windows_cli_cloaked_allowed_respects_class_rules`、`windows_hint_covers_every_case` (`hint` の選び方の 16 通り)、`windows_cli_include_hidden_shows_cloaked_allowed_without_hint`。文 `windows_cloaked_hint_says_not_crashed_and_how_to_read`、`window_not_found_hint_fits_find_and_text_and_shot_after_action` (12 の既定の hint)。MCP `mcp_windows_include_hidden_returns_hidden_windows`
+- テスト (実機。`#[ignore]`): `fixture_real_cloaked_title_bar_window_is_plain_top` (一覧に出る形の窓を cloak すると、一覧から消えて隠れた側に入り、戻すと逆になる)、`fixture_real_hidden_top_windows_include_hidden_fixture` (ツールウィンドウは数える形でない。読みの時間を `hidden_top_windows_ms` で出す)
+- 対照 (1 か所ずつ壊して `cargo test --lib -- windows_` が落ちるのを見て、sha256 の一致で書き戻した): `plain_top` を見ない、`cloaked` を見ない、共有の絞り込みを飛ばす、絞り込みの条件 (自分の pid、窓の許可、`IME`、`MSCTFIME UI`、枠のクラス) を 1 つずつ外す → どれも `windows_cli_cloaked_allowed_skips_noise_and_disallowed`。`named_allowed_processes` を見ない → `windows_cli_cloaked_allowed_is_empty_without_process_allow_list`。`hint` の 2 番目と 3 番目の順を入れ替える → `windows_hint_covers_every_case`、`windows_cli_include_hidden_shows_cloaked_allowed_without_hint`、`mcp_windows_include_hidden_returns_hidden_windows`。重ねを除かない、元の書き方で並べる → `windows_cli_cloaked_allowed_dedups_and_sorts`。12 の既定の hint から足した 1 文を外す (CLI、MCP のそれぞれ)、MCP の文に CLI の書き方を入れる → `window_not_found_hint_fits_find_and_text_and_shot_after_action` (`cargo test --lib -- window_not_found_hint_fits` で見た)。実機: `hidden_top_windows` の `plain_top` を偽に固定する → `fixture_real_cloaked_title_bar_window_is_plain_top` (exit 101)
+- win32-reviewer のレビュー (2026-12-31): must-fix と should-fix は無し。指摘の 2 つを直した。`hidden_top_windows` は pid を見え方より先に読む (間のハンドルの再利用を最後の読み直しで落とす)。`fixture_real_window_reads_do_not_wait_on_stalled_own_window` に `hidden_top_windows` を足した (毎回読むようになったので、止まった窓に待たされないことを見る。D-105)
+- 併せて直したこと: テストの一時の場所 (`unique_temp_dir`。D-087) の名前に通し番号を足した。名前がプロセス ID と時刻だけだったので、同じ名前で同時に始まったテストが同じ場所になり、設定ファイルを書き潰し合って落ちることがあった (`windows_` で絞ったテストを 40 回打って 14 回落ち、直した後は 60 回で 0 回)。テストは `unique_temp_dir_is_unique_across_threads` (通し番号を増やさない形に壊すと落ちる)
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用 (D-074、D-099 に追記した)

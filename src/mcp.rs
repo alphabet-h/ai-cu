@@ -986,7 +986,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "windows",
             "ウィンドウの一覧",
-            "許可されたアプリの見えているウィンドウの一覧 (hwnd、process、class、title、rect、minimized、maximized、restores_maximized、normal_rect、foreground、content_point。restores_maximized は最小化の窓でだけ真になりうる (戻すと最大化になる)。normal_rect は元に戻したときの矩形で、見えない縁を含むので普通の窓でも rect と数ピクセル違う) と、いま前面のプロセスとクラス (最上位の foreground。許可の外でも。題名は出さない。操作で OS が開いた許可の外の窓 (エクスプローラのフォルダは CabinetWClass) は中身を読めないが、開いたことはこれで分かる) と、許可済みで窓が隠れたプロセス (hidden_allowed。一覧が空なら hint が理由を言う。ただし include_hidden で隠れた窓が出て hidden_allowed が空なら出さない)。include_hidden: true で、許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked。最大 200 件で、超えたら hidden_windows_truncated が true) も返す。見えているが題名の無い窓やツールウィンドウ、ai-cu 自身の窓は出ない。隠れた窓に使える操作は run の end_session だけ。座標は物理ピクセル。撮影の許可 (capture_enabled) が要る。読むだけ",
+            "許可されたアプリの見えているウィンドウの一覧 (hwnd、process、class、title、rect、minimized、maximized、restores_maximized、normal_rect、foreground、content_point。restores_maximized は最小化の窓でだけ真になりうる (戻すと最大化になる)。normal_rect は元に戻したときの矩形で、見えない縁を含むので普通の窓でも rect と数ピクセル違う) と、いま前面のプロセスとクラス (最上位の foreground。許可の外でも。題名は出さない。操作で OS が開いた許可の外の窓 (エクスプローラのフォルダは CabinetWClass) は中身を読めないが、開いたことはこれで分かる) と、許可済みで窓が隠れたプロセス (hidden_allowed。一覧が空なら hint が理由を言う。ただし include_hidden で隠れた窓が出て hidden_allowed が空なら出さない) と、許可済みで cloaked の窓 (別の仮想デスクトップなど。一覧に出ない) を持つプロセス (cloaked_allowed。空でなければ hint が次の手を言う)。include_hidden: true で、許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked。最大 200 件で、超えたら hidden_windows_truncated が true) も返す。見えているが題名の無い窓やツールウィンドウ、ai-cu 自身の窓は出ない。隠れた窓に使える操作は run の end_session だけ。座標は物理ピクセル。撮影の許可 (capture_enabled) が要る。読むだけ",
             json!({ "type": "object", "additionalProperties": false, "properties": { "include_hidden": { "type": "boolean", "description": "許可済みのプロセスの隠れた窓 (hidden_windows: hwnd、process、class、title、state が hidden か cloaked) も返す。既定 false。隠れた窓に使える操作は run の end_session だけ" } } }),
             read_only(),
         ),
@@ -8404,7 +8404,7 @@ mod tests {
         assert!(v.get("hidden_windows").is_none(), "引数なしは今と同じ: {v}");
     }
 
-    /// include_hidden: true で隠れた窓の配列と truncated を返す (D-099)
+    /// include_hidden: true で隠れた窓の配列と truncated を返す (D-099)。cloaked_allowed は旗によらず出る (D-257)
     #[test]
     fn mcp_windows_include_hidden_returns_hidden_windows() {
         let floor = floor_file(
@@ -8414,10 +8414,21 @@ mod tests {
         let mut f = Fixture::new(dev_env());
         let mut info = window("app.exe", "Tauri Window");
         info.pid = 1001;
-        f.world.borrow_mut().hidden_listing = vec![crate::device::HiddenWindow {
-            info,
-            cloaked: false,
-        }];
+        let mut away = window("app.exe", "Tauri Window");
+        away.hwnd = 0x2000;
+        away.pid = 1001;
+        f.world.borrow_mut().hidden_listing = vec![
+            crate::device::HiddenWindow {
+                info,
+                cloaked: false,
+                plain_top: true,
+            },
+            crate::device::HiddenWindow {
+                info: away,
+                cloaked: true,
+                plain_top: true,
+            },
+        ];
         let mut s = f.server(paths(&floor));
         let r = reply(
             &mut s,
@@ -8426,9 +8437,23 @@ mod tests {
         assert_eq!(r["result"]["isError"], false, "{r}");
         let v = text_json(&r);
         let list = v["hidden_windows"].as_array().unwrap();
-        assert_eq!(list.len(), 1, "{v}");
+        assert_eq!(list.len(), 2, "{v}");
         assert_eq!(list[0]["state"], "hidden", "{v}");
+        assert_eq!(list[1]["state"], "cloaked", "{v}");
         assert_eq!(v["hidden_windows_truncated"], false, "{v}");
+        assert_eq!(v["cloaked_allowed"], json!(["app.exe"]), "{v}");
+        assert!(v.get("hint").is_none(), "{v}");
+
+        // 旗なしでは、MCP の書き方の hint が cloaked の窓を伝える (D-257)
+        let r = reply(&mut s, &call(2, "windows", json!({})));
+        let v = text_json(&r);
+        assert!(v.get("hidden_windows").is_none(), "{v}");
+        assert_eq!(v["cloaked_allowed"], json!(["app.exe"]), "{v}");
+        assert_eq!(
+            v["hint"],
+            crate::hint::hint(crate::hint::Hint::WindowsCloaked, Surface::Mcp),
+            "{v}"
+        );
     }
 
     #[test]

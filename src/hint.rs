@@ -75,9 +75,12 @@ pub enum Hint {
     /// windows: 一覧が空で、許可済みのプロセスが動いているが見える窓が無い (`hidden_allowed` が空でない。D-074)。
     /// 持ち主の実行ファイル名が許可の名前と違う窓は `other_windows` に数えられることも言う (D-179)
     WindowsHiddenAllowed,
-    /// windows: 一覧が空で、`hidden_allowed` も空 (許可に無いか、まだ起動していない。D-074)。
+    /// windows: 一覧が空で、`hidden_allowed` も `cloaked_allowed` も空 (許可に無いか、まだ起動していない。D-074、D-257)。
     /// 持ち主の実行ファイル名が許可の名前と違う窓は `other_windows` に数えられることも言う (D-179)
     WindowsEmpty,
+    /// windows: 許可済みで cloaked の窓 (別の仮想デスクトップなど) を持つプロセスがある (`cloaked_allowed` が空でない。
+    /// 一覧が空でなくても出す)。アプリが落ちたと決めないよう言う (D-257)
+    WindowsCloaked,
     /// 画面の待ち (`wait_stable` / `wait_change`) の時間切れ (15。D-081)。CLI と MCP で同じ文
     ScreenWait,
     /// キーと文字の届く先のフォーカスがパスワード欄で、`general.password_input` が許していない (4。D-090)
@@ -193,7 +196,7 @@ pub enum Hint {
 }
 
 impl Hint {
-    pub const ALL: [Hint; 73] = [
+    pub const ALL: [Hint; 74] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
@@ -219,6 +222,7 @@ impl Hint {
         Hint::KeysHeld,
         Hint::WindowsHiddenAllowed,
         Hint::WindowsEmpty,
+        Hint::WindowsCloaked,
         Hint::ScreenWait,
         Hint::PasswordField,
         Hint::ForegroundChanged,
@@ -498,6 +502,8 @@ pub const HOST_UNKNOWN_HINT: &str = "何も送っていない。ai-cu を起動�
 pub const WINDOWS_HIDDEN_ALLOWED_HINT: &str = "許可されたアプリの見えるウィンドウが無い。hidden_allowed のプロセスは動いているが、ウィンドウが隠れている (タスクトレイ、非表示、別の仮想デスクトップ)。ただし hidden_allowed に出るのは allow.processes の名前のプロセスだけで、見えている窓の持ち主の実行ファイル名が allow.processes の名前と違う (exe を写して名前を変えた、など) と、その窓は一覧に出ず other_windows に数えられる。起動した直後なら ai-cu wait-for で出るのを待ち、変わらなければ人間にウィンドウを出してもらう。隠れた窓 (見えないか cloaked) の題名とクラスは ai-cu windows --include-hidden で読める。見えているが題名の無い窓やツールウィンドウは出ない";
 /// windows: 一覧が空で、隠れた許可済みのプロセスも無い (CLI。D-074。名前の違う窓の文は D-179)
 pub const WINDOWS_EMPTY_HINT: &str = "許可されたアプリの見えるウィンドウが無い。対象が許可 (allow.processes、クラスの規則) に無い (ai-cu config show で確かめ、足すのは人間に頼む) か、まだ起動していない (ai-cu wait-for で出るのを待つ)。見えている窓の持ち主の実行ファイル名が allow.processes の名前と違う (exe を写して名前を変えた、など) と、その窓は一覧に出ず other_windows に数えられる。ウィンドウを持たないプロセスは hidden_allowed に出ない";
+/// windows: 許可済みのプロセスの窓が cloaked で一覧に出ない (CLI。D-257)
+pub const WINDOWS_CLOAKED_HINT: &str = "cloaked_allowed のプロセスは動いているが、一覧に出ない窓がある。窓は別の仮想デスクトップにあるなどで、画面に出ていない (cloaked)。アプリが落ちた、窓が閉じたと決めない。どの窓かは ai-cu windows --include-hidden で読める (hidden_windows の state が cloaked のもの)。その窓を使うなら、人間に、窓のあるデスクトップへ切り替えるか、窓を今のデスクトップへ移してもらう";
 
 const MCP_MOUSE_GUARD_HINT: &str = "何も送っていない。クリックする点の下に、許可されていないウィンドウ (タスクバーや別のアプリ) がある。先に focus の道具で対象を前面にし (run なら先頭に focus)、windows の道具の rect の中の点を使う。focus が focus_failed なら、繰り返さず人間に前面に出してもらう";
 const MCP_KEYBOARD_GUARD_HINT: &str = "何も送っていない。キーと文字は前面のウィンドウに届くが、前面が許可されたウィンドウではない。先に focus の道具で対象を前面にしてから送る (run なら先頭に focus)。focus が focus_failed なら、繰り返さず人間に前面に出してもらう";
@@ -582,6 +588,10 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
             "許可されたアプリの見えるウィンドウが無い。対象が許可 (allow.processes、クラスの規則) に無い (config で確かめ、足すのは人間に頼む) か、まだ起動していない (wait_for で出るのを待つ)。見えている窓の持ち主の実行ファイル名が allow.processes の名前と違う (exe を写して名前を変えた、など) と、その窓は一覧に出ず other_windows に数えられる。ウィンドウを持たないプロセスは hidden_allowed に出ない"
         }
         Hint::WindowsEmpty => WINDOWS_EMPTY_HINT,
+        Hint::WindowsCloaked if mcp => {
+            "cloaked_allowed のプロセスは動いているが、一覧に出ない窓がある。窓は別の仮想デスクトップにあるなどで、画面に出ていない (cloaked)。アプリが落ちた、窓が閉じたと決めない。どの窓かは windows の include_hidden: true で読める (hidden_windows の state が cloaked のもの)。その窓を使うなら、人間に、窓のあるデスクトップへ切り替えるか、窓を今のデスクトップへ移してもらう"
+        }
+        Hint::WindowsCloaked => WINDOWS_CLOAKED_HINT,
         // コマンド名を含まない文なので、CLI と MCP で同じ (D-081)
         Hint::ScreenWait => SCREEN_WAIT_HINT,
         Hint::PasswordField if mcp => MCP_PASSWORD_FIELD_HINT,
@@ -694,7 +704,7 @@ pub fn default_hint(kind: ErrorKind, surface: Surface) -> &'static str {
             "何も送っていない。入力が届く先のウィンドウが許可されていないか、前面にない。windows の道具で対象を確かめ、先に focus の道具で対象を前面にしてから再試行する (run なら先頭に focus)。focus が focus_failed なら、繰り返さず人間に前面に出してもらう"
         }
         ErrorKind::WindowNotFound => {
-            "対象のウィンドウが見つからない、最小化されている、または画面の外。撮影も読み取りもしていない (操作の後の shot オブジェクトや run の screenshot か find なら、それより前の操作は済んでいるので、やり直す前に状態を見る)。windows の道具で実行ファイル名と題名を確かめる。起動した直後なら数秒待つ。最小化なら restore の道具で前面を変えずに戻してからやり直す (foreground_guard の front_elsewhere なら人間に戻してもらう)"
+            "対象のウィンドウが見つからない、最小化されている、または画面の外。撮影も読み取りもしていない (操作の後の shot オブジェクトや run の screenshot か find なら、それより前の操作は済んでいるので、やり直す前に状態を見る)。windows の道具で実行ファイル名と題名を確かめる。起動した直後なら数秒待つ。別の仮想デスクトップにあるなどで画面に出ていない窓 (cloaked) も見つからないので、windows の include_hidden: true の hidden_windows に無いことを見るまで、アプリが落ちたと決めない。最小化なら restore の道具で前面を変えずに戻してからやり直す (foreground_guard の front_elsewhere なら人間に戻してもらう)"
         }
         ErrorKind::ElementNotFound => {
             "何もしていない。その名前と種類で文字列を持つ要素が無い。find の道具で要素の名前と種類を確かめる (name は部分一致 (大文字小文字を無視)、name_exact は完全一致)"
@@ -890,6 +900,28 @@ mod tests {
         assert!(!mcp.contains("--include-hidden"), "{mcp}");
         for h in [cli, mcp] {
             assert!(h.contains("ツールウィンドウ"), "{h}");
+        }
+    }
+
+    /// cloaked の hint は、落ちたと決めないこと、どの窓かの読み方、人間に頼むことを、呼ばれ方の書き方で言う (D-257)
+    #[test]
+    fn windows_cloaked_hint_says_not_crashed_and_how_to_read() {
+        let cli = hint(Hint::WindowsCloaked, Surface::Cli);
+        assert!(
+            cli.contains("ai-cu windows --include-hidden で読める ("),
+            "{cli}"
+        );
+        let mcp = hint(Hint::WindowsCloaked, Surface::Mcp);
+        assert!(
+            mcp.contains("windows の include_hidden: true で読める ("),
+            "{mcp}"
+        );
+        assert!(!mcp.contains("--"), "{mcp}");
+        assert!(!mcp.contains("ai-cu "), "{mcp}");
+        for h in [cli, mcp] {
+            for s in ["落ちた", "決めない", "人間に"] {
+                assert!(h.contains(s), "{s}: {h}");
+            }
         }
     }
 
@@ -1138,6 +1170,7 @@ mod tests {
                 Hint::EndSessionDenied => 70,
                 Hint::EndSessionUserActive => 71,
                 Hint::ScrollUntil => 72,
+                Hint::WindowsCloaked => 73,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1176,6 +1209,7 @@ mod tests {
             Hint::KeysHeld,
             Hint::WindowsHiddenAllowed,
             Hint::WindowsEmpty,
+            Hint::WindowsCloaked,
             Hint::PasswordField,
             Hint::ForegroundChanged,
             Hint::PasswordFieldMouse,
@@ -1621,7 +1655,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 73);
+        assert_eq!(Hint::ALL.len(), 74);
     }
 
     /// end_session の文 (D-252): どれも送る前なので、終了は知らせていないと言い、次の手を持つ。見つからない文は隠れた窓の
@@ -2093,6 +2127,9 @@ mod tests {
             assert!(!h.starts_with("何もしていない"), "{h}");
             assert!(h.contains("撮影も読み取りもしていない"), "{h}");
             assert!(h.contains("それより前の操作は済んでいる"), "{h}");
+            // cloaked の窓も見つからない。落ちたと決める前に読む先を言う (D-257)
+            assert!(h.contains("hidden_windows"), "{h}");
+            assert!(h.contains("落ちたと決めない"), "{h}");
         }
         // 操作列の途中の find からも返る (D-254)
         let cli = default_hint(ErrorKind::WindowNotFound, Surface::Cli);
@@ -2102,5 +2139,9 @@ mod tests {
         );
         let mcp = default_hint(ErrorKind::WindowNotFound, Surface::Mcp);
         assert!(mcp.contains("run の screenshot か find なら"), "{mcp}");
+        // 隠れた窓の読み方は、面ごとの書き方で言う (D-257)
+        assert!(cli.contains("`ai-cu windows --include-hidden`"), "{cli}");
+        assert!(mcp.contains("windows の include_hidden: true"), "{mcp}");
+        assert!(!mcp.contains("--include-hidden"), "{mcp}");
     }
 }
