@@ -704,7 +704,7 @@ pub fn default_hint(kind: ErrorKind, surface: Surface) -> &'static str {
             "何も送っていない。入力が届く先のウィンドウが許可されていないか、前面にない。windows の道具で対象を確かめ、先に focus の道具で対象を前面にしてから再試行する (run なら先頭に focus)。focus が focus_failed なら、繰り返さず人間に前面に出してもらう"
         }
         ErrorKind::WindowNotFound => {
-            "対象のウィンドウが見つからない、最小化されている、または画面の外。撮影も読み取りもしていない (操作の後の shot オブジェクトや run の screenshot か find なら、それより前の操作は済んでいるので、やり直す前に状態を見る)。windows の道具で実行ファイル名と題名を確かめる。起動した直後なら数秒待つ。最小化なら restore の道具で前面を変えずに戻してからやり直す (foreground_guard の front_elsewhere なら人間に戻してもらう)"
+            "対象のウィンドウが見つからない、最小化されている、または画面の外。撮影も読み取りもしていない (操作の後の shot オブジェクトや run の screenshot か find なら、それより前の操作は済んでいるので、やり直す前に状態を見る)。windows の道具で実行ファイル名と題名を確かめる。起動した直後なら数秒待つ。別の仮想デスクトップにあるなどで画面に出ていない窓 (cloaked) も見つからないので、windows の include_hidden: true の hidden_windows に無いことを見るまで、アプリが落ちたと決めない。最小化なら restore の道具で前面を変えずに戻してからやり直す (foreground_guard の front_elsewhere なら人間に戻してもらう)"
         }
         ErrorKind::ElementNotFound => {
             "何もしていない。その名前と種類で文字列を持つ要素が無い。find の道具で要素の名前と種類を確かめる (name は部分一致 (大文字小文字を無視)、name_exact は完全一致)"
@@ -2127,6 +2127,9 @@ mod tests {
             assert!(!h.starts_with("何もしていない"), "{h}");
             assert!(h.contains("撮影も読み取りもしていない"), "{h}");
             assert!(h.contains("それより前の操作は済んでいる"), "{h}");
+            // cloaked の窓も見つからない。落ちたと決める前に読む先を言う (D-257)
+            assert!(h.contains("hidden_windows"), "{h}");
+            assert!(h.contains("落ちたと決めない"), "{h}");
         }
         // 操作列の途中の find からも返る (D-254)
         let cli = default_hint(ErrorKind::WindowNotFound, Surface::Cli);
@@ -2136,5 +2139,9 @@ mod tests {
         );
         let mcp = default_hint(ErrorKind::WindowNotFound, Surface::Mcp);
         assert!(mcp.contains("run の screenshot か find なら"), "{mcp}");
+        // 隠れた窓の読み方は、面ごとの書き方で言う (D-257)
+        assert!(cli.contains("`ai-cu windows --include-hidden`"), "{cli}");
+        assert!(mcp.contains("windows の include_hidden: true"), "{mcp}");
+        assert!(!mcp.contains("--include-hidden"), "{mcp}");
     }
 }
