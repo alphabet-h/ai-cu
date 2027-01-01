@@ -416,7 +416,7 @@
 - 判断: 後者 (◎)。マウスの各点について座標の下のウィンドウ (ルートの親) を、キーと文字の入力では前面のウィンドウを、毎回のバッチの直前に取り直してポリシーに通す。対象のプロセスが管理者権限で、自分がそうでなければ拒否する (UIPI で入力が届かず、失敗も検出できないため)。プロセス情報を取れないときも拒否する
 - 根拠: 入力が実際に届く先は、マウスなら座標の下、キーなら前面 (docs/design-notes.md)。届く先を見るのが正しい
 - 覆る条件: 座標の下のウィンドウの取得が、特定のアプリ (透明な重ね合わせのウィンドウなど) で誤るとき
-- 状態: 採用 (一部追記 (修飾キーつきの click / double_click は前面も見る。D-137)、D-175 (focus の直後に点の下に前の前面が残る間は、500 ms まで解き直してから断る))。target を書いた入力は、許可の判定の後に届く先の一致も見る (D-226)
+- 状態: 採用 (一部追記 (修飾キーつきの click / double_click は前面も見る。D-137)、D-175 (focus の直後に点の下に前の前面が残る間は、500 ms まで解き直してから断る))。target を書いた入力は、許可の判定の後に届く先の一致も見る (D-226)。前面が管理者権限の窓なら、座標の下の窓が許可されていてもマウスの束を送らずに断る (D-265)
 
 ### D-034 画面キャプチャ方式は GDI の BitBlt と png
 - 日付: 2026-10-07
@@ -1880,7 +1880,7 @@
   - 4 の文も誤読を招くと分かったとき、`Elevated` などで専用の文が要る事例が出たとき
   - 組み直しが拒否の突破に使われた事例、または 2 回目が要る事例が出たとき
   - フィクスチャで通るのに実アプリで同じ失敗が報告されたとき
-- 状態: 採用 (2026-11-09)
+- 状態: 採用 (2026-11-09)。前面が管理者権限の窓なら、ドラッグの途中の次の手は D-265 の途中の文になる
 
 ### D-133 IME がオンのときの `type` は動きを変えず、手引きと説明を実態に合わせ、IME を外さないフィクスチャで測る
 - 日付: 2026-11-09
@@ -2000,7 +2000,7 @@
   - 実機の手動確認 (CHECKLIST) は足さない。フィクスチャの実入力テストで、修飾キーの状態がクリックの時点で立っていること、終わった後に押されたままでないこと、Alt の抑えを確かめる
 - 根拠: A は要望 (Ctrl / Shift クリック) を 1 操作で満たし、押したままの状態が操作をまたがないので、後始末とガードの約束を広げずに済む。許可とガードは「修飾キーは前面に届くキーの入力でもある」として、キーの側の判定 (操作の種類 key、前面のガード、組み込みの拒否) に通し、許可を広げない側に倒す
 - 覆る条件: 1 回で送るとアプリが修飾キーを読み落とす事例が出たとき (押下の後に待ちを挟む)。組み込みの拒否の規則を変えるとき。後始末の抑えなしの Alt でメニューに入って困った事例が出たとき。システムメニューを持つ実のアプリの窓で、抑えなしでも Alt クリックでメニューに入らないと分かったとき (抑えを外してよい。フィクスチャはシステムメニューを持たないので、フィクスチャの結果だけでは外さない)。0xE8 に反応するアプリの事例が出たとき。修飾つきのクリックで入力言語が切り替わった事例が出たとき (抑えが効いていない)。修飾つきクリックで確認を求めたい要望が出たとき (`require_approval` を見直す)。利用者が「Ctrl クリックだけを止めたい」と言ったとき (`deny.keys` の照合を見直す)。Ctrl / Shift ドラッグの要望が来たとき。要点版に余裕ができたとき。実のアプリ (エクスプローラーの複数選択など) で効かない事例が出たとき (手動確認を足す)
-- 状態: 採用 (2026-11-10。drag の離す直前のキーは D-239)
+- 状態: 採用 (2026-11-10。drag の離す直前のキーは D-239)。修飾キーつきで押して保つ間に前面が管理者権限の窓になったときは、次の手だけが D-265 の途中の文になる
 - 追記 (2026-11-11): フィクスチャの実機テストで、修飾キーはクリックの時点で立っていて、送った後に残らなかった。メニューの起動は Alt だけの押して離しで 1 回出たが、Alt クリックでは抑えの有無にかかわらず 0 回だった (クリックが打ち消した)。フィクスチャでは抑えの効き目を見分けられないので、覆る条件のとおり抑えは残す (docs/design-notes.md の「修飾キーつきのクリック」の項)
 - 追記 (2026-11-15): 覆る条件「組み込みの拒否の規則を変えるとき」に当たる変更 (PrintScreen を足した。D-141) をしたが、キーで決まる規則なのでクリックの判定 (`builtin_denied_modifiers`) は変えない
 - 追記 (2026-12-11): 押して保つ click (D-181) で、修飾キーつきのクリックが押下の束と離しの束に分かれた。後始末は離す方向だけのまま (抑えは送らない) だが、順をボタン → キーに変えた。保つ間に止められると Alt が抑えなしで離れるので、上の限界 (束が途中まで入ったとき) が保つ click の停止にも広がる
@@ -2644,7 +2644,7 @@
   - 見張りのスレッドが立たなかった・止まったときは `foreground_history` を null にし、`unreadable` に `foreground_history` を積む。道具は止めない
 - 根拠: A は道具を増やさず、「前面を保ったか」は `since_ms` を 1 回読めば分かる。X は OS が切り替わりのたびに知らせるので、間隔より短い横取りも拾える (Y は間隔より短い切り替わりを見落とし、今回の用途の芯を外す)。`WINEVENT_OUTOFCONTEXT` は他のプロセスに DLL を入れず、キーやマウスの入力を見ない (低レベルのフックと違う)。`SetWinEventHook` は既存の依存 `windows` の `Win32_UI_Accessibility` に入っているので、依存は変えない
 - 覆る条件: 64 件では足りない (長い測定で切り替わりが多い) 報告が来たら、上限か引数での絞りを考える。結果の長さで `status` が読みにくいと言われたら B に分ける。フックが取りこぼす (イベントが来ない) 事例が出たら、Y の読みで補う
-- 状態: 採用
+- 状態: 採用。`status` の `foreground` に、前面が管理者権限かの `elevated` を足した (`foreground_history` の件には足さない。D-265)
 - 追記 (実装、ステップ 2、2026-11-22): `status` の口。変えた所: src/mcp.rs に `Server` の `foreground_log: Option<Arc<ForegroundLog>>` (`new` で None。main が見張りと一緒に渡す)、前面と履歴で共有する判定 `window_flags` (撮影か実入力の総スイッチ、窓の許可、起動した側。今の `foreground` の式を移しただけで挙動は同じ)、`StatusFacts` の `since` と `history` (`HistoryFacts` / `HistoryEntry`)、JSON にする `window_value` (プロセス名を伏せるのはここだけ) と `history_value`、`status_note` の末尾の 1 文、tools/list の `status` の説明の 1 句。docs/reference/mcp.md の `status` の段落に `since_ms`・`since_start` と `foreground_history`
   - 前面が無い件は `process: null, allowed: false, is_host: false` に `none: true` を付ける (窓のある件には `none` を付けない)。見張りが立ち上がり中 (`Starting`) なら `entries` が空の `foreground_history` を返し、`unreadable` には積まない (止まったのではない)。`since` は `foreground_history` の組み立てと別に、状態が `Running` で最後の件の hwnd が今の前面と同じときだけ計算する (`Failed` で履歴を null にする判定に頼らず、`Running` の条件 1 つで止まった後の「保った」を断つ)
   - `since_ms` が null で `foreground_history` があるのは、記録が今の前面に追いついていない (取りこぼしか、イベントがまだ届いていない) ときなので、note に「少し待ってもう一度読む」と書いた。`foreground_history` が null なら見張りは止まっていて読み直しても戻らない (MCP の再接続で戻る) とも書いた
@@ -2998,7 +2998,7 @@
   - 時間の予算には `hold_ms` が待ちとして入る (D-033 の `time_budget_ms` は計画の待ちを足すので変更なし)
 - 根拠: A は報告者の要望そのままで、`drag` が既に持つ押している最中の守り (停止、後始末、点のガード) をそのまま使える。B は操作をまたいで押したままのボタンが残る形を作り、実行の終わりと失敗での扱い (離すか断るか) の設計が要る (押したままの入力を挟む案 (別の案の記録) と一緒に考える)。C は回り道が残り、読み違えの元が消えない
 - 覆る条件: `double_click` でも保ちたい報告。10 秒より長く保ちたい報告。保つ左クリックでパスワード欄の中の文字を動かせる (同じ点の押下と離しでドロップが起きる) と分かったとき (保つ click も離す点を読む)。後始末の順の変更で、離しの順に依るアプリの不具合が報告されたとき。押している間に別の入力を挟みたい報告が重なったとき (B に進む)
-- 状態: 採用。離しの束は計画では移動を含まないまま、実行器が送る直前に押した点への移動を頭に足す (D-240)
+- 状態: 採用。離しの束は計画では移動を含まないまま、実行器が送る直前に押した点への移動を頭に足す (D-240)。離しの束の 7 は元の次の手のまま、の例外: 前面が管理者権限の窓なら D-265 の途中の文になる
 
 ### D-182 許可された窓を最小化する `minimize` と、最小化から戻す `restore` を足す (戻すときは前面を変えない)
 - 日付: 2026-12-11
@@ -3150,7 +3150,7 @@
   - 文書は guide の全文 (操作の種類の一覧とクリックの後の待ちの文も)、README の操作の表、docs/reference の actions.md・config.md・exit-codes.md・safety.md・cli.md、MCP の run の inputSchema、`schema` の出力に足す。guide の要点版は終了コードの表の target_changed の言い回しだけ (上限 (D-114) に収まる短い直し)
 - 根拠: A は平らな操作列のまま要る手 (Enter を押したまま字) を書け、検証・展開・進み具合の番号の作りを変えない。閉じ忘れを書ける形の弱さは、送る前の検証 (対の検査) と実行器の既存の後始末 (失敗・停止・成功の後に必ず離す) で埋める。押したままが操作をまたぐ分の守りは、既存の操作の中の固定 (D-100) を延ばすだけで済む
 - 覆る条件: Shift などを押したままの打鍵を受け入れで確かめたい具体の場面が来たとき (後続の操作を、押したままの修飾キーとの組として判定する形を設計する)。5 キー以上を同時に押す場面が来たとき。押したままの間に focus・click などが要る場面が来たとき (クリック先が押した窓と同じかを判定する形を考える)。Alt の組が押したままの間に要る場面が来たとき。離しが別の窓で作用した報告、押したままが残った報告が来たとき (Drop で守る形を考える)。離しで作用するパスワード欄の事例が来たとき。要点版に足したい場面が出たとき
-- 状態: 採用 (drag の離す直前のキーは D-239。押下の繰り返しは D-256)
+- 状態: 採用 (drag の離す直前のキーは D-239。押下の繰り返しは D-256)。押したままの間に `elevated_front` で断ったときは、頭の一文の「後始末で離した」を「離す入力を送ったが、届いていないことがある」に替える (D-265)
 - 追記 (2026-12-13、文書): guide の要点版の終了コード 7 の行は直さなかった。要点版は直す前で上限 (21000。D-114) の手前 (20999 バイトは推定。直した後の 21021 から足した字数を引いた値) で、target_changed の言い回しに押したままの場合を足す最短の直しでも 21021 バイトになり、`guide_summary_keeps_listed_sections_only_and_stays_within_size_budget` が落ちた。押したままの間の target_changed は、hint (`TargetChangedHeld` と頭の一文) が次の手を言い、要点版の行の「残りだけを送り」は hint の頭の一文が上書きする (実行済みを送り直さない向きは同じ)。全文の「キーを押したまま字を送る (key_down / key_up)」の小見出しと docs/reference の exit-codes.md には書いた。要点版の上限を見直すとき (D-097) に足す
 
 ### D-190 人の前面化を MCP の呼び出しの制限時間を越えて待つ道は、新しい口を足さず、MCP の前面の待ちの時間切れの hint と文書で、CLI の `wait-for --foreground` を裏で回す書き方を案内する
@@ -4015,7 +4015,7 @@
 - 根拠: A は欄ひとつで操作列の入力をまとめて守り、先例 (`on_error`) と同じ置き方になる。複数のアプリをまたぐ操作列では使えないので、run を分ける。B はアプリをまたげるが、入力の操作の種類ごとに欄が増え、書き忘れがそのまま穴になる。C は書き忘れた場面 (focus が無い) に効かず、今の操作列の動きも変わる
 - 限界: 判定と送出の間の隙 (送る直前に前面が変わる) は今のガードと同じく残る。同じプロセスの中のどの要素に届くかは見ない。`target` を必須にする設定は足さない
 - 覆る条件: 細部のかっこの中のとおり。1 つの操作列でアプリをまたいで守りたいという要望が続けば B を考える
-- 状態: 採用 (2026-12-25)。process の空の文は D-235 で共有にした
+- 状態: 採用 (2026-12-25)。process の空の文は D-235 で共有にした。途中の `target_mismatch` でも、前面が管理者権限の窓なら次の手は D-265 の途中の文になる
 - 追記 (2026-12-25、実装 1): 操作列の書式、検証、実行器、次の手、TUI の確認の画面を入れた。CLI のオプション、MCP の欄、文書は続きで足す。変えた所は src/script.rs (`InputTarget`。`ActionKind::is_input` は網羅の match に書き直した)、src/validate.rs (`check_target`)、src/run.rs (`target_admits`、`Executor::check_target`。撮影の隠れの判定から `same_thread_popup` と `same_or_owned` を切り出して共有する)、src/error.rs、src/hint.rs (`TargetMismatch`)、src/tui.rs (`confirm_lines`)
 - 追記 (2026-12-25、実装 1 のレビュー): ドラッグの途中の `target_mismatch` の次の手は、途中の文の target 版 (`DragTargetMidway`) にする。`DragGuardMidway` の「許可された窓が無かった」「許可された窓になる経路にする」は、窓が許可済みのこの場面では事実と違い、従うとまた断られる。target を書かない呼び出しの文を変えないため、`DragGuardMidway` の文には足さず種類を分けた
 - 追記 (2026-12-25、実装 2): CLI の `--target` / `--target-hwnd`、MCP の入力の道具と `run` の `target`、`schema` の最上位の項、`window` の類を取り違えた usage の hint を入れた。文書と手引きは続きで足す。変えた所は src/cli.rs (`TargetOpts`、`INPUT_WINDOW_HINT`。`--window` の類があっても、`--shot` があれば既定の hint のまま)、src/mcp.rs (`schema_target`、`SHOT_WINDOW_HINT_TARGET`。期待の一覧に `target` があるかで見分ける。clipboard は D-188 の文のまま)。CLI の入力の操作の名前の一覧 (`INPUT_WINDOW_TARGETS`) は、clap の定義で `--target` を持つサブコマンドと一致することをテストで見る
@@ -5329,3 +5329,44 @@
   - unsafe のレビュー (win32-reviewer): must-fix と should-fix は無し。nit 1 件 (戻り値の説明の「失敗は返らない」は文書に無い言い切り) を、注釈、docs/design-notes.md、この判断の限界で直した
 - 覆る条件: 細部のかっこの中のとおり
 - 状態: 採用 (2027-01-01。D-139、D-152、D-172、D-174、D-260 の「状態」に追記した)
+
+### D-265 管理者権限の窓が前面なら、マウスの入力も送る前に 7 `elevated_front` で断り、`status` の前面に `elevated` を足す
+- 日付: 2027-01-01
+- 場面: `SendInput` は、UIPI で捨てられても成功に見える。捨てるかを決めるのは前面の窓の権限で、座標の下の窓ではない (実機テストの中で、管理者権限の窓を前面に置いたまま、前面でない通常権限の窓を click / drag したとき、カーソルが 1 度も動かなかった)。マウスのガードは座標の下の窓しか見ない (D-033) ので、結果は 2 つあった。後ろに束か停止の確認があれば、カーソルが予定の位置に無いので、6 の「人の操作か、別のプログラムの入力」で止まる (誤診)。最後の束なら、何も起きていないのに成功と返る (コードを読んだ結果で、実機では確かめていない)。MCP の `status` も、前面が管理者権限かを言わない
+- 本人 (利用者) が決めたこと (2027-01-01):
+  - マウスの操作でも、送る直前に前面の窓を確かめ、管理者権限なら何も送らずに 7 (`foreground_guard`、新しい `reason` は `elevated_front`) で断る。次の手は「人に別の窓を前面にしてもらう」
+  - MCP の `status` の `foreground` に `elevated` (true / false / null) を足す
+  - 覆る条件: 管理者権限の窓が前面でも、通常の窓へのマウス入力が届く場面が見つかったとき
+- 選択肢: A 送る前に断り、`status` に印を足す / B 送る前に断るだけ (`status` で先に知る手が無い) / C 止まった後の文だけ直す (最後の束の偽の成功が残る)
+- 判断: A (◎)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - 断るのは、前面の `elevated` が `Some(true)` のときだけ。前面が無い・前面の読みの失敗・権限を読めない (`None`) では、今までどおり送る。許可の判定ではなく、届かないと分かっている入力を送らないための判定だから。`None` も断ると、応答しないアプリのゴーストの窓 (持ち主を開けない) が前面のときに、別の窓へのクリックが新しく断られる (`elevated` が null の前面で、入力が捨てられた報告)
+  - ai-cu 自身が管理者権限なら見ない (覆る条件なし)
+  - 判定は `Executor::batch_guard` のマウスの側で、点のガードが通った後に置き、束ごとに見る。今ある断り (点の設定の 4、点の窓の 7、`off_monitor` など) の結果を変えない (覆る条件なし)
+  - `error.detail` は前面の `window` だけで、`point` は付けない。修飾キーつきのクリックの前面の 7 (D-137) と同じ形で、`focus` の直後の待ち (D-175) はこの 7 では待たない (覆る条件なし)
+  - キーの側の 7 (前面が管理者権限) には `reason` を足さない。今も正しい文で断っている (呼び手がキーの側でも `reason` で分けたい報告)
+  - ボタンを押したまま (drag の途中、`hold_ms` の離し) で断ったときは、別の次の手にする。後始末の離しも `SendInput` なので捨てられうるため、「押したボタンを離して止めた」と言わず、人に別の窓を前面にして同じボタンを 1 回押して離してもらう (実機で、後始末の離しが届くと分かったとき)
+  - ボタンを押したままのマウスの束が、別の理由の 7 (点の窓のガード、`target_mismatch`、修飾キーつきの前面のガード) で先に断られたときも、前面が管理者権限なら次の手だけを同じ途中の文にする。kind、`reason`、`detail`、message は変えない。文は `error.detail.window` を指さない (別の窓のことがあるため)。離しの 7 は元の次の手のまま、とした D-181 の例外 (同上)
+  - `key_down` で押したままの間に `elevated_front` で断ったら、hint の頭の一文の「後始末で離した」を「離す入力を送ったが、届いていないことがある」に替える。`released_keys` の欄は変えない (同上)
+  - `foreground_history` の各件には `elevated` を足さない。今送れるかを決めるのは今の前面だけ (過去の切り替わりで要る場面)
+  - `elevated` は、プロセス名を伏せる前面 (許可の外) でも返す。昇格した窓はふつう許可の外なので、伏せると印が要る場面で出ない。真偽だけで、名前も題名も出ない (覆る条件なし)
+  - 手引きは、終了コードの表の 7 の行と、節「ウィンドウを前面にする」の 1 文に書き、節「操作列 JSON」には足さない。その節は上限 8000 バイトまで残りが約 150 バイトで、7 の行の「`focus` を置いて再試行する」「ボタンは離してある」が今回の断りでは逆になるので、そこを直すため (覆る条件なし)
+  - 止まった後の 6 の文は変えない。送る前に断つので、この原因では出なくなる (競合で 6 の誤診が出た報告)
+- 根拠: 誤診と偽の成功の両方が無くなり、キーの側と扱いがそろう。昇格したプロセスの権限は、通常権限からも読めた (動いているプロセスを `src/win32/window.rs` と同じ手順の読み取り専用のスクリプトで読んだ。読めなかったのは OS のプロセスの側)
+- 限界:
+  - drag の `keys_before_release` の直前に前面が管理者権限になった 7 (D-239) と、キーの束が押したままの間に断られた 7 の次の手は変えない。「ボタンは終点で離した」「後始末で離した」は、この場合も事実と違いうる
+  - 頭の一文を替えるのは `elevated_front` の 7 だけ。点の窓の 7 など別の理由で先に断ったときは「後始末で離した」のまま
+  - `released_keys` は離す入力を送ったキーの名前で、届いたことは示さない
+  - 判定と `SendInput` の間に管理者権限の窓が前面になる競合は防がない
+  - 予告の間 (3 秒) の前には断らない。先に知るには `status` を読む
+  - 本物の管理者権限の窓での確かめは自動のテストに無い (フィクスチャは通常権限)。手動確認の手順 56 は未実施
+- テスト (マウスの断り。src/run.rs): `mouse_refuses_when_foreground_is_elevated`、`mouse_elevated_front_does_not_refuse_when_unknown_or_self_elevated`、`mouse_point_refusals_win_over_elevated_front`、`drag_stops_midway_when_front_becomes_elevated`、`hold_click_release_refused_when_front_becomes_elevated`、`modifier_click_with_elevated_front_keeps_keyboard_refusal`、`modifier_hold_click_release_with_elevated_front_uses_midway_hint`、`mid_drag_point_refusal_with_elevated_front_uses_midway_hint`、`held_key_move_with_elevated_front_says_release_may_not_arrive`、`focus_transient_matches_only_point_window_branch_of_real_guard` (昇格の前面の行)。src/hint.rs の `elevated_front_hints_are_same_on_both_surfaces`
+- 対照 (src/run.rs を 1 か所ずつ壊して `cargo test --lib -- run::tests hint::tests` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した):
+  - `batch_guard` からの呼び出しを消す → `mouse_refuses_when_foreground_is_elevated`、`drag_stops_midway_when_front_becomes_elevated`、`hold_click_release_refused_when_front_becomes_elevated`、`held_key_move_with_elevated_front_says_release_may_not_arrive`、`focus_transient_matches_only_point_window_branch_of_real_guard`
+  - 自身が管理者権限かの条件を外す、`None` も断る → どちらも `mouse_elevated_front_does_not_refuse_when_unknown_or_self_elevated`
+  - 点のガードより先に呼ぶ → `mouse_point_refusals_win_over_elevated_front`、`mid_drag_point_refusal_with_elevated_front_uses_midway_hint` (と、窓の読みの数と時間を見る `click_after_focus_stops_waiting_when_foreground_moves`、`waited_note_counts_from_first_refusal`)
+  - 押したままでも押す前の次の手を使う → `drag_stops_midway_when_front_becomes_elevated`、`hold_click_release_refused_when_front_becomes_elevated`
+  - 先に断った 7 の次の手の差し替えを消す → `modifier_hold_click_release_with_elevated_front_uses_midway_hint`、`mid_drag_point_refusal_with_elevated_front_uses_midway_hint`
+  - 差し替えの条件から 7 の判定を外す → `mid_drag_point_refusal_with_elevated_front_uses_midway_hint`
+  - `with_progress` の分けを消す → `held_key_move_with_elevated_front_says_release_may_not_arrive`
+- 覆る条件: 本人の決定と、細部のかっこの中のとおり
+- 状態: 採用 (2027-01-01。D-033、D-132、D-137、D-166、D-181、D-189、D-226 の「状態」に追記した)

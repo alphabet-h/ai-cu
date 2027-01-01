@@ -229,6 +229,8 @@ pub mod reason {
     pub const TARGET_MISMATCH: &str = "target_mismatch";
     /// 7: マウスの点がどのモニターの上にも無い (モニターの隙間。D-151)
     pub const OFF_MONITOR: &str = "off_monitor";
+    /// 7: マウスの入力の直前の前面が管理者権限の窓で、どの窓への `SendInput` も捨てられる (UIPI)。その束は送っていない (D-265)
+    pub const ELEVATED_FRONT: &str = "elevated_front";
     /// 7 と 6: 点がカーソルの動く範囲 (ClipCursor) の外。7 は送る前、6 は送った後に寄せられた (D-151)
     pub const CURSOR_CLIPPED: &str = "cursor_clipped";
     /// 8: clipboard で、他のアプリがクリップボードを開いていて、試し直しの上限まで開けなかった。中身は変わらない (D-157)
