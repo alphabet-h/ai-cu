@@ -1621,7 +1621,7 @@ fn drag_keys_hint(e: AppError, mid_drag: bool, target: &Target, surface: Surface
 /// 「点の下の窓の 7 か」は `error.detail` の形 (point があり window.hwnd が数) で読む。これは `Executor::guard` の
 /// 点の下の窓の判定 (`check_window` と、その後の `check_target`。D-226) の枝だけが出す形で、
 /// 他の枝 (画面の外・モニターの隙間・ClipCursor の外・点の下に窓が無い) は window が null、設定の点 (`check_point`) は 4 で detail が無く、修飾キーつきのクリックの
-/// 前面のガードは point が無い。この形を判定の約束にする (D-175。ガードの全部の枝の出力をテストで固定する)
+/// 前面のガードと、前面が管理者権限の窓の 7 (`elevated_front`。D-265) は point が無い。この形を判定の約束にする (D-175。ガードの全部の枝の出力をテストで固定する)
 fn focus_transient(
     e: &AppError,
     fg: Option<&WindowInfo>,
@@ -1800,6 +1800,12 @@ pub struct WindowGuard<'a> {
     pub surface: Surface,
 }
 
+/// 相手が管理者権限のウィンドウで、ai-cu 自身はそうでない (`SendInput` が捨てられる。UIPI) と分かっているか。
+/// 権限を読めない (`None`) は偽で、その扱いは呼び手が決める (`judge_window` は断り、`check_elevated_front` は通す。D-265)
+fn blocked_by_uipi(w: &WindowInfo, self_elevated: bool) -> bool {
+    w.elevated == Some(true) && !self_elevated
+}
+
 /// 届く先 (または前面にする対象) が許可されたウィンドウか。`situation` は設定で拒否されたときの次の手。
 /// 順は、自分の端末 (D-045)、起動した側 (D-055)、ゴースト (D-119)、設定の deny / allow、管理者権限。
 /// 実行器のフォアグラウンドガードと `__focus-helper` の子が共有する (D-138)。`error.detail.window` は付けない
@@ -1856,22 +1862,24 @@ pub fn judge_window(
         e.message = format!("{}: {}", describe(), e.message);
         e.with_hint(hint(situation, guard.surface))
     })?;
-    match w.elevated {
-        Some(true) if !guard.self_elevated => Err(AppError::new(
+    if blocked_by_uipi(w, guard.self_elevated) {
+        return Err(AppError::new(
             ErrorKind::ForegroundGuard,
             format!(
                 "{} は管理者権限で動いている。入力が届かず失敗も検出できない (UIPI) ので送らない",
                 describe()
             ),
         )
-        .with_hint(hint(Hint::Elevated, guard.surface))),
-        None => Err(AppError::new(
+        .with_hint(hint(Hint::Elevated, guard.surface)));
+    }
+    if w.elevated.is_none() {
+        return Err(AppError::new(
             ErrorKind::ForegroundGuard,
             format!("{} の権限を確かめられないので送らない", describe()),
         )
-        .with_hint(hint(Hint::Elevated, guard.surface))),
-        _ => Ok(()),
+        .with_hint(hint(Hint::Elevated, guard.surface)));
     }
+    Ok(())
 }
 
 /// `focus` の前面化の直前の無操作の確認 (D-049 の判定を focus にも掛ける)。`capture.min_idle_ms` が 0 なら
@@ -1920,9 +1928,9 @@ pub(crate) fn idle_refusal(
 /// (`AppError::hint()` は CLI の既定を返すので使わない。MCP の結果に `ai-cu ...` が混ざる)。
 /// 失敗した操作が repeat 2 以上の key か key_repeat のときだけ、送り終えた回数 (`batches_sent`) を `keys_sent` として
 /// 進み具合と hint の頭に出す (D-168、D-256)。失敗した操作の番号はここで 1 回だけ求め、`keys_sent` の判定と hint の頭の両方に使う。
-/// `released_keys` は key_down で押したままの間に止まったときだけ Some (後始末で離したキーの名前。D-189)。
+/// `released_keys` は key_down で押したままの間に止まったときだけ Some (後始末で離す入力を送ったキーの名前。D-189)。
 /// そのとき進み具合に `released_keys` を足し、hint の頭 (実行済みの一文の前) に押したままが途切れた一文を置く
-/// (理由を問わずこの 1 箇所で判定する)。失敗した操作から後ろに key_repeat があれば、その一文に回数の数え方を足す
+/// (理由を問わずこの 1 箇所で判定する。`elevated_front` なら、離す入力も届いていないことがあると言う形にする。D-265)。失敗した操作から後ろに key_repeat があれば、その一文に回数の数え方を足す
 /// (途中の wait_for などで止まったときも、案内どおりに打つと押下が 1 回多くなるため。D-256)
 fn with_progress(
     mut e: AppError,
@@ -1950,7 +1958,11 @@ fn with_progress(
         let key_repeat_left = key_repeats.iter().skip(i).any(|k| k.name == "key_repeat");
         prefix = format!(
             "{}{prefix}",
-            crate::hint::held_keys_released_note(names, key_repeat_left)
+            crate::hint::held_keys_released_note(
+                names,
+                key_repeat_left,
+                e.reason == Some(reason::ELEVATED_FRONT)
+            )
         );
     }
     if !prefix.is_empty() {
@@ -4234,8 +4246,9 @@ impl Executor<'_> {
     }
 
     /// 1 つの束のガードの組 (D-033、D-137)。キーのイベントを含むマウスの束 (修飾キーつきのクリック) なら、先に
-    /// 前面の窓を確かめ (修飾キーは前面の窓に届く。前面の窓は捨てる)、続いて束の `guard`。ドラッグの途中の 7 は
-    /// 次の手を置き換える (D-132。押して保つ click の離しの束では置き換えない。D-181)。束の最初のガードと、パスワード欄の判定 (D-149) で読んだ後の取り直しが共有する
+    /// 前面の窓を確かめ (修飾キーは前面の窓に届く。前面の窓は捨てる)、続いて束の `guard`。マウスの束は、それが通った後に
+    /// 前面が管理者権限の窓でないかも見る (`check_elevated_front`。前面の許可は見ない。D-265)。ボタンを押したままの 7 の
+    /// 次の手は `mouse_refusal_hint` が置き換える。束の最初のガードと、パスワード欄の判定 (D-149) で読んだ後の取り直しが共有する
     fn batch_guard(
         &self,
         target: &Target,
@@ -4246,17 +4259,76 @@ impl Executor<'_> {
         // 修飾キーつきのクリック (D-137): マウスの束でもキーのイベントを含めば、修飾キーは前面の
         // 窓に届くため、座標の下の窓より先に前面の窓も確かめる (D-033 の届く先の判定を広げる)。
         // 前面の窓は捨てる (文字を送らないので、pinned_pid とパスワード欄の判定には使わない)
-        if matches!(target, Target::Mouse { .. }) && crate::plan::has_key_events(events) {
+        let mouse = matches!(target, Target::Mouse { .. });
+        if mouse && crate::plan::has_key_events(events) {
             self.guard(&Target::Keyboard, ctx).map_err(|mut e| {
                 e.message = format!(
                     "修飾キーつきのクリックは前面の窓にも修飾キーが届くので前面も確かめる: {}",
                     e.message
                 );
-                mid_drag_hint(e, mid_drag && !ctx.hold_click, target, ctx.surface)
+                self.mouse_refusal_hint(e, mid_drag, target, ctx)
             })?;
         }
-        self.guard(target, ctx)
-            .map_err(|e| mid_drag_hint(e, mid_drag && !ctx.hold_click, target, ctx.surface))
+        let fg = self
+            .guard(target, ctx)
+            .map_err(|e| self.mouse_refusal_hint(e, mid_drag, target, ctx))?;
+        if mouse {
+            self.check_elevated_front(mid_drag, ctx)?;
+        }
+        Ok(fg)
+    }
+
+    /// 束の断り `e` の次の手を、ボタンを押したまま (`mid_drag`) のマウスの束の 7 に限って置き換える。kind、`reason`、
+    /// `detail`、message は変えない。断った時点の前面が管理者権限の窓なら、残りだけでなく後始末の離しも捨てられうるので、
+    /// 断りの理由によらず途中の専用の文にする (押して保つ click の離しの束も。D-181 の例外。D-265)。
+    /// でなければドラッグの途中の文 (`mid_drag_hint`。D-132。押して保つ click の離しの束では置き換えない。D-181)
+    fn mouse_refusal_hint(
+        &self,
+        e: AppError,
+        mid_drag: bool,
+        target: &Target,
+        ctx: &Ctx<'_>,
+    ) -> AppError {
+        if mid_drag
+            && matches!(target, Target::Mouse { .. })
+            && e.kind == ErrorKind::ForegroundGuard
+            && self.check_elevated_front(mid_drag, ctx).is_err()
+        {
+            return e.with_hint(hint(Hint::ElevatedFrontMidway, ctx.surface));
+        }
+        mid_drag_hint(e, mid_drag && !ctx.hold_click, target, ctx.surface)
+    }
+
+    /// マウスの束を送る直前に、前面が管理者権限の窓なら 7 `elevated_front` で断る (D-265)。`SendInput` を捨てるかを
+    /// 決めるのは前面の窓の権限で、座標の下の窓が通常権限でもマウスの入力は届かず、成功と見分けられない (UIPI)。
+    /// 許可の判定ではなく、届かないと分かっている入力を送らないための判定なので、前面が無い・読めない・権限が
+    /// 読めない (`elevated` が None) は通し、今までどおり送る。ai-cu 自身が管理者権限なら前面を読まない。
+    /// `mid_drag` (ボタンを押したまま) なら次の手を途中の文にする
+    fn check_elevated_front(&self, mid_drag: bool, ctx: &Ctx<'_>) -> Result<(), AppError> {
+        if ctx.self_elevated {
+            return Ok(());
+        }
+        let Ok(Some(w)) = self.desktop.foreground_window() else {
+            return Ok(());
+        };
+        if !blocked_by_uipi(&w, ctx.self_elevated) {
+            return Ok(());
+        }
+        let kind = if mid_drag {
+            Hint::ElevatedFrontMidway
+        } else {
+            Hint::ElevatedFront
+        };
+        Err(AppError::new(
+            ErrorKind::ForegroundGuard,
+            format!(
+                "前面のウィンドウ (process={:?}, class={:?}, pid={}) が管理者権限で動いている。前面がこの窓の間は、どの窓へのマウスの入力も捨てられ、失敗も検出できない (UIPI) ので送らない",
+                w.process, w.class, w.pid
+            ),
+        )
+        .with_reason(reason::ELEVATED_FRONT)
+        .with_detail(serde_json::json!({ "window": window_detail(&w) }))
+        .with_hint(hint(kind, ctx.surface)))
     }
 
     /// 束の最初のガード。`batch_guard` が断り、それが同じ実行の focus の直後の過渡 (`focus_transient`) なら、
@@ -4309,7 +4381,8 @@ impl Executor<'_> {
     /// キーの束なら、確かめた前面の窓を返す (パスワード欄の判定の detail と、前面が変わったかの比較に使う。D-090)。
     /// マウスは `None`。マウスの点ごとの順は、仮想画面の外 → モニターの隙間 (`off_monitor`) → カーソルの動く範囲
     /// (ClipCursor) の外 (`cursor_clipped`) → 設定の点 → 点の下の窓 (D-151)。窓の判定は、マウスもキーも、
-    /// 許可の判定 (`check_window`) → 操作列の `target` との一致 (`check_target`。D-226) の順
+    /// 許可の判定 (`check_window`) → 操作列の `target` との一致 (`check_target`。D-226) の順。マウスの束で前面の窓が
+    /// 管理者権限かを見るのは、ここではなく `batch_guard` (D-265)
     fn guard(&self, target: &Target, ctx: &Ctx<'_>) -> Result<Option<WindowInfo>, AppError> {
         match target {
             Target::Mouse { points } => {
@@ -7418,7 +7491,8 @@ mod tests {
         }
     }
 
-    /// 同じ場で修飾なしのクリックは前面を見ずに通る (マウスは座標の下の窓に届く。D-033)
+    /// 同じ場で修飾なしのクリックは、前面が許可の外でも通る (マウスは座標の下の窓に届く。D-033)。前面の許可は
+    /// 見ないが、管理者権限かは見る (`mouse_refuses_when_foreground_is_elevated`。D-265)
     #[test]
     fn plain_click_does_not_check_foreground() {
         let (world, p) = modifier_click_world(false);
@@ -7430,6 +7504,331 @@ mod tests {
         );
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(world.borrow().sent.len(), 1);
+    }
+
+    // --- 前面が管理者権限の窓のときのマウス (D-265) ---
+
+    /// 管理者権限で動いている窓 (点の下の target とは別のプロセス)
+    fn admin() -> WindowInfo {
+        let mut w = other("admin.exe", 0x30, 31);
+        w.elevated = Some(true);
+        w
+    }
+
+    fn admin_front() -> World {
+        let mut w = World::new();
+        w.foreground = Some(admin());
+        w
+    }
+
+    /// 前面が管理者権限なら、座標の下が許可された窓でも、マウスの操作は何も送らずに 7 `elevated_front` (D-265)
+    #[test]
+    fn mouse_refuses_when_foreground_is_elevated() {
+        for json in [
+            r#"{"type":"click","x":10,"y":10}"#,
+            r#"{"type":"double_click","x":10,"y":10}"#,
+            r#"{"type":"move","x":10,"y":10}"#,
+            r#"{"type":"scroll","x":10,"y":10,"clicks":-1}"#,
+            DRAG_4,
+        ] {
+            for surface in [Surface::Cli, Surface::Mcp] {
+                let world = admin_front().shared();
+                let e = exec_on(&world, &mut StopSet::new(), &script(json), &[], surface)
+                    .err()
+                    .unwrap_or_else(|| panic!("{json}: 送った"));
+                assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{json}: {e}");
+                assert_eq!(e.reason, Some("elevated_front"), "{json}: {e}");
+                let d = detail(&e);
+                assert_eq!(d["window"]["hwnd"], admin().hwnd, "{json}: {d}");
+                assert!(d.get("point").is_none(), "{json}: {d}");
+                assert_no_title(&e);
+                let h = e.hint.as_deref().unwrap();
+                assert!(h.ends_with(hint(Hint::ElevatedFront, surface)), "{h}");
+                assert_eq!(progress(&e)["partial"], false, "{json}");
+                assert!(world.borrow().sent.is_empty(), "{json}");
+            }
+        }
+    }
+
+    /// 許可の判定ではないので、前面の権限が読めない・前面が無い・前面の読みの失敗では今までどおり送る。
+    /// ai-cu 自身が管理者権限なら UIPI に当たらないので見ない (D-265)
+    #[test]
+    fn mouse_elevated_front_does_not_refuse_when_unknown_or_self_elevated() {
+        let mut unknown = admin_front();
+        unknown.foreground.as_mut().unwrap().elevated = None;
+        let mut none = World::new();
+        none.foreground = None;
+        let mut failed = admin_front();
+        failed.foreground_err = Some(BackendError::Os("GetForegroundWindow".into()));
+        let mut own = admin_front();
+        own.self_elevated = true;
+        for (why, w) in [
+            ("権限が読めない", unknown),
+            ("前面が無い", none),
+            ("前面の読みの失敗", failed),
+            ("自身が管理者権限", own),
+        ] {
+            let world = w.shared();
+            let (r, _) = exec(
+                &world,
+                &policy(ENABLED),
+                &mut StopSet::new(),
+                &script(r#"{"type":"click","x":10,"y":10}"#),
+            );
+            r.unwrap_or_else(|e| panic!("{why}: {e}"));
+            assert!(!world.borrow().sent.is_empty(), "{why}");
+        }
+    }
+
+    /// 点の判定の断りが先で、その結果は前面が管理者権限でも変わらない (D-265)
+    #[test]
+    fn mouse_point_refusals_win_over_elevated_front() {
+        let mut w = admin_front();
+        w.default_window = Some(chrome());
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &script(r#"{"type":"click","x":10,"y":10}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.reason, None, "{e}");
+        assert_eq!(detail(&e)["point"], serde_json::json!({"x": 10, "y": 10}));
+        assert_eq!(detail(&e)["window"]["hwnd"], chrome().hwnd);
+        assert_eq!(
+            e.hint.as_deref(),
+            Some(hint(Hint::MouseGuard, Surface::Cli))
+        );
+        assert!(world.borrow().sent.is_empty());
+
+        let mut w = admin_front();
+        two_monitors(&mut w);
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"click","x":2000,"y":100}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.reason, Some(reason::OFF_MONITOR), "{e}");
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// 途中で止まった 7 の共通の確かめ: 途中の専用の次の手、partial、後始末の離しを試みる (D-265)
+    fn assert_elevated_midway(e: &AppError, w: &World) {
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(
+            h.ends_with(hint(Hint::ElevatedFrontMidway, Surface::Cli)),
+            "{h}"
+        );
+        assert_eq!(progress(e)["partial"], true, "{e}");
+        assert!(sent_button_down(w), "押してある: {:?}", w.sent);
+        assert!(
+            w.all_events()
+                .iter()
+                .any(|e| matches!(e, InputEvent::Button { down: false, .. })),
+            "後始末の離しは試みる: {:?}",
+            w.sent
+        );
+    }
+
+    /// 押した後に前面が管理者権限になった drag は、残りの移動を送らずに止める (D-265)
+    #[test]
+    fn drag_stops_midway_when_front_becomes_elevated() {
+        let world = World::new().shared();
+        // 送る束は 始点への移動 (0)、押下 (1)、補間の移動 (2 から)
+        world.borrow_mut().foreground_after_sends.push((1, admin()));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(DRAG_4),
+        );
+        let e = r.unwrap_err();
+        let w = world.borrow();
+        assert_elevated_midway(&e, &w);
+        assert_eq!(e.reason, Some(reason::ELEVATED_FRONT), "{e}");
+        assert!(detail(&e).get("point").is_none(), "{e}");
+        assert!(
+            !w.all_events()
+                .iter()
+                .any(|e| matches!(e, InputEvent::MoveTo { x, .. } if *x != 10)),
+            "残りの移動は送らない: {:?}",
+            w.sent
+        );
+    }
+
+    /// 押して保つ click の離しの束も同じ。D-181 の「元の次の手のまま」の例外 (D-265)
+    #[test]
+    fn hold_click_release_refused_when_front_becomes_elevated() {
+        let world = World::new().shared();
+        world.borrow_mut().foreground_after_sends.push((0, admin()));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(&hold_click("left", "")),
+        );
+        let e = r.unwrap_err();
+        assert_elevated_midway(&e, &world.borrow());
+        assert_eq!(e.reason, Some(reason::ELEVATED_FRONT), "{e}");
+    }
+
+    /// 修飾キーつきのクリックは、前面のガード (D-137) が先に今の文で断る (reason は無い)
+    #[test]
+    fn modifier_click_with_elevated_front_keeps_keyboard_refusal() {
+        let world = admin_front().shared();
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut StopSet::new(),
+            &script(r#"{"type":"click","x":10,"y":10,"modifiers":["ctrl"]}"#),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+        assert_eq!(e.reason, None, "{e}");
+        assert!(e.message.starts_with("修飾キーつきのクリックは"), "{e}");
+        assert_eq!(e.hint.as_deref(), Some(hint(Hint::Elevated, Surface::Cli)));
+        assert!(world.borrow().sent.is_empty());
+    }
+
+    /// 修飾キーつきで押して保つ間に前面が管理者権限になれば、断りは前面のガードのまま、次の手だけを途中の文にする。
+    /// 管理者権限でない許可の外の窓なら、次の手も今のまま (D-181、D-265)
+    #[test]
+    fn modifier_hold_click_release_with_elevated_front_uses_midway_hint() {
+        let run = |front: WindowInfo, toml: &str| {
+            let world = World::new().shared();
+            world.borrow_mut().foreground_after_sends.push((0, front));
+            let (r, _) = exec(
+                &world,
+                &policy(toml),
+                &mut StopSet::new(),
+                &script(&hold_click("left", r#","modifiers":["ctrl"]"#)),
+            );
+            (r.unwrap_err(), world)
+        };
+        let (e, world) = run(admin(), ENABLED);
+        assert_elevated_midway(&e, &world.borrow());
+        assert_eq!(e.reason, None, "{e}");
+        assert!(e.message.starts_with("修飾キーつきのクリックは"), "{e}");
+
+        let (e, _) = run(chrome(), &format!("{ENABLED}{ALLOW_TARGET}"));
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.ends_with(hint(Hint::KeyboardGuard, Surface::Cli)), "{h}");
+    }
+
+    /// ボタンを押したままの束が点の判定の 7 で先に断られても、前面が管理者権限なら次の手だけを途中の文にする。
+    /// reason と detail は変えず、7 でない断りは次の手も変えない (D-265)
+    #[test]
+    fn mid_drag_point_refusal_with_elevated_front_uses_midway_hint() {
+        let allow_target = format!("{ENABLED}{ALLOW_TARGET}");
+        // drag の途中: 補間の 1 つ目 (x = 57) を送った後に前面が `front` になり、2 つ目 (x = 105) の下は `at`
+        let drag = |at: WindowInfo, front: WindowInfo, toml: &str, s: &Script| {
+            let world = drag_world(at);
+            world.borrow_mut().foreground_after_sends.push((2, front));
+            let (r, _) = exec(&world, &policy(toml), &mut StopSet::new(), s);
+            (r.unwrap_err(), world)
+        };
+        let (e, world) = drag(admin(), admin(), &allow_target, &script(DRAG_4));
+        assert_elevated_midway(&e, &world.borrow());
+        assert_eq!(e.reason, None, "{e}");
+        assert_eq!(detail(&e)["point"]["x"], 105);
+        let (e, _) = drag(chrome(), chrome(), &allow_target, &script(DRAG_4));
+        let h = e.hint.as_deref().unwrap();
+        assert!(
+            h.ends_with(hint(Hint::DragGuardMidway, Surface::Cli)),
+            "{h}"
+        );
+
+        // target と違う窓 (D-226)
+        let to_target = script_to(r#"{"process":"target.exe"}"#, DRAG_4);
+        let (e, world) = drag(chrome(), admin(), ENABLED, &to_target);
+        assert_elevated_midway(&e, &world.borrow());
+        assert_eq!(e.reason, Some(reason::TARGET_MISMATCH), "{e}");
+        assert_eq!(detail(&e)["window"]["hwnd"], chrome().hwnd);
+        assert_eq!(detail(&e)["point"]["x"], 105);
+
+        // 設定で拒否の領域に入った 4 は、前面によらず今のまま (途中の点の領域は検証が先に断るので、検証を通さずに呼ぶ)
+        let denied = policy(&format!("{ENABLED}[deny]\nregions=[\"100,0,20,100\"]\n"));
+        let [with_admin, plain] = [admin(), window("target.exe", "TargetClass")].map(|front| {
+            let world = World::new().shared();
+            world.borrow_mut().foreground_after_sends.push((2, front));
+            let e = exec_unvalidated(&world, &denied, &script(DRAG_4)).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::PolicyDenied, "{e}");
+            assert!(sent_button_down(&world.borrow()), "押した後に断られた: {e}");
+            e
+        });
+        assert_eq!(with_admin.hint, plain.hint);
+
+        // 押して保つ click の離し
+        let hold = |w: WindowInfo| {
+            let mut world = World::new();
+            world.windows_at = vec![(Rect::new(0, 0, 3000, 2000), w.clone())];
+            world.windows_at_from_ms = Some(1);
+            world.foreground_after_sends.push((0, w));
+            let world = world.shared();
+            let (r, _) = exec(
+                &world,
+                &policy(&allow_target),
+                &mut StopSet::new(),
+                &script(&hold_click("left", "")),
+            );
+            (r.unwrap_err(), world)
+        };
+        let (e, world) = hold(admin());
+        assert_elevated_midway(&e, &world.borrow());
+        assert_eq!(e.reason, None, "{e}");
+        assert_eq!(detail(&e)["point"], serde_json::json!({"x": 10, "y": 10}));
+        let (e, _) = hold(chrome());
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.ends_with(hint(Hint::MouseGuard, Surface::Cli)), "{h}");
+    }
+
+    /// key_down で押したままの間に `elevated_front` で断ったら、後始末のキーの離しも捨てられうるので、頭の一文で
+    /// 「離した」と言わない。別の理由の 7 では今のまま (D-189、D-265)
+    #[test]
+    fn held_key_move_with_elevated_front_says_release_may_not_arrive() {
+        let s = script(
+            r#"{"type":"key_down","keys":"enter"},{"type":"move","x":10,"y":10},{"type":"key_up","keys":"enter"}"#,
+        );
+        let world = World::new().shared();
+        world.borrow_mut().foreground_after_sends.push((0, admin()));
+        let (r, _) = exec(&world, &policy(ENABLED), &mut StopSet::new(), &s);
+        let e = r.unwrap_err();
+        assert_eq!(e.reason, Some(reason::ELEVATED_FRONT), "{e}");
+        assert_eq!(e.action_index, Some(1), "{e}");
+        assert_eq!(progress(&e)["released_keys"], serde_json::json!(["enter"]));
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.starts_with("押したままは途切れた ("), "{h}");
+        assert!(h.contains("届いていないことがある: enter。"), "{h}");
+        assert!(!h.contains("後始末で離した"), "{h}");
+        assert!(h.contains(crate::hint::HELD_KEYS_RELEASED_NOTE), "{h}");
+        assert!(h.ends_with(hint(Hint::ElevatedFront, Surface::Cli)), "{h}");
+        assert_eq!(
+            world.borrow().sent,
+            vec![vec![vk_return(true)], vec![vk_return(false)]]
+        );
+
+        let mut w = World::new();
+        w.default_window = Some(chrome());
+        let world = w.shared();
+        let (r, _) = exec(
+            &world,
+            &policy(&format!("{ENABLED}{ALLOW_TARGET}")),
+            &mut StopSet::new(),
+            &s,
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.reason, None, "{e}");
+        let h = e.hint.as_deref().unwrap();
+        assert!(
+            h.starts_with("押したままは途切れた (後始末で離した: enter)。"),
+            "{h}"
+        );
     }
 
     /// 前面も許可の窓なら、修飾キーつきのクリックは計画のイベント列をそのまま 1 つの束で送る (D-137)
@@ -14855,6 +15254,10 @@ mod tests {
             guard_err_to(w, &all_allowed, &[], at, &ctrl_click, Some(&to_notepad)),
             false,
         ));
+        // 点の下はメモ帳で、前面が管理者権限の窓 (D-265)。待っても変わらないので過渡とみなさない
+        let mut w = base();
+        w.foreground = Some(admin());
+        cases.push(("管理者権限の前面", guard_err(w, &p, &[], at, &click), false));
         for (why, e, want) in &cases {
             assert_eq!(
                 focus_transient(e, Some(&np), &focused, false),
@@ -14907,6 +15310,12 @@ mod tests {
             detail(&cases[7].1).get("point").is_none(),
             "{:?}",
             cases[7].1.detail
+        );
+        assert_eq!(
+            cases[10].1.reason,
+            Some(reason::ELEVATED_FRONT),
+            "{}",
+            cases[10].1
         );
         for i in [8, 9] {
             assert_eq!(

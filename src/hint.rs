@@ -30,6 +30,12 @@ pub enum Hint {
     KeyboardGuard,
     /// 管理者権限のウィンドウ (7)
     Elevated,
+    /// マウスの入力の直前の前面が管理者権限の窓 (7。`reason: elevated_front`。D-265)。届く先の窓が許可されていても
+    /// 捨てられるので、座標や対象を変えさせない。CLI と MCP で同じ文
+    ElevatedFront,
+    /// ボタンを押したままのマウスの束が 7 で断られ、前面が管理者権限の窓 (D-265)。後始末の離しも捨てられうるので、
+    /// 離したとは言わない。`reason` は `elevated_front` とは限らない (点の窓などの 7 が先に当たったとき)。CLI と MCP で同じ文
+    ElevatedFrontMidway,
     /// ai-cu 自身を動かしている端末 (7。TUI からの実行)
     SelfWindow,
     /// ai-cu を起動した側のウィンドウ (7)
@@ -225,10 +231,12 @@ pub enum Hint {
 }
 
 impl Hint {
-    pub const ALL: [Hint; 87] = [
+    pub const ALL: [Hint; 89] = [
         Hint::MouseGuard,
         Hint::KeyboardGuard,
         Hint::Elevated,
+        Hint::ElevatedFront,
+        Hint::ElevatedFrontMidway,
         Hint::SelfWindow,
         Hint::HostWindow,
         Hint::HostCapture,
@@ -357,6 +365,12 @@ pub const FLASH_DENIED_HINT: &str = "点滅させていない。点滅させよ�
 pub const FLASH_NOT_RESPONDING_HINT: &str = "点滅させていない。対象のウィンドウが応答していない (メッセージを処理していない) ので、送ると後からまとめて届くため送らなかった。数秒待って `ai-cu windows` と撮影で応答を確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
 /// flash: 対象が応答していない (7、`reason: not_responding`。MCP。D-264)
 const MCP_FLASH_NOT_RESPONDING_HINT: &str = "点滅させていない。対象のウィンドウが応答していない (メッセージを処理していない) ので、送ると後からまとめて届くため送らなかった。数秒待って windows の道具 と撮影で応答を確かめてから 1 回だけ再試行し、だめなら人間に確かめる";
+
+/// マウスの入力の直前の前面が管理者権限の窓 (7、`elevated_front`。D-265)。コマンドの書き方を含まないので CLI と MCP で同じ
+pub const ELEVATED_FRONT_HINT: &str = "何も送っていない。前面の窓 (error.detail.window) が管理者権限で動いていて、その間はどの窓へのマウスの入力も OS が捨てる。座標や対象を変えても通らない。人間に、別の窓をクリックして前面を替えてもらってから送り直す";
+/// ボタンを押したまま断られ、前面が管理者権限の窓 (7。D-265)。`error.detail.window` は別の窓のことがあるので指さない。
+/// コマンドの書き方を含まないので CLI と MCP で同じ
+pub const ELEVATED_FRONT_MIDWAY_HINT: &str = "途中まで送った。ボタンを押している間に、管理者権限の窓が前面になり、その間はマウスの入力を OS が捨てるので、残りを送らずに止めた。押したボタンを離す入力も届いていないことがある。人間に、別の窓を前面にして、マウスの同じボタン (修飾キーつきなら、そのキーも) を 1 回押して離してもらう。その後、画面の状態と座標を読み直してから組み直す (同じ始点と終点で送り直さない)";
 
 /// scroll の until: 要素が見えないまま止まった (15。D-255)。コマンドの書き方を含まないので CLI と MCP で同じ
 pub const SCROLL_UNTIL_HINT: &str = "要素が見えないまま scroll を止めた。error.detail.clicks_sent のノッチだけ途中まで回してある (0 なら何も送っていない) ので、同じ操作をそのまま打ち直さず、find か shot で今の位置を見てから次を決める。error.reason が limit_reached なら、clicks の向き (符号) と上限 (絶対値) を見直す。not_moving なら、回す点 (x と y) がスクロールする器の上にあるか、もう端に着いていないかを確かめる。timeout なら timeout_ms を見直す。error.detail.element が null なら、合う要素が木に無いので、要素の名前と種類を確かめる";
@@ -536,12 +550,25 @@ pub const HELD_KEYS_RELEASED_NOTE: &str = "続けるなら、残りの操作の�
 pub const KEY_REPEAT_LEFT_NOTE: &str = "残りに key_repeat があるので、足す key_down の押下も 1 回と数え、同じキーの、key_up より前にある最初の key_repeat の残りの回数を 1 減らす (1 なら省く。key_up より前に無ければ減らさない)。";
 
 /// key_down で押したままの間に止まったときに hint の頭 (実行済みの一文の前) に置く一文 (D-189)。
-/// `names` は後始末で離したキーの名前 (進み具合の `released_keys` と同じ)。呼ばれ方に依らない文。
-/// `key_repeat_left` は、残りの操作 (失敗した操作を含む) に key_repeat があるか。真なら回数の数え方の一文を足す (D-256)
-pub fn held_keys_released_note(names: &[String], key_repeat_left: bool) -> String {
+/// `names` は後始末で離す入力を送ったキーの名前 (進み具合の `released_keys` と同じ)。呼ばれ方に依らない文。
+/// `key_repeat_left` は、残りの操作 (失敗した操作を含む) に key_repeat があるか。真なら回数の数え方の一文を足す (D-256)。
+/// `release_may_be_dropped` は、前面が管理者権限の窓で断った (`elevated_front`) か。真なら後始末の離しも捨てられうるので、
+/// 離したとは言わず、人に離してもらう形にする (D-265)
+pub fn held_keys_released_note(
+    names: &[String],
+    key_repeat_left: bool,
+    release_may_be_dropped: bool,
+) -> String {
+    let names = names.join(", ");
+    let released = if release_may_be_dropped {
+        format!(
+            "後始末で離す入力を送ったが、届いていないことがある: {names}。人間に別の窓を前面にしてもらい、そのキーを 1 回押して離してもらう"
+        )
+    } else {
+        format!("後始末で離した: {names}")
+    };
     format!(
-        "押したままは途切れた (後始末で離した: {})。{HELD_KEYS_RELEASED_NOTE}{}",
-        names.join(", "),
+        "押したままは途切れた ({released})。{HELD_KEYS_RELEASED_NOTE}{}",
         if key_repeat_left {
             KEY_REPEAT_LEFT_NOTE
         } else {
@@ -631,6 +658,8 @@ pub fn hint(kind: Hint, surface: Surface) -> &'static str {
         Hint::KeyboardGuard if mcp => MCP_KEYBOARD_GUARD_HINT,
         Hint::KeyboardGuard => KEYBOARD_GUARD_HINT,
         Hint::Elevated => ELEVATED_HINT,
+        Hint::ElevatedFront => ELEVATED_FRONT_HINT,
+        Hint::ElevatedFrontMidway => ELEVATED_FRONT_MIDWAY_HINT,
         Hint::SelfWindow => SELF_WINDOW_HINT,
         Hint::HostWindow if mcp => MCP_HOST_WINDOW_HINT,
         Hint::HostWindow => HOST_WINDOW_HINT,
@@ -1296,6 +1325,8 @@ mod tests {
                 Hint::FlashNotFound => 84,
                 Hint::FlashDenied => 85,
                 Hint::FlashNotResponding => 86,
+                Hint::ElevatedFront => 87,
+                Hint::ElevatedFrontMidway => 88,
             }
         }
         let mut seen: Vec<usize> = Hint::ALL.iter().map(|h| index(*h)).collect();
@@ -1818,7 +1849,7 @@ mod tests {
         for h in [Hint::ClipboardBusy, Hint::ClipboardEmptied] {
             assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
         }
-        assert_eq!(Hint::ALL.len(), 87);
+        assert_eq!(Hint::ALL.len(), 89);
     }
 
     /// end_session の文 (D-252): どれも送る前なので、終了は知らせていないと言い、次の手を持つ。見つからない文は隠れた窓の
@@ -2049,15 +2080,26 @@ mod tests {
             }
             assert!(!h.contains("残りだけを送る"), "{h}");
         }
-        let note = held_keys_released_note(&["enter".to_string(), "a".to_string()], false);
+        let note = held_keys_released_note(&["enter".to_string(), "a".to_string()], false, false);
         assert!(note.starts_with("押したままは途切れた (後始末で離した: enter, a)。"));
         assert!(note.ends_with(HELD_KEYS_RELEASED_NOTE), "{note}");
         assert!(note.contains("key_down を足して"), "{note}");
         assert!(!note.contains("残りだけを送る"), "{note}");
         // 残りに key_repeat があれば、数え方の一文を後ろに足すだけ (D-256)
         assert_eq!(
-            held_keys_released_note(&["enter".to_string(), "a".to_string()], true),
+            held_keys_released_note(&["enter".to_string(), "a".to_string()], true, false),
             format!("{note}{KEY_REPEAT_LEFT_NOTE}")
+        );
+        // 前面が管理者権限の窓なら (D-265)、前半だけが替わり、後半 (続け方と数え方) は同じ
+        let dropped = held_keys_released_note(&["enter".to_string(), "a".to_string()], true, true);
+        assert!(
+            dropped.contains("届いていないことがある: enter, a。"),
+            "{dropped}"
+        );
+        assert!(!dropped.contains("後始末で離した"), "{dropped}");
+        assert!(
+            dropped.ends_with(&format!("{HELD_KEYS_RELEASED_NOTE}{KEY_REPEAT_LEFT_NOTE}")),
+            "{dropped}"
         );
         // key_up の後で押し直す分の key_repeat は、足す key_down の続きではないので減らさせない
         assert!(
@@ -2153,6 +2195,37 @@ mod tests {
         }
         let mcp = hint(Hint::DragKeysMidway, Surface::Mcp);
         assert!(!mcp.contains("ai-cu "), "{mcp}");
+    }
+
+    /// 前面が管理者権限の窓 (D-265): CLI と MCP で同じ文。押す前は何も送っていないと言い、押したままの間は、
+    /// 途中まで送ったことと、離しも届いていないことがあるのを言う。どちらも人に別の窓を前面にしてもらう
+    #[test]
+    fn elevated_front_hints_are_same_on_both_surfaces() {
+        for h in [Hint::ElevatedFront, Hint::ElevatedFrontMidway] {
+            assert_eq!(hint(h, Surface::Cli), hint(h, Surface::Mcp), "{h:?}");
+        }
+        let front = hint(Hint::ElevatedFront, Surface::Cli);
+        assert!(front.starts_with("何も送っていない。"), "{front}");
+        for word in [
+            "error.detail.window",
+            "座標や対象を変えても",
+            "人間",
+            "別の窓",
+        ] {
+            assert!(front.contains(word), "{word}: {front}");
+        }
+        let midway = hint(Hint::ElevatedFrontMidway, Surface::Cli);
+        assert!(midway.starts_with("途中まで送った。"), "{midway}");
+        for word in [
+            "離す入力も届いていない",
+            "人間",
+            "別の窓",
+            "1 回押して離して",
+        ] {
+            assert!(midway.contains(word), "{word}: {midway}");
+        }
+        // detail.window は点の下の窓のことがあるので、管理者権限の窓として指さない
+        assert!(!midway.contains("error.detail.window"), "{midway}");
     }
 
     /// モニターの隙間と ClipCursor の範囲の外 (D-151): CLI と MCP で同じ文。隙間は何も送っていないと言い、

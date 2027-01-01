@@ -137,7 +137,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 
 ## ウィンドウを前面にする
 
-- キーと文字は前面のウィンドウに届く。マウスは座標の下のウィンドウに届く。ai-cu は送る直前に、その届く先が許可されたアプリかを確かめる
+- キーと文字は前面のウィンドウに届く。マウスは座標の下のウィンドウに届く。ai-cu は送る直前に、その届く先が許可されたアプリかを確かめる。管理者権限の窓が前面の間はマウスも届かないので送らない (7 の `elevated_front`)
 - 手順は 1 つ: `ai-cu focus notepad.exe` を行う (操作列なら先頭に `{"type": "focus", "process": "notepad.exe"}` を置く)。同じアプリのウィンドウが複数あれば、`--title` (操作列では `title`) に題名の一部を書く (ポップアップを後に回し前面に近い 1 つを選ぶ)。既に前面なら何もしない。CLI として呼ぶたびに起動されるときは、あなたを動かしている端末が前面なら、対象が別のウィンドウの後ろに隠れていても効く (常駐の MCP では、断られたら補助プロセスで 1 回だけ試し直す。節 `mcp`)
 - 成功の出力の `focused` に、前面にしたウィンドウ (`process`、`title`。撮影の許可が無いと title は null) が入る。意図した窓かを確かめる (ダイアログを出していればそれ)。`helper` は MCP の focus が補助プロセスを使ったときだけ true
 - `focus` が終了コード 11 で止まったら、何も送っていない。メッセージと `error.reason` で理由が分かる
@@ -279,7 +279,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 | 4 | policy_denied | 設定で拒否。回避せず、何を許可してほしいかを人間に伝える (`error.fix` があればそのまま。設定は書き換えない)。組み込みの拒否なら別の手段を使い、保存先の規則なら path を直す、待ちの上限なら `hint` に従う |
 | 5 | config | 設定ファイルが壊れている。人間に直してもらう |
 | 6 | stopped | マウスが動かされた (人か、別のプログラム)、または停止の目印などで止まった。勝手に再実行せず、人間に確かめる |
-| 7 | foreground_guard | `reason` が `target_changed` (`type` か repeat の `key` の途中で前面が別のアプリに変わった。残りだけを送り、全文を打ち直さない) か `partial` が true なら途中まで行った (入力か前面化を一部起こした。drag か `hold_ms` の click の途中で断られたら押したボタンは離してあり、点で断られた drag なら `detail.point` がその点)。`partial` が false なら失敗した操作の入力は送っていない。届く先の窓が許可されていないか、`target` と違う (`target_mismatch`) か、前面にない。`windows` で確かめる。`partial` が true なら打ち直さず `hint` に従う。`executed` が 0 で `partial` も false なら操作列の先頭に `focus` を置いて再試行する。許可の外れなら 4 と同じ。`reason` が `host_unknown` (MCP で、ai-cu を起動した側を特定できず、実入力の道具をすべて断る) なら `focus` や再試行で変わらない。撮影の 7 も含め `hint` に従う |
+| 7 | foreground_guard | `reason` が `target_changed` (`type` か repeat の `key` の途中で前面が別のアプリに変わった。残りだけを送り、全文を打ち直さない) か `partial` が true なら途中まで行った (入力か前面化を一部起こした。drag か `hold_ms` の click の途中で断られたら押したボタンは離してあり (管理者権限の窓が前面なら、離れていないことがある)、点で断られた drag なら `detail.point` がその点)。`partial` が false なら失敗した操作の入力は送っていない。届く先の窓が許可されていないか、`target` と違う (`target_mismatch`) か、前面にない。`windows` で確かめる。`partial` が true なら打ち直さず `hint` に従う。`executed` が 0 で `partial` も false なら操作列の先頭に `focus` を置いて再試行する。ただし `reason` が `elevated_front` (管理者権限の窓が前面で、どの窓へのマウスの入力も捨てられる) なら `focus` や再試行では変わらないので、人間に別の窓を前面にしてもらう。許可の外れなら 4 と同じ。`reason` が `host_unknown` (MCP で、ai-cu を起動した側を特定できず、実入力の道具をすべて断る) なら `focus` や再試行で変わらない。撮影の 7 も含め `hint` に従う |
 | 8 | os_error | OS の呼び出しの失敗。少し待って 1 回だけ再試行し、だめなら人間に伝える |
 | 9 | forbidden_dev_env | ai-cu の開発用の環境で実行している。使う側では出ない。人間に伝える |
 | 10 | user_active | 何もしていない (撮影、色の読み取り、前面化、窓の操作、クリップボードのどれも)。人がマウスやキーボードを使っている最中 (自分の `run` の直後も)。数秒待って 1 回だけ再試行し、だめなら人間に確かめる。`reason` が `keys_held` なら、押されたままのキーやボタンを人間に確かめる |
@@ -298,7 +298,7 @@ ai-cu pixel 2546,965 2600,965    # 2 点の色を読む (点は X,Y の形。オ
 
 ### 失敗の詳しい欄を読む (error_detail)
 
-`error.detail` の状況 (題名は入れない): 7 (入力のガード、`focus` と `close` の対象、撮影) は対象の `window` (`process`、`class`、`pid`、`hwnd`。無ければ null) と、マウスなら点の `point`。撮影の window は拒否された窓 (ゴーストなら class Ghost) か、隠れなら覆う窓 (`point`、`see_through` も) で、どちらも見えている部分の外接矩形の `visible`。6 のマウスの移動での停止は `cursor`、`from`、`expected`、`distance_px`。10 (`focus`、窓の操作、`clipboard`) は `idle_ms` と `min_idle_ms`、10 の `keys_held` は `keys` と `buttons`。14 は `input_desktop` (名前か null。`reason` は `screensaver`、`other_desktop`、`locked` のどれか)。15 は `timeout_ms`、`checks`、`unmet` (`window` / `element` / `text` / `foreground`、画面の待ちは `stable` / `change`)、`window`、画面の待ちは `rect` と `last_changed_ratio` も (`until` は `checks` と `unmet` の代わりに `stopped_by`、`clicks_sent`、`element`)。16 は待った長さの `waited_ms`。
+`error.detail` の状況 (題名は入れない): 7 (入力のガード、`focus` と `close` の対象、撮影) は対象の `window` (`process`、`class`、`pid`、`hwnd`。無ければ null) と、マウスなら点の `point` (`elevated_front` の `window` は前面の窓で、`point` は無い)。撮影の window は拒否された窓 (ゴーストなら class Ghost) か、隠れなら覆う窓 (`point`、`see_through` も) で、どちらも見えている部分の外接矩形の `visible`。6 のマウスの移動での停止は `cursor`、`from`、`expected`、`distance_px`。10 (`focus`、窓の操作、`clipboard`) は `idle_ms` と `min_idle_ms`、10 の `keys_held` は `keys` と `buttons`。14 は `input_desktop` (名前か null。`reason` は `screensaver`、`other_desktop`、`locked` のどれか)。15 は `timeout_ms`、`checks`、`unmet` (`window` / `element` / `text` / `foreground`、画面の待ちは `stable` / `change`)、`window`、画面の待ちは `rect` と `last_changed_ratio` も (`until` は `checks` と `unmet` の代わりに `stopped_by`、`clicks_sent`、`element`)。16 は待った長さの `waited_ms`。
 
 ## してはいけないこと
 

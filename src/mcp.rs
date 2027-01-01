@@ -852,7 +852,7 @@ fn schema_action() -> Value {
             { "type": "object", "additionalProperties": false, "properties": { "type": t("scroll"), "clicks": schema_scroll_clicks(), "x": schema_int("省略可 (y と組)"), "y": schema_int("省略可 (x と組)"), "horizontal": { "type": "boolean" }, "until": schema_scroll_until() }, "required": ["type", "clicks"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("type"), "text": { "type": "string", "description": format!("改行は Enter、タブは Tab。{TYPE_IME_NOTE}") }, "interval_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "文字の間の待ち (既定 20)" } }, "required": ["type", "text"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("key"), "keys": { "type": "string", "description": format!("例 ctrl+s、alt+tab、enter、f5、kanji (半角/全角) (反応は IME とアプリに依る)。{KEY_SYMBOL_NOTE}。未知のキーの失敗の issues の message に使える名前が出る") }, "repeat": schema_key_repeat(), "interval_ms": schema_key_interval() }, "required": ["type", "keys"] },
-            { "type": "object", "additionalProperties": false, "description": format!("キーを押したままにする (押下 1 つ、後の待ちなし)。許可は key と同じ。同時に {} キーまで。押したままの間は{KEY_HOLD_BLOCKED_NOTE} を書けず (閉じ忘れ・重ねとともに invalid_script)、キーは押した窓のプロセスにだけ送る (違えば foreground_guard の target_changed)。止まったら後始末で離し、released_keys に出る (続けるなら残りの先頭に key_down を足す)", crate::script::MAX_HELD_KEYS), "properties": { "type": t("key_down"), "keys": { "type": "string", "description": KEY_HOLD_NOTE } }, "required": ["type", "keys"] },
+            { "type": "object", "additionalProperties": false, "description": format!("キーを押したままにする (押下 1 つ、後の待ちなし)。許可は key と同じ。同時に {} キーまで。押したままの間は{KEY_HOLD_BLOCKED_NOTE} を書けず (閉じ忘れ・重ねとともに invalid_script)、キーは押した窓のプロセスにだけ送る (違えば foreground_guard の target_changed)。止まったら後始末で離し、離す入力を送ったキーが released_keys に出る (続けるなら残りの先頭に key_down を足す)", crate::script::MAX_HELD_KEYS), "properties": { "type": t("key_down"), "keys": { "type": "string", "description": KEY_HOLD_NOTE } }, "required": ["type", "keys"] },
             { "type": "object", "additionalProperties": false, "description": format!("{KEY_REPEAT_NOTE}。許可は key と同じ"), "properties": { "type": t("key_repeat"), "keys": { "type": "string", "description": format!("key_down で押したままのキー。{KEY_HOLD_NOTE}") }, "repeat": { "type": "integer", "minimum": 1, "maximum": MAX_KEY_REPEAT, "description": key_repeat_count_note() }, "interval_ms": { "type": "integer", "minimum": 0, "maximum": MAX_KEY_INTERVAL_MS, "description": key_repeat_interval_note() } }, "required": ["type", "keys"] },
             { "type": "object", "additionalProperties": false, "description": format!("key_down で押したままのキーを離す (押したままでなければ invalid_script)。後に {} ms 待つ", crate::plan::KEY_SETTLE_MS), "properties": { "type": t("key_up"), "keys": { "type": "string", "description": KEY_HOLD_NOTE } }, "required": ["type", "keys"] },
             { "type": "object", "additionalProperties": false, "properties": { "type": t("wait"), "ms": { "type": "integer", "minimum": 0, "maximum": 600000 } }, "required": ["type", "ms"] },
@@ -983,7 +983,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "status",
             "今の状態",
-            "実入力と撮影が今通るかの材料を読むだけで返す: 無操作 (idle_ms、min_idle_ms、user_active、retry_after_ms。ai-cu 自身の入力も数える)、止められた直後の待ち (cooldown)、押されたままのキー、画面のロックとセーバー (desktop)、停止の目印のファイル、前面のアプリと ai-cu を起動した側か、いつから前面か (foreground.since_ms) と、MCP が立ってからの切り替わり (foreground_history)、実入力を断る理由、操作の前の枠と予告の間の設定 (indicator の enabled、lead_ms、quiet_ms、lead_max_ms、sound) と枠の状態 (indicator.frame)。user_active (10) や desktop_unavailable (14) で断られたら、再試行の前にこれを読む",
+            "実入力と撮影が今通るかの材料を読むだけで返す: 無操作 (idle_ms、min_idle_ms、user_active、retry_after_ms。ai-cu 自身の入力も数える)、止められた直後の待ち (cooldown)、押されたままのキー、画面のロックとセーバー (desktop)、停止の目印のファイル、前面のアプリと ai-cu を起動した側か、いつから前面か (foreground.since_ms)、前面が管理者権限か (foreground.elevated。true なら、ai-cu 自身が管理者権限で動いていなければ、その間はマウスの入力が 7 (elevated_front) で断られ、キーも断られるので、人間に別の窓を前面にしてもらう。null は読めなかった) と、MCP が立ってからの切り替わり (foreground_history)、実入力を断る理由、操作の前の枠と予告の間の設定 (indicator の enabled、lead_ms、quiet_ms、lead_max_ms、sound) と枠の状態 (indicator.frame)。user_active (10) や desktop_unavailable (14) で断られたら、再試行の前にこれを読む",
             empty_schema(),
             read_only(),
         ),
@@ -1705,6 +1705,8 @@ struct StatusFacts {
     stop_files: Vec<(String, bool)>,
     /// 前面: None は前面のウィンドウが無いか読めない。(process, allowed, is_host)
     foreground: Option<(String, bool, bool)>,
+    /// 今の前面のプロセスが管理者権限か。読めないか、前面が無ければ None (D-265)
+    foreground_elevated: Option<bool>,
     /// 今の前面がいつからか (D-166): (since_ms, since_start)。見張りが `Running` で、記録の最後の件が
     /// 今の前面と同じときだけ値を持つ
     since: Option<(u64, bool)>,
@@ -1828,7 +1830,7 @@ fn frame_value(f: &FrameState) -> Value {
 /// `status` の読み方 (固定の文)。どの道具が断られるかは列挙せず、終了コードと guide の表に任せる
 fn status_note() -> String {
     format!(
-        "user_active が真なら、無操作を求める道具が 10 (user_active) で断られる (どれかは guide の終了コードの表の 10)。cooldown も真なら、次の実入力も無操作が足りるまで 10。retry_after_ms だけ待ってから status で確かめ直す (下限。人が触り続けると延びる。ai-cu 自身の操作の直後も user_active になる。ただし close・resize・minimize・restore と run の end_session・background_click は、前の呼び出しを含む ai-cu 自身の入力の後に人の入力が無ければ 10 にしない (D-186))。keys_held が空でなければ、{}。desktop.state が available でない、stop_files に present: true がある、input_refused がある (code の意味は guide の終了コードの表) ときは、待っても直らないので人間に頼む。unreadable の項目は読めなかった (null)。indicator.frame.state が start_failed か rebuild_failed なら枠は出ていない (予告の間は待つ。error が理由。start_failed は retry_in_ms 後の次の画面を変える操作で立て直し、retry_in_ms が null なら、時間切れで止まった枠のスレッドが片付くまで立て直さない (片付かなければ MCP の再接続で戻る))。not_started はこのプロセスがまだ枠を出していないだけ (画面を変える道具を呼んでいないか、enabled が false)。前面を保ったかは foreground.since_ms (since_start が真なら MCP の起動より前から。少なくともこの長さ)、どこへ移ったかは foreground_history (MCP が立ってからの切り替わり、古い順に {cap} 件まで。題名は出さず、許可の外は process が null。前面が無い間が 500 ms より短いと見落としうる)。foreground_history が null (unreadable に foreground_history) なら見張りが止まっていて、読み直しても戻らない (MCP の再接続で戻る)。foreground_history があって since_ms が null なら、記録が今の前面に追いついていないので、少し待ってもう一度読む",
+        "user_active が真なら、無操作を求める道具が 10 (user_active) で断られる (どれかは guide の終了コードの表の 10)。cooldown も真なら、次の実入力も無操作が足りるまで 10。retry_after_ms だけ待ってから status で確かめ直す (下限。人が触り続けると延びる。ai-cu 自身の操作の直後も user_active になる。ただし close・resize・minimize・restore と run の end_session・background_click は、前の呼び出しを含む ai-cu 自身の入力の後に人の入力が無ければ 10 にしない (D-186))。keys_held が空でなければ、{}。desktop.state が available でない、stop_files に present: true がある、input_refused がある (code の意味は guide の終了コードの表) ときは、待っても直らないので人間に頼む。unreadable の項目は読めなかった (null)。indicator.frame.state が start_failed か rebuild_failed なら枠は出ていない (予告の間は待つ。error が理由。start_failed は retry_in_ms 後の次の画面を変える操作で立て直し、retry_in_ms が null なら、時間切れで止まった枠のスレッドが片付くまで立て直さない (片付かなければ MCP の再接続で戻る))。not_started はこのプロセスがまだ枠を出していないだけ (画面を変える道具を呼んでいないか、enabled が false)。前面を保ったかは foreground.since_ms (since_start が真なら MCP の起動より前から。少なくともこの長さ)、どこへ移ったかは foreground_history (MCP が立ってからの切り替わり、古い順に {cap} 件まで。題名は出さず、許可の外は process が null。前面が無い間が 500 ms より短いと見落としうる)。foreground_history が null (unreadable に foreground_history) なら見張りが止まっていて、読み直しても戻らない (MCP の再接続で戻る)。foreground_history があって since_ms が null なら、記録が今の前面に追いついていないので、少し待ってもう一度読む。foreground.elevated が true なら前面が管理者権限の窓で、(ai-cu 自身が管理者権限で動いていなければ) その間はどの窓へのマウスの入力も 7 (reason=elevated_front) で断られ、キーも 7 で断られる。待っても座標を変えても直らないので、人間に別の窓を前面にしてもらう。null は読めなかった",
         crate::hint::MCP_KEYS_HELD_RETRY,
         cap = crate::foreground_log::CAP,
     )
@@ -1859,6 +1861,8 @@ fn status_value(f: StatusFacts) -> Value {
         let mut v = window_value(w);
         v["since_ms"] = json!(f.since.map(|s| s.0));
         v["since_start"] = json!(f.since.map(|s| s.1));
+        // プロセス名を伏せる前面でも出す (昇格した窓はふつう許可の外。真偽だけで名前は出ない。D-265)
+        v["elevated"] = json!(f.foreground_elevated);
         v
     });
     json!({
@@ -2266,6 +2270,7 @@ impl<'a> Server<'a> {
             || policy.check_action_kind(ActionKind::Click).is_ok();
         let front = front.flatten();
         let front_hwnd = front.as_ref().map(|info| info.hwnd);
+        let foreground_elevated = front.as_ref().and_then(|info| info.elevated);
         let foreground = front.map(|info| {
             let (allowed, is_host) = window_flags(&policy, enabled, &info, &self.host_pids);
             (info.process, allowed, is_host)
@@ -2326,6 +2331,7 @@ impl<'a> Server<'a> {
             desktop: input_desktop,
             stop_files,
             foreground,
+            foreground_elevated,
             since,
             history,
             input_refused,
@@ -8513,14 +8519,14 @@ mod tests {
             let v = status_of(&mut s, 1);
             assert_eq!(
                 v["foreground"],
-                json!({ "process": "target.exe", "allowed": true, "is_host": false, "since_ms": null, "since_start": null }),
+                json!({ "process": "target.exe", "allowed": true, "is_host": false, "since_ms": null, "since_start": null, "elevated": false }),
                 "{v}"
             );
             world.borrow_mut().foreground = Some(window("other.exe", "OtherClass"));
             let v = status_of(&mut s, 2);
             assert_eq!(
                 v["foreground"],
-                json!({ "process": null, "allowed": false, "is_host": false, "since_ms": null, "since_start": null }),
+                json!({ "process": null, "allowed": false, "is_host": false, "since_ms": null, "since_start": null, "elevated": false }),
                 "{v}"
             );
             world.borrow_mut().foreground = Some(target.clone());
@@ -8528,7 +8534,7 @@ mod tests {
             let v = status_of(&mut s, 3);
             assert_eq!(
                 v["foreground"],
-                json!({ "process": null, "allowed": false, "is_host": true, "since_ms": null, "since_start": null }),
+                json!({ "process": null, "allowed": false, "is_host": true, "since_ms": null, "since_start": null, "elevated": false }),
                 "{v}"
             );
             s.host_pids = Vec::new();
@@ -8545,10 +8551,67 @@ mod tests {
             let v = status_of(&mut s, 5);
             assert_eq!(
                 v["foreground"],
-                json!({ "process": null, "allowed": false, "is_host": false, "since_ms": null, "since_start": null }),
+                json!({ "process": null, "allowed": false, "is_host": false, "since_ms": null, "since_start": null, "elevated": false }),
                 "{v}"
             );
         }
+    }
+
+    /// 前面が管理者権限かを、読めた値のまま返す (読めなければ null。D-265)。プロセス名を伏せる前面でも出し、
+    /// 切り替わりの記録の件には出さない
+    #[test]
+    fn mcp_status_foreground_reports_elevated() {
+        let (floor, _) = status_floor(&unique_temp_dir("mcp-status-elevated"));
+        let mut f = Fixture::new(MapEnv::default());
+        let world = f.world.clone();
+        let mut s = f.server(paths(&floor));
+        for (i, process) in ["target.exe", "other.exe"].into_iter().enumerate() {
+            for (elevated, want) in [
+                (Some(true), json!(true)),
+                (Some(false), json!(false)),
+                (None, Value::Null),
+            ] {
+                let mut w = hist_win(process, 0x21 + i, 21, "TITLE-SECRET");
+                w.elevated = elevated;
+                world.borrow_mut().foreground = Some(w.clone());
+                s.foreground_log = Some(hist_log(
+                    WatchState::Running,
+                    vec![(Some(win_a()), 5_000, true), (Some(w), 2_000, false)],
+                ));
+                let v = status_of(&mut s, 1);
+                let front = v["foreground"].as_object().unwrap();
+                assert_eq!(front.get("elevated"), Some(&want), "{v}");
+                let shown = if i == 0 { json!(process) } else { Value::Null };
+                assert_eq!(front["process"], shown, "{v}");
+                let entries = v["foreground_history"]["entries"].as_array().unwrap();
+                assert_eq!(entries.len(), 2, "{v}");
+                for e in entries {
+                    assert!(e.get("elevated").is_none(), "{v}");
+                }
+            }
+        }
+        world.borrow_mut().foreground = None;
+        let v = status_of(&mut s, 2);
+        assert_eq!(v["foreground"], Value::Null, "{v}");
+    }
+
+    /// 前面が管理者権限なら入力が断られることを、note と道具の説明の両方に書く (D-265)
+    #[test]
+    fn status_note_and_description_mention_elevated_front() {
+        let note = status_note();
+        let list = tools();
+        let status = list.iter().find(|t| t["name"] == "status").unwrap();
+        let d = status["description"].as_str().unwrap();
+        for text in [note.as_str(), d] {
+            for needle in [
+                "foreground.elevated",
+                "elevated_front",
+                "人間に別の窓を前面に",
+            ] {
+                assert!(text.contains(needle), "{needle}: {text}");
+            }
+        }
+        assert!(d.chars().count() <= 2048, "{}", d.chars().count());
     }
 
     #[test]
@@ -8561,6 +8624,7 @@ mod tests {
             desktop: Some(InputDesktop::Available),
             stop_files: Vec::new(),
             foreground: None,
+            foreground_elevated: None,
             since: None,
             history: None,
             input_refused: None,
@@ -8598,6 +8662,7 @@ mod tests {
             desktop: None,
             stop_files: Vec::new(),
             foreground: None,
+            foreground_elevated: None,
             since: None,
             history: None,
             input_refused: None,
