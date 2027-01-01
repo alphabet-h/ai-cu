@@ -5358,7 +5358,7 @@
   - `released_keys` は離す入力を送ったキーの名前で、届いたことは示さない
   - 判定と `SendInput` の間に管理者権限の窓が前面になる競合は防がない
   - 予告の間 (3 秒) の前には断らない。先に知るには `status` を読む
-  - 本物の管理者権限の窓での確かめは自動のテストに無い (フィクスチャは通常権限)。手動確認の手順 56 は未実施
+  - 本物の管理者権限の窓での確かめは自動のテストに無い (フィクスチャは通常権限)。手動確認の手順 56 で、本物の管理者権限の窓が前面なら `move` が `elevated_front` で断られてカーソルが動かず、`status` の `elevated` が true になり、前面を戻すと同じ `move` が通ることを見た (2027-01-02)。click と drag、押したままの途中は本物では見ていない
 - テスト (マウスの断り。src/run.rs): `mouse_refuses_when_foreground_is_elevated`、`mouse_elevated_front_does_not_refuse_when_unknown_or_self_elevated`、`mouse_point_refusals_win_over_elevated_front`、`drag_stops_midway_when_front_becomes_elevated`、`hold_click_release_refused_when_front_becomes_elevated`、`modifier_click_with_elevated_front_keeps_keyboard_refusal`、`modifier_hold_click_release_with_elevated_front_uses_midway_hint`、`mid_drag_point_refusal_with_elevated_front_uses_midway_hint`、`held_key_move_with_elevated_front_says_release_may_not_arrive`、`focus_transient_matches_only_point_window_branch_of_real_guard` (昇格の前面の行)。src/hint.rs の `elevated_front_hints_are_same_on_both_surfaces`
 - テスト (`status` の印。src/mcp.rs): `mcp_status_foreground_reports_elevated` (true / false / null の 3 値、プロセス名を伏せる前面でも出ること、`foreground_history` の件に無いこと)、`mcp_status_foreground_hides_unallowed_process_and_marks_host` (期待に `elevated` を足した)、`status_note_and_description_mention_elevated_front`
 - 対照 (src/run.rs を 1 か所ずつ壊して `cargo test --lib -- run::tests hint::tests` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した):
