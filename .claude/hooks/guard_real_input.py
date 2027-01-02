@@ -1002,7 +1002,8 @@ def _read_plain(command, tool):
 def _plain_segment(words):
     """語の並び words (引用符を残した字) の段が、読むだけの道具なら "read"、python なら "python"、ほかは None (_read_plain)。"""
     k = 0
-    while k < len(words) and PLAIN_ASSIGN.match(words[k]):
+    # 名前は引用符を残した字で (`"X=1"` は代入でない)、値は引用符を外した字でも見る (`X="--filter=x"`)
+    while k < len(words) and PLAIN_ASSIGN.match(words[k]) and PLAIN_ASSIGN.match(_dequote(words[k], "all")):
         k += 1
     if k == len(words):
         return "read"  # 空の段か、代入だけの段
@@ -1013,7 +1014,8 @@ def _plain_segment(words):
         return None
     ok = True
     if head in PLAIN_GREP:
-        ok = not any(a.startswith("-") and ("$" in a or (a.startswith("--") and not PLAIN_GREP_LONG.fullmatch(a))) for a in args)
+        # $_ は直前のコマンドの最後の引数で、値が代入に出ない
+        ok = not any(re.match(r"\$(?:_(?!\w)|\{_\})", a) or a.startswith("-") and ("$" in a or (a.startswith("--") and not PLAIN_GREP_LONG.fullmatch(a))) for a in args)
     elif head == "sort":  # -o と --output は書き込む。--compress-program は走らせる
         ok = not any("$" in a or a.startswith("--") or (a.startswith("-") and "o" in a) for a in args)
     elif head == "uniq":  # 2 つ目の引数に書き込む

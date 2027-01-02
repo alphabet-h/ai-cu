@@ -4759,6 +4759,9 @@ class PlainCommands(unittest.TestCase):
         ])
         self.check_both([f"< cat cp a {F}.exe; {{}}", f"mkdir cat; < cat cp a {F}.exe; {{}}", "{} <", "{} < ; echo a", "cat <\\\n<E\n'\nE\n{}", "sed -n < 1,3p 1e x; {}"])
         self.check(['< grep bash -c "echo \\"a\\";ai-cu click 1 2"', f"X=--filter=x; grep $X {self.P} f", f"X='a --filter=x'; grep $X {self.P} f"], True)
+        for value in ('"--filter=x"', "'--filter=x'", "\\--filter=x", "''--filter=x", '"a --filter=x"', "a\\ --filter=x"):
+            self.check([f'X={value}; grep $X {self.P} f', f'X={value}; grep "$X" {self.P} f'], True)
+        self.check([f"echo --filter=x; grep $_ {self.P} f", f'echo --filter=x; grep "${{_}}" {self.P} f', f'"X=1" grep {self.P} f'], True)
         self.check_both(["{} < x.txt", "cat < $X | head -3; {}"], False)
         self.check([
             f'grep -o -e {self.P}2>x.sh f',  # 引用符の閉じに付いた 2 は語の一部で、> は標準出力
