@@ -50,6 +50,9 @@ python の引数のうち、ai-cu という名前のフォルダ (リポジト�
 先頭の段で後ろの繋ぎが ; && || 改行 (単独の & を含まない。python の前は環境変数の代入だけ) のとき、
 実在するフォルダで、隣に起動できるファイル (`<パス>.exe` など) が無いときだけ起動と見ない (フォルダは起動できない。
 前の段があるコマンド、パイプや & の繋ぎ、相対のパス、シェルの中の段では今までどおり止める。D-165、D-192)。
+Bash と Monitor で、コマンドの全体が読むだけと字面で決まるとき (許可表の道具と引数だけ。_read_plain) は、前の段やパイプが
+あっても python のフォルダの引数を起動と見ず、python の段が無ければ、grep の引数の、エスケープを含む二重引用符の語も
+読みから外す (D-269)。
 段は `2>&1` などの記述子の写しを取り除いてから分ける (D-192)。
 引用符の開閉を字面から決められない形 (閉じていない引用符、エスケープした引用符 \\" \\' `" `'、bash の $'…') は、
 推測せず引用符を無視して全部の区切りで分ける分け方と近似の走査で読み、その 2 つには 1 段と先頭の段の緩めを当てない
@@ -435,6 +438,29 @@ OPENERS = ("`", "$(", "(", "{")
 SEP_CHARS = ";&|(){}`"  # 段の区切りの 1 字 (改行と $( を除く)。_scan・NAIVE_SEP・ESC_SEP はこれから組む (D-200)
 NAIVE_SEP = re.compile("([" + re.escape(SEP_CHARS) + r"\n]|\$\()")
 DRIVE_ABS = re.compile(r"^[A-Za-z]:[\\/]")
+# 読むだけのコマンド (_read_plain。D-269) の許可表。表に無いものがあれば緩めないので、足すときは、その道具が引数で別の
+# コマンドを走らせたり、名前を選んでファイルを書いたりしないかを確かめる
+PLAIN_GREP = frozenset({"grep", "egrep", "fgrep"})
+PLAIN_HEADS = PLAIN_GREP | {"cd", "echo", "cat", "head", "tail", "cut", "wc", "ls", "tr", "mkdir", "sort", "uniq", "sed", "git"}
+PLAIN_GIT = frozenset({"diff", "log", "show", "status"})
+# 長いオプションは grep ではこれだけ (同じ名前で動きうる ugrep の --filter と --pager は、値をコマンドとして走らせる)
+PLAIN_GREP_LONG = re.compile(r"--(?:(?:include|exclude|exclude-dir|color)(?:=.*)?)?", re.S)
+# 道具の動きを変えない名前 (PATH や GIT_… は不可)。値にオプションの形があれば不可 (`X='x --output=f'; git -C $X log`)
+PLAIN_ASSIGN = re.compile(r"(?:[A-Za-z][A-Za-z0-9]?|PYTHONIOENCODING|PYTHONUTF8)=(?!-|.*\s-)", re.S)
+PLAIN_TARGET = re.compile(r"/dev/null|(?:.*/)?[A-Za-z0-9_-]+\.(?:log|txt|json|out|err|diff)", re.S)  # 起動できない名前の書き込み先
+PLAIN_SED = re.compile(r"[0-9]+(?:,[0-9]+)?p")
+# bash の字句を前から 1 つずつ読む形。どれにも当たらない字 (かっこ、波かっこ、バッククォート、$( 、単独の &、コメントなど) が
+# あれば読むのをやめる。二重引用符の中と $ の後ろの行の継続も読まない (bash は継続を消してから $( や --output と読む)
+PLAIN_LEX = re.compile(
+    r"(?P<cont>\\\n)"
+    r"|(?P<blank>[ \t]+)"
+    r"|(?P<sep>&&|\|\||[;|\n])"
+    r"|(?P<dup>(?:2>&1|1?>&2)(?=[\s;|]|$))"
+    r"|(?P<redir>[0-9]*(?:>>?|<)(?![<>&|(]))"
+    r"|(?P<dq>\"(?:[^\"\\$`]|\\[^\n]|\$(?!\\\n|[({\['\"])|\$\{\w+\})*\")"
+    r"|(?P<sq>'[^']*')"
+    r"|(?P<plain>(?:[^\s\"'\\$`;&|()<>{}#]|\\[^\n]|\$(?!\\\n|[({\['\"])|\$\{\w+\}|(?<=[^\s;&|])#)+)"
+)
 LONE_CR = re.compile(r"\r(?!\n)")  # 単独の CR (CR LF の CR を除く)。PowerShell は改行と同じに読む (_cr_variants。D-203)
 # bash のヒアドキュメントの開き (<<<  のヒアストリングを除く)。group 1 は <<- の -。終わりの語は _shell_word で読む
 # (語の途中の引用 <<E"OF"、空白を含む引用 <<'E O' も。_heredoc_openers。D-204、D-206)
@@ -901,13 +927,103 @@ def _readings(command):
     return out
 
 
+ANY_SEGMENT = 2  # relax_first の値: 先頭に限らず、どの段の python にもフォルダの緩めを当てる (D-269)
+
+
 def _relaxes(command, kw):
     """分け方の _scan の引数 kw (_readings) で、1 段の緩めと先頭の段の緩めを当てるか ((relax, relax_first)。depth 0 のとき)。
     kw が None (素朴な分け方・近似の走査・シェルごとの引用符の読みで足した走査 (D-222、D-224)) か、keep_escaped を除いた引数の厳密な走査が読めなければ、どちらも当てない
-    (決められない形。D-193)。"""
+    (決められない形。D-193)。全体が読むだけのコマンド (_read_plain) なら、後ろの緩めは段を問わない (ANY_SEGMENT。D-269)。"""
     if kw is None or _scan(_strip_fd_dup(command), comments=kw.get("comments", False)) is None:
         return False, False
-    return _single_segment(command, **kw), _leading_segment_relaxable(command, **kw)
+    first = ANY_SEGMENT if _PLACE.get("quiet") else _leading_segment_relaxable(command, **kw)
+    return _single_segment(command, **kw), first
+
+
+def _read_plain(command, tool):
+    """Bash のコマンドの全体が、読むだけのコマンドと字面で決まるとき、(grep のパターンを `_` に替えた字, フォルダの緩めをどの段の python にも当てるか) を
+    返す。決まらなければ None (D-269)。
+    決まるのは、bash の字句を前から最後まで読み切れて (PLAIN_LEX)、どの段も許可表の道具と引数か (_plain_segment)、
+    `python …` で、書き込み先がどれも起動できない名前 (PLAIN_TARGET) のとき。段の走査の近似の読み (D-193) と違い、読めない字が
+    1 つでもあればやめる。一部だけを見て緩めない: 後ろの段、`done | bash` のような外側、名前の付け替えで意味が変わるため。
+    替えるのは、grep の引数の、エスケープを含む二重引用符の語だけ。段の走査は、エスケープした引用符を決められない形と読んで
+    引用符の中も区切る。python の段があれば替えない (`grep -o … > x.txt; python x.txt` や `python -c "$_"` で、その字が走りうる)。
+    例: `grep "contains(\\"ai-cu \\"\\|x" f` のパターン。"""
+    if CONT_RULES.get(tool) != (_BASH_CONT,):
+        return None
+    out, spots, i = [], [], 0
+    words, parts, target, pythons, prev = [], [], "", 0, ""  # parts: 読みかけの語の字。target: 次の語がリダイレクトの先なら、その記号
+
+    def end_word():
+        nonlocal parts, target
+        if not parts:
+            return True
+        raw, parts = "".join(parts), []
+        if target:
+            into, target = not target.endswith("<"), ""
+            return not into or bool(PLAIN_TARGET.fullmatch(_dequote(raw, "all")))
+        words.append(raw)
+        return True
+
+    while i <= len(command):
+        m = PLAIN_LEX.match(command, i) if i < len(command) else None
+        if m is None and i < len(command):
+            return None
+        kind, text = (m.lastgroup, m.group()) if m else ("sep", "")
+        if kind == "sep":
+            if not end_word() or target:
+                return None
+            what = _plain_segment(words)
+            if what is None or (what == "python" and prev == "|"):
+                return None
+            pythons += what == "python"
+            prev = text if words else prev  # パイプの後ろの改行は、パイプの続き
+            words = []
+        elif kind in ("redir", "dup"):
+            if parts and text[0].isdigit():
+                return None  # 引用符の閉じに付いた数字は、bash では語の一部
+            if not end_word() or target:
+                return None
+            target = text if kind == "redir" else ""
+        elif kind == "blank":
+            if not end_word():
+                return None
+        elif kind != "cont":  # 行の継続は語を切らない
+            if kind == "dq" and "\\" in text and words and words[0] in PLAIN_GREP:
+                spots.append(len(out))
+            parts.append(text)
+        out.append(text)
+        i = m.end() if m else i + 1
+    for k in spots if not pythons else ():
+        out[k] = '"_"'
+    return "".join(out), pythons == 1
+
+
+def _plain_segment(words):
+    """語の並び words (引用符を残した字) の段が、読むだけの道具なら "read"、python なら "python"、ほかは None (_read_plain)。"""
+    k = 0
+    while k < len(words) and PLAIN_ASSIGN.match(words[k]):
+        k += 1
+    if k == len(words):
+        return "read"  # 空の段か、代入だけの段
+    head, args = words[k], [_dequote(w, "all") for w in words[k + 1:]]
+    if head in SCRIPT_RUNNERS:
+        return "python"
+    if head not in PLAIN_HEADS:
+        return None
+    ok = True
+    if head in PLAIN_GREP:
+        ok = not any(a.startswith("-") and ("$" in a or (a.startswith("--") and not PLAIN_GREP_LONG.fullmatch(a))) for a in args)
+    elif head == "sort":  # -o と --output は書き込む。--compress-program は走らせる
+        ok = not any("$" in a or a.startswith("--") or (a.startswith("-") and "o" in a) for a in args)
+    elif head == "uniq":  # 2 つ目の引数に書き込む
+        ok = all(re.fullmatch(r"-[a-z]+", a) for a in args)
+    elif head == "sed":  # 行の番号で抜き出すだけ (w は書き込み、e は走らせる)
+        ok = args[:1] == ["-n"] and len(args) > 1 and bool(PLAIN_SED.fullmatch(args[1])) and not any(a.startswith("-") or "$" in a for a in args[2:])
+    elif head == "git":  # --output は書き込み、--ext-diff は走らせる。短縮も受けるので頭の字で外す
+        sub = args[2:3] if args[:1] == ["-C"] else args[:1]
+        ok = sub != [] and sub[0] in PLAIN_GIT and not any("$" in a or (a.startswith(("--o", "--e")) and a != "--oneline") for a in args)
+    return "read" if ok else None
 
 
 def _connectors(scan):
@@ -2252,7 +2368,7 @@ def _segment_head(seg, toks, i, head, head_raw, rest, idx, relax, relax_first, d
     elif head in AWK_RUNNERS and any(_awk_runs(t) for t in toks) and _text_mentions_ai_cu(seg):
         found.append(("wrapped", []))  # awk 'BEGIN{system("…ai-cu…")}' (段全体の形に掛けると -F '|' を管と読む。D-209)
     elif runner in SCRIPT_RUNNERS:
-        first = relax_first and _plain_prefix(toks, i)
+        first = relax_first if _plain_prefix(toks, i) else False
         found.extend(_script_runner_invocations(rest, _runner_relax(idx, relax, first), tool))
     elif head == "find" and depth < 3:
         found.extend(_find_exec_invocations(rest, depth, tool, open_tail))
@@ -2504,14 +2620,15 @@ def _unknown_head_invocations(toks, j, idx, relax, relax_first, tool, at_head, e
     elif word.replace(FOLDED, "") and _subcommand_at(toks, j + 1)[0] in ACTIONS:  # `$a -join ','` などは通す
         found.append(("wrapped", []))
     if at_head:
-        first = relax_first and _plain_prefix(toks, j)
+        first = relax_first if _plain_prefix(toks, j) else False
         found.extend(_script_runner_invocations(after, _runner_relax(idx, relax, first), tool, expr))
     return found
 
 
 def _runner_relax(idx, relax, relax_first):
-    """段 idx の python に、フォルダの絶対パスを起動と見ない緩めを当てるか。1 段 (relax) か、先頭の段 (D-192)。"""
-    return relax or (idx == 0 and relax_first)
+    """段 idx の python に、フォルダの絶対パスを起動と見ない緩めを当てるか。1 段 (relax) か、先頭の段 (D-192) か、全体が読むだけの
+    コマンドのどの段か (ANY_SEGMENT。D-269)。"""
+    return relax or relax_first == ANY_SEGMENT or (idx == 0 and bool(relax_first))
 
 
 def _plain_prefix(toks, i):
@@ -2630,8 +2747,12 @@ def violation(command, environ=None, tool=None, cwd=None, subagent=False):
     読んだりして、字面の語が別の語に読める (D-201。差分のレビューで分かった)。"""
     if any(ch in command for ch in MARKS + BARE):
         return True
+    plain = _read_plain(command, tool)
+    if plain:
+        command = plain[0]
     opted_in = manual_check_enabled(environ) and not subagent
     _PLACE.update(cwd=cwd if cwd and isinstance(cwd, str) else ROOT, moved=False, ignored=False, scripts=_script_vars(command, tool))
+    _PLACE["quiet"] = bool(plain and plain[1])  # ほかの段が、フォルダの隣に起動できるファイルを作らない
     found = invocations(command, tool=tool)  # 先に全部読む (印は読みの途中で立つ)
     if subagent and _PLACE["ignored"]:
         return True
