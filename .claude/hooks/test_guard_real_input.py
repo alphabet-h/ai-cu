@@ -4939,5 +4939,129 @@ class RedirectTargets(unittest.TestCase):
                 assert_scales_linearly(self, lambda k: g._redirects_to_ai_cu('> #\\""\n' * k, mode), 100000)
 
 
+class RedirectsAnywhere(unittest.TestCase):
+    """シェルは、リダイレクトを段のどこに書いても取り除いてから起動する。除いた字も読む (D-271)。"""
+
+    D = "target/debug/ai-cu.exe"
+    BASES = [
+        [D, "click", "1", "2"], ["X=1", D, "click", "1"], ["time", D, "click"], ["timeout", "-s", "KILL", "5", D, "click"], ["env", "-u", "A", "B=1", D, "click"],
+        ["cargo", "run", "--", "click", "1"], ["cargo", "-q", "run", "--release", "--", "run", "a.json"], ["python", "c.py", D, "click"],
+        ["bash", "-c", f"'{D} click 1 2'"], ["eval", D, "click"], ["xargs", D], ["find", ".", "-exec", D, "click", "\\;"], ["uv", "run", D, "click"],
+        ["$EXE", "click", "1"], [D, "--config", "t.toml", "click"], [D, "config", "set", "a", "b"],
+    ]
+    REDIRECTS = [
+        "> o.log", ">o.log", ">> o.log", "2> e.log", "2>/dev/null", "< i.txt", "<> f", "<<< x", "<<<'a b'", "> o.log 2>&1", "2>&1 > o.log", "> o.log 2>e.log",
+        "&> o.log", "&>o.log", "&>> o.log", ">| o.log", ">|o.log", ">& o.log", ">&o.log", "2>&-", "<&-", "<&3", "3<&0-", "10>&1", ">&10", "{fd}> o.log", "{fd}>&-", "> >(tee o.log)", "< <(ls)",
+        '> "a b"/o.log', "> 'a b.log'", "> a\\ b.log", '> x\\"y', "> it\\'s.log", "> $'a\\'b'", '> "$(date).log"', '> "$S/o.log"', "> ${X}.log", "> $X", "> $(echo o).log", "> {a}.log", "> o{1}.log", "> a}.log", ">| {a}.log", "> a\\ {b}.log", "> \"a\"\\;{b}.log", "> `echo o`", "> \\\n o.log",
+        "> shot", "> --help", "> --dry-run",
+    ]
+
+    def check(self, commands, denied, tools=("Bash", "PowerShell"), **kw):
+        for cmd in commands:
+            for tool in tools:
+                with self.subTest(tool=tool, cmd=cmd):
+                    self.assertEqual(g.violation(cmd, environ=kw.get("environ", {}), tool=tool, subagent=kw.get("subagent", False)), denied, cmd)
+
+    def test_any_position(self):
+        """起動の形の語の切れ目ごとにリダイレクトを差し込む。起動は変わらないので、土台と同じに止まる。"""
+        self.check([" ".join(b) for b in self.BASES], True, ("Bash",))
+        self.check([" ".join(b[:k] + [r] + b[k:]) for b in self.BASES for k in range(len(b) + 1) for r in self.REDIRECTS], True, ("Bash",))
+
+    def test_glued_to_the_word_before(self):
+        """前の語に繋がる記号。数字で始まる記号は前の語の字になるので差し込まない (`cargo2>e.log` は cargo2 の起動)。"""
+        glued = [r for r in self.REDIRECTS if r[0] in "<>&"]
+        self.check([" ".join(b[:k]) + r + " " + " ".join(b[k:]) for b in self.BASES for k in range(1, len(b) + 1) if not b[k - 1].isdigit() for r in glued], True, ("Bash",))
+
+    def test_target_is_not_an_argument(self):
+        """書き込み先の名前を、安全な印や --config の値と読まない。"""
+        D = self.D
+        self.check([f"{D} click 1 2 > --help", f"{D} click 1 2 2> --dry-run", f"{D} click 1 2 < -V", f"{D} --config > shot t.toml click 1 2"], True)
+
+    def test_powershell(self):
+        D = self.D
+        self.check([f"{D} > o.log click 1 2", f"{D} 2>$null click 1 2", f"{D} *> o.log click 1 2", "cargo 2>$null run -- click 1", f"& {D} > \"a b.log\" click 1", "cargo *>o.log run -- click 1", "cargo *>&1 run -- click 1",
+                    "cargo > \"C:\\t\\\" run -- click 1"], True, ("PowerShell",))
+
+    def test_later_segments_and_nesting(self):
+        D = self.D
+        self.check([
+            f"echo a; > o.log {D} click 1", f"echo a && 2>/dev/null {D} click 1", f"echo a | > o.log {D} click 1", f"(> o.log {D} click 1)", f"if > o.log {D} click; then ls; fi",
+            f"bash -c \"> o.log {D} click 1 2\"", f"bash>o.log -c \"{D} click 1 2\"", "> o.log cargo $(echo run) click", "cargo > o.log $(echo run) click", "> o.log cargo {run,--,click,1}",
+            f"echo \\>| {D} click 1", f"echo \\>& {D} click 1",  # エスケープした > の後ろのパイプと & (元の字の読みが止める)
+            f"> x\u3000y {D} click 1",  # bash は全角の空白で語を切らない
+            f"cmd /c python c.py ^> {D} click 1",  # cmd のエスケープした > は普通の字 (元の字の読みが止める)
+        ], True)
+
+    def test_subagent_ignored(self):
+        cmds = ["> o.log cargo test -- --ignored", "cargo > o.log test -- --ignored", "cargo>o.log test -- --ignored", "2>&- python scripts/verify.py --ignored"]
+        self.check(cmds, True, subagent=True)
+        self.check(cmds, False)
+
+    def test_release_and_moves(self):
+        opted = {g.OPT_IN_ENV: "1"}
+        R = "target/release/ai-cu.exe click 1 2"
+        self.check([f"> o.log {R}", f"{R} > o.log 2>&1", f">| o.log {R}"], False, environ=opted)
+        self.check([f"> o.log {R}", f"> o.log cd /tmp; {R}", "target/release/ai-cu.exe > o.log config set a b"], True)
+        top = g.ROOT.replace("\\", "/")
+        self.check([f"cd {top} >/dev/null && {R}", f"cd {top} > /dev/null 2>&1; {R}", f"> o.log cd {top}; {R}"], False, environ=opted)
+        self.check(["cd /x >/dev/null; $EXE click 1", "cd /x &>/dev/null; $EXE click 1"], True)
+        self.check([f"> o.log cd /tmp; {R}", f"cd>o.log /tmp; {R}", "> o.log target/release/ai-cu.exe config set a b"], True, environ=opted)
+
+    def test_folder_relax(self):
+        """フォルダの緩め (D-165、D-192) は今の判定のまま: 隣に exe を作りうる先なら当てない (D-270)。"""
+        tmp = tempfile.mkdtemp(prefix="guard-d271-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        F = tmp.replace("\\", "/") + "/ai-cu"
+        os.makedirs(F)
+        self.check([f"> o.log python c.py {F} mcp", f"> o.log python c.py {F} mcp; echo x", f"2>&- python c.py {F} mcp"], False)
+        self.check([f"> {F}.exe python c.py {F} mcp", f">| {F}.exe python c.py {F} mcp", f"&> {F}.exe python c.py {F} mcp", f"> \"$X\" python c.py {F} mcp"], True)
+
+    def test_allowed(self):
+        D = self.D
+        self.check([
+            f"> o.log {D} shot", f"{D} shot > o.log 2>&1", f"> o.log {D} click 1 2 --dry-run", f"{D} > o.log --help", f"{D} --help &> o.log", "> o.log cargo build", "cargo build > o.log 2>&1",
+            "> o.log cargo build $(echo x)", "cargo>o.log test", 'cargo test > o.log 2>&1; echo "exit=$?"', "grep 'ai-cu click' f > o.log", 'echo "> x ai-cu click 1 2"', "echo '>| x ai-cu click 1 2'",
+            "echo a > ai-cu click", "[[ $a > $b ]] && ls", "> target/x.log", "cat < ai-cu click",
+        ], False)
+        self.check(["<# x ai-cu click 1 2 #> ls", "<# ai-cu click #>", "if ($a -gt 1) { ls > o.log }"], False, ("PowerShell",))
+
+    def test_common_copies_add_no_reading(self):
+        """`2>&1` だけなら、字の読みを足さない (足すと判定の時間が倍になる)。"""
+        for cmd in ("ls 2>&1", "ls > o.log 2>&1; echo x", 'bash -c "ls 2>&1"', "x=$(ls 2>&1)", "x=`ls 2>&1`", "ls 2>&1|cat", "ls > o.log", "echo a >&2", "ls > ${X}.log", 'ls > "{a}.log"', "{ ls > o.log}"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(g._redirect_variants(cmd), [cmd])
+
+    def test_stays_fast(self):
+        for make, n in (  # n は形ごとに測って決めた (小さい方が 0.075 秒以上、大きい方が約 2 秒まで)
+            (lambda k: "> a " * k, 800_000),
+            (lambda k: ">" * k, 1_600_000),
+            (lambda k: '>"a"' * k, 800_000),
+            (lambda k: "> " + "a\\ " * k, 1_600_000),
+            (lambda k: ">\\\"" * k, 1_600_000),
+            (lambda k: ">$'" * k, 1_600_000),
+            (lambda k: "1 " * k + ">", 3_200_000),
+            (lambda k: "> " + " " * k, 3_200_000),
+            (lambda k: "\"'>'\">" * k, 1_000_000),
+        ):
+            for mode in (None, "esc"):
+                with self.subTest(cmd=make(2), mode=mode):
+                    assert_scales_linearly(self, lambda k: g._without_redirects(make(k), mode), n)
+        for make, n in (
+            (lambda k: ">(" * k, 1_600_000),
+            (lambda k: "{a" * k, 3_200_000),
+            (lambda k: "1" * k + ">&", 3_200_000),
+            (lambda k: ">&1" * k, 1_600_000),
+            (lambda k: "&>|" * k, 1_200_000),
+            (lambda k: "{" + "a" * k, 6_400_000),
+            (lambda k: ">{a" * k, 400_000),
+            (lambda k: "> " + "{a}" * k, 800_000),
+            (lambda k: ">\"'" * k, 1_000_000),
+            (lambda k: "> ${" * k, 300_000),
+        ):
+            with self.subTest(cmd=make(2)):
+                assert_scales_linearly(self, lambda k: g._redirect_variants(make(k)), n)
+        assert_scales_linearly(self, lambda k: g.violation("> o.log echo a; " * k, {}, "Bash"), 10_000)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
