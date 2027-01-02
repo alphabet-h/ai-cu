@@ -4841,5 +4841,103 @@ class PlainCommands(unittest.TestCase):
                 assert_scales_linearly(self, lambda k: g._read_plain(make(k), "Bash"), n)
 
 
+class RedirectTargets(unittest.TestCase):
+    """フォルダの緩め (D-165、D-192) は、リダイレクトの先が ai-cu の名前のファイルになりうるなら当てない。先は、引用した部分や
+    エスケープした字で終わらず、語の終わりまで読む (D-270)。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="guard-d270-")
+        t = cls.T = cls.tmp.replace("\\", "/")
+        cls.F = t + "/ai-cu"
+        os.makedirs(cls.F)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def check(self, redirects, denied):
+        F = self.F
+        for r in redirects:
+            for cmd in (f"python c.py {F} mcp {r}", f"python c.py {F} mcp {r}; echo x", f"python c.py {r} {F} mcp"):
+                self.check_one(cmd, denied)
+
+    def check_one(self, cmd, denied):
+        for tool in ("Bash", "PowerShell"):
+            with self.subTest(tool=tool, cmd=cmd):
+                self.assertEqual(g.violation(cmd, environ={}, tool=tool), denied, cmd)
+
+    def test_other_crate_by_cargo(self):
+        """同じ緩めを使う、別のクレートの cargo run (D-165) にも効く。"""
+        os.makedirs(self.T + "/other", exist_ok=True)
+        with open(self.T + "/other/Cargo.toml", "w", encoding="utf-8") as f:
+            f.write('[package]\nname = "other"\nversion = "0.1.0"\n')
+        for r, denied in (("", False), ('> "$S/out.log" 2>&1', False), ('> "$LOG"', True), (f'> "{self.T}"/ai-cu.exe', True)):
+            self.check_one(f"cargo run --manifest-path {self.T}/other/Cargo.toml -- click {r}", denied)
+
+    def test_word_goes_on_after_quotes(self):
+        T, F, W = self.T, self.F, self.T.replace("/", "\\")
+        self.check([
+            f'> "{T}"/ai-cu.exe', f"> '{T}'/ai-cu.exe", f'> "{T}/"ai-cu.exe', f"> '{T}/ai-'cu.exe", f'> "{T}"/"ai-cu.exe"', f'>"{T}"/ai-cu.exe',
+            f'>> "{T}"/ai-cu.cmd', f'2> "{T}"/ai-cu.exe', f'<> "{T}"/ai-cu.exe', f'> {T}/"ai-cu".exe', f'> {T}/ai-c"u.exe"', f'> "{W}"\\ai-cu.exe',
+            f"> {T}/a\\ b/../ai-cu.exe", f"> {F}.ex\\e", f"> {F}.exe",
+            f'> "{W}\\ai-cu.exe"x.log" "', f"> '{W}\\ai-cu.exe'/x.log' '",  # PowerShell は閉じる引用符で語を切る
+            f"> {T}/x\u3000/../ai-cu.exe", f"> {T}/x\u00a0/../ai-cu.exe",  # bash は全角の空白で語を切らない
+        ], True)
+
+    def test_other_names_of_the_file(self):
+        T, F = self.T, self.F
+        self.check([
+            f"> {F}.exe:x.txt", f'> "{F}.exe:x.txt"', f"> {T[:2]}ai-cu.exe", f"> {F}.exe.", f'> "{F}.exe "',  # ストリーム、ドライブ相対、端の点と空白
+            f'> "{T}"/AI-CU.EXE', f"> {F}.exe/x/..", f"> {F}.exe/.", f"> {F}.exe$env:x.log",
+            ">&2/../ai-cu.exe",  # 記述子の写しではなく、2/../ai-cu.exe に書く
+        ], True)
+
+    def test_expansions(self):
+        T, F = self.T, self.F
+        self.check([
+            "> $X", '> "$X"', f'> "{T}"/$X', f"> {T}/$X", "> $X.exe", '> "$X".cmd', f"> {F}.$E", f"> {F[:-1]}?.exe", f"> {F}.ex*", f"> {T}/[a]i-cu.exe",
+            f'> "{T}/${{X##*/}}"', f'> "{T}/${{X/log/exe}}"', '> "${X:-a.log}"', f'> "{T}/${{X:-${{Y}}/a}}"',  # ${…} の中の / は区切りでない
+            f"> {T}/${{X}}.exe", f'> "{T}/$(echo ai-cu).exe"', '> "$(cat n)"',  # 引数より前なら、畳んだ字の印で読む
+            '> "$X:y.log"', f"> {T}/ai-c?.exe:y.log", '> "$X".EXE', '> "$X".bat', f"> {T}/$X.ps1", f"> {T}/ai-*.exe",
+            "> $f.FullName", "> $o.a.Path", "> $X/x/..",  # PowerShell のプロパティの値、`..` で戻る先
+            "> $X:y.log", "> $env:x.log",  # X=ai-cu.exe ならストリーム
+        ], True)
+
+    def test_redirect_after_a_quoted_one(self):
+        T = self.T
+        self.check_one(f'python c.py {self.F} mcp # "\necho x > {T}/ai-cu.exe # "', True)  # コメントの中の引用符をまたがない
+        self.check([f'"a >b" c > "{T}"/ai-cu.exe', f'"a > b" > "{T}"/ai-cu.exe', f'> o.log 2> "{T}"/ai-cu.exe'], True)
+
+    def test_allowed(self):
+        F = self.F
+        self.check([
+            "> out.log", "> out.log 2>&1", '> "$S/out.log"', '> "$S"/out.log', "> $S/out.log 2>&1", "2>/dev/null", f"> {F}/target/out.log",
+            "> target/o-$N.log", '> "target/o-$N.log"', '> "${S}/out.log"', '> "${S##*/}.log"', "2>$null", "> $NULL", "> $env:TEMP\\out.log", '> "$env:TEMP\\out.log"', '> "${env:TEMP}\\out.log"', '> "C:\\tmp\\o-$n.log"', "> C:\\tmp\\$d\\o.txt 2>&1", '> "$env:TEMP\\out"',
+            '"a -> b"', '"x > y" > out.log',
+        ], False)
+
+        self.check_one(f"python c.py > {self.T}/x`ty.exe {F} mcp", True)  # 閉じないバッククォートは、引数より前でだけ段を切らない
+        for r in ("$(pwd)/o.log", "$S/$(cat n).log"):  # 引数より後の $( ) は、先によらず止まる
+            self.check_one(f'python c.py > "{r}" {F} mcp', False)
+        for tail in ('(ls x > "$S/o-$N.log")', "if (ls) { ls > target/o-$n.log}", "(ls x 2>$null).Count", "if (Test-Path x 2>$null) { echo y }", "$x = (ls x 2>$null)", 'echo "a -> $b"', "ls x 2>$null | sort"):  # 囲みの閉じが続く $null
+            self.check_one(f"python c.py {F} mcp; {tail}", False)
+
+    def test_stays_fast(self):
+        for make, n in (
+            (lambda k: "> a " * k, 200000),
+            (lambda k: '>"a"' * k, 200000),
+            (lambda k: ">\"'>'\"" * k, 100000),
+            (lambda k: "> " + "a\\ " * k, 200000),
+            (lambda k: ">\\" * k, 200000),  # エスケープした > の続き
+            (lambda k: "\"'>'\">" * k, 100000),
+        ):
+            with self.subTest(cmd=make(2)):
+                assert_scales_linearly(self, lambda k: g._redirects_to_ai_cu(make(k)), n)
+        for mode in g.COMMENT_MODES:  # コメントの中の引用符から、後ろの行を呑まない
+            with self.subTest(comments=mode):
+                assert_scales_linearly(self, lambda k: g._redirects_to_ai_cu('> #\\""\n' * k, mode), 100000)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
