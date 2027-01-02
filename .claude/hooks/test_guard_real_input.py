@@ -3451,9 +3451,9 @@ class ShellQuotesSeparators(unittest.TestCase):
 
     def test_document_search_false_positive(self):
         """Bash のコマンドにも PowerShell の読みを重ねるので、引用符の中に xargs と置き換えを書いた文書の検索が止まる (受け入れる偽陽性)。
-        grep の引数だけは、字句を読み切れれば読みから外す (D-269。PlainCommands)。"""
-        self.check(['rg "\\`a\\`" $P; rg "\\`echo click | xargs \\"\\$(which ai-cu)\\"\\`" $P'], True)
-        for cmd in ['grep "\\`a\\`" $P; grep "\\`echo click | xargs \\"\\$(which ai-cu)\\"\\`" $P']:
+        grep の引数だけは、字句を読み切れ、裸の変数が無ければ、読みから外す (D-269。PlainCommands)。"""
+        self.check([tool + ' "\\`a\\`" $P; ' + tool + ' "\\`echo click | xargs \\"\\$(which ai-cu)\\"\\`" $P' for tool in ("rg", "grep")], True)
+        for cmd in ['grep "\\`a\\`" src; grep "\\`echo click | xargs \\"\\$(which ai-cu)\\"\\`" src']:
             self.assertFalse(g.violation(cmd, environ={}, tool="Bash"), cmd)
         self.check(["grep '`a`' $P; grep '`echo click | xargs \"$(which ai-cu)\"`' $P"], False)  # 単引用符で書けば通る
 
@@ -4701,7 +4701,7 @@ class PlainCommands(unittest.TestCase):
             r'grep -n "contains(\"ai-cu \")\|\"ai-cu \"\|\`ai-cu" src/a.rs | head -8',
             r'grep -on "\`ai-cu [a-z-]* [^\`]*--title\`" src/a.md | wc -l',
             f'S="a b"; PYTHONIOENCODING=utf-8 python "$S/c.py" "$S" "{F}" 1',
-            f'grep "x" $P; grep {P} "$P"',
+            f'X=b; grep {P} "a/$X" \'$X\' x$',
         ], False)
 
     def test_other_tools_are_not_relaxed(self):
@@ -4745,7 +4745,7 @@ class PlainCommands(unittest.TestCase):
             f"git -c alias.x='!cp a {F}.exe' diff; {{}}", "git; {}", "git -C x; {}",
         ])
         # 同じ名前で動きうる ugrep の --filter と --pager。引用符やエスケープで割っても見分ける
-        for opt in ("--filter=x", "--pager=x", '"--filter=x"', "--fil\\ter=x", "'--'pager=x", "---x", '"-\\\n-filter=x"', "-$X", '"--$X"'):
+        for opt in ("--filter=x", "--pager=x", '"--filter=x"', "--fil\\ter=x", "'--'pager=x", "---x", '"-\\\n-filter=x"', "-$X", '"-$X"', '"--$X"'):
             self.check([f"grep {opt} {self.P} f"], True)
 
     def test_redirects(self):
@@ -4762,6 +4762,11 @@ class PlainCommands(unittest.TestCase):
         for value in ('"--filter=x"', "'--filter=x'", "\\--filter=x", "''--filter=x", '"a --filter=x"', "a\\ --filter=x"):
             self.check([f'X={value}; grep $X {self.P} f', f'X={value}; grep "$X" {self.P} f'], True)
         self.check([f"echo --filter=x; grep $_ {self.P} f", f'echo --filter=x; grep "${{_}}" {self.P} f', f'"X=1" grep {self.P} f'], True)
+        # 値は追わない。展開で頭の字や語の数が変わりうる語は、値によらず断る
+        for word in ("$X", '"$X"', "${X}", "a$X", '"a"$X', "$X--filter=x", '"$X--filter=x"', "$X$_", "-$X", '"-$X"', '-e"$X"', "$@", "$1", "*", "?-filter", "[-]-filter=x"):
+            self.check([f"grep {word} {self.P} f"], True)
+        for assign in ("X=$_", 'X="${_}"', "X=; Y=$X--filter=x"):
+            self.check([f"echo --filter=x; {assign}; grep $X $Y {self.P} f"], True)
         self.check_both(["{} < x.txt", "cat < $X | head -3; {}"], False)
         self.check([
             f'grep -o -e {self.P}2>x.sh f',  # 引用符の閉じに付いた 2 は語の一部で、> は標準出力
@@ -4810,7 +4815,7 @@ class PlainCommands(unittest.TestCase):
     def test_only_escaped_grep_words_are_masked(self):
         for cmd, want in (
             (r'grep "a\|b" f', ('grep "_" f', False)),
-            ("grep 'a\\|b' \"c\" \"$X\" f", ("grep 'a\\|b' \"c\" \"$X\" f", False)),
+            ("grep 'a\\|b' \"c\" \"d$X\" f", ("grep 'a\\|b' \"c\" \"d$X\" f", False)),
             (r'echo "a\"b"; grep x"a\"b" f', (r'echo "a\"b"; grep x"_" f', False)),
             (r'grep "a\"b" f; python c.py', (r'grep "a\"b" f; python c.py', True)),
             (r'python c.py "a\"b"; cd "x\"y"', (r'python c.py "a\"b"; cd "x\"y"', True)),

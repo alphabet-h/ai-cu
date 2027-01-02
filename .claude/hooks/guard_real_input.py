@@ -445,8 +445,10 @@ PLAIN_HEADS = PLAIN_GREP | {"cd", "echo", "cat", "head", "tail", "cut", "wc", "l
 PLAIN_GIT = frozenset({"diff", "log", "show", "status"})
 # 長いオプションは grep ではこれだけ (同じ名前で動きうる ugrep の --filter と --pager は、値をコマンドとして走らせる)
 PLAIN_GREP_LONG = re.compile(r"--(?:(?:include|exclude|exclude-dir|color)(?:=.*)?)?", re.S)
-# 道具の動きを変えない名前 (PATH や GIT_… は不可)。値にオプションの形があれば不可 (`X='x --output=f'; git -C $X log`)
-PLAIN_ASSIGN = re.compile(r"(?:[A-Za-z][A-Za-z0-9]?|PYTHONIOENCODING|PYTHONUTF8)=(?!-|.*\s-)", re.S)
+# grep の引数 (引用符を残した字) で、展開しても 1 語のままで、頭の字も変わらないもの。値は追わない: 展開がある語は、
+# ふつうの字で始まる 1 つの二重引用だけ (`$X` や `"$X"` は --filter=… に、`a$X` は 2 語になりうる)。頭の * ? [ はファイル名になる
+PLAIN_GREP_WORD = re.compile(r"""(?![*?\[])(?:[^$'"]|'[^']*'|"(?:[^"\\$]|\\.|\$(?![\w{@*#?!$-]))*"|\$(?![\w{@*#?!$-]))*|"[^"\\$-](?:[^"\\]|\\.)*\"""", re.S)
+PLAIN_ASSIGN = re.compile(r"(?:[A-Za-z][A-Za-z0-9]?|PYTHONIOENCODING|PYTHONUTF8)=")  # 道具の動きを変えない名前 (PATH や GIT_… は不可)
 PLAIN_TARGET = re.compile(r"/dev/null|(?:.*/)?[A-Za-z0-9_-]+\.(?:log|txt|json|out|err|diff)", re.S)  # 起動できない名前の書き込み先
 PLAIN_SED = re.compile(r"[0-9]+(?:,[0-9]+)?p")
 # bash の字句を前から 1 つずつ読む形。どれにも当たらない字 (かっこ、波かっこ、バッククォート、$( 、単独の &、コメントなど) が
@@ -1002,8 +1004,7 @@ def _read_plain(command, tool):
 def _plain_segment(words):
     """語の並び words (引用符を残した字) の段が、読むだけの道具なら "read"、python なら "python"、ほかは None (_read_plain)。"""
     k = 0
-    # 名前は引用符を残した字で (`"X=1"` は代入でない)、値は引用符を外した字でも見る (`X="--filter=x"`)
-    while k < len(words) and PLAIN_ASSIGN.match(words[k]) and PLAIN_ASSIGN.match(_dequote(words[k], "all")):
+    while k < len(words) and PLAIN_ASSIGN.match(words[k]):
         k += 1
     if k == len(words):
         return "read"  # 空の段か、代入だけの段
@@ -1014,8 +1015,7 @@ def _plain_segment(words):
         return None
     ok = True
     if head in PLAIN_GREP:
-        # $_ は直前のコマンドの最後の引数で、値が代入に出ない
-        ok = not any(re.match(r"\$(?:_(?!\w)|\{_\})", a) or a.startswith("-") and ("$" in a or (a.startswith("--") and not PLAIN_GREP_LONG.fullmatch(a))) for a in args)
+        ok = all(PLAIN_GREP_WORD.fullmatch(w) for w in words[k + 1:]) and all(PLAIN_GREP_LONG.fullmatch(a) for a in args if a.startswith("--"))
     elif head == "sort":  # -o と --output は書き込む。--compress-program は走らせる
         ok = not any("$" in a or a.startswith("--") or (a.startswith("-") and "o" in a) for a in args)
     elif head == "uniq":  # 2 つ目の引数に書き込む
