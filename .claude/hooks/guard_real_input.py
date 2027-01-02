@@ -136,6 +136,8 @@ PowerShell が引用符と読む Unicode の字 (‘ ’ “ ” など) を ASC
 `ls & (cd <ai-cu で終わるパス>; …)` は裏で走らせる & とサブシェルなので、PowerShell の名前があるか、& が文字列の頭か区切りの直後にあるときだけ止める (D-223)。
 python の引数の変数の後ろに実入力のサブコマンドと同じ字があれば、変数は ai-cu のパスかもしれないので止める。ただし Bash の道具で、
 その変数の値が 1 語の .py のパスだとコマンドの字面で決まるとき (`S=t/c.py; python $S restore`) は、パスを字面で書いたときと同じに通す (D-241)。
+シェルは、リダイレクトを段のどこに書いても取り除いてから起動するので、記号と先の語を除いた字も足して読む
+(`> o.log ai-cu run …`、`cargo>o.log run …`、`ai-cu run a.json > --help`)。段の走査が切る記号 (`&>`、`>|`、`2>&-` など) は、そろえた字も読む (D-271)。
 1 段のコマンドで絶対のパスのとき (先頭の段への広げは python と、起動先が字面で分からない頭だけ。D-192、D-204)、`cargo run --manifest-path <M>` の M が ai-cu でない別のクレート (名前・[[bin]]・
 src/bin/ の項目のどれも ai-cu らしくなく、workspace でない) を指し、`-p` / `--bin` が無ければ、ai-cu の起動と見ない (D-165)。
 release の場所は字面で比べる (入力の cwd と組み、区切り・`..`・大文字小文字・Git Bash の `/x/…` をそろえる)。cd の類は段の頭の語と
@@ -491,6 +493,22 @@ ESC_BEFORE = re.compile(_ESC + r"[\s'\"]")  # エスケープで語の切れ目�
 ESC_IN_DQ = re.compile(_ESC + "([" + re.escape(ESCAPES) + "'\"])")  # 二重引用符の中で、エスケープが外れる字
 ESC_ANY = re.compile(_ESC + "(.)", re.S)  # 引用符の外は、どの字でも外れる
 ESC_QUOTE = re.compile(_ESC + "['\"]")  # エスケープした引用符 (_payload_texts。D-217)
+# リダイレクトを除く読み (_without_redirects。D-271)。group "keep" は引用した部分とエスケープした字 (そのまま残す)。ほかは、記述子の
+# 数字か `*`、記号、先の語 (`> "a b"/o.log`。無ければ記号だけ) を 1 つに取る。`<#` は PowerShell のコメントの頭なので記号と読まない
+_REDIRECT = r"""(?P<keep>%(q)s)|(?:(?<!\S)(?:[0-9]+|\*))?(?:>|<(?!\#))(?:[ \t]*(?:%(q)s|[^%(b)s;&|<>"'])+)?"""
+REDIRECTS = {  # 鍵は、エスケープの字を読むか (_tokens の mode と同じ分け)
+    False: re.compile(_REDIRECT % {"b": re.escape(BLANKS), "q": r"""\"[^"]*"|'[^']*'"""}),
+    True: re.compile(_REDIRECT % {"b": re.escape(BLANKS), "q": r"""\$'(?:\\.|[^'\\])*'|"(?:%s.|[^"\\`])*"|'[^']*'|%s.""" % (_ESC, _ESC)}, re.S),
+}
+# 段の走査が区切りの字で切ってしまうリダイレクト (_redirect_variants。D-271)。REDIRECT_DUP は記述子の写しと閉じ (`>&-`、`10>&1`、
+# `<&3-`、PowerShell の `*>&1`) と、記述子を受け取る変数 (`{fd}>` の `{fd}`)。REDIRECT_JOINED は `&>`、`&>>`、`>|`、`>& 先`。
+# BRACED_TARGET は先の語 (`> {a}.log` の波かっこは、bash では名前の字)。段に分ける前の字を読むので、語の読み (mode) で分けた REDIRECTS や、
+# 緩めを外す側に倒す REDIRECT_TARGETS (D-270) とは語の終わりが違う
+REDIRECT_DUP = re.compile(r"(?:(?<!\w)[0-9]+|(?<!\S)\*)?[<>]&(?:[0-9]+-?|-)(?=['\"`]*(?:[\s;&|()<>]|$))|(?<![^\s;&|(])\{\w+\}(?=[<>])")
+PROCESS_SUB = re.compile(r"[<>]\([^()]*\)")  # `> >(tee o.log)`、`< <(ls)`。中身は元の字が読む
+REDIRECT_JOINED = re.compile(r"(?<!&)&>>?|([<>])&|>\|")
+BRACED_TARGET = re.compile(r"""[<>][ \t]*(?:"[^"]*"|'[^']*'|\\[\s\S]|[^\s;&|()<>"'\\])+""")
+QUOTED_OR_VAR = re.compile(r"""\$\{[^{}]*\}|"[^"]*"|'[^']*'""")
 ESC_SEP = re.compile(_ESC + "(?:[" + re.escape(SEP_CHARS) + r"]|\$\()")  # エスケープした区切りの字と $( (D-200)
 # 名前の端の空白と点を落とす読み (_edge_variants。D-220)。落とす名前は、ai-cu の名前、頭の表の名前、verify.py
 # (_runs_ignored_tests が見る) に、起動の拡張子が付いてもよいもの。境目は EXT_NAME と同じ。端の字の後ろの、閉じの引用符の前の
@@ -1054,8 +1072,28 @@ def _connectors(scan):
 
 
 def _strip_fd_dup(command):
-    """`2>&1` などの記述子の写しを取り除く (段の繋ぎではない)。取り除く処理はここ 1 か所 (D-192)。"""
+    """`2>&1` などの記述子の写しを取り除く (段の繋ぎではない)。段の番号と緩めの判定に使う取り除きは
+    ここ 1 か所 (D-192)。`10>&1` や `2>&-` も除く広い形は、字を足すだけの _redirect_variants にある: ここで除くと、`echo \\>& ai-cu …` のように
+    今切れている段が繋がって緩む (D-271)。"""
     return FD_DUP.sub(" ", command)
+
+
+def _redirect_variants(command):
+    """段の走査が `|` `&` `{` `(` で切るリダイレクトがあれば、記述子の写しを取り除き、プロセス置換を中立の語 `_` に、ほかを `>` か `<`
+    だけにし、先の語の波かっこを替えた字も足す (D-271)。`>| o.log ai-cu click`、`ai-cu &> o.log click`、`2>&- ai-cu click`、`10>&1 ai-cu click` は、切ると
+    先の語や残りの字が段の頭になるか、起動とサブコマンドが別の段に分かれる。`2>&1` だけなら _strip_fd_dup と同じ字になるので
+    足さない。元の字も読む: 替えた字だけを読むと `echo \\>| ai-cu click` の段が繋がる。"""
+    plain = PROCESS_SUB.sub(" _ ", REDIRECT_DUP.sub(" ", command))
+    plain = REDIRECT_JOINED.sub(lambda m: (m.group(1) or ">") + " ", plain)
+    plain = BRACED_TARGET.sub(_braces_in_target, plain)
+    return [command] if plain == _strip_fd_dup(command) else [command, plain]
+
+
+def _braces_in_target(m):
+    """先の語 (BRACED_TARGET) に波かっこの字があれば、中立の字に替える (D-271)。`${X}` と引用した波かっこと、語の終わりの `}`
+    (`{ ls > o.log}` の閉じ) だけなら、そのまま。"""
+    bare = QUOTED_OR_VAR.sub("", m.group()).rstrip("}")
+    return re.sub(r"[{}]", "_", m.group()) if "{" in bare or "}" in bare else m.group()
 
 
 def _prepare(command):
@@ -1611,11 +1649,11 @@ def _cargo_sub_missing(settled, mode=None):
     """頭が cargo の段の確かな部分に、cargo のサブコマンドが字面で無いか (D-194。後ろが開きなら、置き換えが run になりうる)。
     頭は読みごと (_reading_heads。D-208) に見て、頭が cargo の読みのどれかでサブコマンドが字面に無ければ真。
     確かな部分のどの読みの頭も cargo でない (前の代入の引用符で捨てられた) ときも真 (起動が見つからないのと同じ向き)。"""
-    toks = _tokens(settled, mode)
-    cargo = [i for _, i, _ in _reading_heads(toks) if i < len(toks) and _basename(toks[i]) == "cargo"]
-    if not cargo:
-        return True
-    return any(_lacks_cargo_sub(toks[i + 1:]) for i in cargo)
+    rests = []
+    for text in _without_redirects(settled, mode):  # _segment_invocations_text と同じ字 (D-271)
+        toks = _tokens(text, mode)
+        rests += [toks[i + 1:] for _, i, _ in _reading_heads(toks) if i < len(toks) and _basename(toks[i]) == "cargo"]
+    return not rests or any(_lacks_cargo_sub(rest) for rest in rests)
 
 
 def _launch_before_close(seg, idx, depth, tool, mode=None):
@@ -2030,7 +2068,7 @@ def invocations(command, depth=0, tool=None, open_tail=False):
     `{}` を中立の語に替えた字も読む (_brace_variants。D-207)。知っている名前の .cmd・.bat などの拡張子を外した字も読む
     (_ext_variants。D-215)。名前の端の空白と点、空白の仲間をそろえた字も読む (_edge_variants。D-220)。拡張子より先にそろえる
     (`"npx.cmd. "` は、端を落としてから拡張子を外す)。Unicode の引用符を ASCII の引用符に替えた字も読む (_quote_variants。
-    D-221)。ほかのどの読みよりも先に替える。"""
+    D-221)。ほかのどの読みよりも先に替える。`|` や `&` を含むリダイレクトをそろえた字も読む (_redirect_variants。D-271)。"""
     if depth == 0:
         _MEMO.clear()
     key = (command, depth, tool, open_tail)
@@ -2045,7 +2083,8 @@ def invocations(command, depth=0, tool=None, open_tail=False):
             for h in _heredoc_variants(v)
             for s in _herestring_variants(h)
             for b in _brace_variants(s)
-            for t in _join_continuations(b, tool)
+            for j in _join_continuations(b, tool)
+            for t in _redirect_variants(j)
         )
         for text in texts:
             for mode in _token_readings(text):
@@ -2161,17 +2200,29 @@ def _segment_invocations(seg, idx, relax, relax_first, depth, tool, open_tail, m
 
 def _segment_invocations_text(seg, idx, relax, relax_first, depth, tool, open_tail, mode, called):
     """1 つの段の ai-cu 起動の並びと、段の頭の語 (basename。無ければ None) を返す。読みごとの頭 (_reading_heads) で
-    段を読み (_segment_reading)、起動の並びを繋ぐ所 (D-208)。返す頭は今の読みの頭で、足す読みの頭が cargo なら cargo
+    段を読み (_segment_reading)、起動の並びを繋ぐ所 (D-208)。リダイレクトを除いた字も読む (_without_redirects。D-271)。返す頭は
+    今の読みの頭 (無ければ、足す読みで最初に見つかった頭) で、足す読みの頭が cargo なら cargo
     (呼び出し側の cargo の開きの検査 _cargo_sub_missing を走らせる)。idx は先頭の段なら 0、後ろの段なら 1 (先頭の段の緩めの判定。D-192、D-225)。
     open_tail は、頭がシェルのとき再帰に渡す印。mode は語の読み (_tokens)。called は段の直前の区切りが `&` か (_segment_reading に渡す。D-218)。"""
     found, head = [], None
-    toks = _tokens(seg, mode)
-    for values, i, seen in _reading_heads(toks):
-        inv, h = _segment_reading(seg, toks, i, seen, values, idx, relax, relax_first, depth, tool, open_tail, mode, called)
-        found.extend(inv)
-        if not values or h == "cargo":
-            head = h
+    for text in _without_redirects(seg, mode):
+        toks = _tokens(text, mode)
+        for values, i, seen in _reading_heads(toks):
+            inv, h = _segment_reading(text, toks, i, seen, values, idx, relax, relax_first, depth, tool, open_tail, mode, called)
+            found.extend(inv)
+            if head is None or h == "cargo":
+                head = h
     return found, head
+
+
+def _without_redirects(seg, mode):
+    """段の字と、リダイレクト (記号と先の語) を空白に替えた字の並び (無ければ段の字だけ。D-271)。シェルはリダイレクトを段の
+    どこに書いても取り除いてから起動する (`> o.log ai-cu click`、`cargo>o.log run`、`ai-cu click > --help`)。元の字も読む (足す読み)。
+    先の語は、ほかの読みが見る: 緩めを外す判定 (_redirects_to_ai_cu) は、コマンドの全体の字を読む。mode は _tokens の読み方。"""
+    if ">" not in seg and "<" not in seg:
+        return [seg]
+    form = REDIRECTS[mode in ("esc", "ansi", "bare_esc", "bare_tick")]
+    return list(dict.fromkeys([seg, form.sub(lambda m: m.group() if m.group("keep") else " ", seg)]))
 
 
 def _segment_reading(seg, toks, i, seen, values, idx, relax, relax_first, depth, tool, open_tail, mode, called):
