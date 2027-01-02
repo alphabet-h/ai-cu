@@ -277,7 +277,7 @@ def _touch(path):
 class PathsNamedAiCu(unittest.TestCase):
     """1 段のコマンドで、python の引数の ai-cu という名前のフォルダの絶対パスは起動と見ない (D-165)。
     隣に起動できるファイルがある、実在しない、相対、前の段がある繋ぎ (cd … &&、cp …;)、シェルの中、の形は今までどおり止める。
-    先頭の段の広げ方は LeadingSegment (D-192)。"""
+    先頭の段の広げ方は LeadingSegment (D-192)。Bash の、読むだけのコマンドでの広げ方は PlainCommands (D-269)。"""
 
     @classmethod
     def setUpClass(cls):
@@ -357,7 +357,8 @@ class PathsNamedAiCu(unittest.TestCase):
 
 class LeadingSegment(unittest.TestCase):
     """先頭の段の python の引数の、ai-cu という名前のフォルダの絶対パスは、後ろの繋ぎが ; && || 改行なら起動と見ない (D-192)。
-    パイプ・単独の &・置き換え・前の段・代入でない前置き・閉じていない引用符の形は止める。"""
+    パイプ・単独の &・置き換え・前の段・代入でない前置き・閉じていない引用符の形は止める (Bash の、読むだけのコマンドの
+    パイプと前の段は通す。PlainCommands。D-269)。"""
 
     @classmethod
     def setUpClass(cls):
@@ -1090,7 +1091,7 @@ class FoldedSubstitutions(unittest.TestCase):
             ("Bash", 'time "' + self.TOP + '/x.sh" ' + d + " run"),
             # ai-cu という名前のフォルダを python に渡し、D-192 の緩めに当たらない形。置き換えが無いときと同じに止まる
             ("Bash", 'python "$(pwd)/x.py" ' + f + " foo 2>&1 | tail -5"),
-            ("Bash", "echo a; python ${S}/x.py " + f + " foo"),
+            ("Bash", "cp a b; python ${S}/x.py " + f + " foo"),  # 前の段が読むだけなら通す (D-269。allowed)
             ("Bash", 'out="$(cd x && python x.py ' + f + ' foo)"'),
             # 置き換えの外のヒアドキュメントの本文
             ("Bash", "cat > f <<'EOF'\nX=${HOME}/t ai-cu run a.json\nEOF"),
@@ -1150,6 +1151,7 @@ class FoldedSubstitutions(unittest.TestCase):
             ("Bash", "python x.py " + f + ' foo && echo "${X}"'),
             ("Bash", 'python "$(pwd)/x.py" ' + f + " foo"),
             ("Bash", p + "python x.py " + f + " foo"),
+            ("Bash", "echo a; python ${S}/x.py " + f + " foo"),  # D-269
         ]
 
     def allowed_opt_in(self):
@@ -3448,8 +3450,11 @@ class ShellQuotesSeparators(unittest.TestCase):
         ], False)
 
     def test_document_search_false_positive(self):
-        """Bash のコマンドにも PowerShell の読みを重ねるので、引用符の中に xargs と置き換えを書いた文書の検索が止まる (受け入れる偽陽性)。"""
-        self.check(['grep "\\`a\\`" $P; grep "\\`echo click | xargs \\"\\$(which ai-cu)\\"\\`" $P'], True)
+        """Bash のコマンドにも PowerShell の読みを重ねるので、引用符の中に xargs と置き換えを書いた文書の検索が止まる (受け入れる偽陽性)。
+        grep の引数だけは、字句を読み切れ、裸の変数が無ければ、読みから外す (D-269。PlainCommands)。"""
+        self.check([tool + ' "\\`a\\`" $P; ' + tool + ' "\\`echo click | xargs \\"\\$(which ai-cu)\\"\\`" $P' for tool in ("rg", "grep")], True)
+        for cmd in ['grep "\\`a\\`" src; grep "\\`echo click | xargs \\"\\$(which ai-cu)\\"\\`" src']:
+            self.assertFalse(g.violation(cmd, environ={}, tool="Bash"), cmd)
         self.check(["grep '`a`' $P; grep '`echo click | xargs \"$(which ai-cu)\"`' $P"], False)  # 単引用符で書けば通る
 
     def test_skips_only_the_given_escape(self):
@@ -4645,6 +4650,195 @@ class ScriptVariables(unittest.TestCase):
         ):
             with self.subTest(cmd=make(2)):
                 assert_scales_linearly(self, lambda k: self.assertFalse(g.violation(make(k), environ={}, tool="Bash")), n)
+
+
+class PlainCommands(unittest.TestCase):
+    """Bash の、全体が読むだけと字面で決まるコマンド (_read_plain) では、grep のパターンの中の ai-cu の字と、どの段の python に渡した
+    ai-cu という名前のフォルダも、起動と読まない (D-269)。決まらない形は、今までどおり止める。"""
+
+    P = r'"x(\"a\"\|ai-cu click 1 2\|y\")"'  # 引用符の対を決められず、\| の後ろが起動に見える
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="guard-d269-")
+        t = cls.T = cls.tmp.replace("\\", "/")
+        cls.F, cls.S = t + "/ai-cu", t + "/side/ai-cu"
+        os.makedirs(cls.F)
+        os.makedirs(cls.S)
+        _touch(cls.S + ".exe")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def check(self, cases, denied, tools=("Bash", "Monitor")):
+        for tool in tools:
+            for cmd in cases:
+                with self.subTest(tool=tool, cmd=cmd):
+                    self.assertEqual(g.violation(cmd, environ={}, tool=tool), denied, cmd)
+
+    def check_both(self, shapes, denied=True):
+        """形の {} に、grep の段と、フォルダを渡す python の段 (先頭の段は D-192 が通すので、2 段目) を入れて見る。"""
+        for shape in shapes:
+            self.check([shape.replace("{}", "grep -o " + self.P + " f"), shape.replace("{}", "cd x; python c.py " + self.F + " mcp")], denied)
+
+    def test_allowed(self):
+        P, F = self.P, self.F
+        self.check_both([
+            "{}",
+            "cd x; {}",
+            "cd x && {} 2>/dev/null | head -5 | cut -c1-80; echo done",
+            "{} 2>&1 | sort -k1,1 | uniq -c | tail -3 || echo ng",
+            "{} > target/o.log 2>&1; echo $?; cat target/o.log",
+            'O=x; mkdir -p "$O"; {} > "$O/i.json"; wc -l "$O/i.json"',
+            "sed -n 1,3p f; {}\nls x",
+            "git -C x diff --stat; {}; git log --oneline -5",
+        ], False)
+        self.check([
+            f"grep --include=*.rs -rn {P} src",
+            f"grep -n \\\n  {P} f",
+            f"egrep {P} f || fgrep {P} g",
+            r'grep -n "contains(\"ai-cu \")\|\"ai-cu \"\|\`ai-cu" src/a.rs | head -8',
+            r'grep -on "\`ai-cu [a-z-]* [^\`]*--title\`" src/a.md | wc -l',
+            f'S="a b"; PYTHONIOENCODING=utf-8 python "$S/c.py" "$S" "{F}" 1',
+            f'X=b; grep {P} "a/$X" \'$X\' x$ a\\\'b \\$X \'*.rs\' "[a-z]" src/*.rs --include=*.rs',
+        ], False)
+
+    def test_other_tools_are_not_relaxed(self):
+        self.check([f"grep -n {self.P} f", f"cd x; python c.py {self.F} mcp"], True, tools=("PowerShell", None))
+
+    def test_unknown_commands(self):
+        T, F = self.T, self.F
+        self.check_both([
+            # 表に無い道具
+            f"cp a {F}.exe; {{}}", "bash x.sh; {}", "$X a; {}", f"curl -o {F}.exe u; {{}}", f"cat a | tee {F}.exe; {{}}", "git checkout x; {}",
+            "{} | bash", "{} | head -1 | sh", "{} | xargs -I_ bash -c _", "{} | tee x.sh", "{}; bash x.sh", 'echo a; {}; bash -c "$_"',
+            f"printf -v 'a[$(cp a {F}.exe)]' x; {{}}",
+            # 複合コマンドの外側が、中の出力を走らせる
+            "for i in 1; do\n{}\ndone | bash", "if true; then\n{}\nfi | sh", "while true; do\n{}\nbreak\ndone > x.sh",
+            # 名前の付け替え
+            "alias grep=eval; {}", "\\alias grep=eval\n{}", "builtin hash -p /bin/bash grep; {}", ". ./env.sh; {}", "source e; {}", "exec > x.sh; {}",
+            "export PATH=/e; {}", "BASH_CMDS[grep]=/bin/bash; {}", 'function grep if eval "$1"; then true; fi; {}', 'grep() { eval "$1"; }; {}',
+            # 道具の動きを変える代入
+            "PATH=/e; {}", "X=1 PATH=/e; {}", "PATH+=:/e; {}", "PATH=/e {}", f"GIT_EXTERNAL_DIFF='cp a {F}.exe' git diff; {{}}", f"GIT_TRACE={F}.exe git status; {{}}",
+        ])
+
+    def test_python_may_run_the_pattern(self):
+        code = r'"import os;os.system(\"ai-cu click 1 2\")"'
+        self.check([
+            f'grep x f -e {code}; python -c "$_"',
+            f"grep -o {code} f > x.txt; python x.txt",
+            f"grep -o {code} f > x.txt; python < x.txt",
+            f"grep -o {code} f |\npython",  # 改行をまたぐパイプ
+            f"cat x.py |\npython c.py {self.F} mcp",
+        ], True)
+
+    def test_options_that_write_or_run(self):
+        F = self.F
+        self.check_both([
+            "{} | sort -o x.sh", "{} | sort -uox.sh", "{} | sort --output=x.sh", "{} | sort --compress-program=x", "{} | sort $X",
+            "{} | uniq - x.sh", "{} | uniq x y", "{} | sed 1e", "{} | sed 1e 1,3p", "{} | sed -n 1e", "{} | sed -n 1,3p -e 1e", "{} | sed -n 'w x.sh'",
+            f"git diff --output={F}.exe; {{}}", f"git diff --outp={F}.exe; {{}}", f"git log --output {F}.exe; {{}}", f'git diff "--"output={F}.exe; {{}}',
+            f"git diff \\--output={F}.exe; {{}}", f"git diff --\\\noutput={F}.exe; {{}}", f"O=--output={F}.exe; git diff $O; {{}}", "git diff --ext-diff; {}",
+            f'git diff "-\\\n-output={F}.exe"; {{}}', f'X="x diff --output={F}.exe --"; git -C $X status; {{}}', f"X=x; git -C $X status; {{}}",
+            f"X='x -c diff.external=cp${{IFS}}a${{IFS}}{F}.exe;:'; git -C $X diff; {{}}",
+            f"git -c alias.x='!cp a {F}.exe' diff; {{}}", "git; {}", "git -C x; {}",
+        ])
+        # 同じ名前で動きうる ugrep の --filter と --pager。引用符やエスケープで割っても見分ける
+        for opt in ("--filter=x", "--pager=x", '"--filter=x"', "--fil\\ter=x", "'--'pager=x", "---x", '"-\\\n-filter=x"', "-$X", '"-$X"', '"--$X"'):
+            self.check([f"grep {opt} {self.P} f"], True)
+
+    def test_redirects(self):
+        T, F = self.T, self.F
+        self.check_both([
+            "{} > x.sh", "{} 1> x.sh", "{} 2> x.sh >&2", "{} 3> x.txt >&3", "{} 01> x.sh", "{} | cat > x.sh", "> x.sh {}", "{} > $X", "{} > x.tx?",
+            "{} &> x.txt", "{} >& x.txt", "{} >| x.txt", "{} >", "{} > ; echo a", "{} > > x.txt",
+            f"cat a > {F}.exe; {{}}", f"cat a > {F}.ex?; {{}}", f"cat a > {F[:-1]}?.exe; {{}}", f"cat a > {F}.ex\\e; {{}}", f"X={F}.exe; cat a > $X\\\n; {{}}",
+            f'cat a > "{T}"/ai-cu.exe; {{}}', f'cat a > "{T}/"ai-cu.exe; {{}}', f"cat a > '{T}/ai-'cu.exe; {{}}", f'X=ai-cu.exe; cat a > "{T}"/$X; {{}}',
+            f"X=ai-cu.exe; cat a > {T}/a\\ b/../$X; {{}}", f"mkdir 2; cat a >&2/../ai-cu.exe; {{}}", f"cat a > {F}.exe:x.txt; {{}}",
+        ])
+        self.check_both([f"< cat cp a {F}.exe; {{}}", f"mkdir cat; < cat cp a {F}.exe; {{}}", "{} <", "{} < ; echo a", "cat <\\\n<E\n'\nE\n{}", "sed -n < 1,3p 1e x; {}"])
+        self.check(['< grep bash -c "echo \\"a\\";ai-cu click 1 2"', f"X=--filter=x; grep $X {self.P} f", f"X='a --filter=x'; grep $X {self.P} f"], True)
+        for value in ('"--filter=x"', "'--filter=x'", "\\--filter=x", "''--filter=x", '"a --filter=x"', "a\\ --filter=x"):
+            self.check([f'X={value}; grep $X {self.P} f', f'X={value}; grep "$X" {self.P} f'], True)
+        self.check([f"echo --filter=x; grep $_ {self.P} f", f'echo --filter=x; grep "${{_}}" {self.P} f', f'"X=1" grep {self.P} f'], True)
+        # 値は追わない。展開で頭の字や語の数が変わりうる語は、値によらず断る
+        for word in ("$X", '"$X"', "${X}", "a$X", '"a"$X', "$X--filter=x", '"$X--filter=x"', "$X$_", "-$X", '"-$X"', '-e"$X"', "$@", "$1", "*", "?-filter", "[-]-filter=x", "''*", '""?-filter=x', "-*", "'-'*", "\\-?filter=x",
+                     "\\'$X\\'", "a\\'$X\\'", "\\'${X}\\'", '\\"$X\\"', "\\\\$X", "'a'$X'b'"):
+            self.check([f"grep {word} {self.P} f"], True)
+        for assign in ("X=$_", 'X="${_}"', "X=; Y=$X--filter=x"):
+            self.check([f"echo --filter=x; {assign}; grep $X $Y {self.P} f"], True)
+        self.check_both(["{} < x.txt", "cat < $X | head -3; {}"], False)
+        self.check([
+            f'grep -o -e {self.P}2>x.sh f',  # 引用符の閉じに付いた 2 は語の一部で、> は標準出力
+            f'grep -o -e {self.P}2>x.txt f',
+        ], True)
+
+    def test_text_is_read_as_bash_does(self):
+        F = self.F
+        self.check_both([
+            f"(cp a {F}.exe); {{}}", f"echo $(cp a {F}.exe); {{}}", f"echo `cp a {F}.exe`; {{}}", f"cat <(cp a {F}.exe); {{}}", "cat a & {}", "{} & echo a",
+            "cat <<E\nx\nE\n{}", "echo a\recho b; {}", "echo {a,b}; {}", 'echo "a; {}',
+            f"echo # '\ncp a {F}.exe # '\n{{}}", f'echo a # "\ncp a {F}.exe; echo # "\n{{}}', "{} # x",
+            f"X='$(cp a {F}.exe)'; echo \"${{X@P}}\"; {{}}", f"X='a[$(cp a {F}.exe)]'; echo \"$[X]\"; {{}}",
+            f"echo \"$\\\n(cp a {F}.exe)\"; {{}}", f"echo $\\\n(cp a {F}.exe); {{}}",
+            "{}; ai-cu click 1 2", "{}\nai-cu click 1 2", "{} && target/debug/ai-cu.exe click 1 2",
+        ])
+        self.check([
+            r'grep "a\"b" f; ai-cu click 1 2',
+            r'grep "a\\" ; ai-cu click "\\"',  # \\ の後ろの " は閉じ
+            r'grep \" ; ai-cu run a.json " x\" "',  # 引用符の外の \" は開かない
+            r"""grep '\' ; ai-cu click 1 2 ; echo "\"" """,  # 単引用符の中の \ はただの字
+            r"""grep $'\'' ; ai-cu click 1 2 ; echo $'\'' "\"" """,
+            r'grep "\"`ai-cu click 1 2`" f',
+            r'grep "\"$(ai-cu click 1 2)" f',
+            'grep "\\"$\\\n(ai-cu click 1 2)" f',  # bash は行の継続を消してから $( と読む
+            r'grep "\"${X:-$(ai-cu click 1 2)}" f',
+            'grep x f # "\nai-cu click 1 2 # \\" "',
+        ], True)
+
+    def test_python_segments(self):
+        F = self.F
+        self.check([
+            f"python a.py; python c.py {F} mcp",  # 先の python が隣を作りうる
+            f"cat x.py | python c.py {F} mcp",
+            f'cp a {F}.exe; out="$(cd x && python c.py {F} mcp)"',  # 置き換えの中身は単独でも読む
+            f'out="$(cd x && python c.py {F} mcp)"',
+            f"cd x; python c.py {self.S} mcp",  # 隣に exe
+            f"cd x; python c.py {F}/target/debug/ai-cu.exe click 1 2",
+            f"cd x; python c.py {F} target/debug/ai-cu.exe click 1 2",
+            "cd x; python c.py ./ai-cu mcp",
+            f"cd x; time python c.py {F} mcp",
+            f"cd x; $PY c.py {F} mcp",
+            f"cd x; bash -c 'python c.py {F} mcp'",
+        ], True)
+
+    def test_only_escaped_grep_words_are_masked(self):
+        for cmd, want in (
+            (r'grep "a\|b" f', ('grep "_" f', False)),
+            ("grep 'a\\|b' \"c\" \"d$X\" f", ("grep 'a\\|b' \"c\" \"d$X\" f", False)),
+            (r'echo "a\"b"; grep x"a\"b" f', (r'echo "a\"b"; grep x"_" f', False)),
+            (r'grep "a\"b" f; python c.py', (r'grep "a\"b" f; python c.py', True)),
+            (r'python c.py "a\"b"; cd "x\"y"', (r'python c.py "a\"b"; cd "x\"y"', True)),
+            (r'grep "a\"b" f | sh', None),
+            ("", ("", False)),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(g._read_plain(cmd, "Bash"), want)
+
+    def test_judgement_does_not_outlive_the_command(self):
+        self.check([f"cd x; python c.py {self.F} mcp"], False)
+        self.check([f"cp a b; python c.py {self.F} mcp"], True)
+
+    def test_stays_fast(self):
+        for make, n in (
+            (lambda k: "grep " + '"a\\"b" ' * k + "f", 20000),
+            (lambda k: "grep " + 'a"\\b"' * k, 40000),  # 1 語が長い
+            (lambda k: 'grep "' + "\\|ai-cu x" * k, 20000),  # 閉じない
+            (lambda k: "echo a; " * k + "python c.py x", 20000),
+        ):
+            with self.subTest(cmd=make(2)):
+                assert_scales_linearly(self, lambda k: g._read_plain(make(k), "Bash"), n)
 
 
 if __name__ == "__main__":
