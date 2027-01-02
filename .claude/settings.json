@@ -12,7 +12,6 @@
 
       "Bash(cargo *)",
       "PowerShell(cargo *)",
-      "Bash(AI_CU_CONFIG=* cargo *)",
       "Bash(rustup show*)",
       "Bash(rustup component list*)",
       "PowerShell(rustup show*)",
@@ -199,6 +198,8 @@
       "PowerShell(git * -c *)",
       "PowerShell(git * --output*)",
 
+      "Read(~/AppData/Roaming/ai-cu/**)",
+      "Edit(~/AppData/Roaming/ai-cu/**)",
       "Edit(/Cargo.lock)",
       "Edit(/.git/**)"
     ]
@@ -206,7 +207,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|PowerShell|Monitor",
+        "matcher": "Bash|PowerShell|Monitor|mcp__ai-cu__.*",
         "hooks": [
           {
             "type": "command",

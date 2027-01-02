@@ -45,7 +45,7 @@ git で管理しない調査結果やメモは .dev/ (gitignore 済み) に、�
 - 実入力のサブコマンドをシェルから起動してよいのは、`/verify` の全手順を通した release ビルドを `target/release/ai-cu.exe` のパスで呼ぶときだけ。それも、利用者が Claude Code を起動したシェルに `AI_CU_MANUAL_CHECK=1` を付けたセッションに限る (hook が自分の環境変数で見る。settings.json には書かない)。`cargo run` とデバッグビルドからの実入力は `.claude/hooks/guard_real_input.py` が止める (D-013、D-024、D-051)。打つのは主エージェントだけで、通るのはリポジトリの根の `target/release` のものだけ (根から相対か、根の絶対パスを字面で書く。D-219)。実機に触れる一連の確認 (docs/manual-check/CHECKLIST.md) の前に、利用者の GO を 1 回もらい、その間は利用者がマウスとキーボードから手を離す。先に実入力の検証を `cargo test` のモックとフィクスチャ限定の実機テストで済ませてから行う
 - 次はユーザーに確認してから行う: アプリやツールのインストール (`cargo install`、`rustup`、`winget` など)、プロジェクト外のファイル変更 (グローバル設定を含む)、ファイルの削除、サービスの契約や課金。依存クレートの取得は許可済み (D-004、D-005)
 - 確認が要る作業は後回しにして、他を先に進める。進められる作業が尽きたら、質問を 1 回だけまとめて明記して止まる。確認の画面が出る操作を途中で試して、全体を止めない
-- git はローカルコミットまで。履歴の書き換えと `reset --hard` は禁止 (D-007)。push と PR は利用者に頼まれたときだけ。GitHub の `main` は保護していて、PR と CI の通過が要る (D-123)。作業は `main` から切ったブランチで行い、頼まれたらそのブランチを push して `gh pr create` で PR にする。コミットメッセージは `target/commit-msg.txt` に書き、`git add` してから `git -C <絶対パス> commit -F target/commit-msg.txt` で渡す
+- git はローカルコミットまで。履歴の書き換えと `reset --hard` は禁止 (D-007)。push と PR は利用者に頼まれたときだけ。GitHub の `main` は保護していて、PR と CI の通過が要る (D-123)。作業は `main` から切ったブランチで行い (`git -C <絶対パス> switch --create <名前>`。`switch -c` は deny に当たる)、頼まれたらそのブランチを push して `gh pr create` で PR にする。コミットメッセージは `target/commit-msg.txt` に書き、`git add` してから `git -C <絶対パス> commit -F target/commit-msg.txt` で渡す
 - スクリーンショットには個人情報が写りうる。リポジトリにコミットしない。生成先は `target/` か作業領域。全画面のキャプチャを `Read` で開かない
 - `.claude/`、`.git/`、`.cargo/` は編集しない (保護パスで、確認が出る)。`.cargo/` は作らない。worktree 分離は使わない (D-025)
 - `cargo new`、`cargo init`、`cargo vendor` はプロジェクト内のパスにだけ使う。ファイルの削除は避け、不要なビルド成果物は `cargo clean` で消す
@@ -54,7 +54,7 @@ git で管理しない調査結果やメモは .dev/ (gitignore 済み) に、�
 
 設計や方針の判断が要る場面は、ユーザーに聞かず推奨案で進める。ただし、**その場で** docs/decisions.md に追記する。
 書式と推奨度の記号 (◎ ○ △) はそのファイルの冒頭にある。聞いてよいのは「絶対に守ること」で挙げた確認事項だけ。
-既存の判断を覆すときは、新しいエントリを足して、旧エントリの状態を更新する。docs/decisions.md の D-018 から D-020 は、推奨案だけを決めてあり、細部は実装で決めて追記する。
+既存の判断を覆すときは、新しいエントリを足して、旧エントリの状態を更新する。docs/decisions.md の D-018 から D-020 の細部は、各エントリの「状態」が指すエントリにある。
 
 ## 製品要件 (ユーザー指示)
 
@@ -66,9 +66,9 @@ git で管理しない調査結果やメモは .dev/ (gitignore 済み) に、�
 ## 実装方針 (暫定。変えるときは docs/decisions.md に追記)
 
 - 単一バイナリ `ai-cu`。サブコマンドは `shot` (画面取得)、`run` (操作列の実行)、`validate` (事前検証)、`schema` (JSON の書式出力)、`config` (設定の表示) などを軸にする。オプションはサブコマンドの後ろか `--config=PATH` の形で渡す (ガード hook が値付きオプションの前置を解釈できる範囲は D-024、D-164、D-194、D-197、D-198、D-200、D-201、D-202、D-203、D-204、D-206、D-207、D-208、D-209、D-214、D-215、D-216、D-217、D-218、D-219、D-220、D-221、D-222、D-223、D-224。値に `$( )` などの置き換えや引用符があるときは、サブコマンドの後ろに書く)
-- クレートはライブラリとバイナリの構成にする。`cargo init --bin --name ai-cu` で作り、`publish = false`、unsafe の lint を deny にする。`cargo init` が `.gitignore` に足す重複行は消す (docs/design-notes.md)
+- クレートはライブラリとバイナリの構成で、`publish = false`、unsafe の lint は deny を保つ
 - 座標系は物理ピクセル (スクリーンショットと同じ)。起動直後に Per-Monitor V2 の DPI 認識を宣言する。テストの実行ファイルは `main` を通らないので、テスト側でも宣言する。この PC は DPI 非対応だと主画面が 3072x1728 に見える (CLAUDE.local.md)
-- Win32 は `windows-sys` を使い、`unsafe` は薄い境界モジュールに閉じ込める (FFI の例外は `scripts/verify_frame.py` の ctypes。D-111)。`unsafe` ブロックには SAFETY コメントを付ける
+- Win32 は `windows-sys` を使い (UI Automation と WinEvent は `windows` クレート)、`unsafe` は薄い境界モジュールに閉じ込める (FFI の例外は `scripts/verify_frame.py` の ctypes。D-111)。`unsafe` ブロックには SAFETY コメントを付ける
 - JSON と設定は serde で読み、未知のフィールドは拒否する。書式にバージョンを持たせる。設定の保存は `toml_edit` で差分編集する
 - TUI は「状態」「更新」「描画」を分け、更新を純関数にする。描画は ratatui の `TestBackend` でテストする (D-023)
 - 標準出力は機械可読な JSON、ログは標準エラー。終了コードの規約を決めて README に書く
@@ -111,11 +111,11 @@ cargo build --release
 ## 調べ物
 
 - Win32 API の仕様は microsoft-learn の MCP で確認する (`SendInput`、DPI、キャプチャなど)
-- クレートの API は context7 で確認する。特に ratatui と crossterm は版で API が変わるので、記憶で書かない。context7 は `mcp__context7__*` (許可済み) が使える
+- クレートの API は context7 で確認する。特に ratatui と crossterm は版で API が変わるので、記憶で書かない。context7 は `mcp__plugin_context7_context7__*` (許可済み)。認証の道具しか見えないときは未認証なので、利用者に `/mcp` での認証を頼む
 - unsafe と FFI の変更は、`.claude/agents/win32-reviewer.md` のサブエージェントにレビューさせる。そのエージェントが呼べないときは、そのファイルの本文を指示にした汎用のサブエージェントで代用する
 
 ## このリポジトリの自動化
 
 - `.claude/settings.json`: cargo とローカルの git は許可、インストール系は確認、履歴を壊す操作は拒否。`/goal` はユーザーが auto モードにしてから始める前提 (D-021)
-- `.claude/hooks/guard_real_input.py`: `ai-cu` の実入力サブコマンドを、`cargo run` とデバッグビルドから起動することを止める。検証済みの `target/release/ai-cu.exe` からは、利用者が `AI_CU_MANUAL_CHECK=1` を付けて起動したセッションでだけ通す (D-051)。別の場所のコピーと、サブエージェントの実入力と `--ignored` のテストは止める (D-219)。緩めるときは判断ログに残す。スクリプトの本体は呼び出しごとに読み直される
+- `.claude/hooks/guard_real_input.py`: `ai-cu` の実入力サブコマンドを、`cargo run` とデバッグビルドから起動することを止める。検証済みの `target/release/ai-cu.exe` からは、利用者が `AI_CU_MANUAL_CHECK=1` を付けて起動したセッションでだけ通す (D-051)。別の場所のコピーと、サブエージェントの実入力と `--ignored` のテストは止める (D-219)。サブエージェントが MCP の道具から打つ実入力も止め、判定が例外で落ちたときは、コマンドに ai-cu か cargo の字があれば止める (D-267)。緩めるときは判断ログに残す。スクリプトの本体は呼び出しごとに読み直される
 - 実行時の第 2 層だった `AI_CU_DEV_FORBID_REAL_INPUT` (D-022) は、`.claude/settings.json` の env から外した (D-051)。最下層の守りは、利用者の実際の設定ファイル (基本の層) とツールのガードになる
