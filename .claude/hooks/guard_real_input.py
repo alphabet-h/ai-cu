@@ -50,6 +50,7 @@ python の引数のうち、ai-cu という名前のフォルダ (リポジト�
 先頭の段で後ろの繋ぎが ; && || 改行 (単独の & を含まない。python の前は環境変数の代入だけ) のとき、
 実在するフォルダで、隣に起動できるファイル (`<パス>.exe` など) が無いときだけ起動と見ない (フォルダは起動できない。
 前の段があるコマンド、パイプや & の繋ぎ、相対のパス、シェルの中の段では今までどおり止める。D-165、D-192)。
+リダイレクトの先がその隣のファイルになりうるとき (展開で名前が決まらない `> "$X"` も) も止める (D-270)。
 Bash と Monitor で、コマンドの全体が読むだけと字面で決まるとき (許可表の道具と引数だけ。_read_plain) は、前の段やパイプが
 あっても python のフォルダの引数を起動と見ず、python の段が無ければ、grep の引数の、エスケープを含む二重引用符の語も
 読みから外す (D-269)。
@@ -162,6 +163,7 @@ import base64
 import json
 import ntpath
 import os
+import posixpath
 import re
 import shlex
 import sys
@@ -422,7 +424,15 @@ EXT_NAME = re.compile(
     + "|".join(re.escape(e[1:]) for e in LAUNCH_EXTS if e != ".exe")
     + r")(?![\w.-])", re.I)
 FD_DUP = re.compile(r"[0-9]?>&[0-9]")  # 2>&1 などの記述子の写し (段の繋ぎではない)
-REDIRECT_TARGET = re.compile(r">>?\s*(\"[^\"]*\"|'[^']*'|[^\s;&|<>]+)")
+# リダイレクトの先の語 (group 1): 引用した部分、エスケープした字、引用しない字の続き (D-270)。引用符の外の `>` の位置から読む
+# (_redirects_to_ai_cu)。エスケープした `>` は語を切る (その `>` からも読むので漏れない)
+_TARGET = r""">[>|&]?[%s]*((?:"[^"]*"|'[^']*'|\\[^\n>]|[^%s;&|<>"'])+)"""
+REDIRECT_TARGETS = [re.compile(_TARGET % (b, b)) for b in (r"\s", r" \t\r\n")]  # bash は全角の空白などで語を切らず、PowerShell は切る
+TARGET_CLOSERS = ")]},"  # 先の語の後ろに続きうる囲みの閉じ (PowerShell の `(ls x 2>$null)`)
+TARGET_NULL = re.compile(r"\$null(?:[" + re.escape(TARGET_CLOSERS) + r"].*)?", re.I | re.S)  # PowerShell の捨て先
+TARGET_VALUE = re.compile(r"\$[^/\\'\"]*")  # 引用符も区切りも無い変数だけの先。PowerShell は `$f.FullName` をプロパティの値と読む
+TARGET_EXPANDS = re.compile(r"[$*?\[`" + MARKS + "]")  # 書き込み先の名前で、展開すると別の字になりうる字と、畳んだ置き換えの印 (`${X/a/b}` の中の / で名前を切らない)
+TARGET_EXT = re.compile(r"\.[A-Za-z0-9_]+")  # 字面で決まる拡張子
 ESCAPES = "\\`"  # bash の \ と PowerShell のバッククォート。引用符の走査で道具を問わず見る (D-193)。語の走査でも見る (D-197)。置き換えの走査 (道具ごと。D-198) と、シェルごとの引用符の読み (SHELL_QUOTES。D-222、D-224) は 1 字だけを見る (_skip_chars)。
 # ヒアドキュメントの終わりの語 (_shell_word) も別で、bash の \ だけを見る (D-206)
 # コメントの読み (D-222) と、エスケープした区切りで切らない読み (D-224) に重ねる、シェルごとの引用符の読み (_scan の引数): PowerShell はバッククォートだけ、bash は \ だけをエスケープと
@@ -2639,30 +2649,71 @@ def _plain_prefix(toks, i):
     return all(ENV_ASSIGN.match(_unquote(t)) for t in toks[:i])
 
 
-def _redirects_to_ai_cu(text):
-    """リダイレクトの先の basename (拡張子を除く) が ai-cu の名前か。起動の前に隣のファイルを作れる (D-165)。"""
-    return any(
-        BIN_NAME.match(os.path.splitext(n)[0]) for m in REDIRECT_TARGET.finditer(text) for n in _basenames(m.group(1))
-    )  # 語の形のどれか (D-201)
+def _redirects_to_ai_cu(command, comments=False):
+    """リダイレクトの先が ai-cu の名前 (拡張子を除く) のファイルになりうるか。起動の前に隣のファイルを作れる (D-165)。
+    先は語の終わりまで読む (REDIRECT_TARGETS。D-270)。記述子の写しを取り除く前の字を渡す (`>&2/../ai-cu.exe` はファイルに書く)。
+    引用符の外の `>` だけを、位置ごとに見る。引用符の中の `>` (`"a -> $b"`) は書き込みではない。続けて探す (finditer) と、
+    引用符の中から読み始めた語が後ろの本物の先を呑む (`"a >b" c > "x"/ai-cu.exe`)。
+    引用符の開閉を決められなければ真 (緩めない側)。comments は呼び出し元の分け方のコメントの読み (D-202)。
+    語はコメントの頭で切る (コメントの中の引用符から後ろの行を呑むと、`>` ごとに重なって二乗になる)。"""
+    states = _quote_states(command, comments=comments)
+    if states is None:
+        return True
+    starts, end = [], len(command)  # (`>` の位置, 次のコメントの頭)
+    for i in range(len(command) - 1, -1, -1):
+        if states[i] == "#":
+            end = i
+        elif command[i] == ">" and states[i] is None:
+            starts.append((i, end))
+    words = {m.group(1) for r in REDIRECT_TARGETS for m in (r.match(command, i, e) for i, e in starts) if m}
+    return any(_target_names_ai_cu(w) or _expands_to_launchable(w) for w in words)
+
+
+def _target_names_ai_cu(word):
+    """書き込み先の語 word の名前が、拡張子を除いて ai-cu の名前か (語の形のどれか。D-201)。
+    引用符で始まる語は、閉じる引用符までの字も見る (PowerShell はそこで語を切る: `> "x\\ai-cu.exe"y.log`)。
+    `:` はドライブ (`D:ai-cu.exe`) か別のストリーム (`ai-cu.exe:x`。前の名前のファイルもできる) の区切りなので、分けて見る。
+    名前の端の点と空白 (`ai-cu.exe.`) は、端を落とした字の読み (_EDGE_NAME。D-220) が止める。"""
+    head = [word[1:word.index(word[0], 1)]] if word[0] in "'\"" else []
+    for form in _word_forms(word) + head:
+        name = posixpath.basename(posixpath.normpath(form.replace("\\", "/")))  # `ai-cu.exe/x/..` は ai-cu.exe
+        if any(BIN_NAME.match(os.path.splitext(n)[0].lower()) for n in name.split(":")):
+            return True
+    return False
+
+
+def _expands_to_launchable(word):
+    """書き込み先の語 word の名前に展開の字があり、起動できる名前になりうるか (D-270)。
+    終わりが起動できない拡張子 (`$S/o-$N.log`) なら偽。ただし名前に `:` もあるとき (`$X:y.log` は X のストリーム) と、
+    引用符も区切りも無い変数だけの先 (TARGET_VALUE) は、拡張子を問わず真。
+    `\\` は区切りと読む (`C:\\t\\o-$n.log` を 1 つの名前にしない)。PowerShell の $null は捨て先。"""
+    path = _dequote(word)
+    if TARGET_NULL.fullmatch(path):
+        return False
+    if TARGET_VALUE.fullmatch(word):
+        return True
+    name = posixpath.basename(posixpath.normpath(path.replace("\\", "/"))).rstrip(TARGET_CLOSERS)  # `$X/x/..` は $X
+    ext = os.path.splitext(name)[1].lower()
+    return bool(TARGET_EXPANDS.search(name)) and (":" in name or not TARGET_EXT.fullmatch(ext) or ext in _launch_exts())
 
 
 def _single_segment(command, keep_escaped=False, comments=False):
     """繋ぎ (; && || | 改行 $( など) の無い 1 段のコマンドか (D-165)。`2>&1` のような記述子の写しは数えない。
-    1 段でも、リダイレクトの先が ai-cu の名前 (拡張子を除く) なら偽。引用符の開閉を決められなければ偽 (閉じていない (D-192)、エスケープした引用符や $' (D-193))。
+    1 段でも、リダイレクトの先が ai-cu の名前 (拡張子を除く) になりうるなら偽 (_redirects_to_ai_cu。D-270)。引用符の開閉を決められなければ偽 (閉じていない (D-192)、エスケープした引用符や $' (D-193))。
     keep_escaped が真なら、エスケープした区切りで切らない分け方 (D-200) の段で、comments が真なら、コメントを読み飛ばす
     分け方 (D-202) の段で数える。"""
     text = _prepare(command)
     scan = None if text is None else _scan(text, keep_escaped=keep_escaped, comments=comments)
     if scan is None or len([s for s, _ in scan if s.strip()]) != 1:
         return False
-    return not _redirects_to_ai_cu(text)
+    return not _redirects_to_ai_cu(command, comments)
 
 
 def _leading_segment_relaxable(command, keep_escaped=False, comments=False):
     """先頭の段 (文字列の頭から最初の繋ぎまで) が空でなく、その後ろの繋ぎが ; 改行 && || のどれかか、繋ぎが無いか (D-192)。
     順に実行する繋ぎなら、python が走る前に後ろの段は何もしない。パイプ・& は後ろの段と同時に、置き換え・かっこは
     先に走りうるので偽。&& と || は & より強く結び付く (a && b & c は python ごと裏で走る) ので、どこかに単独の &
-    (|& の & を含む) があれば偽。CR、開閉を決められない引用符 (閉じていない、エスケープした引用符、$'。D-193)、ai-cu の名前へのリダイレクトも偽。
+    (|& の & を含む) があれば偽。CR、開閉を決められない引用符 (閉じていない、エスケープした引用符、$'。D-193)、ai-cu の名前になりうる先へのリダイレクト (D-270) も偽。
     先頭の段のヒアドキュメント (<<、<<<) は本文の置き換えが python より先に走り、改行が繋ぎに見えるので偽。
     バッククォートの区切りがどこかにあれば偽 (bash の置き換えは python より先に走る。D-193 で bash のバッククォート +
     改行を継続として消さなくなったので、理由はこちらだけになった)。
@@ -2670,7 +2721,7 @@ def _leading_segment_relaxable(command, keep_escaped=False, comments=False):
     読み飛ばす分け方 (D-202) の段と繋ぎで決める。"""
     text = _prepare(command)
     scan = None if text is None else _scan(text, keep_escaped=keep_escaped, comments=comments)
-    if scan is None or not scan[0][0].strip() or "<<" in scan[0][0] or _redirects_to_ai_cu(text):
+    if scan is None or not scan[0][0].strip() or "<<" in scan[0][0] or _redirects_to_ai_cu(command, comments):
         return False
     conns = _connectors(scan)
     if "&" in conns or "`" in conns:
