@@ -3150,7 +3150,7 @@
   - 文書は guide の全文 (操作の種類の一覧とクリックの後の待ちの文も)、README の操作の表、docs/reference の actions.md・config.md・exit-codes.md・safety.md・cli.md、MCP の run の inputSchema、`schema` の出力に足す。guide の要点版は終了コードの表の target_changed の言い回しだけ (上限 (D-114) に収まる短い直し)
 - 根拠: A は平らな操作列のまま要る手 (Enter を押したまま字) を書け、検証・展開・進み具合の番号の作りを変えない。閉じ忘れを書ける形の弱さは、送る前の検証 (対の検査) と実行器の既存の後始末 (失敗・停止・成功の後に必ず離す) で埋める。押したままが操作をまたぐ分の守りは、既存の操作の中の固定 (D-100) を延ばすだけで済む
 - 覆る条件: Shift などを押したままの打鍵を受け入れで確かめたい具体の場面が来たとき (後続の操作を、押したままの修飾キーとの組として判定する形を設計する)。5 キー以上を同時に押す場面が来たとき。押したままの間に focus・click などが要る場面が来たとき (クリック先が押した窓と同じかを判定する形を考える)。Alt の組が押したままの間に要る場面が来たとき。離しが別の窓で作用した報告、押したままが残った報告が来たとき (Drop で守る形を考える)。離しで作用するパスワード欄の事例が来たとき。要点版に足したい場面が出たとき
-- 状態: 採用 (drag の離す直前のキーは D-239。押下の繰り返しは D-256)。押したままの間に `elevated_front` で断ったときは、頭の一文の「後始末で離した」を「離す入力を送ったが、届いていないことがある」に替える (D-265)
+- 状態: 採用 (drag の離す直前のキーは D-239。押下の繰り返しは D-256)。押したままの間に `elevated_front` で断ったときは、頭の一文の「後始末で離した」を「離す入力を送ったが、届いていないことがある」に替える (D-265)。その条件は、断りの理由ではなく、後始末の離しの直前の前面が管理者権限の窓かに広げた (停止などでも替わる。D-268)
 - 追記 (2026-12-13、文書): guide の要点版の終了コード 7 の行は直さなかった。要点版は直す前で上限 (21000。D-114) の手前 (20999 バイトは推定。直した後の 21021 から足した字数を引いた値) で、target_changed の言い回しに押したままの場合を足す最短の直しでも 21021 バイトになり、`guide_summary_keeps_listed_sections_only_and_stays_within_size_budget` が落ちた。押したままの間の target_changed は、hint (`TargetChangedHeld` と頭の一文) が次の手を言い、要点版の行の「残りだけを送り」は hint の頭の一文が上書きする (実行済みを送り直さない向きは同じ)。全文の「キーを押したまま字を送る (key_down / key_up)」の小見出しと docs/reference の exit-codes.md には書いた。要点版の上限を見直すとき (D-097) に足す
 
 ### D-190 人の前面化を MCP の呼び出しの制限時間を越えて待つ道は、新しい口を足さず、MCP の前面の待ちの時間切れの hint と文書で、CLI の `wait-for --foreground` を裏で回す書き方を案内する
@@ -4357,7 +4357,7 @@
   - `mcp.require_approval` に `key` だけを書いた設定では、このキーに確認が付かない
   - パスワード欄の判定 (UIA) は、ボタンを押したまま読む。引きの間に応答しないアプリでは時間切れの 8 になる
 - 覆る条件: 複数の組か、引いている途中の時点で送る要望が来たとき。離しが先に処理されるアプリの報告が来たとき (後の待ちを延ばす)。Alt を使う引きの要望が来たとき。点の下と違うアプリにキーが入った報告が来たとき。取り消せずに落ちて困った報告が来たとき (後始末を始点で離す形を考え、次の手の文も直す)。修飾つきのクリックやこのキーで確認を求めたい要望が出たとき (`require_approval` を見直す)
-- 状態: 採用
+- 状態: 採用。キーの直前に断った時点の前面が管理者権限の窓なら、次の手の「終点で離した」を言い切らない文に替える (D-268)
 
 ### D-240 移動を含まないマウスの束は、判定した点へカーソルを戻してから送り、戻した分を人のマウスの見張りに足し込む
 - 日付: 2026-12-26
@@ -5373,7 +5373,7 @@
   - `elevated` を許可された前面のときだけ返す → `mcp_status_foreground_reports_elevated`、`mcp_status_foreground_hides_unallowed_process_and_marks_host`
   - `elevated` を `window_value` の側で足す (履歴の件にも出る) → `mcp_status_foreground_reports_elevated`
 - 覆る条件: 本人の決定と、細部のかっこの中のとおり
-- 状態: 採用 (2027-01-01。D-033、D-132、D-137、D-166、D-181、D-189、D-226 の「状態」に追記した)
+- 状態: 採用 (2027-01-01。D-033、D-132、D-137、D-166、D-181、D-189、D-226 の「状態」に追記した)。限界の 1 つ目と 2 つ目は D-268 で埋めた
 
 ### D-266 push とマージの形を絞る deny を、手元の設定に置く (D-121 の限界を埋める)
 - 日付: 2027-01-02
@@ -5410,3 +5410,38 @@
 - テスト: class `McpTools`、`Failure` と、`Wiring` の matcher の確かめ
 - 覆る条件: 例外の deny が、ふだんの作業を止めたとき。サブエージェントに MCP の実入力を任せる必要が出たとき
 - 状態: 採用 (2027-01-02。D-021、D-024、D-219、D-266 の「状態」に追記した)
+
+### D-268 管理者権限の窓が前面なら、押したままのキーと drag の離しを「離した」と言い切らない (D-265 の限界を埋める)
+- 日付: 2027-01-02
+- 場面: D-265 で、後始末の離しも OS に捨てられうることを次の手に入れたが、次の場面は「離した」のまま残った (コードを読んだ結果で、本物の管理者権限の窓では見ていない)
+  - drag の `keys_before_release` の直前に前面が管理者権限の窓になった 7 (「押したボタンは終点で離した」)
+  - `key_down` で押したままの間に、キーの束が前面の権限か許可で断られた 7 (「後始末で離した」。`reason` が無いので D-265 の分けに入らない)
+  - `key_down` で押したままの間に、点の窓など別の理由の 7 が先に当たり、前面も管理者権限の窓だったとき (「後始末で離した」)
+- 選択肢: A 離しを送る直前の前面で決める / B 断りごとに印を付ける (`reason` か専用の欄) / C いつも「届いていないことがある」と言う
+- 判断: A (○)。細部は次のとおり (自分で決めた。かっこの中は覆る条件)
+  - 押したままの頭の一文は、止まった理由ではなく、後始末の離しを送る直前に読んだ前面が管理者権限の窓かで選ぶ。キーの束の 7、点の窓など別の理由の 7、停止や期限まで 1 か所で正しくなる (後始末の離しが管理者権限の前面でも届くと、実機で分かったとき)
+  - 前面を読むのは、`key_down` で押したままの間に失敗したときだけで、離しを送る前に 1 回。送った後に読むと、離しの後に前面が戻った場合に「離した」と誤る (前面の読みで離しが目に見えて遅れた報告)
+  - 前面が無い・読めない・権限が分からない (`None`)・ai-cu 自身が管理者権限なら、「後始末で離した」のまま。D-265 の断りの条件と同じ述語 (`Executor::elevated_front`) を共有する (`elevated` が null の前面で離しが捨てられた報告)
+  - 頭の一文には、前面が管理者権限の窓だったことも入れる。断りの message がそれを言わない場面が増えるため (覆る条件なし)
+  - drag の `keys_before_release` の直前の 7 で、断った時点の前面が管理者権限の窓なら、次の手を D-265 の途中の専用の文 (`Hint::ElevatedFrontMidway`) にする。元の文の「`focus` で対象を前面にしてやり直す」は、ボタンが押されたまま残りうる間は勧められない (キーで取り消すつもりだった引きが落ちて困り、この文で気づけなかった報告)
+  - 同じ所の 4 (パスワード欄) と 8 (判定の時間切れ) では、元の文を残し、「押したボタンは終点で離した」の句だけを、離す入力は送ったが届いていないことがあると言う形に替える。止めた理由は前面の権限ではなく、「`error.fix` を人間に伝える」やドロップの可能性の案内が要る。判定を読む間に前面が替わりうるので、離しの句だけが事実とずれうる (同上)
+  - その文は `Hint` の variant にせず、元の文の句の置き換えで作る。長い案内の文を二重に持つと、片方だけ直されるため。句がちょうど 1 回あることはテストで固定する (覆る条件なし)
+  - kind、`reason`、`detail`、`rule`、`fix`、message、終了コード、`released_keys` は変えない。事実と違うのは文だけ (呼び手が文でなく欄で見分けたい報告)
+  - 押したままの `target_changed` の次の手から「押したキーは後始末で離した」を削る。同じ事実は頭の一文が必ず言い、2 か所で言うと、断りと離しの間に前面が替わったとき食い違う (覆る条件なし)
+  - ボタンを押したままの停止 (6) などの次の手は変えない。「離した」と言っていないため (管理者権限の前面で 6 になり、ボタンが押されたまま残った報告)
+  - 手動確認の手順は足さない。本物で確かめるには、キーかボタンを押したままの間に人が管理者権限の窓を前面にする必要があり、押されたまま残る。文の選び方はモックで確かめられる (後始末の離しが本当に捨てられるかを確かめたくなったとき)
+- 根拠: 離しが捨てられるかを決めるのは、離しを送る時点の前面の権限なので、それを直に見る。B は、断る場所が増えるたびに付け忘れが起き、停止や期限の失敗には付かない。C は、ふだんの失敗で、要らない手を人に頼むことになる
+- 限界:
+  - 前面の読みと離しの `SendInput` は別の呼び出しなので、その間に前面が替わる競合は防がない
+  - drag のキーの次の手は断った時点の前面で決めるので、断りと離しの間に前面が替われば事実とずれうる
+  - 本物の管理者権限の窓では確かめていない
+- テスト: src/run.rs の `held_key_refusals_with_elevated_front_say_release_may_not_arrive`、`held_key_stop_with_elevated_front_says_release_may_not_arrive`、`held_key_release_note_reads_front_before_release`、`held_key_release_note_keeps_released_when_unknown_or_self_elevated`、`run_drag_keys_refused_with_elevated_front_uses_midway_hint`、`run_drag_keys_password_refusal_with_elevated_front_softens_release_only`。src/hint.rs の `drag_keys_release_dropped_hint_replaces_only_release_phrase`、`target_changed_held_hint_points_to_key_down` (「離した」が無いことと、替わった頭の一文が「管理者権限」を含むことを足した)
+- 対照 (1 か所ずつ壊して `cargo test --lib -- run::tests hint::tests` が exit 101 で落ちるのを見て、sha256 の一致で書き戻した):
+  - 頭の一文を `elevated_front` の `reason` で選ぶ形に戻す → `held_key_refusals_with_elevated_front_say_release_may_not_arrive`、`held_key_stop_with_elevated_front_says_release_may_not_arrive`、`held_key_release_note_reads_front_before_release`
+  - 前面の読みを離しの後へ移す → `held_key_release_note_reads_front_before_release`
+  - 自身が管理者権限かの条件を外す、`None` も管理者権限とみなす → どちらも `held_key_release_note_keeps_released_when_unknown_or_self_elevated`、`mouse_elevated_front_does_not_refuse_when_unknown_or_self_elevated`
+  - drag のキーの次の手の差し替えを消す → `run_drag_keys_refused_with_elevated_front_uses_midway_hint`、`run_drag_keys_password_refusal_with_elevated_front_softens_release_only`
+  - パスワード欄の判定の側だけを元の選び方に戻す → `run_drag_keys_password_refusal_with_elevated_front_softens_release_only`
+  - `target_changed` の次の手の削った句を戻す → `target_changed_held_hint_points_to_key_down`
+- 覆る条件: 細部のかっこの中のとおり
+- 状態: 採用 (2027-01-02。D-189、D-239、D-265 の「状態」に追記した)
