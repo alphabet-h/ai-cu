@@ -1577,7 +1577,8 @@ fn target_changed(now: &WindowInfo, pinned_pid: u32, held: bool, surface: Surfac
 /// ボタンを押したままのマウスの束がガードの 7 で断られたら、次の手をドラッグの途中の文に置き換える (D-132)。
 /// 個々の hint の次の手 (focus して rect の中の点を使う、など) は途中の drag に合わない。判定と `reason`、`detail` は変えない。
 /// `target` と違う窓 (`target_mismatch`) は許可済みなので、許可の話をしない target 用の途中の文にする (D-226)。
-/// 離す直前のキーの束 (キーの側) の次の手は `drag_keys_hint` だけが替える (D-239)
+/// 離す直前のキーの束 (キーの側) の次の手は `Executor::drag_keys_refusal_hint` (と、その中の `drag_keys_hint`) だけが
+/// 替える (D-239、D-268)
 fn mid_drag_hint(e: AppError, mid_drag: bool, target: &Target, surface: Surface) -> AppError {
     if mid_drag && matches!(target, Target::Mouse { .. }) && e.kind == ErrorKind::ForegroundGuard {
         let kind = if e.reason == Some(reason::TARGET_MISMATCH) {
@@ -1591,19 +1592,24 @@ fn mid_drag_hint(e: AppError, mid_drag: bool, target: &Target, surface: Surface)
     }
 }
 
-/// drag の離す直前のキー (`keys_before_release`) を送る前の確かめ (前面のガードとパスワード欄の判定) の失敗なら、
-/// 次の手を drag のキー用の文に置き換える (D-239)。個々の hint は「何も送っていない」で始まり、押下と移動を送った後の
-/// 事実と違う。替えるのは確かめで断った 7・4・8 だけで、停止 (6) などは替えない。kind、`reason`、`detail`、`rule`、`fix`
-/// も変えない。ボタンを押したまま (`mid_drag`) キーボードの束が出るのは drag のこの項目だけ (validate が key_down で
-/// 押したままの間の drag を断り、押して保つ click は 1 操作の中にキーボードの束を持たない) なので、操作の種類は見ない
-fn drag_keys_hint(e: AppError, mid_drag: bool, target: &Target, surface: Surface) -> AppError {
-    if mid_drag
+/// drag の離す直前のキー (`keys_before_release`) を送る前の確かめ (前面のガードとパスワード欄の判定) の失敗か (D-239)。
+/// 確かめで断った 7・4・8 だけで、停止 (6) などは入らない。ボタンを押したまま (`mid_drag`) キーボードの束が出るのは
+/// drag のこの項目だけ (validate が key_down で押したままの間の drag を断り、押して保つ click は 1 操作の中に
+/// キーボードの束を持たない) なので、操作の種類は見ない
+fn is_drag_keys_refusal(e: &AppError, mid_drag: bool, target: &Target) -> bool {
+    mid_drag
         && matches!(target, Target::Keyboard)
         && matches!(
             e.kind,
             ErrorKind::ForegroundGuard | ErrorKind::PolicyDenied | ErrorKind::OsError
         )
-    {
+}
+
+/// drag の離す直前のキーの確かめの失敗 (`is_drag_keys_refusal`) なら、次の手を drag のキー用の文に置き換える (D-239)。
+/// 個々の hint は「何も送っていない」で始まり、押下と移動を送った後の事実と違う。kind、`reason`、`detail`、`rule`、`fix`
+/// は変えない。前面が管理者権限の窓のときの文は `Executor::drag_keys_refusal_hint` が選ぶ (D-268)
+fn drag_keys_hint(e: AppError, mid_drag: bool, target: &Target, surface: Surface) -> AppError {
+    if is_drag_keys_refusal(&e, mid_drag, target) {
         e.with_hint(hint(Hint::DragKeysMidway, surface))
     } else {
         e
@@ -1801,7 +1807,7 @@ pub struct WindowGuard<'a> {
 }
 
 /// 相手が管理者権限のウィンドウで、ai-cu 自身はそうでない (`SendInput` が捨てられる。UIPI) と分かっているか。
-/// 権限を読めない (`None`) は偽で、その扱いは呼び手が決める (`judge_window` は断り、`check_elevated_front` は通す。D-265)
+/// 権限を読めない (`None`) は偽で、その扱いは呼び手が決める (`judge_window` は断り、`Executor::elevated_front` は「でない」と読む。D-265)
 fn blocked_by_uipi(w: &WindowInfo, self_elevated: bool) -> bool {
     w.elevated == Some(true) && !self_elevated
 }
@@ -1923,14 +1929,23 @@ pub(crate) fn idle_refusal(
     Ok(Some((e, idle, min_idle)))
 }
 
+/// `key_down` で押したままの間に止まったときの、後始末の離し (D-189、D-268)
+struct HeldRelease<'a> {
+    /// 後始末で離す入力を送ったキーの名前
+    names: &'a [String],
+    /// 離しを送る直前の前面が管理者権限の窓で、離しが捨てられうるか
+    may_be_dropped: bool,
+}
+
 /// 実行器が操作に入った後の失敗に、その時点の進み具合 (`RunReport` と `partial`) を付け、何か済んでいれば
 /// hint の頭に実行済みの一文を足す (D-065)。元の hint は状況の hint か、呼ばれ方の既定の文
 /// (`AppError::hint()` は CLI の既定を返すので使わない。MCP の結果に `ai-cu ...` が混ざる)。
 /// 失敗した操作が repeat 2 以上の key か key_repeat のときだけ、送り終えた回数 (`batches_sent`) を `keys_sent` として
 /// 進み具合と hint の頭に出す (D-168、D-256)。失敗した操作の番号はここで 1 回だけ求め、`keys_sent` の判定と hint の頭の両方に使う。
-/// `released_keys` は key_down で押したままの間に止まったときだけ Some (後始末で離す入力を送ったキーの名前。D-189)。
+/// `held` は key_down で押したままの間に止まったときだけ Some (D-189)。
 /// そのとき進み具合に `released_keys` を足し、hint の頭 (実行済みの一文の前) に押したままが途切れた一文を置く
-/// (理由を問わずこの 1 箇所で判定する。`elevated_front` なら、離す入力も届いていないことがあると言う形にする。D-265)。失敗した操作から後ろに key_repeat があれば、その一文に回数の数え方を足す
+/// (止まった理由を問わない。離しの直前の前面が管理者権限の窓だったなら、離す入力も届いていないことがあると言う形にする。
+/// D-265、D-268)。失敗した操作から後ろに key_repeat があれば、その一文に回数の数え方を足す
 /// (途中の wait_for などで止まったときも、案内どおりに打つと押下が 1 回多くなるため。D-256)
 fn with_progress(
     mut e: AppError,
@@ -1938,7 +1953,7 @@ fn with_progress(
     partial: bool,
     key_repeats: &[KeySends],
     batches_sent: usize,
-    released_keys: Option<&[String]>,
+    held: Option<HeldRelease<'_>>,
     surface: Surface,
 ) -> AppError {
     let executed = report.executed;
@@ -1953,16 +1968,16 @@ fn with_progress(
         progress["keys_sent"] = serde_json::json!(n);
     }
     let mut prefix = crate::hint::done_prefix(executed, partial, i, surface, keys_sent);
-    if let Some(names) = released_keys {
+    if let Some(HeldRelease {
+        names,
+        may_be_dropped,
+    }) = held
+    {
         progress["released_keys"] = serde_json::json!(names);
         let key_repeat_left = key_repeats.iter().skip(i).any(|k| k.name == "key_repeat");
         prefix = format!(
             "{}{prefix}",
-            crate::hint::held_keys_released_note(
-                names,
-                key_repeat_left,
-                e.reason == Some(reason::ELEVATED_FRONT)
-            )
+            crate::hint::held_keys_released_note(names, key_repeat_left, may_be_dropped)
         );
     }
     if !prefix.is_empty() {
@@ -3247,6 +3262,12 @@ impl Executor<'_> {
                 .map(|&(vk, _)| crate::keys::Key { vk }.name())
                 .collect()
         });
+        // 後始末の離しが捨てられうるかを、離しを送る前の前面で決める (D-268)。送った後に読むと、離しの後に前面が戻った
+        // ときに「離した」と誤る。離しが届くかを決めるのは離しを送る時点の前面の権限なので、止まった理由 (`elevated_front`
+        // か) では決めない。文を出すとき (押したままで失敗したとき) だけ読む
+        let release_may_be_dropped = result.is_err()
+            && state.hold_pid.is_some()
+            && self.elevated_front(ctx.self_elevated).is_some();
         // 失敗や停止の後でも、押したままのキーとボタンを必ず離す
         for batch in state.release_batches() {
             let _ = self.sink.send(&batch);
@@ -3286,7 +3307,10 @@ impl Executor<'_> {
                 ctx.partial,
                 &v.key_repeats,
                 ctx.batches_sent,
-                released_keys.as_deref(),
+                released_keys.as_deref().map(|names| HeldRelease {
+                    names,
+                    may_be_dropped: release_may_be_dropped,
+                }),
                 surface,
             )),
         }
@@ -3503,7 +3527,9 @@ impl Executor<'_> {
                         let mid_drag = !state.held_buttons.is_empty();
                         let fg = self
                             .batch_guard_after_focus(target, events, mid_drag, state, ctx)
-                            .map_err(|e| drag_keys_hint(e, mid_drag, target, ctx.surface).at(i))?;
+                            .map_err(|e| {
+                                self.drag_keys_refusal_hint(e, mid_drag, target, ctx).at(i)
+                            })?;
                         let fg_pid = fg.as_ref().map(|w| w.pid);
                         if let Some(fg) = &fg {
                             match pinned_pid {
@@ -3532,7 +3558,7 @@ impl Executor<'_> {
                             focus = self
                                 .recheck_after_password_read(&fg, target, describe, state, ctx)
                                 .map_err(|e| {
-                                    drag_keys_hint(e, mid_drag, target, ctx.surface).at(i)
+                                    self.drag_keys_refusal_hint(e, mid_drag, target, ctx).at(i)
                                 })?;
                         }
                         for c in mouse_checks.iter().filter(|c| c.step == j) {
@@ -4292,28 +4318,58 @@ impl Executor<'_> {
         if mid_drag
             && matches!(target, Target::Mouse { .. })
             && e.kind == ErrorKind::ForegroundGuard
-            && self.check_elevated_front(mid_drag, ctx).is_err()
+            && self.elevated_front(ctx.self_elevated).is_some()
         {
             return e.with_hint(hint(Hint::ElevatedFrontMidway, ctx.surface));
         }
         mid_drag_hint(e, mid_drag && !ctx.hold_click, target, ctx.surface)
     }
 
-    /// マウスの束を送る直前に、前面が管理者権限の窓なら 7 `elevated_front` で断る (D-265)。`SendInput` を捨てるかを
-    /// 決めるのは前面の窓の権限で、座標の下の窓が通常権限でもマウスの入力は届かず、成功と見分けられない (UIPI)。
-    /// 許可の判定ではなく、届かないと分かっている入力を送らないための判定なので、前面が無い・読めない・権限が
-    /// 読めない (`elevated` が None) は通し、今までどおり送る。ai-cu 自身が管理者権限なら前面を読まない。
-    /// `mid_drag` (ボタンを押したまま) なら次の手を途中の文にする
-    fn check_elevated_front(&self, mid_drag: bool, ctx: &Ctx<'_>) -> Result<(), AppError> {
-        if ctx.self_elevated {
-            return Ok(());
+    /// drag の離す直前のキーの確かめの失敗 (`is_drag_keys_refusal`) の次の手を選ぶ (D-239、D-268)。断った時点の前面が
+    /// 管理者権限の窓なら、後始末のボタンの離しも捨てられうるので「終点で離した」と言わない: 7 はマウスの束と同じ
+    /// 途中の専用の文、4 (パスワード欄) と 8 (判定の時間切れ) は元の文の離しの句だけを替えた文にする。でなければ
+    /// `drag_keys_hint`。kind、`reason`、`detail`、`rule`、`fix`、message は変えない。前面を読むのは当たったときだけ
+    fn drag_keys_refusal_hint(
+        &self,
+        e: AppError,
+        mid_drag: bool,
+        target: &Target,
+        ctx: &Ctx<'_>,
+    ) -> AppError {
+        if !is_drag_keys_refusal(&e, mid_drag, target)
+            || self.elevated_front(ctx.self_elevated).is_none()
+        {
+            return drag_keys_hint(e, mid_drag, target, ctx.surface);
         }
-        let Ok(Some(w)) = self.desktop.foreground_window() else {
+        if e.kind == ErrorKind::ForegroundGuard {
+            e.with_hint(hint(Hint::ElevatedFrontMidway, ctx.surface))
+        } else {
+            e.with_hint(crate::hint::drag_keys_release_dropped_hint(ctx.surface))
+        }
+    }
+
+    /// 前面が管理者権限の窓で、入力が捨てられる (UIPI) と分かっていれば、その窓 (D-265、D-268)。マウスの束の断りと、
+    /// 離しが届いていないことがあるかの文の選び分けが共有する。許可の判定ではなく、届かないと分かっている入力を
+    /// 見分けるための読みなので、前面が無い・読めない・権限が読めない (`elevated` が None) は None (断らず、人に余計な手を
+    /// 頼まない)。ai-cu 自身が管理者権限なら前面を読まない
+    fn elevated_front(&self, self_elevated: bool) -> Option<WindowInfo> {
+        if self_elevated {
+            return None;
+        }
+        self.desktop
+            .foreground_window()
+            .ok()
+            .flatten()
+            .filter(|w| blocked_by_uipi(w, self_elevated))
+    }
+
+    /// マウスの束を送る直前に、前面が管理者権限の窓 (`elevated_front`) なら 7 `elevated_front` で断る (D-265)。
+    /// `SendInput` を捨てるかを決めるのは前面の窓の権限で、座標の下の窓が通常権限でもマウスの入力は届かず、成功と
+    /// 見分けられない (UIPI)。`mid_drag` (ボタンを押したまま) なら次の手を途中の文にする
+    fn check_elevated_front(&self, mid_drag: bool, ctx: &Ctx<'_>) -> Result<(), AppError> {
+        let Some(w) = self.elevated_front(ctx.self_elevated) else {
             return Ok(());
         };
-        if !blocked_by_uipi(&w, ctx.self_elevated) {
-            return Ok(());
-        }
         let kind = if mid_drag {
             Hint::ElevatedFrontMidway
         } else {
@@ -7789,7 +7845,7 @@ mod tests {
     }
 
     /// key_down で押したままの間に `elevated_front` で断ったら、後始末のキーの離しも捨てられうるので、頭の一文で
-    /// 「離した」と言わない。別の理由の 7 では今のまま (D-189、D-265)
+    /// 「離した」と言わない。離しの直前の前面が管理者権限の窓でなければ今のまま (D-189、D-265、D-268)
     #[test]
     fn held_key_move_with_elevated_front_says_release_may_not_arrive() {
         let s = script(
@@ -7829,6 +7885,117 @@ mod tests {
             h.starts_with("押したままは途切れた (後始末で離した: enter)。"),
             "{h}"
         );
+    }
+
+    /// key_down enter を送った直後 (送信の添字 0) に前面が管理者権限の窓になる世界 (D-268)
+    fn held_then_admin_front() -> World {
+        let mut w = World::new();
+        w.foreground_after_sends.push((0, admin()));
+        w
+    }
+
+    /// 押したままの間に 1 束目を送った後の停止 (6)
+    fn stop_while_held(w: World) -> (AppError, Rc<RefCell<World>>) {
+        let world = w.shared();
+        let mut stops = StopSet::new();
+        stops.push(Box::new(StopWhenSent(world.clone(), 1)));
+        let (r, _) = exec(
+            &world,
+            &policy(ENABLED),
+            &mut stops,
+            &script(
+                r#"{"type":"key_down","keys":"enter"},{"type":"wait","ms":100},{"type":"key_up","keys":"enter"}"#,
+            ),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Stopped, "{e}");
+        (e, world)
+    }
+
+    /// 頭の一文は「離した」と言わず、離す入力は送っている (D-265、D-268)
+    fn assert_held_release_may_be_dropped(e: &AppError, w: &World) {
+        let h = e.hint.as_deref().unwrap();
+        assert!(h.starts_with("押したままは途切れた ("), "{h}");
+        assert!(h.contains("届いていないことがある: enter。"), "{h}");
+        assert!(!h.contains("後始末で離した"), "{h}");
+        assert_eq!(progress(e)["released_keys"], serde_json::json!(["enter"]));
+        assert_eq!(w.sent, vec![vec![vk_return(true)], vec![vk_return(false)]]);
+    }
+
+    /// 押したままの間に、キーの束が前面の権限か許可で断られたときも、点の窓の 7 が先に当たったときも、
+    /// 離しの直前の前面が管理者権限の窓なら頭の一文が替わる。`reason` は付かないまま (D-268)
+    #[test]
+    fn held_key_refusals_with_elevated_front_say_release_may_not_arrive() {
+        let allow_target = format!("{ENABLED}{ALLOW_TARGET}");
+        for (toml, second) in [
+            (ENABLED, r#"{"type":"type","text":"a"}"#),
+            (&allow_target, r#"{"type":"type","text":"a"}"#),
+            (&allow_target, r#"{"type":"move","x":10,"y":10}"#),
+        ] {
+            let mut w = held_then_admin_front();
+            w.default_window = Some(chrome());
+            let world = w.shared();
+            let (r, _) = exec(
+                &world,
+                &policy(toml),
+                &mut StopSet::new(),
+                &script(&format!(
+                    r#"{{"type":"key_down","keys":"enter"}},{second},{{"type":"key_up","keys":"enter"}}"#
+                )),
+            );
+            let e = r.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{second}: {e}");
+            assert_eq!(e.reason, None, "{second}: {e}");
+            assert_eq!(e.action_index, Some(1), "{second}: {e}");
+            assert_held_release_may_be_dropped(&e, &world.borrow());
+        }
+    }
+
+    /// 止まった理由を問わない: 停止 (6) でも頭の一文が替わり、次の手は停止の文のまま (D-268)
+    #[test]
+    fn held_key_stop_with_elevated_front_says_release_may_not_arrive() {
+        let (e, world) = stop_while_held(held_then_admin_front());
+        assert_held_release_may_be_dropped(&e, &world.borrow());
+        let h = e.hint.as_deref().unwrap();
+        assert!(
+            h.ends_with(crate::hint::default_hint(ErrorKind::Stopped, Surface::Cli)),
+            "{h}"
+        );
+    }
+
+    /// 前面は離しを送る前に読む。離しの後に通常の窓へ戻っても「離した」と言わない (D-268)
+    #[test]
+    fn held_key_release_note_reads_front_before_release() {
+        let mut w = held_then_admin_front();
+        w.foreground_after_sends
+            .push((1, window("target.exe", "TargetClass")));
+        let (e, world) = stop_while_held(w);
+        let w = world.borrow();
+        assert_held_release_may_be_dropped(&e, &w);
+        assert_eq!(
+            w.foreground.as_ref().unwrap().process,
+            "target.exe",
+            "離しの後に前面が戻っている"
+        );
+    }
+
+    /// 前面の権限が分からないときと、ai-cu 自身が管理者権限のときは「後始末で離した」のまま (D-268)
+    #[test]
+    fn held_key_release_note_keeps_released_when_unknown_or_self_elevated() {
+        let mut unknown = World::new();
+        let mut front = admin();
+        front.elevated = None;
+        unknown.foreground_after_sends.push((0, front));
+        let mut own = held_then_admin_front();
+        own.self_elevated = true;
+        for (why, w) in [("権限が分からない", unknown), ("自身が管理者権限", own)] {
+            let (e, _) = stop_while_held(w);
+            let h = e.hint.as_deref().unwrap();
+            assert!(
+                h.starts_with("押したままは途切れた (後始末で離した: enter)。"),
+                "{why}: {h}"
+            );
+        }
     }
 
     /// 前面も許可の窓なら、修飾キーつきのクリックは計画のイベント列をそのまま 1 つの束で送る (D-137)
@@ -27819,6 +27986,92 @@ mod tests {
                 assert_eq!(e.deny.as_ref().map(|d| d.rule), rule);
                 assert_drag_keys_hint(&e, surface);
                 assert_released_without_keys(&world.borrow());
+            }
+        }
+    }
+
+    /// キーの直前の前面が管理者権限の窓なら、離しも捨てられうるので、次の手は途中の専用の文。権限で断っても
+    /// 許可で断っても、`target` があっても同じで、kind と `reason` は変えない (D-268)
+    #[test]
+    fn run_drag_keys_refused_with_elevated_front_uses_midway_hint() {
+        for surface in [Surface::Cli, Surface::Mcp] {
+            for toml in ["", ALLOW_TARGET] {
+                for s in [
+                    script(DRAG_4_ESC),
+                    script_to(r#"{"process":"target.exe"}"#, DRAG_4_ESC),
+                ] {
+                    let world = World::new().shared();
+                    // 移動 (0)、押下 (1)、補間の移動 (2 から 5) の後、キーの束の直前に前面が替わる
+                    world.borrow_mut().foreground_after_sends.push((5, admin()));
+                    let e = exec_on_with(
+                        &world,
+                        &policy(&format!("{ENABLED}{toml}")),
+                        &mut StopSet::new(),
+                        &s,
+                        &[],
+                        surface,
+                    )
+                    .unwrap_err();
+                    assert_eq!(e.kind, ErrorKind::ForegroundGuard, "{e}");
+                    assert_eq!(e.reason, None, "{e}");
+                    assert_eq!(detail(&e)["window"]["process"], "admin.exe");
+                    assert_eq!(progress(&e)["partial"], true);
+                    let h = e.hint.as_deref().unwrap();
+                    assert!(h.ends_with(hint(Hint::ElevatedFrontMidway, surface)), "{h}");
+                    assert_released_without_keys(&world.borrow());
+                }
+            }
+        }
+    }
+
+    /// パスワード欄 (4) と判定の時間切れ (8) で断った時点の前面が管理者権限の窓なら、元の次の手のまま
+    /// 「終点で離した」の句だけを替える (D-268)
+    #[test]
+    fn run_drag_keys_password_refusal_with_elevated_front_softens_release_only() {
+        for surface in [Surface::Cli, Surface::Mcp] {
+            for (read, kind, rule) in [
+                (
+                    Ok(Some(true)),
+                    ErrorKind::PolicyDenied,
+                    Some("general.password_input"),
+                ),
+                (
+                    Err(BackendError::TimedOut("時間切れ".into())),
+                    ErrorKind::OsError,
+                    None,
+                ),
+            ] {
+                let world = pw_world(read);
+                // 押下の束 (1) の後に仕込む。始めから入れると、押す前のドロップの点の読みで前面が替わる
+                let w2 = world.clone();
+                world.borrow_mut().hooks_after_sends.push((
+                    1,
+                    crate::testing::SendHook(Rc::new(move || {
+                        w2.borrow_mut().foreground_after_password_read = Some(admin());
+                    })),
+                ));
+                let e = exec_on(
+                    &world,
+                    &mut StopSet::new(),
+                    &script(DRAG_4_ESC),
+                    &[],
+                    surface,
+                )
+                .unwrap_err();
+                assert_eq!(e.kind, kind, "{e}");
+                assert_eq!(e.deny.as_ref().map(|d| d.rule), rule);
+                let h = e.hint.as_deref().unwrap();
+                assert!(
+                    h.ends_with(&crate::hint::drag_keys_release_dropped_hint(surface)),
+                    "{h}"
+                );
+                assert!(!h.contains("終点で離した"), "{h}");
+                for word in ["error.fix を人間に", "ドロップとして働いた可能性"] {
+                    assert!(h.contains(word), "{word}: {h}");
+                }
+                let w = world.borrow();
+                assert_eq!(w.focused_password_calls, 1, "キーの直前の判定を通った");
+                assert_released_without_keys(&w);
             }
         }
     }

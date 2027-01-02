@@ -34,7 +34,8 @@ pub enum Hint {
     /// 捨てられるので、座標や対象を変えさせない。CLI と MCP で同じ文
     ElevatedFront,
     /// ボタンを押したままのマウスの束が 7 で断られ、前面が管理者権限の窓 (D-265)。後始末の離しも捨てられうるので、
-    /// 離したとは言わない。`reason` は `elevated_front` とは限らない (点の窓などの 7 が先に当たったとき)。CLI と MCP で同じ文
+    /// 離したとは言わない。`reason` は `elevated_front` とは限らない (点の窓などの 7 が先に当たったとき)。drag の離す直前の
+    /// キー (`keys_before_release`) が 7 で断られたときにも使う (D-268)。CLI と MCP で同じ文
     ElevatedFrontMidway,
     /// ai-cu 自身を動かしている端末 (7。TUI からの実行)
     SelfWindow,
@@ -368,7 +369,7 @@ const MCP_FLASH_NOT_RESPONDING_HINT: &str = "点滅させていない。対象�
 
 /// マウスの入力の直前の前面が管理者権限の窓 (7、`elevated_front`。D-265)。コマンドの書き方を含まないので CLI と MCP で同じ
 pub const ELEVATED_FRONT_HINT: &str = "何も送っていない。前面の窓 (error.detail.window) が管理者権限で動いていて、その間はどの窓へのマウスの入力も OS が捨てる。座標や対象を変えても通らない。人間に、別の窓をクリックして前面を替えてもらってから送り直す";
-/// ボタンを押したまま断られ、前面が管理者権限の窓 (7。D-265)。`error.detail.window` は別の窓のことがあるので指さない。
+/// ボタンを押したまま断られ、前面が管理者権限の窓 (7。D-265。drag の離す直前のキーの 7 も。D-268)。`error.detail.window` は別の窓のことがあるので指さない。
 /// コマンドの書き方を含まないので CLI と MCP で同じ
 pub const ELEVATED_FRONT_MIDWAY_HINT: &str = "途中まで送った。ボタンを押している間に、管理者権限の窓が前面になり、その間はマウスの入力を OS が捨てるので、残りを送らずに止めた。押したボタンを離す入力も届いていないことがある。人間に、別の窓を前面にして、マウスの同じボタン (修飾キーつきなら、そのキーも) を 1 回押して離してもらう。その後、画面の状態と座標を読み直してから組み直す (同じ始点と終点で送り直さない)";
 
@@ -526,16 +527,30 @@ pub const DRAG_KEYS_MIDWAY_HINT: &str = "途中まで送った。drag の離す�
 /// drag の離す直前のキーを送る前に断られた (MCP。D-239)
 const MCP_DRAG_KEYS_MIDWAY_HINT: &str = "途中まで送った。drag の離す前のキー (keys_before_release) は、error.message の理由で送らず、押したボタンは終点で離した。キーで引きを取り消すつもりだったなら、取り消されずにドロップとして働いた可能性がある。まず shot か find の道具で今の状態を確かめる。error.code が foreground_guard なら、前面の窓 (error.detail.window) が理由なので、focus の道具で対象を前面にしてから、読み直した座標で 1 回だけやり直す (target を書いていれば、通すために target を外したり書き換えたりしない)。policy_denied なら、前面のフォーカスがパスワード欄なので、focus ややり直しでは変わらない。error.fix を人間にそのまま伝え、設定は書き換えない。os_error (判定の時間切れなど) なら、1 秒ほど待ち、状態と座標を読み直してから 1 回だけやり直す。同じ理由で断られたら繰り返さず人間に伝える";
 
+/// `Hint::DragKeysMidway` の文 (CLI と MCP) の、ボタンの離しの句。`drag_keys_release_dropped_hint` が替える (D-268)
+const DRAG_KEYS_RELEASED: &str = "押したボタンは終点で離した";
+
+/// drag の離す直前のキーがパスワード欄 (4) か判定の時間切れ (8) で断られ、前面が管理者権限の窓 (D-268)。
+/// `Hint::DragKeysMidway` の文の離しの句だけを、届いていないことがあると言う形に替える。`Hint` の variant にせず
+/// 置き換えで作るのは、長い案内の文を二重に持つと、片方だけ直されるため (句がちょうど 1 回あることはテストで固定する)
+pub fn drag_keys_release_dropped_hint(surface: Surface) -> String {
+    hint(Hint::DragKeysMidway, surface).replace(
+        DRAG_KEYS_RELEASED,
+        "押したボタンを離す入力は終点で送ったが、前面が管理者権限の窓なので届いていないことがある (人間に別の窓を前面にして、マウスの同じボタンを 1 回押して離してもらう)",
+    )
+}
+
 /// 操作の途中で前面が別のプロセスに変わった (CLI。D-100)
 pub const TARGET_CHANGED_HINT: &str = "途中まで送った。入力の途中で前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、最初の窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、`ai-cu focus` で対象を前面にしてから残りだけを送る。操作ごと送り直すと二重に入る";
 /// 操作の途中で前面が別のプロセスに変わった (MCP。D-100)
 const MCP_TARGET_CHANGED_HINT: &str = "途中まで送った。入力の途中で前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、最初の窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、focus の道具で対象を前面にしてから残りだけを送る (run なら先頭に focus)。操作ごと送り直すと二重に入る";
 
 /// key_down で押したままの間に前面が別のプロセスに変わった (CLI。D-189)。「残りだけを送る」とは言わない
-/// (残りだけでは key_up が対にならない。続け方は hint の頭の `HELD_KEYS_RELEASED_NOTE` の一文)
-pub const TARGET_CHANGED_HELD_HINT: &str = "途中まで送った。キーを押したままの間 (key_down から key_up まで) に前面が別のアプリの窓に変わったので、残りを送らずに止め、押したキーは後始末で離した (変わった後の窓は error.detail.window、押した窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、`ai-cu focus` で対象を前面にしてから、先頭の一文のとおり残りの操作の先頭に key_down を足して送る。操作ごと送り直すと二重に入る";
+/// (残りだけでは key_up が対にならない。続け方は hint の頭の `HELD_KEYS_RELEASED_NOTE` の一文)。キーを離したかは
+/// 頭の一文だけが言う (2 か所で言うと、断りと離しの間に前面が替わったとき食い違う。D-268)
+pub const TARGET_CHANGED_HELD_HINT: &str = "途中まで送った。キーを押したままの間 (key_down から key_up まで) に前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、押した窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、`ai-cu focus` で対象を前面にしてから、先頭の一文のとおり残りの操作の先頭に key_down を足して送る。操作ごと送り直すと二重に入る";
 /// key_down で押したままの間に前面が別のプロセスに変わった (MCP。D-189)
-const MCP_TARGET_CHANGED_HELD_HINT: &str = "途中まで送った。キーを押したままの間 (key_down から key_up まで) に前面が別のアプリの窓に変わったので、残りを送らずに止め、押したキーは後始末で離した (変わった後の窓は error.detail.window、押した窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、focus の道具で対象を前面にしてから、先頭の一文のとおり残りの操作の先頭に key_down を足して送る (run なら focus、key_down、残りの順)。操作ごと送り直すと二重に入る";
+const MCP_TARGET_CHANGED_HELD_HINT: &str = "途中まで送った。キーを押したままの間 (key_down から key_up まで) に前面が別のアプリの窓に変わったので、残りを送らずに止めた (変わった後の窓は error.detail.window、押した窓の pid は error.detail.pinned_pid)。どこまで入ったかを画面で確かめ、focus の道具で対象を前面にしてから、先頭の一文のとおり残りの操作の先頭に key_down を足して送る (run なら focus、key_down、残りの順)。操作ごと送り直すと二重に入る";
 
 /// 入力の届く先が target と違う (7、`target_mismatch`。CLI。D-226)
 pub const TARGET_MISMATCH_HINT: &str = "入力の届く先が target で指定したアプリの窓と違うので、この入力は送っていない。error.detail.window が今の届く先。キーなら `ai-cu focus` で対象を前面にしてから送る。マウスなら `ai-cu windows` で対象が前面かを確かめ、要れば focus し、点を `ai-cu find` の center か対象の rect の中から取り直す。通すために target を外したり書き換えたりしない";
@@ -552,8 +567,8 @@ pub const KEY_REPEAT_LEFT_NOTE: &str = "残りに key_repeat があるので、�
 /// key_down で押したままの間に止まったときに hint の頭 (実行済みの一文の前) に置く一文 (D-189)。
 /// `names` は後始末で離す入力を送ったキーの名前 (進み具合の `released_keys` と同じ)。呼ばれ方に依らない文。
 /// `key_repeat_left` は、残りの操作 (失敗した操作を含む) に key_repeat があるか。真なら回数の数え方の一文を足す (D-256)。
-/// `release_may_be_dropped` は、前面が管理者権限の窓で断った (`elevated_front`) か。真なら後始末の離しも捨てられうるので、
-/// 離したとは言わず、人に離してもらう形にする (D-265)
+/// `release_may_be_dropped` は、後始末の離しを送る直前の前面が管理者権限の窓だったか。真なら離しも捨てられうるので、
+/// 離したとは言わず、人に離してもらう形にする (D-265、D-268)
 pub fn held_keys_released_note(
     names: &[String],
     key_repeat_left: bool,
@@ -562,7 +577,7 @@ pub fn held_keys_released_note(
     let names = names.join(", ");
     let released = if release_may_be_dropped {
         format!(
-            "後始末で離す入力を送ったが、届いていないことがある: {names}。人間に別の窓を前面にしてもらい、そのキーを 1 回押して離してもらう"
+            "前面が管理者権限の窓で、後始末で離す入力を送ったが、届いていないことがある: {names}。人間に別の窓を前面にしてもらい、そのキーを 1 回押して離してもらう"
         )
     } else {
         format!("後始末で離した: {names}")
@@ -2079,6 +2094,8 @@ mod tests {
                 assert!(h.contains(word), "{word}: {h}");
             }
             assert!(!h.contains("残りだけを送る"), "{h}");
+            // 離したかは頭の一文だけが言う (D-268)
+            assert!(!h.contains("離した"), "{h}");
         }
         let note = held_keys_released_note(&["enter".to_string(), "a".to_string()], false, false);
         assert!(note.starts_with("押したままは途切れた (後始末で離した: enter, a)。"));
@@ -2097,6 +2114,7 @@ mod tests {
             "{dropped}"
         );
         assert!(!dropped.contains("後始末で離した"), "{dropped}");
+        assert!(dropped.contains("管理者権限"), "{dropped}");
         assert!(
             dropped.ends_with(&format!("{HELD_KEYS_RELEASED_NOTE}{KEY_REPEAT_LEFT_NOTE}")),
             "{dropped}"
@@ -2194,6 +2212,25 @@ mod tests {
             }
         }
         let mcp = hint(Hint::DragKeysMidway, Surface::Mcp);
+        assert!(!mcp.contains("ai-cu "), "{mcp}");
+    }
+
+    /// 前面が管理者権限の窓のときの 4 と 8 の文 (D-268): 元の文の離しの句はちょうど 1 回あり、そこだけが替わる
+    #[test]
+    fn drag_keys_release_dropped_hint_replaces_only_release_phrase() {
+        for s in SURFACES {
+            let base = hint(Hint::DragKeysMidway, s);
+            assert_eq!(base.matches(DRAG_KEYS_RELEASED).count(), 1, "{base}");
+            let (before, after) = base.split_once(DRAG_KEYS_RELEASED).unwrap();
+            let h = drag_keys_release_dropped_hint(s);
+            assert!(h.starts_with(before) && h.ends_with(after), "{h}");
+            assert!(!h.contains("終点で離した"), "{h}");
+            for word in ["管理者権限", "届いていないことがある", "1 回押して離して"]
+            {
+                assert!(h.contains(word), "{word}: {h}");
+            }
+        }
+        let mcp = drag_keys_release_dropped_hint(Surface::Mcp);
         assert!(!mcp.contains("ai-cu "), "{mcp}");
     }
 
