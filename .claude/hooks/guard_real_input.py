@@ -446,8 +446,8 @@ PLAIN_GIT = frozenset({"diff", "log", "show", "status"})
 # 長いオプションは grep ではこれだけ (同じ名前で動きうる ugrep の --filter と --pager は、値をコマンドとして走らせる)
 PLAIN_GREP_LONG = re.compile(r"--(?:(?:include|exclude|exclude-dir|color)(?:=.*)?)?", re.S)
 # grep の引数 (引用符を残した字) で、展開しても 1 語のままで、頭の字も変わらないもの。値は追わない: 展開がある語は、
-# ふつうの字で始まる 1 つの二重引用だけ (`$X` や `"$X"` は --filter=… に、`a$X` は 2 語になりうる)。頭の * ? [ はファイル名になる
-PLAIN_GREP_WORD = re.compile(r"""(?![*?\[])(?:[^$'"]|'[^']*'|"(?:[^"\\$]|\\.|\$(?![\w{@*#?!$-]))*"|\$(?![\w{@*#?!$-]))*|"[^"\\$-](?:[^"\\]|\\.)*\"""", re.S)
+# ふつうの字で始まる 1 つの二重引用だけ (`$X` や `"$X"` は --filter=… に、`a$X` は 2 語になりうる)。頭 (空の引用符と - の後ろも) の * ? [ はファイル名になる
+PLAIN_GREP_WORD = re.compile(r"""(?!(?:''|""|'--?'|"--?"|\\?-)*[*?\[])(?:[^$'"\\]|\\.|'[^']*'|"(?:[^"\\$]|\\.|\$(?![\w{@*#?!$-]))*"|\$(?![\w{@*#?!$-]))*|"[^"\\$-](?:[^"\\]|\\.)*\"""", re.S)
 PLAIN_ASSIGN = re.compile(r"(?:[A-Za-z][A-Za-z0-9]?|PYTHONIOENCODING|PYTHONUTF8)=")  # 道具の動きを変えない名前 (PATH や GIT_… は不可)
 PLAIN_TARGET = re.compile(r"/dev/null|(?:.*/)?[A-Za-z0-9_-]+\.(?:log|txt|json|out|err|diff)", re.S)  # 起動できない名前の書き込み先
 PLAIN_SED = re.compile(r"[0-9]+(?:,[0-9]+)?p")

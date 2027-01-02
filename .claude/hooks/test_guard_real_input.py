@@ -4701,7 +4701,7 @@ class PlainCommands(unittest.TestCase):
             r'grep -n "contains(\"ai-cu \")\|\"ai-cu \"\|\`ai-cu" src/a.rs | head -8',
             r'grep -on "\`ai-cu [a-z-]* [^\`]*--title\`" src/a.md | wc -l',
             f'S="a b"; PYTHONIOENCODING=utf-8 python "$S/c.py" "$S" "{F}" 1',
-            f'X=b; grep {P} "a/$X" \'$X\' x$',
+            f'X=b; grep {P} "a/$X" \'$X\' x$ a\\\'b \\$X \'*.rs\' "[a-z]" src/*.rs --include=*.rs',
         ], False)
 
     def test_other_tools_are_not_relaxed(self):
@@ -4763,7 +4763,8 @@ class PlainCommands(unittest.TestCase):
             self.check([f'X={value}; grep $X {self.P} f', f'X={value}; grep "$X" {self.P} f'], True)
         self.check([f"echo --filter=x; grep $_ {self.P} f", f'echo --filter=x; grep "${{_}}" {self.P} f', f'"X=1" grep {self.P} f'], True)
         # 値は追わない。展開で頭の字や語の数が変わりうる語は、値によらず断る
-        for word in ("$X", '"$X"', "${X}", "a$X", '"a"$X', "$X--filter=x", '"$X--filter=x"', "$X$_", "-$X", '"-$X"', '-e"$X"', "$@", "$1", "*", "?-filter", "[-]-filter=x"):
+        for word in ("$X", '"$X"', "${X}", "a$X", '"a"$X', "$X--filter=x", '"$X--filter=x"', "$X$_", "-$X", '"-$X"', '-e"$X"', "$@", "$1", "*", "?-filter", "[-]-filter=x", "''*", '""?-filter=x', "-*", "'-'*", "\\-?filter=x",
+                     "\\'$X\\'", "a\\'$X\\'", "\\'${X}\\'", '\\"$X\\"', "\\\\$X", "'a'$X'b'"):
             self.check([f"grep {word} {self.P} f"], True)
         for assign in ("X=$_", 'X="${_}"', "X=; Y=$X--filter=x"):
             self.check([f"echo --filter=x; {assign}; grep $X $Y {self.P} f"], True)
