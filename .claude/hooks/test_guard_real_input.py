@@ -4272,6 +4272,84 @@ class Subagent(unittest.TestCase):
         self.assertIsNone(self.decide(self.B, self.REL + " click 1 2", self.OPT))
 
 
+class McpTools(unittest.TestCase):
+    """サブエージェントが ai-cu の MCP の道具から打つ実入力を止める (D-267)。"""
+
+    INPUT = ("click", "double_click", "drag", "move", "scroll", "type", "key", "run", "focus", "close", "resize", "minimize",
+             "restore", "clipboard")
+
+    def decide(self, name, args=None, **extra):
+        ev = {"hook_event_name": "PreToolUse", "tool_name": "mcp__ai-cu__" + name, "tool_input": args or {}, "cwd": ROOT}
+        return g.decide({**ev, **extra}, environ={g.OPT_IN_ENV: "1"})
+
+    def test_subagent_real_input_denied(self):
+        for name in self.INPUT + ("brand_new_tool",):  # 知らない道具は実入力とみなす
+            for args in ({}, {"dry_run": False}, {"dry_run": "true"}):
+                with self.subTest(name=name, args=args):
+                    out = self.decide(name, args, agent_id="a1")
+                    self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], g.REASON_MCP)
+
+    def test_subagent_reading_and_dry_run_allowed(self):
+        for name in g.MCP_READ_ONLY:
+            with self.subTest(name=name):
+                self.assertIsNone(self.decide(name, agent_id="a1"))
+        for name in self.INPUT:
+            with self.subTest(name=name):
+                self.assertIsNone(self.decide(name, {"dry_run": True}, agent_id="a1"))
+
+    def test_main_agent_is_untouched(self):
+        for extra in ({}, {"agent_id": ""}, {"agent_id": None}, {"agent_type": "reviewer"}):
+            for name in self.INPUT:
+                with self.subTest(name=name, extra=extra):
+                    self.assertIsNone(self.decide(name, **extra))
+
+    def test_other_servers_are_untouched(self):
+        ev = {"hook_event_name": "PreToolUse", "tool_name": "mcp__other__click", "tool_input": {}, "agent_id": "a1"}
+        self.assertIsNone(g.decide(ev))
+
+    def test_read_only_list_matches_the_binary(self):
+        with open(os.path.join(ROOT, "src", "mcp.rs"), encoding="utf-8") as fh:
+            body = re.search(r"READ_ONLY_TOOLS: \[&str; \d+\] = \[(.*?)\];", fh.read(), re.S).group(1)
+        self.assertEqual(set(re.findall(r'"(\w+)"', body)), g.MCP_READ_ONLY)
+
+    def test_reason_is_ascii_and_does_not_offer_opt_in(self):
+        g.REASON_MCP.encode("ascii")
+        self.assertNotIn(g.OPT_IN_ENV, g.REASON_MCP)
+
+
+class Failure(unittest.TestCase):
+    """判定が例外で落ちたとき、ai-cu か cargo の字があるコマンドだけを止める (D-267)。"""
+
+    def run_main(self, ev):
+        """violation を必ず落として main を通し、標準出力に書いた bytes を返す。"""
+        stdin, stdout = mock.Mock(), mock.Mock()
+        stdin.buffer.read.return_value = json.dumps(ev).encode("utf-8")
+        with mock.patch.object(g, "violation", side_effect=RecursionError("x")), \
+                mock.patch.object(g.sys, "stdin", stdin), mock.patch.object(g.sys, "stdout", stdout):
+            g.main()
+        return b"".join(c.args[0] for c in stdout.buffer.write.call_args_list)
+
+    def test_named_commands_are_denied(self):
+        for tool in g.TOOLS:
+            for cmd in ("target/release/ai-cu.exe click 1 2", "target/release/deps/ai_cu.exe click 1 2", "cargo test", "AI-CU run a.json", 'car"go" run', "ai`-cu run", "ai\\-cu run"):
+                with self.subTest(tool=tool, cmd=cmd):
+                    out = json.loads(self.run_main({**event(cmd, tool), "cwd": ROOT}).decode("ascii"))
+                    self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+                    self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], g.REASON_FAILURE)
+
+    def test_other_commands_pass(self):
+        # cwd にリポジトリの名前が入っていても、コマンドの字だけで決める
+        for cmd in ("git status", "ls docs", "python a.py"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.run_main({**event(cmd), "cwd": "C:/x/ai-cu"}), b"")
+
+    def test_odd_events_pass(self):
+        for ev in (3, [], "ai-cu", None, {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": ["ai-cu"]},
+                   {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": ["ai-cu"]}}):
+            with self.subTest(ev=ev):
+                self.assertEqual(self.run_main(ev), b"")
+
+
 class ScalingCheck(unittest.TestCase):
     """速さの判定 (assert_scales_linearly) そのものを、偽の時計で確かめる (D-205)。"""
 
@@ -4411,6 +4489,7 @@ class Wiring(unittest.TestCase):
         matcher = guard[0]["matcher"]
         for tool in g.TOOLS:
             self.assertIn(tool, matcher.split("|"), tool + " must be covered by the hook matcher")
+        self.assertIn(g.MCP_PREFIX + ".*", matcher.split("|"), "MCP の道具も見る (D-267)")
         command = [h["command"] for h in guard[0]["hooks"] if "guard_real_input.py" in h["command"]][0]
         self.assertIn("${CLAUDE_PROJECT_DIR}", command)
         script = command.split('"')[1].replace("${CLAUDE_PROJECT_DIR}", ROOT)

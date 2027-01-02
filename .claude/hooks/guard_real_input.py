@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse(Bash|PowerShell|Monitor) guard: ai-cu の実入力サブコマンドを、テスト以外から直接起動させない。
+"""PreToolUse(Bash|PowerShell|Monitor|mcp__ai-cu__.*) guard: ai-cu の実入力サブコマンドを、テスト以外から直接起動させない。
 
 なぜ hook なのか
 ---------------
@@ -138,7 +138,8 @@ release の場所は字面で比べる (入力の cwd と組み、区切り・`.
 して見つけたものだけを移動と数え、行き先が字面で根なら数えない。移動の順番は見ない (起動の後ろの cd、サブシェルに閉じた cd も数える)。
 env -C や find -execdir の移動、`uv run scripts/verify.py --ignored`、Start-Process に渡した cargo は見ない (D-219)。
 スクリプトの中身や、名前を変えてコピーした実行ファイルの起動は文字列に現れないので見えない。MCP のクライアント
-(Claude Code の設定) からの起動も見えない (debug ビルドの `ai-cu mcp` は実入力の道具をバイナリ側で断る。D-055)。偶発の誤爆を止めるためのシートベルトであって、意図的な回避を止める
+(Claude Code の設定) からの起動も見えない (debug ビルドの `ai-cu mcp` は実入力の道具をバイナリ側で断る。D-055)。
+MCP の道具 (mcp__ai-cu__*) の呼び出しは、サブエージェントのものだけを見て、読み取りの道具と dry_run: true のほかを止める (D-267)。偶発の誤爆を止めるためのシートベルトであって、意図的な回避を止める
 境界ではない。バイナリ側の実行時ガード (環境変数 AI_CU_DEV_FORBID_REAL_INPUT。D-022) は残っているが、
 このリポジトリの settings.json では設定しない (D-051)。
 
@@ -148,7 +149,8 @@ env -C や find -execdir の移動、`uv run scripts/verify.py --ignored`、Star
 
 設計の約束 (ユーザーのグローバル hook と同じ)
 -------------------------------------------
-1. 何があっても exit 0。deny は JSON (permissionDecision) でだけ出す
+1. 何があっても exit 0。deny は JSON (permissionDecision) でだけ出す。判定の途中で例外が出たら、コマンドに ai-cu か cargo の
+   字があるときだけ deny し、ほかは通す (D-267)
 2. 当たっていない command では黙る
 3. stdout は bytes で書き、reason は ASCII のみ (この PC のコンソールは CP932)
 """
@@ -476,6 +478,13 @@ GIT_BASH_DRIVE = re.compile(r"^/([A-Za-z])(?=/|$)")
 DOLLAR_QUOTE = re.compile(r"\$(?=['\"])")  # bash の $'…' と $"…" の $ (語の形を外すときに消す。D-201)
 
 TOOLS = ("Bash", "PowerShell", "Monitor")
+# ai-cu の MCP の道具。サブエージェントの呼び出しだけを見る (D-267)。読み取りの道具は src/mcp.rs の READ_ONLY_TOOLS の写しで、
+# ずれはテスト (McpTools) が見つける。写しに無い道具は実入力とみなす
+MCP_PREFIX = "mcp__ai-cu__"
+MCP_READ_ONLY = {"guide", "config", "status", "windows", "shot", "pixel", "find", "tree", "text", "wait_for"}
+# 判定が例外で落ちたときに止める名前と、名前を探す前に落とす引用符・エスケープの字 (D-267)
+FAILURE_NAMES = re.compile(r"ai[-_]cu|cargo", re.I)  # 下線は target の deps に置かれる名前 (ai_cu.exe)
+FAILURE_NOISE = re.compile("[\\\\\"'`^\u2018-\u201f]")
 
 # 1 回の判定の間だけ覚える invocations の結果。語の読みがシェルの入れ子の深さごとに掛かるのを防ぐ (D-197)。
 # 段の走査 (_scan) の結果も覚える (鍵の頭は "scan"。D-220)。段の読み (_segment_invocations) と確かな部分 (_settled) も覚える
@@ -524,6 +533,20 @@ REASON = (
     + _HOW_TO_WRITE
     + "See D-006, D-013, D-051 and D-219 in docs/decisions.md."
 ) % (OPT_IN_ENV, ", ".join(sorted(READ_ONLY)), ", ".join(sorted(CONFIG_READ)))
+
+# サブエージェントが ai-cu の MCP の道具から打つ実入力に返す理由 (D-267)
+REASON_MCP = (
+    "Subagents must not send real input: this ai-cu MCP tool moves the real mouse/keyboard or changes windows or the clipboard. "
+    "Leave it to the main agent and report what needs to be done. Allowed here: dry_run: true, and the read-only tools: %s. "
+    "See D-219 and D-267 in docs/decisions.md."
+) % ", ".join(sorted(MCP_READ_ONLY))
+
+# hook の判定が例外で落ちたときに返す理由 (D-267)
+REASON_FAILURE = (
+    "The real-input guard hook (.claude/hooks/guard_real_input.py) failed while judging this command, and the command mentions "
+    "ai-cu or cargo, so it is denied. This is a bug in the hook, not a verdict on the command: tell the user, and reproduce it "
+    "with python .claude/hooks/test_guard_real_input.py. Simpler quoting may avoid it. See D-267 in docs/decisions.md."
+)
 
 
 def _is_release_path(tok):
@@ -2623,30 +2646,59 @@ def violation(command, environ=None, tool=None, cwd=None, subagent=False):
     return False
 
 
-def decide(event, environ=None):
-    if event.get("hook_event_name") != "PreToolUse":
-        return None
-    if event.get("tool_name") not in TOOLS:
-        return None
-    command = (event.get("tool_input") or {}).get("command") or ""
-    # サブエージェントの中の呼び出しにだけ agent_id が載る。agent_type は --agent で始めた主エージェントにも載るので見ない (D-219)
-    subagent = bool(event.get("agent_id"))
-    if not violation(command, environ, event.get("tool_name"), event.get("cwd"), subagent):
-        return None
+def _deny(reason):
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": REASON_SUBAGENT if subagent else REASON,
+            "permissionDecisionReason": reason,
         }
     }
+
+
+def mcp_violation(name, args):
+    """サブエージェントに断る MCP の道具の呼び出しなら True。読み取りの道具と dry_run だけを通し、知らない道具は止める (D-267)。"""
+    if name[len(MCP_PREFIX):] in MCP_READ_ONLY:
+        return False
+    return not (isinstance(args, dict) and args.get("dry_run") is True)
+
+
+def decide(event, environ=None):
+    if event.get("hook_event_name") != "PreToolUse":
+        return None
+    name = event.get("tool_name")
+    # サブエージェントの中の呼び出しにだけ agent_id が載る。agent_type は --agent で始めた主エージェントにも載るので見ない (D-219)
+    subagent = bool(event.get("agent_id"))
+    if isinstance(name, str) and name.startswith(MCP_PREFIX):
+        return _deny(REASON_MCP) if subagent and mcp_violation(name, event.get("tool_input")) else None
+    if name not in TOOLS:
+        return None
+    command = (event.get("tool_input") or {}).get("command") or ""
+    if not violation(command, environ, name, event.get("cwd"), subagent):
+        return None
+    return _deny(REASON_SUBAGENT if subagent else REASON)
+
+
+def decide_after_failure(event):
+    """decide が例外で落ちたときの判定 (D-267)。コマンドに ai-cu か cargo の字があるときだけ止め、ほかは通す。入力の cwd には
+    リポジトリの名前 (ai-cu) が常に入るので、入力の全体ではなくコマンドの字だけを見る。"""
+    if not isinstance(event, dict) or event.get("hook_event_name") != "PreToolUse" or event.get("tool_name") not in TOOLS:
+        return None
+    args = event.get("tool_input")
+    command = args.get("command") if isinstance(args, dict) else None
+    if isinstance(command, str) and FAILURE_NAMES.search(FAILURE_NOISE.sub("", command)):
+        return _deny(REASON_FAILURE)
+    return None
 
 
 def main():
     raw = sys.stdin.buffer.read().decode("utf-8", "replace")
     # PowerShell 経由や BOM 付き file 経由だと先頭に U+FEFF が付く
     event = json.loads(raw.lstrip("﻿ \r\n\t"))
-    payload = decide(event)
+    try:
+        payload = decide(event)
+    except Exception:
+        payload = decide_after_failure(event)
     if payload is None:
         return
     sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=True).encode("ascii"))
@@ -2656,5 +2708,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:
-        pass  # 何が起きても Bash / PowerShell を止めない (約束 1)
+        pass  # JSON として読めない入力では止めない (約束 1)。判定の途中の例外は main の中で受ける (D-267)
     sys.exit(0)
